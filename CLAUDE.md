@@ -163,7 +163,9 @@ container runtime for sandbox tests (Colima on macOS, Docker Engine or rootless 
 
 The canonical repository is `gro-jp/daromadar` (spec 11 G1). Every change goes through a pull request (owner
 decision D10, spec 11 §4; [CONTRIBUTING.md](CONTRIBUTING.md) describes the same flow for human contributors). A
-repository ruleset blocks direct pushes, force pushes and deletion of `main` and allows squash merges only:
+repository ruleset blocks direct pushes, force pushes and deletion of `main`, allows squash merges only, and requires
+the six CI checks to pass on a branch that is up to date with `main`. A second ruleset keeps the release tags `v*`
+from being deleted or moved (spec 11 §4):
 
 1. Branch from an up-to-date `main`. Milestone work uses the branch names of spec 11 §3 (for example `m1-zaamin`)
    and may run in a worktree (spec 11 §4); other work uses `<kind>/<short-topic>`, with kind one of `fix`, `docs`,

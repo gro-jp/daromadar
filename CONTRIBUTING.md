@@ -432,8 +432,12 @@ Commands for features that do not exist yet are labelled "planned (available fro
 The canonical repository is <https://github.com/gro-jp/daromadar>, default branch `main` (owner decision D10,
 [spec 11 G1 and §4](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)). Every change, from maintainers too, goes through a
 pull request that is reviewed before it is merged. A repository ruleset ("main: pull requests only") blocks direct
-pushes, force pushes and deletion of `main`, and the repository allows squash merges only. Never force-push any
-shared branch either.
+pushes, force pushes and deletion of `main`, and the repository allows squash merges only. The same ruleset
+requires the six CI checks (`lint`, `test (ubuntu-24.04)`, `test (macos-26)`, `coverage`,
+`integration (PostgreSQL 16)` and `integration (PostgreSQL 18)`) to pass, and the branch must be up to date with
+`main`: if `main` moved after you opened the pull request, rebase on it and push again before it can be merged.
+A second ruleset ("release tags: never deleted or moved") protects the version tags `v*`, so a published version
+always points at the commit it was built from. Never force-push any shared branch either.
 
 0. **Fork and clone** (once). Fork <https://github.com/gro-jp/daromadar> on GitHub, then:
 

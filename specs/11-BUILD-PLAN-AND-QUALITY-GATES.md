@@ -827,7 +827,13 @@ git -C "$REPO" worktree remove "$REPO/../wt/m1-zaamin" && git -C "$REPO" branch 
 ```
 
 The ruleset "main: pull requests only" blocks direct pushes, force pushes and deletion of `main` and requires a pull
-request (0 required approvals, squash merge only). The repository allows squash merges only, uses the PR title as
+request (0 required approvals, squash merge only) and linear history. It also requires the six `ci.yml` checks
+reported by GitHub Actions (`lint`, `test (ubuntu-24.04)`, `test (macos-26)`, `coverage`,
+`integration (PostgreSQL 16)`, `integration (PostgreSQL 18)`) to pass on a head that is up to date with `main`
+(strict), so a pull request is rebased on a moved `main` before it can merge (step 8 of the flow). Renaming or
+removing one of these jobs blocks every pull request until the ruleset's list matches again, so the list is changed
+when that pull request merges. A second ruleset, "release tags: never deleted or moved", blocks deleting and
+updating `refs/tags/v*`; creating a tag stays allowed, so the release workflow (§8.2) is unaffected. The repository allows squash merges only, uses the PR title as
 the commit subject and the PR body as the commit message, and deletes head branches on merge. The local branch is
 deleted with `-D` because a squash merge leaves it unmerged in git's view. `gh pr merge` runs without
 `--delete-branch`. That flag deletes the local branch as well, and in a worktree it fails after the merge has
@@ -1429,7 +1435,8 @@ step's stdout or stderr, where the runner reads workflow commands; it goes only 
    already published finds, even after its build artifacts have expired. A tag on another commit fails this step.
    Otherwise: download the four archives, write `SHA256SUMS` over them, create
    the annotated tag `v<version>` on the pushed commit (`git tag -a v<version> -m v<version> <sha>`, pushed as
-   `refs/tags/v<version>`; the `main` ruleset does not cover tags). The step reads the tag from the remote first: a
+   `refs/tags/v<version>`; the `main` ruleset does not cover tags, and the tag ruleset of §4 blocks only deleting
+   or moving a tag, never creating one). The step reads the tag from the remote first: a
    tag that already points at the pushed commit (case 2(c), or a "Re-run failed jobs" after an earlier attempt of
    this job pushed it) is kept, and a tag on another commit fails the job without moving it. Then
    delete any draft Release for that tag left by an earlier failed run (`gh release delete v<version> --yes`, which
@@ -1978,6 +1985,10 @@ Integration tier:
       alone also covers unrelated configuration and permission errors.
     - The T-2/T-3 regression test has a milestone (M0, before M1). The clippy fixture also covers the `elapsed`
       reads that spec 00 §5 now disallows.
+51. Branch and tag protection (owner request 2026-11-30, "protect main branch on github"). The `main` ruleset also
+    requires linear history and the six CI checks on a head that is up to date with `main`, so a pull request with
+    red or stale CI cannot be merged (§4). A tag ruleset blocks deleting or moving `v*` tags, so a published version
+    always points at the commit it was built from; the release workflow only ever creates tags (§8.2).
 
 ## Changes from the Gemini draft
 
