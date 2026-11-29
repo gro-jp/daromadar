@@ -1,0 +1,13 @@
+[package]
+name = "zaamin-core"
+description = "Deterministic durable-execution model, replay journal and in-memory reference store for zaamin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = true
+
+[lints]
+workspace = true

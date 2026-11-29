@@ -5,9 +5,10 @@ language. It uses the AI subscriptions you already pay for (Claude Code, OpenAI 
 the task out. Every action it wants to take is checked against a policy first, and for actions that matter, such as
 filling in a password, clicking "submit" or sending data, the default policy asks you before anything happens.
 
-> **Status: pre-alpha. Nothing can be installed or run yet.** The design is written down and reviewed, and the code
-> is being built milestone by milestone. Every command on this page is the *planned* interface and is labelled with
-> the milestone that is meant to deliver it. See [Status](#status).
+> **Status: pre-alpha. There is nothing to use yet.** The design is written down and reviewed, and the code is being
+> built milestone by milestone. The workspace compiles, but the two programs it builds only print their version.
+> Every other command on this page is the *planned* interface and is labelled with the milestone that is meant to
+> deliver it. See [Status](#status) and [Building from source](#building-from-source).
 
 What makes it different:
 
@@ -23,6 +24,7 @@ What makes it different:
 
 - [Is daromadar for you?](#is-daromadar-for-you)
 - [Status](#status)
+- [Building from source](#building-from-source)
 - [What you will be able to do](#what-you-will-be-able-to-do)
 - [How it works](#how-it-works)
 - [Safety model in plain words](#safety-model-in-plain-words)
@@ -52,7 +54,7 @@ It is not for you yet if:
 - you use Windows;
 - you want to use it from your phone or from a chat app such as Slack (a mobile app is planned later).
 
-Nothing can be installed today. To follow progress, watch the repository on GitHub.
+Nothing useful can be installed today. To follow progress, watch the repository on GitHub.
 
 ## Status
 
@@ -63,11 +65,16 @@ daromadar is **pre-alpha**. Today the repository holds:
 - the review record of how that suite was checked and rewritten, in [`docs/review/`](docs/review/);
 - the user, developer and contributor documentation in [`docs/`](docs/) and the root (this README,
   [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CLAUDE.md](CLAUDE.md));
-- the licence files.
+- the licence files;
+- from milestone M0: the Cargo workspace with all 32 crates plus the `xtask` tool. One crate, `daromadar-types` (the
+  shared vocabulary: ids, clock, taint, canonical encoding, paths), is implemented and tested. The others are empty
+  shells that their milestones fill in. The repository tooling `cargo xtask` and the GitHub workflows run the
+  automatic checks (formatting, lints, licences, dependency rules, tests, coverage) and the releases.
 
-There is no working code yet. Nothing can be installed, and no release or performance figure exists. Releases start
-with milestone M0: from then on every change merged into `main` is built and published automatically as the next
-version, beginning at v0.0.1.
+There is no working agent yet: the `daromadar` and `tijori` programs only answer `--version`, and no performance
+figure exists. Releases start with milestone M0: from then on every change merged into `main` is built and
+published automatically as the next version, beginning at v0.0.1. Until M2 those releases contain the same two
+version-only programs.
 
 How the specifications came about: the first draft was written in a design chat with another AI model. That draft was
 fact-checked against primary sources (vendor documentation, licences, upstream code; see
@@ -98,6 +105,32 @@ Technical terms in the table (crate, taint, tribunal, redb, Valkey and others) a
 | M8 | Optional Qdrant and Valkey adapters, vector quantization, the full security test suite, and documentation. |
 
 Implementation starts with M0 and M1, then M2.
+
+## Building from source
+
+You can build the workspace today, for example to follow development or to start contributing. Expect nothing more
+than this:
+
+```bash
+git clone https://github.com/gro-jp/daromadar && cd daromadar
+rustup toolchain install                 # the toolchain pinned in rust-toolchain.toml
+cargo build --workspace --locked
+./target/debug/daromadar --version       # prints: daromadar 0.0.0
+./target/debug/tijori --version          # prints: tijori 0.0.0
+```
+
+What you need: `git` and Rust installed with rustup (<https://rustup.rs>). Inside the repository,
+`rustup toolchain install` installs the toolchain that `rust-toolchain.toml` pins (Rust 1.100.1 with `rustfmt`,
+`clippy` and `llvm-tools-preview`). `cargo build` then downloads the dependency versions recorded in the committed
+`Cargo.lock`; `--locked` makes it stop with an error instead of changing that file.
+
+What you get: the two programs answer `--version` and nothing else. Any other command prints "not implemented yet"
+and exits with status 2. A local build always reports version `0.0.0`; only the release workflow stamps a real
+version (v0.0.1 and later) into the programs it builds. The background program (`daromadar serve`), the vault and
+every command in the [planned quick start](#planned-quick-start) arrive with the milestones named there.
+
+To run the same checks as a contributor (formatting, lints, licences, dependency rules, tests, coverage), see
+[Building and testing](CONTRIBUTING.md#building-and-testing) in CONTRIBUTING.md.
 
 ## What you will be able to do
 

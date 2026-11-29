@@ -1,0 +1,127 @@
+# cargo-deny configuration (spec 00 §6). Run with `cargo deny check`.
+# cargo-deny 0.22 no longer uses the `version` keys, and every licence that is not allowed is denied
+# [research: deps Q5-cargo-deny].
+
+[graph]
+targets = [
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+]                     # without this, wasm-only edges (webpki-root-certs) are checked too [research: deps Q2-webpki]
+all-features = true   # clippy and xtask dag also run with --all-features
+exclude-dev = false
+
+[licenses]
+confidence-threshold = 0.93
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "CC0-1.0",
+]
+# OR-expressions pass when one side is allowed: "Unlicense OR MIT" (jiff, memchr, aho-corasick), "Apache-2.0 OR BSL-1.0"
+# (ryu), "MIT OR Apache-2.0 OR LGPL-2.1-or-later" (r-efi), "Apache-2.0 OR GPL-2.0-only" (self_cell)
+# [research: deps Q2-license-sweep]. GPL/LGPL/AGPL-only, BUSL-1.1, SSPL-1.0, MPL-2.0 and 0BSD are denied by omission;
+# R11 forbids exceptions for them (MPL-2.0 only as a named, reasoned exception; 0BSD never, because owner decision
+# D9 accepts it for vendored front-end assets only, checked by `cargo xtask asset-licences`).
+
+# Per-crate exceptions: add ONLY if the crate appears in the resolved graph, each with a reason.
+# reason: CA bundle data; licence moved from MPL-2.0 to CDLA-Permissive-2.0 [research: deps Q2-webpki].
+# Expected absent: sqlx uses native roots; rustls-platform-verifier pulls webpki-root-certs only on wasm32.
+# [[licenses.exceptions]]
+# name = "webpki-roots"
+# allow = ["CDLA-Permissive-2.0"]
+# [[licenses.exceptions]]
+# name = "webpki-root-certs"
+# allow = ["CDLA-Permissive-2.0"]
+
+# ring 0.17.14 declares "Apache-2.0 AND ISC" and passes the allowlist [research: deps Q2-license-sweep]. If the
+# version resolved at scaffold declares an "OpenSSL" term, add an exception for ring alone with this reason.
+
+[licenses.private]
+ignore = false        # our own crates are checked too (they are MIT OR Apache-2.0)
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+  # ---- one TLS / crypto provider: ring [research: deps Q2-openssl-paths] ----
+  { crate = "openssl-sys",     reason = "rustls with ring only" },
+  { crate = "openssl",         reason = "rustls with ring only" },
+  { crate = "native-tls",      reason = "rustls with ring only" },
+  { crate = "aws-lc-rs",       reason = "single provider: ring; reqwest/fred/rcgen defaults pick aws-lc-rs" },
+  { crate = "aws-lc-sys",      reason = "C build of aws-lc; single provider: ring" },
+  { crate = "aws-lc-fips-sys", reason = "OpenSSL licence term; FIPS not used" },
+  { crate = "ring", deny-multiple-versions = true, reason = "exactly one ring" },
+  { crate = "rustls", deny-multiple-versions = true, reason = "one rustls, one installed CryptoProvider" },
+  # ---- replaced or unmaintained ----
+  { crate = "chrono",     use-instead = "jiff", reason = "RUSTSEC-2026-0543 unmaintained [research: deps Q6-chrono]" },
+  { crate = "chrono-tz",  use-instead = "jiff", reason = "chrono-bound" },
+  { crate = "fred",       use-instead = "redis", reason = "MIT, no release or commit since 2025-02-27 [research: deps Q2-fred-license]" },
+  { crate = "saffron",    reason = "licence field non-standard, depends on chrono [research: deps Q7-support-crates]" },
+  { crate = "totp-rs",    reason = "own RFC 6238 implementation in tijori-core (spec 04)" },
+  { crate = "hnsw_rs",    reason = "no deletion, hard-coded seed; own HNSW in nuqta-hnsw [research: vector Q1a, Q1e]" },
+  # ---- licence traps ----
+  { crate = "dirs",       reason = "pulls option-ext (MPL-2.0); directories computed in daromadar-types [research: deps Q2-webpki]" },
+  { crate = "dirs-sys",   reason = "pulls option-ext (MPL-2.0)" },
+  { crate = "directories", reason = "pulls dirs-sys/option-ext (MPL-2.0)" },
+  { crate = "option-ext", reason = "MPL-2.0" },
+  { crate = "dot-parser", reason = "GPL-2.0-or-later (petgraph feature dot_parser)" },
+  # ---- native code / binary downloads ----
+  { crate = "fastembed",  reason = "ONNX Runtime has no Intel-mac binaries since 1.24 [research: vector Q3a]" },
+  { crate = "ort",        reason = "C++ ONNX Runtime" },
+  { crate = "ort-sys",    reason = "C++ ONNX Runtime" },
+  { crate = "hf-hub",     reason = "0.4/0.5 default native-tls, 1.0 pulls aws-lc-rs; nuqta-embed uses an injected Fetcher [research: vector Q4g]" },
+  { crate = "onig_sys",   reason = "C Oniguruma; tokenizers uses fancy-regex [research: vector Q4f]" },
+  { crate = "model2vec-rs", reason = "forces tokenizers/esaxx_fast (C++); StaticEmbedder re-implements it (spec 02) [research: vector Q4f]" },
+  { crate = "intel-mkl-src",  reason = "C/Fortran binary; candle without mkl" },
+  { crate = "accelerate-src", reason = "candle without accelerate" },
+  # ---- DAG wrappers (spec 00 §3.3) ----
+  { crate = "sqlx",          wrappers = ["zaamin-pg", "nuqta-pg", "silsila-pg", "tijori-pg", "daromadar-store-pg"], reason = "DB I/O only in pg adapters" },
+  { crate = "redis",         wrappers = ["zaamin-valkey"], reason = "Valkey I/O only in zaamin-valkey" },
+  { crate = "redb",          wrappers = ["nuqta-redb", "silsila-redb", "tijori-redb"], reason = "file DB only in redb adapters" },
+  { crate = "qdrant-client", wrappers = ["nuqta-qdrant"], reason = "Qdrant only in nuqta-qdrant" },
+  { crate = "tonic",         wrappers = ["qdrant-client"], reason = "gRPC only under the Qdrant adapter; OTLP is http-proto" },
+  { crate = "bollard",       wrappers = ["daromadar-sandbox"], reason = "container API only in the sandbox driver" },
+  { crate = "rmcp",          wrappers = ["daromadar-mcp"], reason = "MCP SDK behind our own traits; the sandbox's MCP client is hand-written (spec 06)" },
+  { crate = "reqwest",       wrappers = ["daromadar-egress", "daromadar-otel", "daromadar-cli", "opentelemetry-otlp", "opentelemetry-http"], reason = "HTTP clients only where named; opentelemetry-http is otlp's reqwest-blocking-client transport" },
+  { crate = "axum",          wrappers = ["daromadar-console", "daromadar-mcp"], reason = "HTTP servers only where named" },
+  { crate = "cedar-policy",  wrappers = ["daromadar-policy"], reason = "policy engine behind daromadar-policy" },
+  { crate = "candle-core",   wrappers = ["nuqta-embed", "candle-nn", "candle-transformers"], reason = "inference only in nuqta-embed" },
+  { crate = "keyring",       wrappers = ["tijori-cli", "daromadar-daemon"], reason = "OS keychain only at composition roots" },
+  { crate = "rpassword",     wrappers = ["tijori-cli", "daromadar-cli"], reason = "terminal prompts only in CLIs" },
+  { crate = "age",           wrappers = ["tijori-core"], reason = "age key slot (optional feature)" },
+  { crate = "cargo_metadata", wrappers = ["xtask"], reason = "tooling only" },
+]
+# Duplicate RustCrypto lines forced by age 0.12 (chacha20poly1305 ^0.10, hkdf ^0.12, hmac ^0.12, sha2 ^0.10, rand ^0.8)
+# while sqlx-postgres 0.9 needs the 0.11/0.13/0.10 lines [research: deps Q1-rustcrypto].
+skip = [
+  { crate = "chacha20poly1305:<0.11", reason = "age 0.12" },
+  { crate = "hkdf:<0.13",             reason = "age 0.12" },
+  { crate = "hmac:<0.13",             reason = "age 0.12" },
+  { crate = "sha2:<0.11",             reason = "age 0.12" },
+  { crate = "rand:<0.10",             reason = "age 0.12; must resolve >= 0.8.6 (RUSTSEC-2026-0097)" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[advisories]
+unmaintained = "all"   # 0.22 defaults to "workspace"; "all" flags transitive chrono/humantime/paste [research: deps Q5-cargo-deny]
+unsound = "all"
+yanked = "deny"
+# Every entry needs an id, a reason and an expiry (review) date (key name per the installed cargo-deny).
+ignore = [
+  { id = "RUSTSEC-2024-0436", reason = "paste (unmaintained, archived, no patched version; proc-macro only) is a normal dependency of gemm 0.19 (candle-core) and tokenizers 0.23, both under nuqta-embed features candle/model2vec; review by 2027-06-01 or when candle/tokenizers move to pastey" },
+]

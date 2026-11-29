@@ -1,0 +1,13 @@
+[package]
+name = "nuqta-qdrant"
+description = "nuqta VectorStore implementation over the Qdrant gRPC API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = true
+
+[lints]
+workspace = true

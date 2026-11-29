@@ -1,0 +1,3 @@
+# Maintained by `cargo xtask coverage ratchet`. A Ratchet crate fails when measured < floor.
+[floors]
+"daromadar-types/system" = { lines = 88.5, commit = "989421e", date = "2026-11-29" }

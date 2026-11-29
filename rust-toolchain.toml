@@ -1,0 +1,6 @@
+# Pinned development toolchain (spec 00 §7). The declared MSRV is `rust-version = "1.94"` in Cargo.toml;
+# `cargo xtask verify --full` checks it with `cargo +1.94 check`.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy", "llvm-tools-preview"]
+profile = "minimal"

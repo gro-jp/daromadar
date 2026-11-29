@@ -1,0 +1,114 @@
+{
+  "rule": "R12: tool handlers are reachable only through the dispatcher (spec 14 INV-05, SEC-DSP-03): (a) only daromadar-runtime and daromadar-daemon declare daromadar-tools and it is not in the normal closure of daromadar-mcp or daromadar-providers; (b) ToolRegistry::new only in the daemon's wiring module, the tools definition and its test_util module; (c) clippy.toml disallows daromadar_tools::ToolRegistry::new, without allow-invalid",
+  "cases": [
+    {
+      "name": "runtime and daemon declaring daromadar-tools pass",
+      "expect": [],
+      "members": [
+        { "name": "daromadar-runtime", "deps": [{ "name": "daromadar-tools" }, { "name": "daromadar-tools", "kind": "dev", "features": ["test-util"] }] },
+        { "name": "daromadar-daemon", "deps": [{ "name": "daromadar-tools" }] },
+        { "name": "daromadar-tools", "features": { "test-util": [] } }
+      ]
+    },
+    {
+      "name": "daromadar-mcp declaring daromadar-tools fails",
+      "expect": ["R1", "R12"],
+      "members": [
+        { "name": "daromadar-mcp", "deps": [{ "name": "daromadar-types" }, { "name": "daromadar-tools" }] },
+        { "name": "daromadar-types" },
+        { "name": "daromadar-tools" }
+      ]
+    },
+    {
+      "name": "daromadar-console declaring daromadar-tools as a dev edge fails",
+      "expect": ["R1", "R12"],
+      "members": [
+        { "name": "daromadar-console", "deps": [{ "name": "daromadar-tools", "kind": "dev" }] },
+        { "name": "daromadar-tools" }
+      ]
+    },
+    {
+      "name": "daromadar-providers reaching daromadar-tools transitively fails",
+      "expect": ["R12"],
+      "contains": ["DAG-R12 daromadar-providers [x86_64-apple-darwin] normal: daromadar-tools reachable outside the dispatcher via daromadar-providers -> daromadar-types 0.0.0 -> daromadar-tools 0.0.0"],
+      "members": [
+        { "name": "daromadar-providers", "deps": [{ "name": "daromadar-types" }] },
+        { "name": "daromadar-types" },
+        { "name": "daromadar-tools" }
+      ],
+      "graphs": [{ "edges": [["daromadar-providers", "daromadar-types", "normal"], ["daromadar-types", "daromadar-tools", "normal"]] }],
+      "trees": [
+        {
+          "crate": "daromadar-providers",
+          "edges": "normal",
+          "output": "daromadar-providers v0.0.0 (/ws/crates/daromadar-providers)|\ndaromadar-types v0.0.0 (/ws/crates/daromadar-types)|\ndaromadar-tools v0.0.0 (/ws/crates/daromadar-tools)|\n"
+        }
+      ]
+    },
+    {
+      "name": "daromadar-mcp reaching daromadar-tools only in the unified graph is a warning",
+      "expect": [],
+      "warnings": ["R12"],
+      "members": [
+        { "name": "daromadar-mcp", "deps": [{ "name": "daromadar-types" }] },
+        { "name": "daromadar-types" },
+        { "name": "daromadar-tools" }
+      ],
+      "graphs": [{ "edges": [["daromadar-mcp", "daromadar-types", "normal"], ["daromadar-types", "daromadar-tools", "normal"]] }],
+      "trees": [
+        {
+          "crate": "daromadar-mcp",
+          "edges": "normal",
+          "output": "daromadar-mcp v0.0.0 (/ws/crates/daromadar-mcp)|\ndaromadar-types v0.0.0 (/ws/crates/daromadar-types)|\n"
+        }
+      ]
+    },
+    {
+      "name": "ToolRegistry::new in a file of daromadar-console fails",
+      "expect": ["R12"],
+      "contains": ["crates/daromadar-console/src/routes/tools.rs:3"],
+      "members": [{ "name": "daromadar-console" }],
+      "files": [
+        {
+          "path": "crates/daromadar-console/src/routes/tools.rs",
+          "text": "//! Tool listing page.\n\nfn build() { let _registry = daromadar_tools::ToolRegistry::new(catalog, mint); }\n"
+        }
+      ]
+    },
+    {
+      "name": "ToolRegistry::new in the daemon's wiring.rs, the tools definition and test_util passes",
+      "expect": [],
+      "members": [{ "name": "daromadar-daemon" }],
+      "files": [
+        { "path": "crates/daromadar-daemon/src/wiring.rs", "text": "// WIRING: the one production call site (R12)\n#[allow(clippy::disallowed_methods)]\nlet registry = ToolRegistry::new(catalog, mint);\n" },
+        { "path": "crates/daromadar-tools/src/registry.rs", "text": "pub struct ToolRegistry {}\n/// Built only by `ToolRegistry::new`.\nimpl ToolRegistry { fn helper() { let _ = ToolRegistry::new(); } }\n" },
+        { "path": "crates/daromadar-tools/src/test_util/mod.rs", "text": "pub fn registry() -> ToolRegistry { ToolRegistry::new(test_catalog()) }\n" }
+      ]
+    },
+    {
+      "name": "ToolRegistry::new elsewhere inside daromadar-tools fails",
+      "expect": ["R12"],
+      "members": [{ "name": "daromadar-tools" }],
+      "files": [{ "path": "crates/daromadar-tools/src/handlers/shell.rs", "text": "fn sneaky() { ToolRegistry::new(c, m); }\n" }]
+    },
+    {
+      "name": "clippy.toml without the ToolRegistry::new entry fails",
+      "expect": ["R12"],
+      "members": [{ "name": "daromadar-tools" }],
+      "clippy_toml": "disallowed-methods = [\n  { path = \"std::time::SystemTime::now\", reason = \"inject a Clock\" },\n]\n"
+    },
+    {
+      "name": "clippy.toml with allow-invalid on the ToolRegistry::new entry fails",
+      "expect": ["R12"],
+      "contains": ["`allow-invalid` would hide a broken R12 guard"],
+      "members": [{ "name": "daromadar-tools" }],
+      "clippy_toml": "disallowed-methods = [\n  { path = \"daromadar_tools::ToolRegistry::new\", reason = \"R12\", allow-invalid = true },\n]\n"
+    },
+    {
+      "name": "a missing clippy.toml fails",
+      "expect": ["R12"],
+      "members": [{ "name": "daromadar-tools" }],
+      "clippy_toml": null
+    }
+  ]
+}

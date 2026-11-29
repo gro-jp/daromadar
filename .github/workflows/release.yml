@@ -1,0 +1,486 @@
+# Release: every push to `main` (every merged pull request) produces at most one GitHub Release
+# (spec 11 §8.2, spec 00 §4.1, owner decision D11).
+#
+# Jobs, in order:
+#   version          decides whether this push is released and with which version (steps 1 and 2 below)
+#   gates            stamps the version and runs `cargo xtask verify --ci` (and `--release`, a stub before M2)
+#   build            four targets; each shipped package in its own cargo invocation; one .tar.gz per target
+#   publish-release  SHA256SUMS, the annotated tag `v<version>`, and the GitHub Release with notes
+#
+# Version and resume rules (job `version`), checked in this order:
+#   (a) The pushed commit is the commit of the highest version tag or one of its ancestors, and has no version
+#       tag of its own: a later release already covers it (for example, a re-run of an old run). Nothing is built.
+#   (b) The pushed commit has a version tag and a published (not draft) GitHub Release exists for it: already
+#       released. Nothing is built, so a re-run never creates a second release.
+#   (c) The pushed commit has a version tag but no published Release: an earlier run pushed the tag and then
+#       failed. This run resumes with that tag's version, rebuilds, and creates the Release without pushing the
+#       tag again. When a higher version has been released in the meantime, the resumed Release is created
+#       with `--latest=false`, so "Latest" stays on the higher version (scripts/latest-flag.sh).
+#   Otherwise the version is `cargo xtask next-version` (v0.0.1 first; each part 0-99, carrying at 99).
+#
+# Re-running a failed release run repairs it within GitHub's 30-day re-run window. The build artifacts are
+# kept for 30 days (retention-days: 30), as long as that window.
+#   - "Re-run all jobs" always works: rule (b) ends an already-published run green, rule (c) rebuilds and
+#     publishes.
+#   - "Re-run failed jobs" reuses the build artifacts of the first attempt. The first step of publish-release
+#     (`state`, scripts/publish-state.sh) ends the job green when the Release is already published with all
+#     five assets, and fails on a tag that points at another commit. The tag step checks the remote tag
+#     itself (it keeps an existing tag on this commit), so neither depends on outputs of a `version` job
+#     that ran before the tag was pushed.
+#
+# Versions: version tags are canonical, vA.B.C with each part 0-99 and no leading zeroes, and never v0.0.0
+# (VERSION_TAG_RE below, scripts/version-tags.sh); any other tag is ignored with a warning. The repository
+# always holds version 0.0.0; the release jobs stamp the version into their own checkout with
+# `cargo xtask set-version <A.B.C>` and push nothing back to `main` (no bump commits). A failure before the
+# tag push leaves no tag, so the next push computes the same version again and its notes include this run's
+# merges. The first release (no earlier version tag) covers every merge after FIRST_RELEASE_BASE, the last
+# specs-only commit of `main`.
+#
+# Concurrency: one release at a time and never cancelled. Runs are queued first in, first out (`queue: max`,
+# up to 100 pending), so every push gets its own run and its own release. A re-run of an older run queues
+# behind the newer pushes and is then skipped by rule (a) or resumed by rule (c); it can never displace a
+# newer push.
+#
+# Untrusted text (pull-request titles and bodies, commit messages) never reaches a step's stdout or stderr,
+# where the runner would read `::command::` lines; it goes only into files, GITHUB_STEP_SUMMARY and
+# `--notes-file` (scripts/release-notes.sh). The scripts are tested by scripts/test.sh in ci.yml's lint job.
+#
+# crates.io publishing is not part of this workflow (spec 11 §8.2 step 7).
+# Conventions (action pins, toolchain, caches, runner labels) are described at the top of ci.yml.
+
+name: release
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+  # FIFO, up to 100 pending runs; the default (`single`) would cancel an older pending run.
+  queue: max
+
+# Read-only by default. Only publish-release, which compiles nothing, gets a write-scoped token: the other
+# jobs run build scripts, proc macros and tests of every dependency, and must not hold a token that can push.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  # Canonical version tags (spec 00 §4.1): each part 0-99 without leading zeroes. Used with `grep -E`;
+  # scripts/version-tags.sh also drops v0.0.0. Must equal `TAG_PATTERN` in xtask/src/version.rs.
+  VERSION_TAG_RE: '^v(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$'
+  # The four release targets; must equal the `build` matrix (checked by scripts/test.sh).
+  RELEASE_TARGETS: 'x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin'
+  # The last specs-only commit of `main` (exclusive bound): the first release covers every merge after it.
+  FIRST_RELEASE_BASE: '4db453101e77550326e81db2302bce7b4c7e35f7'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    name: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read                       # `git tag`, `gh release view`
+    outputs:
+      release: ${{ steps.decide.outputs.release }}
+      tag: ${{ steps.decide.outputs.tag }}
+      version: ${{ steps.decide.outputs.version }}
+    steps:
+      - name: Check out the repository with all history and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install the toolchain of rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup show
+
+      - name: Cache cargo registry, git sources and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
+
+      - name: Decide the version (rules (a)-(c))
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          emit() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
+          summary() { printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"; echo "$1"; }
+          # Canonical version tags only, sorted; any other tag is ignored (--warn names it once).
+          version_tags() { bash .github/workflows/scripts/version-tags.sh "$@"; }
+
+          highest="$(git tag --list | version_tags --warn | tail -n 1)"
+          own="$(git tag --points-at "$SHA" | version_tags | tail -n 1)"
+
+          # (a) Covered by a later release: ancestor of (or equal to) the highest tag's commit, no tag of its own.
+          if [ -z "$own" ] && [ -n "$highest" ]; then
+            highest_commit="$(git rev-list -n 1 "$highest")"
+            if git merge-base --is-ancestor "$SHA" "$highest_commit"; then
+              summary "Not released: ${SHA} is already covered by ${highest} (rule a)."
+              emit release false
+              exit 0
+            fi
+          fi
+
+          if [ -n "$own" ]; then
+            # (b) or (c): the commit has a version tag; is there a published Release for it?
+            err_file="$(mktemp)"
+            if is_draft="$(gh release view "$own" --json isDraft --jq .isDraft 2> "$err_file")"; then
+              if [ "$is_draft" = "false" ]; then
+                summary "Not released: ${own} on ${SHA} already has a published GitHub Release (rule b)."
+                emit release false
+                exit 0
+              fi
+              summary "Resuming ${own}: only a draft Release exists (rule c)."
+            elif grep -qi 'release not found' "$err_file"; then
+              summary "Resuming ${own}: the tag exists but has no GitHub Release (rule c)."
+            else
+              cat "$err_file" >&2
+              echo "::error::could not query the GitHub Release for ${own}"
+              exit 1
+            fi
+            tag="$own"
+          else
+            tag="$(cargo xtask next-version)"
+            summary "Releasing ${tag} for ${SHA}."
+          fi
+
+          if [ "$(printf '%s\n' "$tag" | version_tags)" != "$tag" ]; then
+            echo "::error::not a canonical version tag: '${tag}'"
+            exit 1
+          fi
+
+          # `cargo xtask tag-version` is the one reading of a tag: the version that `set-version` stamps and
+          # `--version` prints. A canonical tag spells it exactly (`${tag#v}`, read in base 10 so 08 is never
+          # octal); check both, so any drift fails in this job and not in the build.
+          version="$(cargo xtask tag-version "$tag")"
+          IFS=. read -r major minor patch <<< "${tag#v}"
+          numeric="$((10#$major)).$((10#$minor)).$((10#$patch))"
+          if [ "$version" != "${tag#v}" ] || [ "$numeric" != "$version" ]; then
+            echo "::error::tag ${tag} reads as version '${version}' (numeric ${numeric}), not as '${tag#v}'"
+            exit 1
+          fi
+
+          emit release true
+          emit tag "$tag"
+          emit version "$version"
+
+  gates:
+    name: gates
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the toolchain of rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup show
+
+      - name: Cache cargo registry, git sources and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
+
+      - name: Cache cargo tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cargo-llvm-cov
+            ~/.cargo/bin/cargo-nextest
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+          key: cargo-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('xtask/src/tools.rs') }}
+
+      - name: Install cargo-deny, cargo-llvm-cov, cargo-nextest and the 1.94 toolchain
+        run: cargo xtask install-tools
+
+      - name: Stamp the version into this checkout (nothing is committed)
+        run: cargo xtask set-version "$VERSION"
+
+      - name: CI gates (lint, fast tier, budgets, doctests, coverage)
+        run: cargo xtask verify --ci
+
+      - name: Release check (a stub before M2)
+        run: cargo xtask verify --release
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: [version, gates]
+    if: needs.version.outputs.release == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            arch: x86_64
+            native: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            arch: aarch64
+            native: true
+          - target: aarch64-apple-darwin
+            os: macos-26
+            arch: arm64
+            native: true
+          - target: x86_64-apple-darwin
+            os: macos-26
+            arch: arm64
+            native: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      # No AppleDouble (._*) files in archives made on macOS.
+      COPYFILE_DISABLE: "1"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Confirm the runner architecture (probes CI-1, CI-3)
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          actual="$(uname -m)"
+          if [ "$actual" != "$EXPECTED_ARCH" ]; then
+            echo "::error::runner is $actual, expected $EXPECTED_ARCH; update the runner label"
+            exit 1
+          fi
+          echo "runner architecture: $actual"
+
+      - name: Install the toolchain of rust-toolchain.toml and the target
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup target add "$TARGET"
+          rustup show
+
+      - name: Cache cargo registry, git sources and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.target }}-
+
+      - name: Stamp the version into this checkout (nothing is committed)
+        run: cargo xtask set-version "$VERSION"
+
+      # Two invocations, never one: a build naming both packages unifies features and would compile
+      # tijori-core/reveal into the daromadar binary (spec 11 §7.4 step 2, spec 00 §3.4).
+      - name: Build daromadar (package daromadar-cli)
+        run: cargo build --release --locked --target "$TARGET" -p daromadar-cli
+
+      - name: Build tijori (package tijori-cli)
+        run: cargo build --release --locked --target "$TARGET" -p tijori-cli
+
+      - name: Check that the binaries report the release version
+        if: matrix.native
+        run: |
+          set -euo pipefail
+          for bin in daromadar tijori; do
+            got="$("target/${TARGET}/release/${bin}" --version)"
+            if [ "$got" != "${bin} ${VERSION}" ]; then
+              echo "::error::${bin} --version printed '${got}', expected '${bin} ${VERSION}'"
+              exit 1
+            fi
+            echo "$got"
+          done
+
+      - name: Package the archive
+        id: package
+        run: |
+          set -euo pipefail
+          name="daromadar-${VERSION}-${TARGET}"
+          stage="${RUNNER_TEMP}/stage"
+          rm -rf "$stage"
+          mkdir -p "${stage}/${name}"
+          for bin in daromadar tijori; do
+            cp "target/${TARGET}/release/${bin}" "${stage}/${name}/"
+          done
+          cp LICENSE-MIT LICENSE-APACHE README.md "${stage}/${name}/"
+          mkdir -p dist
+          tar -czf "dist/${name}.tar.gz" -C "$stage" "$name"
+          tar -tzf "dist/${name}.tar.gz"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/${{ steps.package.outputs.name }}.tar.gz
+          if-no-files-found: error
+          # As long as GitHub's 30-day re-run window, so "Re-run failed jobs" finds the archives.
+          retention-days: 30
+
+  publish-release:
+    name: publish-release
+    needs: [version, build]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write                      # push the tag, create the Release
+      pull-requests: read                  # pull-request titles and bodies for the notes
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ github.sha }}
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Check out the repository with all history and tags
+        # Credentials are kept: this job pushes the tag with the workflow token (contents: write).
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check whether the Release is already published (a re-run then has nothing to do)
+        # First, before the download: "Re-run failed jobs" of a run whose Release is out must end green even
+        # when the build artifacts have expired. Every later step is skipped when `done` is true.
+        id: state
+        run: bash .github/workflows/scripts/publish-state.sh "$TAG" "$SHA" "$VERSION"
+
+      - name: Download the four archives
+        if: steps.state.outputs.done != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: daromadar-${{ needs.version.outputs.version }}-*
+          merge-multiple: true
+          path: dist
+
+      - name: Write SHA256SUMS
+        if: steps.state.outputs.done != 'true'
+        run: |
+          set -euo pipefail
+          for target in $RELEASE_TARGETS; do
+            archive="dist/daromadar-${VERSION}-${target}.tar.gz"
+            if [ ! -f "$archive" ]; then
+              echo "::error::missing archive ${archive}: build artifacts expired or missing: use Re-run all jobs"
+              exit 1
+            fi
+          done
+          count="$(find dist -maxdepth 1 -name '*.tar.gz' | wc -l | tr -d ' ')"
+          if [ "$count" != "4" ]; then
+            echo "::error::expected 4 archives in dist/, found ${count}"
+            exit 1
+          fi
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Write the release notes
+        if: steps.state.outputs.done != 'true'
+        run: |
+          set -euo pipefail
+          bash .github/workflows/scripts/release-notes.sh \
+            "$TAG" "$SHA" "$FIRST_RELEASE_BASE" dist/SHA256SUMS "${RUNNER_TEMP}/notes.md"
+          # The notes hold pull-request text, which is untrusted: never print them to the log (stdout and stderr
+          # are read for workflow commands). The step summary is Markdown and is not parsed for commands.
+          cat "${RUNNER_TEMP}/notes.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create and push the annotated tag (kept when it already points at this commit, rule c)
+        if: steps.state.outputs.done != 'true'
+        # Idempotent on purpose: "Re-run failed jobs" reuses the `version` job of the first attempt, which ran
+        # before this job pushed the tag. The remote tag is the truth, not that job's view.
+        run: |
+          set -euo pipefail
+          git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}" 2> /dev/null || true
+          existing="$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}" || true)"
+          if [ -n "$existing" ]; then
+            if [ "$existing" = "$SHA" ]; then
+              echo "${TAG} already points at ${SHA}; keeping it (rule c)"
+              exit 0
+            fi
+            echo "::error::${TAG} already exists on ${existing}, not on ${SHA}; never move a version tag (see .github/workflows/README.md)"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "$TAG" "$SHA"
+          git push origin "refs/tags/${TAG}"
+
+      - name: Remove a draft Release left by an earlier failed run (the tag is kept)
+        if: steps.state.outputs.done != 'true'
+        run: |
+          set -euo pipefail
+          err_file="$(mktemp)"
+          if is_draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2> "$err_file")"; then
+            if [ "$is_draft" = "true" ]; then
+              gh release delete "$TAG" --yes
+            else
+              # Unreachable through the `state` step, which ends the job for a published Release.
+              echo "::error::${TAG} already has a published Release; nothing to do twice"
+              exit 1
+            fi
+          elif ! grep -qi 'release not found' "$err_file"; then
+            cat "$err_file" >&2
+            exit 1
+          fi
+
+      - name: Create the GitHub Release
+        if: steps.state.outputs.done != 'true'
+        run: |
+          set -euo pipefail
+          # "Latest" stays on a higher version that is already out (a re-run of an older run, rule c).
+          err_file="$(mktemp)"
+          if current="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2> "$err_file")"; then
+            :
+          elif grep -q 'HTTP 404' "$err_file"; then
+            current=""                     # no Release is marked "Latest" yet
+          else
+            cat "$err_file" >&2
+            echo "::error::could not query the latest GitHub Release"
+            exit 1
+          fi
+          latest="$(bash .github/workflows/scripts/latest-flag.sh "$TAG" "$current")"
+          echo "latest: ${latest} (current latest Release: ${current:-none})"
+          gh release create "$TAG" \
+            --verify-tag \
+            --latest="$latest" \
+            --title "$TAG" \
+            --notes-file "${RUNNER_TEMP}/notes.md" \
+            dist/*.tar.gz dist/SHA256SUMS

@@ -1,0 +1,13 @@
+[package]
+name = "silsila-core"
+description = "Bi-temporal property-graph memory for silsila: facts, temporal queries and personalised PageRank"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = true
+
+[lints]
+workspace = true

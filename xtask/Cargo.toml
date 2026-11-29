@@ -1,0 +1,28 @@
+[package]
+name = "xtask"
+description = "Repository tooling for the daromadar workspace, run as `cargo xtask <subcommand>`"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false                # spec 00 R10
+
+[lints]
+workspace = true
+
+[dependencies]
+# Tooling only: xtask is outside the closure rules (spec 00 §9.1). Its one allowed workspace edge,
+# nuqta-embed (default features off), is added by `m3-nuqta-core` for the model cache (spec 00 row 33),
+# together with `sha2` for the model digests; no M0 module needs either.
+anyhow         = { workspace = true }
+cargo_metadata = { workspace = true }
+clap           = { workspace = true }
+regex          = { workspace = true }
+semver         = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
+toml           = { workspace = true }
+toml_edit      = { workspace = true }
+walkdir        = { workspace = true }

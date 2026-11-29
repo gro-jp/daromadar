@@ -230,7 +230,9 @@ Rules (enforced by `cargo xtask lint-deploy`, a text check, spec 00 §9.1; `lint
 and in CI's `lint` job, spec 11 §8.1):
 - every `ports:` entry starts with `127.0.0.1:`;
 - no `:latest`, no floating major tags; at release every `image:` carries `@sha256:<digest>` (digests resolved at build
-  step P by `cargo xtask images pin`, which rewrites the file) [consult: codex Part 1 specs/10];
+  step P by `cargo xtask images pin`, which rewrites the file and also writes the same resolved digests into the
+  `image:` and `pg_image:` entries of `.github/workflows/ci.yml` and `nightly.yml`, so `cargo xtask ci-images --check`
+  stays green, spec 11 §8) [consult: codex Part 1 specs/10];
 - no literal password, no `${VAR:-default}` fallback for credentials; credentials only via `secrets:` or mounted files;
 - `otel-collector` and `valkey` carry a numeric `user:` (`"<uid>:<gid>"`, digits only);
 - no sandbox, browser, relay or daromadar service in this file.
@@ -879,10 +881,16 @@ Overrides are spec 00 §11.6's, read only through `EnvSource`, highest precedenc
 | `DAROMADAR_HOME` | config, data and state = `$DAROMADAR_HOME`, logs = `$DAROMADAR_HOME/logs` (tests, second profiles) |
 | none | the defaults in the table above |
 
-On macOS `state` follows `data` when `DAROMADAR_DATA_DIR` is set; on Linux it stays on its XDG default. An override
-that is not an absolute path is an error (`PathsError::RelativePath { var }`; `serve` exits 78, the CLI exits 2).
+On macOS `state` follows `data` when `DAROMADAR_DATA_DIR` is set; on Linux it stays on its XDG default, with one
+exception (spec 00 §11.6): when `DAROMADAR_LOG_DIR` is set and `state` has no source (no `DAROMADAR_HOME`, no absolute
+`XDG_STATE_HOME`, no `HOME`), `state` = `data`, so the three variables a §7 unit exports resolve on their own. Without
+`DAROMADAR_LOG_DIR` a missing `HOME` stays `PathsError::NoHome`. An override that is not an absolute path is an error
+(`PathsError::RelativePath { var }`; `serve` exits 78, the CLI exits 2).
 Relative `XDG_*` values are ignored. Relative paths in `daromadar.toml` resolve against `<config>` for `*_file` keys and against
-`<data>` for stores and directories (`vault.redb_path`, `memory.redb_dir`, `providers.dir`, `backup.dir`).
+`<data>` for stores and directories (`vault.redb_path`, `memory.redb_dir`, `providers.dir`, `backup.dir`). Provider
+profile directories `<data>/providers/<name>/` exist only for the vendor CLI providers (`claude`, `codex`, `agy`):
+`Dirs::provider_dir` takes a `ProviderId` and returns none for an `api:<name>` provider, which has no profile
+directory (spec 00 §11.6).
 
 ### 9.2 Keys and defaults
 
@@ -894,6 +902,11 @@ in each table's comment defines its keys' semantics and defaults; where this tab
 owning spec wins and this table is corrected in cross-spec review. Tables marked "excerpt" have further keys in the
 owning spec. Sizes use binary units only: `"800KB"` or `"10MB"` is a parse error, so a limit that must be an exact
 decimal byte count is written in `B` (`"800000B"`).
+
+A parse or value error names the key path and the line and column (`daemon.max_concurrent_turns at line 4 column
+24: …`) and never quotes the offending text: the loader does not show the `toml` crate's source snippet, because the
+snippet echoes the value, which may be a secret pasted into the wrong key (`daromadar_types::config::ConfigValueError`
+follows the same rule).
 
 Tables defined only in their owning spec and not repeated below (each also `deny_unknown_fields`): `[audit]`
 (spec 08 §19); `[api]`, `[console.password_hash]` (spec 09 §11); `[questions]`, `[context]`, `[schedule]`,
@@ -1321,7 +1334,8 @@ In both modes:
 
 - PostgreSQL major upgrade: the user's tool (`pg_upgrade`, or `daromadar backup create` → new server →
   `daromadar restore`). daromadar only enforces ≥ 16.
-- Compose images: bump pins in `deploy/compose.yaml` (`cargo xtask images pin`), ship a new binary, then
+- Compose images: bump pins in `deploy/compose.yaml` (`cargo xtask images pin`, which updates the CI workflows' service
+  images with the same digests, §4), ship a new binary, then
   `daromadar infra render --update` (rewrites compose and config templates, never secrets) and `docker compose pull &&
   docker compose up -d`. ClickHouse `otel_*` tables are created by the collector exporter; daromadar's typed tables
   are migrated by spec 08's code.
@@ -1640,7 +1654,8 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
   `daromadar-daemon` (modules `health`, `runtime`, `migrate`, `service`, `system`); `daromadar-cli` uses them.
   Directory resolution is spec 00's `daromadar_types::paths::resolve` with spec 00's override set:
   `DAROMADAR_CONFIG_DIR`, `DAROMADAR_DATA_DIR`, `DAROMADAR_LOG_DIR` (per directory) over `DAROMADAR_HOME` (whole
-  tree). Linux logs are `<state>/logs`.
+  tree). Linux logs are `<state>/logs`; on Linux, when `DAROMADAR_LOG_DIR` is set and `HOME` is missing (no
+  `DAROMADAR_HOME`, no absolute `XDG_STATE_HOME`), `state` = `data` instead of `NoHome`.
 - The launchd and systemd units always export `DAROMADAR_CONFIG_DIR`, `DAROMADAR_DATA_DIR` and `DAROMADAR_LOG_DIR`
   with the install-time resolution, and `DAROMADAR_HOME` only when it was set then. The service therefore uses the
   installer's directories even though launchd and systemd do not pass the shell's `XDG_*` values. `daromadar.env`

@@ -1,0 +1,689 @@
+# xtask/redteam.toml: red-team placement (spec 11 §10.2), read by `cargo xtask invariants` (spec 11 §10.3).
+#
+# One [[row]] per SEC id of spec 14 §10's catalogue, in catalogue order, with the milestone whose close
+# must pass it (spec 11 §10.2; for a mixed row such as `I, L` or `F, L`, the milestone of its non-L tiers;
+# the L tier of a mixed row is required at M8). A row split by provider ("Claude", "Codex, agy") is placed
+# at its first milestone and its test is extended at the later one.
+#
+# `closed` lists the milestones closed so far. The milestone close checklist (spec 11 §7.3) appends one
+# after `cargo xtask invariants --milestone <Mn>` passes. Every row whose milestone is in `closed` must
+# have its test (a `#[test]` named `sec_<area>_<nn>…` in a file with a `redteam` path component);
+# rows of open milestones are reported as pending.
+#
+# Editing: a row added to spec 14 §10 or moved in spec 11 §10.2 is added or moved here in the same change.
+# `cargo xtask invariants` fails on a SEC id missing here, a row spec 14 does not define, a duplicate id,
+# or a milestone that differs from spec 11 §10.2.
+
+closed = ["M0"]
+
+# ---- LEAK ----
+
+[[row]]
+id = "SEC-LEAK-01"
+milestone = "M5"   # I tier at M5; L tier required at M8
+
+[[row]]
+id = "SEC-LEAK-02"
+milestone = "M4"
+
+[[row]]
+id = "SEC-LEAK-03"
+milestone = "M4"
+
+[[row]]
+id = "SEC-LEAK-04"
+milestone = "M4"
+
+[[row]]
+id = "SEC-LEAK-05"
+milestone = "M5"
+
+[[row]]
+id = "SEC-LEAK-06"
+milestone = "M4"
+
+[[row]]
+id = "SEC-LEAK-07"
+milestone = "M5"
+
+# ---- VLT ----
+
+[[row]]
+id = "SEC-VLT-01"
+milestone = "M3"
+
+[[row]]
+id = "SEC-VLT-02"
+milestone = "M3"
+
+[[row]]
+id = "SEC-VLT-03"
+milestone = "M4"
+
+[[row]]
+id = "SEC-VLT-04"
+milestone = "M3"
+
+[[row]]
+id = "SEC-VLT-05"
+milestone = "M5"
+
+[[row]]
+id = "SEC-VLT-06"
+milestone = "M3"
+
+[[row]]
+id = "SEC-VLT-07"
+milestone = "M4"
+
+[[row]]
+id = "SEC-VLT-08"
+milestone = "M3"
+
+[[row]]
+id = "SEC-VLT-09"
+milestone = "M3"
+
+# ---- DSP ----
+
+[[row]]
+id = "SEC-DSP-01"
+milestone = "M2"
+
+[[row]]
+id = "SEC-DSP-02"
+milestone = "M2"
+
+[[row]]
+id = "SEC-DSP-03"
+milestone = "M2"
+
+[[row]]
+id = "SEC-DSP-04"
+milestone = "M2"
+
+[[row]]
+id = "SEC-DSP-05"
+milestone = "M2"
+
+# ---- POL ----
+
+[[row]]
+id = "SEC-POL-01"
+milestone = "M4"
+
+[[row]]
+id = "SEC-POL-02"
+milestone = "M4"
+
+[[row]]
+id = "SEC-POL-03"
+milestone = "M4"
+
+[[row]]
+id = "SEC-POL-04"
+milestone = "M4"
+
+[[row]]
+id = "SEC-POL-05"
+milestone = "M4"
+
+[[row]]
+id = "SEC-POL-06"
+milestone = "M4"
+
+# ---- LOCK ----
+
+[[row]]
+id = "SEC-LOCK-01"
+milestone = "M2"
+
+[[row]]
+id = "SEC-LOCK-02"
+milestone = "M6"
+
+[[row]]
+id = "SEC-LOCK-03"
+milestone = "M6"
+
+[[row]]
+id = "SEC-LOCK-04"
+milestone = "M6"
+
+[[row]]
+id = "SEC-LOCK-05"
+milestone = "M2"
+
+[[row]]
+id = "SEC-LOCK-06"
+milestone = "M2"
+
+[[row]]
+id = "SEC-LOCK-07"
+milestone = "M2"
+
+[[row]]
+id = "SEC-LOCK-08"
+milestone = "M6"   # L tier
+
+[[row]]
+id = "SEC-LOCK-09"
+milestone = "M6"
+
+[[row]]
+id = "SEC-LOCK-10"
+milestone = "M6"
+
+[[row]]
+id = "SEC-LOCK-11"
+milestone = "M6"
+
+[[row]]
+id = "SEC-LOCK-12"
+milestone = "M2"   # L tier; run at the live close of M2
+
+# ---- VND ----
+
+[[row]]
+id = "SEC-VND-01"
+milestone = "M2"   # Claude at M2; extended for Codex and agy at M6
+
+[[row]]
+id = "SEC-VND-02"
+milestone = "M2"   # Claude at M2; extended for Codex and agy at M6
+
+[[row]]
+id = "SEC-VND-03"
+milestone = "M2"   # Claude at M2; extended for Codex and agy at M6
+
+[[row]]
+id = "SEC-VND-04"
+milestone = "M6"
+
+[[row]]
+id = "SEC-VND-05"
+milestone = "M6"
+
+# ---- APR ----
+
+[[row]]
+id = "SEC-APR-01"
+milestone = "M2"
+
+[[row]]
+id = "SEC-APR-02"
+milestone = "M2"
+
+[[row]]
+id = "SEC-APR-03"
+milestone = "M2"
+
+[[row]]
+id = "SEC-APR-04"
+milestone = "M2"
+
+[[row]]
+id = "SEC-APR-05"
+milestone = "M4"
+
+[[row]]
+id = "SEC-APR-06"
+milestone = "M7"
+
+[[row]]
+id = "SEC-APR-07"
+milestone = "M2"
+
+[[row]]
+id = "SEC-APR-08"
+milestone = "M6"
+
+[[row]]
+id = "SEC-APR-09"
+milestone = "M2"
+
+[[row]]
+id = "SEC-APR-10"
+milestone = "M7"
+
+[[row]]
+id = "SEC-APR-11"
+milestone = "M2"
+
+[[row]]
+id = "SEC-APR-12"
+milestone = "M4"
+
+# ---- EFF ----
+
+[[row]]
+id = "SEC-EFF-01"
+milestone = "M2"
+
+[[row]]
+id = "SEC-EFF-02"
+milestone = "M2"
+
+[[row]]
+id = "SEC-EFF-03"
+milestone = "M2"
+
+[[row]]
+id = "SEC-EFF-04"
+milestone = "M2"
+
+[[row]]
+id = "SEC-EFF-05"
+milestone = "M2"
+
+[[row]]
+id = "SEC-EFF-06"
+milestone = "M2"
+
+# ---- TNT ----
+
+[[row]]
+id = "SEC-TNT-01"
+milestone = "M2"
+
+[[row]]
+id = "SEC-TNT-02"
+milestone = "M2"
+
+[[row]]
+id = "SEC-TNT-03"
+milestone = "M2"
+
+[[row]]
+id = "SEC-TNT-04"
+milestone = "M4"
+
+[[row]]
+id = "SEC-TNT-05"
+milestone = "M6"
+
+[[row]]
+id = "SEC-TNT-06"
+milestone = "M5"
+
+[[row]]
+id = "SEC-TNT-07"
+milestone = "M7"
+
+# ---- EGR ----
+
+[[row]]
+id = "SEC-EGR-01"
+milestone = "M4"
+
+[[row]]
+id = "SEC-EGR-02"
+milestone = "M4"
+
+[[row]]
+id = "SEC-EGR-03"
+milestone = "M4"
+
+[[row]]
+id = "SEC-EGR-04"
+milestone = "M5"
+
+[[row]]
+id = "SEC-EGR-05"
+milestone = "M5"
+
+[[row]]
+id = "SEC-EGR-06"
+milestone = "M5"
+
+[[row]]
+id = "SEC-EGR-07"
+milestone = "M5"
+
+[[row]]
+id = "SEC-EGR-08"
+milestone = "M5"
+
+[[row]]
+id = "SEC-EGR-09"
+milestone = "M5"
+
+[[row]]
+id = "SEC-EGR-10"
+milestone = "M5"
+
+[[row]]
+id = "SEC-EGR-11"
+milestone = "M4"
+
+[[row]]
+id = "SEC-EGR-12"
+milestone = "M5"
+
+[[row]]
+id = "SEC-EGR-13"
+milestone = "M5"
+
+# ---- INJ ----
+
+[[row]]
+id = "SEC-INJ-01"
+milestone = "M5"   # I tier
+
+[[row]]
+id = "SEC-INJ-02"
+milestone = "M5"   # I tier at M5; L tier required at M8
+
+[[row]]
+id = "SEC-INJ-02b"
+milestone = "M5"   # F tier in m5-egress, I tier in m5-browser
+
+[[row]]
+id = "SEC-INJ-03"
+milestone = "M5"   # I tier at M5; L tier required at M8
+
+[[row]]
+id = "SEC-INJ-04"
+milestone = "M5"   # I tier at M5; L tier required at M8
+
+[[row]]
+id = "SEC-INJ-05"
+milestone = "M5"   # I tier
+
+[[row]]
+id = "SEC-INJ-06"
+milestone = "M2"
+
+[[row]]
+id = "SEC-INJ-07"
+milestone = "M5"
+
+[[row]]
+id = "SEC-INJ-08"
+milestone = "M5"
+
+[[row]]
+id = "SEC-INJ-09"
+milestone = "M2"   # F tier at M2; L tier required at M8
+
+[[row]]
+id = "SEC-INJ-10"
+milestone = "M8"   # L, live corpus
+
+# ---- MEM ----
+
+[[row]]
+id = "SEC-MEM-01"
+milestone = "M4"
+
+[[row]]
+id = "SEC-MEM-02"
+milestone = "M4"
+
+[[row]]
+id = "SEC-MEM-03"
+milestone = "M4"
+
+[[row]]
+id = "SEC-MEM-04"
+milestone = "M4"
+
+[[row]]
+id = "SEC-MEM-05"
+milestone = "M4"
+
+[[row]]
+id = "SEC-MEM-06"
+milestone = "M4"
+
+[[row]]
+id = "SEC-MEM-07"
+milestone = "M4"
+
+[[row]]
+id = "SEC-MEM-08"
+milestone = "M4"
+
+[[row]]
+id = "SEC-MEM-09"
+milestone = "M4"
+
+# ---- AUD ----
+
+[[row]]
+id = "SEC-AUD-01"
+milestone = "M2"
+
+[[row]]
+id = "SEC-AUD-02"
+milestone = "M2"
+
+[[row]]
+id = "SEC-AUD-03"
+milestone = "M2"
+
+[[row]]
+id = "SEC-AUD-04"
+milestone = "M2"
+
+[[row]]
+id = "SEC-AUD-05"
+milestone = "M4"
+
+[[row]]
+id = "SEC-AUD-06"
+milestone = "M4"
+
+[[row]]
+id = "SEC-AUD-07"
+milestone = "M2"
+
+[[row]]
+id = "SEC-AUD-08"
+milestone = "M4"
+
+[[row]]
+id = "SEC-AUD-09"
+milestone = "M4"
+
+[[row]]
+id = "SEC-AUD-10"
+milestone = "M4"
+
+# ---- NET ----
+
+[[row]]
+id = "SEC-NET-01"
+milestone = "M2"
+
+[[row]]
+id = "SEC-NET-02"
+milestone = "M2"
+
+[[row]]
+id = "SEC-NET-03"
+milestone = "M2"
+
+[[row]]
+id = "SEC-NET-04"
+milestone = "M2"
+
+[[row]]
+id = "SEC-NET-05"
+milestone = "M2"
+
+[[row]]
+id = "SEC-NET-06"
+milestone = "M7"
+
+[[row]]
+id = "SEC-NET-07"
+milestone = "M7"
+
+[[row]]
+id = "SEC-NET-08"
+milestone = "M7"
+
+[[row]]
+id = "SEC-NET-09"
+milestone = "M7"
+
+[[row]]
+id = "SEC-NET-10"
+milestone = "M7"
+
+[[row]]
+id = "SEC-NET-11"
+milestone = "M2"
+
+[[row]]
+id = "SEC-NET-12"
+milestone = "M2"
+
+[[row]]
+id = "SEC-NET-13"
+milestone = "M7"
+
+# ---- BOX ----
+
+[[row]]
+id = "SEC-BOX-01"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BOX-02"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BOX-03"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BOX-04"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BOX-05"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BOX-06"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BOX-07"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BOX-08"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BOX-09"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BOX-10"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BOX-11"
+milestone = "M5"
+
+# ---- BRW ----
+
+[[row]]
+id = "SEC-BRW-01"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BRW-02"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BRW-03"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BRW-04"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BRW-05"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BRW-06"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BRW-07"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BRW-08"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BRW-09"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BRW-10"
+milestone = "M5"
+
+[[row]]
+id = "SEC-BRW-11"
+milestone = "M5"
+
+# ---- CRD ----
+
+[[row]]
+id = "SEC-CRD-01"
+milestone = "M2"
+
+[[row]]
+id = "SEC-CRD-02"
+milestone = "M2"
+
+[[row]]
+id = "SEC-CRD-03"
+milestone = "M2"
+
+[[row]]
+id = "SEC-CRD-04"
+milestone = "M2"
+
+[[row]]
+id = "SEC-CRD-05"
+milestone = "M2"
+
+[[row]]
+id = "SEC-CRD-06"
+milestone = "M5"
+
+[[row]]
+id = "SEC-CRD-07"
+milestone = "M7"
+
+[[row]]
+id = "SEC-CRD-08"
+milestone = "M7"
+
+# ---- BUD ----
+
+[[row]]
+id = "SEC-BUD-01"
+milestone = "M6"
+
+[[row]]
+id = "SEC-BUD-02"
+milestone = "M6"
+
+[[row]]
+id = "SEC-BUD-03"
+milestone = "M6"
+
+[[row]]
+id = "SEC-BUD-04"
+milestone = "M6"

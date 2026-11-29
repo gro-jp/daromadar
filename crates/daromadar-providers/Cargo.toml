@@ -1,0 +1,13 @@
+[package]
+name = "daromadar-providers"
+description = "Model provider harnesses for daromadar: vendor CLIs, API providers, routing and quotas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false                # daromadar-* crates are not published (spec 00 R10)
+
+[lints]
+workspace = true

@@ -1,0 +1,157 @@
+{
+  "rule": "R4: only daromadar-memory declares (normal) both silsila-core and nuqta-core. R5: adapters are normal deps only of daromadar-daemon, daromadar-cli or (tijori family) tijori-cli; dev edges to an adapter only from its own family or those three. R6: apart from the daemon only daromadar-tools declares all four of egress, sandbox, memory, tijori-core; daromadar-runtime never declares daromadar-sandbox or tijori-core",
+  "cases": [
+    {
+      "name": "R4: memory declaring silsila-core and nuqta-core passes",
+      "expect": [],
+      "members": [
+        { "name": "daromadar-memory", "deps": [{ "name": "silsila-core" }, { "name": "nuqta-core" }] },
+        { "name": "silsila-core" },
+        { "name": "nuqta-core" }
+      ]
+    },
+    {
+      "name": "R4: daemon declaring both fails",
+      "expect": ["R4"],
+      "members": [
+        { "name": "daromadar-daemon", "deps": [{ "name": "silsila-core" }, { "name": "nuqta-core" }] },
+        { "name": "silsila-core" },
+        { "name": "nuqta-core" }
+      ]
+    },
+    {
+      "name": "R4: a dev edge does not count",
+      "expect": [],
+      "members": [
+        { "name": "daromadar-daemon", "deps": [{ "name": "silsila-core" }, { "name": "nuqta-core", "kind": "dev" }] },
+        { "name": "silsila-core" },
+        { "name": "nuqta-core" }
+      ]
+    },
+    {
+      "name": "R5: daemon, cli and tijori-cli declaring adapters pass",
+      "expect": [],
+      "members": [
+        { "name": "daromadar-daemon", "deps": [{ "name": "zaamin-pg" }, { "name": "daromadar-store-pg" }] },
+        { "name": "daromadar-cli", "deps": [{ "name": "nuqta-qdrant" }] },
+        { "name": "tijori-cli", "deps": [{ "name": "tijori-redb" }, { "name": "tijori-pg" }] },
+        { "name": "zaamin-pg" },
+        { "name": "daromadar-store-pg" },
+        { "name": "nuqta-qdrant" },
+        { "name": "tijori-redb" },
+        { "name": "tijori-pg" }
+      ]
+    },
+    {
+      "name": "R5: an engine adapter as a dev edge inside its family passes",
+      "expect": [],
+      "members": [
+        { "name": "zaamin-core", "deps": [{ "name": "zaamin-pg", "kind": "dev" }] },
+        { "name": "zaamin-pg", "deps": [{ "name": "zaamin-core" }] }
+      ]
+    },
+    {
+      "name": "R5: tijori-cli declaring another family's adapter fails",
+      "expect": ["R1", "R5"],
+      "members": [
+        { "name": "tijori-cli", "deps": [{ "name": "nuqta-redb" }] },
+        { "name": "nuqta-redb" }
+      ]
+    },
+    {
+      "name": "R5: a library declaring an adapter fails",
+      "expect": ["R1", "R5"],
+      "members": [
+        { "name": "daromadar-tools", "deps": [{ "name": "daromadar-store-pg" }] },
+        { "name": "daromadar-store-pg" }
+      ]
+    },
+    {
+      "name": "R5: a dev edge to another family's adapter fails",
+      "expect": ["R1", "R5"],
+      "members": [
+        { "name": "daromadar-runtime", "deps": [{ "name": "silsila-pg", "kind": "dev" }] },
+        { "name": "silsila-pg" }
+      ]
+    },
+    {
+      "name": "R6: tools declaring all four passes",
+      "expect": [],
+      "members": [
+        {
+          "name": "daromadar-tools",
+          "deps": [{ "name": "daromadar-egress" }, { "name": "daromadar-sandbox" }, { "name": "daromadar-memory" }, { "name": "tijori-core" }]
+        },
+        { "name": "daromadar-egress" },
+        { "name": "daromadar-sandbox" },
+        { "name": "daromadar-memory" },
+        { "name": "tijori-core" }
+      ]
+    },
+    {
+      "name": "R6: runtime declaring egress and memory passes",
+      "expect": [],
+      "members": [
+        { "name": "daromadar-runtime", "deps": [{ "name": "daromadar-egress" }, { "name": "daromadar-memory" }] },
+        { "name": "daromadar-egress" },
+        { "name": "daromadar-memory" }
+      ]
+    },
+    {
+      "name": "R6: runtime additionally declaring tijori-core fails",
+      "expect": ["R1", "R6"],
+      "members": [
+        { "name": "daromadar-runtime", "deps": [{ "name": "daromadar-egress" }, { "name": "daromadar-memory" }, { "name": "tijori-core" }] },
+        { "name": "daromadar-egress" },
+        { "name": "daromadar-memory" },
+        { "name": "tijori-core" }
+      ]
+    },
+    {
+      "name": "R6: runtime additionally declaring daromadar-sandbox fails",
+      "expect": ["R1", "R6"],
+      "members": [
+        { "name": "daromadar-runtime", "deps": [{ "name": "daromadar-egress" }, { "name": "daromadar-memory" }, { "name": "daromadar-sandbox" }] },
+        { "name": "daromadar-egress" },
+        { "name": "daromadar-memory" },
+        { "name": "daromadar-sandbox" }
+      ]
+    },
+    {
+      "name": "R6: runtime with a dev edge to tijori-core fails (R1's *-core dev rule would allow it)",
+      "expect": ["R6"],
+      "members": [
+        { "name": "daromadar-runtime", "deps": [{ "name": "tijori-core", "kind": "dev" }] },
+        { "name": "tijori-core" }
+      ]
+    },
+    {
+      "name": "R6: the daemon declaring all four passes",
+      "expect": [],
+      "members": [
+        {
+          "name": "daromadar-daemon",
+          "deps": [{ "name": "daromadar-egress" }, { "name": "daromadar-sandbox" }, { "name": "daromadar-memory" }, { "name": "tijori-core" }]
+        },
+        { "name": "daromadar-egress" },
+        { "name": "daromadar-sandbox" },
+        { "name": "daromadar-memory" },
+        { "name": "tijori-core" }
+      ]
+    },
+    {
+      "name": "R6: another crate declaring all four fails",
+      "expect": ["R1", "R6"],
+      "members": [
+        {
+          "name": "daromadar-mcp",
+          "deps": [{ "name": "daromadar-egress" }, { "name": "daromadar-sandbox" }, { "name": "daromadar-memory" }, { "name": "tijori-core" }]
+        },
+        { "name": "daromadar-egress" },
+        { "name": "daromadar-sandbox" },
+        { "name": "daromadar-memory" },
+        { "name": "tijori-core" }
+      ]
+    }
+  ]
+}

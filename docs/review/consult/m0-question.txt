@@ -1,0 +1,38 @@
+CODE REVIEW REQUEST: milestone M0 of "daromadar" (Rust workspace scaffold, a shared-types crate, a build-tooling crate, GitHub CI/release workflows)
+
+WHAT THIS IS
+daromadar is a self-hosted personal AI agent in Rust (MIT OR Apache-2.0), public at https://github.com/gro-jp/daromadar.
+Milestone M0 creates the Cargo workspace (32 crate skeletons + xtask), implements the shared crate `daromadar-types`,
+the build tool `xtask`, and the CI, nightly and release workflows. Merging M0 publishes the first release, v0.0.1,
+and every later merge publishes the next version automatically, so mistakes in the release workflow or in the gates
+propagate to every future change. This review decides what must be fixed before merging.
+
+WHERE (treat as READ-ONLY; change nothing in the repository)
+  Repository: /Volumes/data/munshi   branch: m0-scaffold (pull request #2 against main)
+  See the change: `git -C /Volumes/data/munshi diff main...m0-scaffold --stat` and `git -C /Volumes/data/munshi diff main...m0-scaffold -- <path>`
+  Specs that define M0: /Volumes/data/munshi/specs/00-WORKSPACE-AND-CRATE-DAG.md (whole) and
+  /Volumes/data/munshi/specs/11-BUILD-PLAN-AND-QUALITY-GATES.md (§3.1, §5–§10). CLAUDE.md has the project rules.
+  Key code: crates/daromadar-types/src/*.rs (canon.rs, netblocks.rs, paths.rs, ids.rs, taint.rs, dispatch.rs, usage.rs,
+  control_mac.rs, config.rs), xtask/src/** (dag, version.rs, coverage, verify, fixtures, probes, test_budget),
+  .github/workflows/{ci,nightly,release}.yml, Cargo.toml, deny.toml, clippy.toml, .config/nextest.toml.
+
+RULES
+- Do not modify, create or delete anything under /Volumes/data/munshi. Write only your answer file.
+- You may build and run tests ONLY with a private target dir, e.g.
+  `CARGO_TARGET_DIR=<your answer dir>/target cargo nextest run --workspace --lib --manifest-path /Volumes/data/munshi/Cargo.toml`
+  (Rust 1.100.1, cargo-nextest, cargo-deny, cargo-llvm-cov are installed; the Cargo.lock is committed — use --locked).
+  You may read GitHub Actions docs and action repositories on the web. Do not start agent sessions with other CLIs.
+- Note: this machine is heavily loaded by unrelated processes; timing-based results are not meaningful locally.
+
+WHAT TO RETURN (Markdown, under about 3,000 words; no praise, no restating the code)
+Part 1 — Defects, blockers and majors only: file:line, the bug, a concrete failing scenario (input → wrong result),
+  and the fix. Priorities: (1) release.yml and ci.yml — version computation, tag/release idempotence and resume,
+  permissions and token scope, untrusted input in run steps (pull_request titles/bodies/branch names), artifact
+  naming/packaging, SHA-pinned actions, anything that would publish a wrong or duplicate version or fail on the first
+  real run; (2) xtask version/set-version (rollover at 99, tag parsing, Cargo.lock rewriting), dag (a violating
+  dependency graph that passes), coverage/verify gate logic that could pass when it should fail; (3) daromadar-types
+  correctness: canon encoding determinism and framing, netblocks classification (IPv4-mapped/compatible IPv6, NAT64,
+  6to4, reserved ranges), paths (macOS/Linux, XDG rules, DAROMADAR_HOME), id parsing; (4) deny.toml/clippy.toml
+  settings that would let a forbidden licence, crate or nondeterministic call through.
+Part 2 — Spec conformance gaps that matter (deliverable missing or behaving differently from spec 11 §3.1 / spec 00).
+Part 3 — Verdict: merge as is / merge after listed fixes / do not merge — one line.

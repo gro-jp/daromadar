@@ -5,3 +5,7 @@ target/
 .env.*
 # personal export of the design chat; kept locally, not published
 gemini-discussion.pdf
+
+# integration-test settings kept locally (spec 11 §5.3) and raw live-probe captures (spec 11 §3.1)
+.config/it.env
+target/probes/raw/

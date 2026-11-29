@@ -1,0 +1,23 @@
+# Fixture for the slow-tier xtask test `tests::slow::clippy_rejects_the_disallowed_methods_fixture`
+# (spec 11 §3.1 Exit): a crate OUTSIDE the daromadar workspace that calls three methods the root
+# `clippy.toml` disallows. `cargo clippy` on it, with the repository's clippy.toml, must fail with
+# `clippy::disallowed_methods`. It is never built by workspace commands.
+[package]
+name = "disallowed-fixture"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# An empty workspace table makes this package its own workspace root, so cargo does not treat it as
+# an unlisted member of the repository workspace above it.
+[workspace]
+
+[dependencies]
+# `v4` is the one feature the daromadar workspace never enables (clippy.toml gives its entry
+# `allow-invalid = true`); here it makes `Uuid::new_v4` resolve so the lint can fire. It adds no
+# crate beyond the workspace lockfile's uuid closure, so the test runs offline.
+uuid = { version = "1", default-features = false, features = ["std", "v4"] }
+
+[lints.clippy]
+disallowed_methods = "deny"   # as in the workspace lints (spec 00 §4)

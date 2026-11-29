@@ -1,0 +1,4 @@
+# V4: "test.json": 1 Json({"b":1,"a":[true,null]}) (55 bytes)
+# Source: spec 00 §10.6 (v4). Hex of the complete encoding below; checked byte-exact by canon::tests.
+# sha256 bbbf1185ca5a25bff26c96552cdb34a77db8fd0d72bbabb699b25951ae19d802
+4452434E010000000009746573742E6A736F6E010000001F08000000020000000161070000000202000000000162030000000000000001

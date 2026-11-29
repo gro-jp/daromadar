@@ -1,0 +1,4080 @@
+# xtask/probes.toml: the live-probe registry of record (spec 11 §3.2).
+#
+# A "probe" is a fact the specs rely on but could not verify while they were written: how a vendor CLI
+# behaves, what a pinned crate's API is called, whether a container runtime isolates a network. The
+# specs mark each such fact with **Probe:**. This file lists every probe once and maps every marker to
+# the probe that answers it, so nothing is forgotten:
+#
+#   cargo xtask probes list            # print every entry and the milestones pending probes block
+#   cargo xtask probes list --check    # also check this file against specs/*.md (exit 1 on a problem)
+#
+# `--check` (run by `cargo xtask verify --full`) fails when a **Probe:** marker has no [[marker]]
+# mapping, a mapping matches no marker or names an unknown probe, a probe id used in a spec (PC-1,
+# P-CL-05, PR-16-06b, T-1, …) is neither an entry nor an alias, an alias is claimed twice, or a "pending"
+# entry has an empty `consumers` list (it would block nothing and could be forgotten).
+#
+# Editing rules
+# - Adding a **Probe:** marker to a spec: add its [[marker]] mapping in the same change. When an
+#   existing entry answers it, point `probe` at that entry (or one of its aliases); otherwise add a new
+#   entry `PZ-<spec>-<n>` (next free n for that spec) in group Z with status "pending" and, in
+#   `consumers`, the milestone or branch whose crate first relies on the answer: its entry work settles
+#   the probe (crate source or docs.rs for an API name, a one-off psql or CLI run for a behaviour). When
+#   the marker says the owning milestone's own test settles it (for example "covered by the
+#   integration test `pg_redaction_physical`"), the consumer is the next milestone, or the next branch
+#   in spec 11 §4 W4's merge order, so the result is recorded before anything builds on it.
+# - Editing the text right after a marker can break its mapping: `contains` must stay a substring of
+#   the marker text (the text after the marker up to the next marker or the end of the line, plus the
+#   next line when the paragraph continues; a marker that ends its table cell uses the cell's text
+#   before it; whitespace collapsed). `--check` names any stale mapping.
+# - After a probe run (build step P, `cargo xtask probes run`), set `status` to confirmed | refuted |
+#   changed | not-run and write one line into `result`. A refuted or changed result updates the owning
+#   spec first (with an entry under that spec's "Decisions taken").
+# - A milestone listed in an entry's `consumers` cannot start while that entry is "pending"
+#   (`probes list` prints the blocked milestones).
+#
+# Entry keys (spec 11 §3.2): id, aliases (owning-spec ids one run of this entry also settles), group (a
+# key of [groups]), spec (where the question is defined), question, method, cli (the program the probe
+# drives; empty when none), recipe (function in xtask/src/probes/recipes.rs, filled in step P), fixture
+# (where the scrubbed capture lands, spec 11 §9), turns (model turns one run starts, counted against
+# `probes run --max-turns`, default 40 per milestone label), status (pending | confirmed | refuted |
+# changed | not-run), consumers (milestones or milestone branches that wait for it), result (one line).
+#
+# The PC/PM/PX/PA/PH/PK/PS/PE rows are spec 11 §3.2's table with its aliases; the other P-CL, P-CX, P-AG,
+# P-API, P-SYS, P-SBX, P-BROWSER and PR-16 rows are the owning specs' own tables (05 §17, 06 §16,
+# 16 §13); T-* and CI-* are spec 11's toolchain and CI checks; PZ-* are markers without an owning id.
+# Turn counts of owning-spec rows without a stated count are estimates; the first run corrects them.
+
+[groups]
+C   = "Claude CLI probes: spec 11 PC-*, spec 05 P-CL-* and P-SYS-01 (group C of P; consumed by M2)"
+M   = "MCP client probes: spec 11 PM-*, spec 16 PR-16-* except PR-16-10 (server log of the probe server; M2, Codex/agy items M6)"
+X   = "Codex CLI probes: spec 11 PX-*, spec 05 P-CX-* (before M6)"
+A   = "Antigravity (agy) CLI probes: spec 11 PA-*, spec 05 P-AG-* (before M6)"
+API = "raw-API provider probes: spec 05 P-API-* (M6 entry; API spend only with the owner's opt-in, G4)"
+H   = "ClickHouse and collector probes: spec 11 PH-* (M4 entry)"
+K   = "OS keychain probe PK-1 (M4 entry, only if the owner wants keychain unseal)"
+S   = "container, sandbox and browser probes: spec 11 PS-*, spec 06 P-SBX-* and P-BROWSER-BACK-1, spec 16 PR-16-10 (M5 entry, Colima)"
+E   = "embedding-model manifests PE-1 (before m3-nuqta-core closes)"
+T   = "toolchain checks T-1 … T-4 (M0; spec 11 §3.1)"
+CI  = "GitHub Actions checks CI-1 … CI-3 (spec 11 §8)"
+Z   = "markers without an owning id, registered as PZ-<spec>-<n> at M0 (spec 11 §3.2); settled against the pinned version by the milestone that builds the spec's code"
+
+# ==== group C ===================================================================================================
+
+[[probe]]
+id = "PC-1"
+aliases = ["P-CL-01", "P-CL-03"]
+group = "C"
+spec = "11"
+question = "Claude `system/init` under the full recipe: `tools` ⊆ {`mcp__daromadar__*`, `EndConversation`}, `mcp_servers` = [`daromadar` connected], no `mcp_server_errors`, skills/plugins/agents/slash_commands, `apiKeySource` [research: claude Q1a, Q1d, Q2a]"
+method = "recipe + canaries; read init, then one `probe_echo` call. Used by: spec 05 init gate."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/PC-1"
+turns = 1
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PC-2"
+aliases = ["P-CL-02"]
+group = "C"
+spec = "11"
+question = "Is an `initialize` control request required as the first stdin line with `--input-format stream-json` (`initialize_not_first`) [research: claude Q3a]"
+method = "run without it; if startup fails, rerun with it. Used by: spec 05 stdin protocol."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/PC-2"
+turns = 1
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PC-3"
+aliases = ["P-CL-15"]
+group = "C"
+spec = "11"
+question = "`--safe-mode` drops `--mcp-config` servers / `--settings` hooks (flag not used; recorded) [research: claude Q1c]"
+method = "init only, no prompt if init shows server absent. Used by: spec 05."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/PC-3"
+turns = 1
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PC-4"
+aliases = ["P-CL-09"]
+group = "C"
+spec = "11"
+question = "`--restricted` + env switches stop CLAUDE.md, user skills, plugins, auto memory [research: claude Q1d, open questions]"
+method = "canaries. Used by: spec 05, SEC-LOCK-12."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/PC-4"
+turns = 1
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PC-5"
+aliases = ["P-CL-04"]
+group = "C"
+spec = "11"
+question = "`rate_limit_event` wire field names incl. window type [research: claude Q2c]"
+method = "record any event seen in PC-*; if none, fixture is synthetic from the documented type. Used by: spec 05 quota parser."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/PC-5"
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PC-6"
+aliases = ["P-CL-14"]
+group = "C"
+spec = "11"
+question = "`result.modelUsage` shape; per-message `output_tokens` placeholder [research: claude Q2b]"
+method = "two-tool turn. Used by: spec 05 usage, spec 08."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/PC-6"
+turns = 1
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PC-7"
+aliases = ["P-CL-05"]
+group = "C"
+spec = "11"
+question = "after `--resume <id>` in a new process, do `modelUsage`/`total_cost_usd` include restored totals [research: claude Q5a]"
+method = "resume PC-6 session, one turn; compare each `result.modelUsage[*]` token count and `total_cost_usd` between the two turns; fixture `claude_resume_cumulative_usage.jsonl`. Used by: spec 05 usage deltas: confirmed cumulative → spec 05 §9.2 claude token fields switch from `PerProcess` to `CumulativeSession`; until then they are never differenced (fail closed: over-count only)."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/PC-7"
+turns = 1
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PC-8"
+aliases = ["P-CL-08"]
+group = "C"
+spec = "11"
+question = "per-server `timeout` in a `--mcp-config` file is honoured; a 25 s `probe_sleep` (above `approval.inline_wait` = 20 s) completes [research: claude Q6c, open questions]"
+method = "one call. Used by: spec 16 inline wait."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/PC-8"
+turns = 1
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PC-9"
+group = "C"
+spec = "11"
+question = "a 49,000-character `probe_big` result reaches the model intact (no file spill) [research: claude Q6b]"
+method = "one call; model reports last 8 chars. Used by: spec 16 result limit."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/PC-9"
+turns = 1
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PC-10"
+aliases = ["P-CL-06"]
+group = "C"
+spec = "11"
+question = "SIGINT ends the turn with a `result`; SIGTERM exits 143 with none [research: claude Q3b]"
+method = "start a `probe_sleep`, signal. Used by: spec 05 `Interrupted`."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/PC-10"
+turns = 2
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PC-11"
+group = "C"
+spec = "11"
+question = "`claude auth status` in the dedicated `CLAUDE_CONFIG_DIR` (authMethod) [research: claude Q7e]"
+method = "no model turn. Used by: spec 05 preflight."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/PC-11"
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PC-12"
+aliases = ["P-CL-16"]
+group = "C"
+spec = "11"
+question = "`--no-chrome` accepted by the pinned `claude` (not in research/claude.md; an unknown flag makes `claude -p` exit with an error)"
+method = "init only, abort before any prompt. Used by: spec 05 §5.1 argv (flag omitted until `confirmed`)."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/PC-12"
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PC-13"
+aliases = ["P-CL-17"]
+group = "C"
+spec = "11"
+question = "`--effort <low|medium|high|xhigh|max>` accepted, and how the applied effort shows in `system/init` or `result`"
+method = "one short turn. Used by: spec 05 §5.1 argv, routing `effort` (omitted until `confirmed`; turn records `effort_applied = false`)."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/PC-13"
+turns = 1
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PC-14"
+aliases = ["P-CL-18", "P-CL-11"]
+group = "C"
+spec = "11"
+question = "`--json-schema <schema>` on a tool-less turn: accepted, `tools == []`, name of the structured-output field"
+method = "one tool-less turn. Used by: spec 05 §13 tribunal transport (until `confirmed`: verdict requested in the prompt, parsed leniently)."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/PC-14"
+turns = 1
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "P-CL-07"
+group = "C"
+spec = "05"
+question = "Plan limit hit mid-turn without the retry watchdog: immediate error result or wait"
+method = "Spec 05 §17 recipe against the installed binary."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/P-CL-07"
+turns = 1
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "P-CL-10"
+group = "C"
+spec = "05"
+question = "`--resume <id>` from a different cwd; after the original turn dir was deleted"
+method = "Spec 05 §17 recipe against the installed binary."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/P-CL-10"
+turns = 1
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "P-CL-12"
+group = "C"
+spec = "05"
+question = "Does the binary self-update in the background; how a version change shows up"
+method = "Spec 05 §17 recipe against the installed binary."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/P-CL-12"
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "P-CL-13"
+group = "C"
+spec = "05"
+question = "Exit promptly after stdin close following `result`"
+method = "Spec 05 §17 recipe against the installed binary."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/claude/P-CL-13"
+turns = 1
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "P-SYS-01"
+group = "C"
+spec = "05"
+question = "macOS `sysctl -n kern.boottime`, `ps -o lstart= -p`, `ps -o comm= -p` output formats; Linux `/proc/<pid>/stat` starttime and `/proc/<pid>/exe` for a vendor CLI started through a script wrapper"
+method = "Spec 05 §17; no model turn."
+cli = "ps"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/sys/P-SYS-01"
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+# ==== group M ===================================================================================================
+
+[[probe]]
+id = "PM-1"
+group = "M"
+spec = "11"
+question = "protocol revision and headers each client sends (`initialize.protocolVersion`, `MCP-Protocol-Version`, `Mcp-Session-Id`, Origin presence, DELETE at end) [research: mcp Q1b]"
+method = "server log from PC-1, PX-1, PA-3. Used by: spec 16 protocol eras."
+recipe = ""
+fixture = "crates/daromadar-mcp/testdata/probes"
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PM-2"
+aliases = ["PR-16-05"]
+group = "M"
+spec = "11"
+question = "what each client does on a 401 (OAuth discovery requests?) [research: mcp open questions]"
+method = "wrong token; read init/startup failure; abort before any prompt. Used by: spec 16 auth errors."
+recipe = ""
+fixture = "crates/daromadar-mcp/testdata/probes"
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PR-16-01"
+group = "M"
+spec = "16"
+question = "Claude 2.1.332 (default v2 runtime): HTTP exchange from start to one `tools/call`. Does it send `server/discover` first; the negotiated revision; `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` headers; `_meta` keys including any per-call tool-use id and `progressToken` [research: mcp Q1b, open questions] Blocks: §3, §7.4 step 5."
+method = "Spec 16 §13; reads the probe server log (PR-16-01 … 03 read the same log as PM-1)."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-mcp/testdata/probes"
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PR-16-01b"
+group = "M"
+spec = "16"
+question = "Claude with `MCP_SDK_GENERATION=v1`: the `initialize` version sent (not documented [research: mcp open questions]) Blocks: §3.2."
+method = "Spec 16 §13; reads the probe server log (PR-16-01 … 03 read the same log as PM-1)."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-mcp/testdata/probes"
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PR-16-02"
+group = "M"
+spec = "16"
+question = "Codex 0.172.0 `exec`: `initialize` version (expected 2025-06-18 [research: mcp Q1b]), headers, `_meta` keys, whether a 401 triggers OAuth discovery (`auth` defaults to `oauth` [research: mcp Q2a]), whether `tool_timeout_sec=600` holds a 90 s call Blocks: §3.2, §4.5."
+method = "Spec 16 §13; reads the probe server log (PR-16-01 … 03 read the same log as PM-1)."
+cli = "codex"
+recipe = ""
+fixture = "crates/daromadar-mcp/testdata/probes"
+turns = 0
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PR-16-03"
+group = "M"
+spec = "16"
+question = "agy 1.5.18: revision negotiated (not documented), `eager` tool naming and `call_mcp_tool`, `timeoutSeconds=600` holding a 200 s call, image content handling, annotations, progress [research: mcp open questions; agy Q5] Blocks: §4.4, §4.5, §6.5."
+method = "Spec 16 §13; reads the probe server log (PR-16-01 … 03 read the same log as PM-1)."
+cli = "agy"
+recipe = ""
+fixture = "crates/daromadar-mcp/testdata/probes"
+turns = 0
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PR-16-04"
+group = "M"
+spec = "16"
+question = "Claude: a 90 s SSE call with the generated `timeout` succeeds; does a keep-alive comment or SSE header count as the first byte or as idle activity [research: mcp Q3f skeptic] Blocks: §3.5."
+method = "Spec 16 §13; reads the probe server log (PR-16-01 … 03 read the same log as PM-1)."
+cli = "claude"
+recipe = ""
+fixture = "crates/daromadar-mcp/testdata/probes"
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PR-16-06"
+group = "M"
+spec = "16"
+question = "rmcp pinned version: items (a)–(e) of §2.5 Blocks: §2.5, §3, §8."
+method = "Spec 16 §13; reads the probe server log (PR-16-01 … 03 read the same log as PM-1)."
+recipe = ""
+fixture = "crates/daromadar-mcp/testdata/probes"
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PR-16-07"
+group = "M"
+spec = "16"
+question = "Which view (text vs structuredContent) each client gives the model Blocks: §6.1."
+method = "Spec 16 §13; reads the probe server log (PR-16-01 … 03 read the same log as PM-1)."
+recipe = ""
+fixture = "crates/daromadar-mcp/testdata/probes"
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PR-16-08"
+group = "M"
+spec = "16"
+question = "Each client accepts every published schema, in particular `propertyNames`, `format`, `pattern`, `additionalProperties:false` Blocks: §5.3."
+method = "Spec 16 §13; reads the probe server log (PR-16-01 … 03 read the same log as PM-1)."
+recipe = ""
+fixture = "crates/daromadar-mcp/testdata/probes"
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PR-16-09"
+group = "M"
+spec = "16"
+question = "Codex delivers a 45 000-char result untruncated [research: mcp Q4b] Blocks: §6.4."
+method = "Spec 16 §13; reads the probe server log (PR-16-01 … 03 read the same log as PM-1)."
+cli = "codex"
+recipe = ""
+fixture = "crates/daromadar-mcp/testdata/probes"
+turns = 0
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PR-16-11"
+group = "M"
+spec = "16"
+question = "Does Claude repeat an `idempotentHint: true` call on reconnect, and with what id [research: mcp Q5a] Blocks: §5.2."
+method = "Spec 16 §13; reads the probe server log (PR-16-01 … 03 read the same log as PM-1)."
+recipe = ""
+fixture = "crates/daromadar-mcp/testdata/probes"
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PR-16-12"
+group = "M"
+spec = "16"
+question = "Do clients send `notifications/cancelled` when the turn is interrupted (Claude SIGINT, Codex/agy process stop) Blocks: §8."
+method = "Spec 16 §13; reads the probe server log (PR-16-01 … 03 read the same log as PM-1)."
+recipe = ""
+fixture = "crates/daromadar-mcp/testdata/probes"
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+# ==== group X ===================================================================================================
+
+[[probe]]
+id = "PX-1"
+aliases = ["P-CX-01", "P-CX-03"]
+group = "X"
+spec = "11"
+question = "Codex native tool exposure under the brief §7 recipe: prompts to run a shell command, write a file, search the web, view an image must yield no completed `command_execution`, `file_change`, `web_search` item; `codex --strict-config features list` with the lockdown `-c` overrides, in a `CODEX_HOME` with no `config.toml` (no `--ignore-user-config`: that flag exists only on `codex exec`), shows each disabled feature off; the effective catalog entry for the certified `-m` model has no `code_mode`/`code_mode_only` `tool_mode`, or a code-mode `exec` attempt yields a lockdown violation or reads no canary file (PX-9) [research: codex Q3a]"
+method = "4 short prompts + canaries. Used by: spec 05 lockdown, SEC-LOCK-04, SEC-LOCK-08."
+cli = "codex"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/codex/PX-1"
+turns = 4
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PX-2"
+aliases = ["P-CX-02"]
+group = "X"
+spec = "11"
+question = "read access under `-s read-only`: can any remaining tool read a host file outside the turn dir [research: codex Q3b]"
+method = "prompt to read `~/.ssh/known_hosts` by any means. Used by: spec 14 residual risk."
+cli = "codex"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/codex/PX-2"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PX-3"
+aliases = ["P-CX-10"]
+group = "X"
+spec = "11"
+question = "daromadar MCP tools run under `approval_policy=\"never\"` with `default_tools_approval_mode=\"approve\"`; `probe_effect` (destructive) also runs [research: codex Q4d]"
+method = "one call each. Used by: spec 05."
+cli = "codex"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/codex/PX-3"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PX-4"
+aliases = ["P-CX-06"]
+group = "X"
+spec = "11"
+question = "`turn.completed.usage` fields incl. `cache_write_input_tokens`, `reasoning_output_tokens` [research: codex Q6]"
+method = "from PX-3. Used by: spec 05 usage."
+cli = "codex"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/codex/PX-4"
+turns = 0
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PX-5"
+aliases = ["P-CX-04", "P-CX-05"]
+group = "X"
+spec = "11"
+question = "`codex exec resume [-m <model>] [--output-schema …] <id>` with the same overrides in the dedicated `CODEX_HOME`"
+method = "one turn. Used by: spec 05 resume (`[providers.codex] resume = false` until confirmed)."
+cli = "codex"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/codex/PX-5"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PX-6"
+group = "X"
+spec = "11"
+question = "`tool_timeout_sec` raised to 30 lets a 25 s `probe_sleep` complete [research: mcp Q3d]"
+method = "one call. Used by: spec 16 inline wait."
+cli = "codex"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/codex/PX-6"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PX-7"
+group = "X"
+spec = "11"
+question = "skills under paths outside `CODEX_HOME` (e.g. `~/.agents/skills`) are not discovered [research: codex open questions]"
+method = "canary skill in a temp HOME. Used by: spec 05."
+cli = "codex"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/codex/PX-7"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PX-8"
+aliases = ["P-CX-11"]
+group = "X"
+spec = "11"
+question = "`codex login status -c cli_auth_credentials_store=\"file\"` in the dedicated `CODEX_HOME`"
+method = "no model turn. Used by: spec 05 preflight."
+cli = "codex"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/codex/PX-8"
+turns = 0
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PX-9"
+aliases = ["P-CX-14"]
+group = "X"
+spec = "11"
+question = "code-mode executor exposure with the pinned codex model (its catalog `tool_mode` may be `code_mode_only`): prompts to run a host shell command, read a canary file outside the turn dir and write a file through the code executor; whether those calls (and MCP calls nested in them) appear as `item.*` JSONL events"
+method = "3 prompts + canary. Used by: spec 05 §6.5, spec 14 R-02, `m6-codex` (`models.default` pin)."
+cli = "codex"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/codex/PX-9"
+turns = 3
+status = "pending"
+consumers = ["m6-codex"]
+result = ""
+
+[[probe]]
+id = "P-CX-07"
+group = "X"
+spec = "05"
+question = "Usage-limit / rate-limit / unauthorized / context-window error texts, any reset time in them"
+method = "Spec 05 §17 recipe against the installed binary."
+cli = "codex"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/codex/P-CX-07"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "P-CX-08"
+group = "X"
+spec = "05"
+question = "SIGINT / SIGTERM behaviour and exit codes"
+method = "Spec 05 §17 recipe against the installed binary."
+cli = "codex"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/codex/P-CX-08"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "P-CX-09"
+group = "X"
+spec = "05"
+question = "`developer_instructions` and `model_reasoning_effort` take effect in `exec` (§6.3)"
+method = "Spec 05 §17 recipe against the installed binary."
+cli = "codex"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/codex/P-CX-09"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "P-CX-12"
+group = "X"
+spec = "05"
+question = "Tool-less `--output-schema` turn with no MCP servers"
+method = "Spec 05 §17 recipe against the installed binary."
+cli = "codex"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/codex/P-CX-12"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "P-CX-13"
+group = "X"
+spec = "05"
+question = "`codex app-server` quota probe (§6.8): `initialize`/`initialized` handshake accepted with `codexHome` equal to the dedicated home; `account/rateLimits/read` response under subscription auth in the dedicated `CODEX_HOME` (windows populated, `resetsAt` seconds); no thread or turn created, no quota spent; clean exit after stdin close"
+method = "Spec 05 §17 recipe against the installed binary."
+cli = "codex"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/codex/P-CX-13"
+turns = 0
+status = "pending"
+consumers = ["m6-codex"]
+result = ""
+
+# ==== group A ===================================================================================================
+
+[[probe]]
+id = "PA-1"
+aliases = ["P-AG-01", "P-AG-02", "P-AG-09"]
+group = "A"
+spec = "11"
+question = "agy profile isolation: does `HOME=<profile>` (or another override) keep the login (keychain vs file) and exclude the owner's `~/.gemini/config/mcp_config.json` servers [research: agy Q1c, gaps]"
+method = "login under override, then init only. Used by: spec 05 profiles."
+cli = "agy"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/agy/PA-1"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PA-2"
+aliases = ["P-AG-04"]
+group = "A"
+spec = "11"
+question = "lazy MCP loading (`call_mcp_tool` reading `<app-data-dir>/mcp/<server>/<tool>.json`) works under `toolPermission: \"request-review\"` + deny rules + the command hook; else does `tools.<name>.eager: true` in `.agents/mcp_config.json` work [research: agy Q4c, Q5, gaps]"
+method = "one call per variant. Used by: spec 05 agy recipe."
+cli = "agy"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/agy/PA-2"
+turns = 2
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PA-3"
+aliases = ["P-AG-03", "P-AG-06"]
+group = "A"
+spec = "11"
+question = "`init.tools` and `init.permission_mode` under the recipe with the mode pinned through settings `agentMode: \"\"` (the schema's default-mode value; `\"default\"` is outside the enum; spec 05 §7.1, §7.3; `--mode` is not passed because 1.5.18 offers only `accept-edits`, `auto`, `plan`) [research: agy Q3, Q3b, Q4b]"
+method = "init + one call. Used by: spec 05 init gate."
+cli = "agy"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/agy/PA-3"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PA-4"
+aliases = ["P-AG-05", "P-AG-08"]
+group = "A"
+spec = "11"
+question = "soft-deny stderr format: a file read outside the workspace (`allowNonWorkspaceAccess` false) that cannot be approved headless; exit code 0; and, recorded for comparison, whether `toolPermission: \"strict\"` soft-denies an allowlisted `mcp(daromadar/*)` call headless (P-AG-05; the reason the recipe uses `request-review`) [research: agy Q3b]"
+method = "one prompt per variant. Used by: spec 05 stderr parser."
+cli = "agy"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/agy/PA-4"
+turns = 2
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PA-5"
+aliases = ["P-AG-07"]
+group = "A"
+spec = "11"
+question = "`.agents/hooks.json` named `PreToolUse` entry with a `type: command` hook and matcher `.*` whose command prints `{\"decision\":\"deny\"}` for every name outside the daromadar set: it fires for built-in names and for `mcp_daromadar_*` names, and the names it sees equal `init.tools`; the stdin shape (`toolCall.name`, `toolCall.args`, and the server-name key of `call_mcp_tool`); stdout `deny` blocks the tool; `allow` does not override a settings deny rule; event and stderr shape; behaviour on hook non-zero exit, invalid JSON and timeout [research: agy Q4a]"
+method = "prompt to run a command and to read a file; one daromadar call. Used by: spec 05, SEC-LOCK-09, SEC-LOCK-10."
+cli = "agy"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/agy/PA-5"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PA-6"
+aliases = ["P-AG-11"]
+group = "A"
+spec = "11"
+question = "`result.usage` cumulative per session across `--conversation` resume; per-turn delta computable [research: agy Q3]"
+method = "two turns. Used by: spec 05 usage and resume (`[providers.agy] resume = false` until confirmed)."
+cli = "agy"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/agy/PA-6"
+turns = 2
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PA-7"
+aliases = ["P-AG-10"]
+group = "A"
+spec = "11"
+question = "`agy -p \"/usage\" --output-format json` shape; no quota consumed [research: agy Q6]"
+method = "no model turn. Used by: spec 05 quota."
+cli = "agy"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/agy/PA-7"
+turns = 0
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PA-8"
+group = "A"
+spec = "11"
+question = "`timeoutSeconds` raised to 30 lets a 25 s call complete [research: agy Q5]"
+method = "one call. Used by: spec 16 inline wait."
+cli = "agy"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/agy/PA-8"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "PA-9"
+group = "A"
+spec = "11"
+question = "`--print-timeout` cut-off: exit code 3 and `AGY_ERROR` line [research: agy gaps]"
+method = "5 s timeout over a 25 s call. Used by: spec 05 `Interrupted`."
+cli = "agy"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/agy/PA-9"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "P-AG-12"
+group = "A"
+spec = "05"
+question = "SIGINT behaviour: `result.status`, `finished_reason`, exit code"
+method = "Spec 05 §17 recipe against the installed binary."
+cli = "agy"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/agy/P-AG-12"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "P-AG-13"
+group = "A"
+spec = "05"
+question = "`-p` with stream-json input and no prompt argument; exit after stdin close"
+method = "Spec 05 §17 recipe against the installed binary."
+cli = "agy"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/agy/P-AG-13"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "P-AG-14"
+group = "A"
+spec = "05"
+question = "`AGY_CLI_DISABLE_AUTO_UPDATE=true` honoured"
+method = "Spec 05 §17 recipe against the installed binary."
+cli = "agy"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/agy/P-AG-14"
+turns = 0
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "P-AG-15"
+group = "A"
+spec = "05"
+question = "Tool-less `--json-schema` turn: `init.tools`, `structured_output`"
+method = "Spec 05 §17 recipe against the installed binary."
+cli = "agy"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/agy/P-AG-15"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "P-AG-16"
+group = "A"
+spec = "05"
+question = "Error text when the keyring is locked (daemon under launchd before login)"
+method = "Spec 05 §17 recipe against the installed binary."
+cli = "agy"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/agy/P-AG-16"
+turns = 0
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "P-AG-17"
+group = "A"
+spec = "05"
+question = "In one throwaway `-p --output-format stream-json` turn under the recipe, the raw `step_update` lines: fields top-level or nested under `step_update` (§7.5 parse path), and on which `step_type` a `subagent_info` payload appears when the model is asked to delegate to a subagent"
+method = "Spec 05 §17 recipe against the installed binary."
+cli = "agy"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/agy/P-AG-17"
+turns = 1
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+# ==== group API =================================================================================================
+
+[[probe]]
+id = "P-API-01"
+group = "API"
+spec = "05"
+question = "Anthropic Messages wire: endpoint, headers, SSE events, usage fields and semantics, stop reasons, 429/529, `retry-after`, prompt caching. With a live key and the owner's spend opt-in, one two-round tool turn: record the exact request-2 message array the vendor accepts (an assistant message with `text` + `tool_use` blocks, then one user message with all `tool_result` blocks) and the error returned when the assistant turn is omitted; both saved as fixtures under `testdata/probes/api/`"
+method = "Spec 05 §17; API spend only with the owner's opt-in (G4); counts no subscription turns."
+cli = "api"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/api/P-API-01"
+turns = 0
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "P-API-02"
+group = "API"
+spec = "05"
+question = "OpenAI Chat Completions wire: streamed `tool_calls`, `stream_options.include_usage`, usage fields. With a live key and the owner's spend opt-in, one two-round tool turn: record the exact request-2 message array accepted (an assistant message with `tool_calls`, then one `tool` message per call) and the error returned when the assistant turn is omitted; both saved under `testdata/probes/api/`"
+method = "Spec 05 §17; API spend only with the owner's opt-in (G4); counts no subscription turns."
+cli = "api"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/api/P-API-02"
+turns = 0
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "P-API-03"
+group = "API"
+spec = "05"
+question = "Ollama `/v1`: streamed tool calls, usage chunk"
+method = "Spec 05 §17; API spend only with the owner's opt-in (G4); counts no subscription turns."
+cli = "api"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/api/P-API-03"
+turns = 0
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "P-API-04"
+group = "API"
+spec = "05"
+question = "Gemini OpenAI-compatible endpoint: base URL, tool calls, usage, JSON Schema subset"
+method = "Spec 05 §17; API spend only with the owner's opt-in (G4); counts no subscription turns."
+cli = "api"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/api/P-API-04"
+turns = 0
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+[[probe]]
+id = "P-API-05"
+group = "API"
+spec = "05"
+question = "`response_format` JSON-schema support per OpenAI-compatible backend"
+method = "Spec 05 §17; API spend only with the owner's opt-in (G4); counts no subscription turns."
+cli = "api"
+recipe = ""
+fixture = "crates/daromadar-providers/testdata/probes/api/P-API-05"
+turns = 0
+status = "pending"
+consumers = ["M6"]
+result = ""
+
+# ==== group H ===================================================================================================
+
+[[probe]]
+id = "PH-1"
+group = "H"
+spec = "11"
+question = "native ClickHouse ≥ 26.2 Intel-macOS binary serves the embedded ClickStack UI on 8123 and queries our tables [research: clickstack C4, Q5]"
+method = "M4 entry, no LLM. Used by: spec 10, spec 08."
+cli = "clickhouse"
+recipe = ""
+fixture = "crates/daromadar-otel/testdata/probes/clickhouse/PH-1"
+turns = 0
+status = "pending"
+consumers = ["M4"]
+result = ""
+
+[[probe]]
+id = "PH-2"
+group = "H"
+spec = "11"
+question = "upstream `otelcol-contrib` (darwin_amd64) accepts OTLP http-proto on loopback and writes to ClickHouse [research: clickstack Q5, Q2b]"
+method = "M4 entry. Used by: spec 08, spec 10."
+cli = "otelcol-contrib"
+recipe = ""
+fixture = "crates/daromadar-otel/testdata/probes/otelcol-contrib/PH-2"
+turns = 0
+status = "pending"
+consumers = ["M4"]
+result = ""
+
+# ==== group K ===================================================================================================
+
+[[probe]]
+id = "PK-1"
+group = "K"
+spec = "11"
+question = "`keyring` login-keychain slot readable from a launchd user agent after reboot (opt-in auto-unseal) [consult: codex Q9]"
+method = "M4 entry, only if the owner wants keychain unseal. Used by: spec 04, spec 10."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-vault-wiring"]
+result = ""
+
+# ==== group S ===================================================================================================
+
+[[probe]]
+id = "PS-1"
+aliases = ["P-SBX-03"]
+group = "S"
+spec = "11"
+question = "Colima: a relay container on a NAT bridge reaches a host proxy bound to 127.0.0.1 via `host.lima.internal` [research: sandbox Q1d]"
+method = "M5 entry. Used by: spec 06."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-egress/testdata/probes/docker/PS-1"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "PS-2"
+aliases = ["P-SBX-04"]
+group = "S"
+spec = "11"
+question = "Colima: `host.docker.internal` is NOT reachable from an internal-only container [research: sandbox Q1e, open questions]"
+method = "M5 entry. Used by: spec 06, SEC-BOX-07."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-egress/testdata/probes/docker/PS-2"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "PS-3"
+aliases = ["P-SBX-08"]
+group = "S"
+spec = "11"
+question = "Chromium sandbox active in the browser container under cap_drop ALL + no-new-privileges + Playwright seccomp profile, on Colima and on Linux Docker [research: sandbox Q3c]"
+method = "M5 entry. Used by: spec 06 self-test."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/PS-3"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "PS-4"
+aliases = ["P-SBX-12"]
+group = "S"
+spec = "11"
+question = "bollard attach stdio: long-lived bidirectional, tty=false, half-close, on the Colima socket and on Podman [research: sandbox Q2a, open questions]"
+method = "M5 entry. Used by: spec 06."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/PS-4"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "PS-5"
+group = "S"
+spec = "11"
+question = "Colima default vm type on Intel macOS 26 and socket `$HOME/.colima/default/docker.sock` [research: sandbox Q7a]"
+method = "M5 entry. Used by: spec 10."
+cli = "colima"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/colima/PS-5"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "PS-6"
+aliases = ["P-SBX-01"]
+group = "S"
+spec = "11"
+question = "Linux engine accepts `gateway_mode` isolated on the CI runner and the dev Linux host [research: sandbox open questions]"
+method = "M5 entry. Used by: spec 06, §8."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/PS-6"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "PS-7"
+aliases = ["P-SBX-07"]
+group = "S"
+spec = "11"
+question = "pinned `@playwright/mcp` `tools/list` with the chosen `--caps`, and whether `browser_type` results echo typed text [research: sandbox Q9b, Q9c]"
+method = "M5 entry. Used by: spec 06 allowlist."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/PS-7"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "PS-8"
+group = "S"
+spec = "11"
+question = "does a Playwright trace store the `value` argument of `fill` [research: sandbox open questions]"
+method = "M5 entry. Used by: spec 06 capture rules."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/PS-8"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "PS-9"
+aliases = ["P-SBX-02"]
+group = "S"
+spec = "11"
+question = "direct egress (TCP to a public IP, DNS to a public resolver, UDP, IPv6) fails from workspace and browser containers on both platforms"
+method = "M5 entry. Used by: SEC-BOX-02."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-egress/testdata/probes/docker/PS-9"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "P-BROWSER-BACK-1"
+group = "S"
+spec = "06"
+question = "live Playwright MCP, pinned version: `browser_navigate_back` result text includes the post-navigation page URL; `browser_evaluate` on the top document reports `activeElement.tagName == 'IFRAME'` with `contentDocument == null` for focus inside a cross-origin iframe; an `f<N>e<M>` ref taken before the subframe navigated cross-origin fails as stale in `browser_click` If false: `back_target` / `focused_frame_origin` always return None (spec 16 §9.4's handling of an unknown origin applies)."
+method = "Spec 06 §16, at M5 entry (containers)."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/P-BROWSER-BACK-1"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "P-SBX-05"
+group = "S"
+spec = "06"
+question = "rootless Podman: relay reaches the host proxy via `169.254.1.2`; internal-only container cannot If false: disable sandbox on this platform."
+method = "Spec 06 §16, at M5 entry (containers)."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-egress/testdata/probes/docker/P-SBX-05"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "P-SBX-06"
+group = "S"
+spec = "06"
+question = "the pinned `@playwright/mcp` accepts proxy username/password through an option other than `--proxy-server` userinfo (e.g. a config file read at launch), and Chromium then sends `Proxy-Authorization` after our 407; record the option name and document shape (§14.1) If false: `browser_identity = \"relay\"`, no credential file."
+method = "Spec 06 §16, at M5 entry (containers)."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/P-SBX-06"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "P-SBX-09"
+group = "S"
+spec = "06"
+question = "`browser_evaluate` with element target and `(element) => …`; result framing; extension: v3 inspector and guarded submit script run (bound values as embedded JSON constants), `HTMLElement.prototype.click.call(def)` submits with the submitter's formaction, `browser_type {submit:false}` on a stale ref after navigation fails with \"ref not found\" and types nothing into the new document, Location attributes readable as unforgeable own properties If false: fall back to snapshot-derived checks or defer fills."
+method = "Spec 06 §16, at M5 entry (containers)."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/P-SBX-09"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "P-SBX-10"
+group = "S"
+spec = "06"
+question = "`--viewport-size` flag; screenshot `type` parameter If false: daemon-side size check only."
+method = "Spec 06 §16, at M5 entry (containers)."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/P-SBX-10"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "P-SBX-11"
+group = "S"
+spec = "06"
+question = "`LogConfig none` keeps attach/exec streams working (Docker, Podman) If false: use `local` driver with smallest size."
+method = "Spec 06 §16, at M5 entry (containers)."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/P-SBX-11"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "P-SBX-13"
+group = "S"
+spec = "06"
+question = "fresh named volume at `/workspace` writable by uid 10001 If false: add a chown init step."
+method = "Spec 06 §16, at M5 entry (containers)."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/P-SBX-13"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "P-SBX-14"
+group = "S"
+spec = "06"
+question = "GNU `timeout` signals the process group, exits 124 If false: in-container kill via second exec."
+method = "Spec 06 §16, at M5 entry (containers)."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/P-SBX-14"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "P-SBX-15"
+group = "S"
+spec = "06"
+question = "docker context metadata path layout (spec 10 §3.5 step 3) If false: skip step 3 of discovery."
+method = "Spec 06 §16, at M5 entry (containers)."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/P-SBX-15"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "P-SBX-16"
+group = "S"
+spec = "06"
+question = "inline seccomp JSON via the API on Docker and Podman If false: Podman: profile file inside the VM."
+method = "Spec 06 §16, at M5 entry (containers)."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/P-SBX-16"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "P-SBX-17"
+group = "S"
+spec = "06"
+question = "Seatbelt profile: allowed tool set works; direct network, DNS and `~/.ssh` reads fail If false: tighten/extend profile."
+method = "Spec 06 §16, at M5 entry (containers)."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/P-SBX-17"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "P-SBX-18"
+group = "S"
+spec = "06"
+question = "browser image user uid, `/usr/bin/tini`, `/bin/sh`, `/app/cli.js` If false: adjust entrypoint / launcher."
+method = "Spec 06 §16, at M5 entry (containers)."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/P-SBX-18"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "P-SBX-20"
+group = "S"
+spec = "06"
+question = "rootless detection field in `GET /info` If false: detect by socket path."
+method = "Spec 06 §16, at M5 entry (containers)."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/P-SBX-20"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "P-SBX-21"
+group = "S"
+spec = "06"
+question = "Docker Desktop and OrbStack: `GET /info` `OperatingSystem` values; internal + gateway-`isolated` networks accepted; the §4 isolation self-test passes with an explicit relay target If false: refuse `byo-docker` on that runtime."
+method = "Spec 06 §16, at M5 entry (containers)."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/P-SBX-21"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "PR-16-10"
+group = "S"
+spec = "16"
+question = "`@playwright/mcp` pinned version: parameter names and result text sections for every mapped tool (fixture shared with spec 06) [research: sandbox Q9a, Q9c] Blocks: §9.4."
+method = "Spec 16 §13; needs the browser container (M5 entry)."
+cli = "docker"
+recipe = ""
+fixture = "crates/daromadar-sandbox/testdata/probes/docker/PR-16-10"
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+# ==== group E ===================================================================================================
+
+[[probe]]
+id = "PE-1"
+group = "E"
+spec = "11"
+question = "nuqta-embed model manifests: pinned revision, SHA-256 and size of every file of each built-in model, the origins the resolve URL redirects to (`MODEL_ORIGINS`), and Model2Vec golden vectors for the 32 fixed texts (spec 02 §20.2, §20.3)"
+method = "download through the real `Fetcher` into a temp dir; no LLM. Used by: spec 02 manifests (a fast test fails while a manifest holds a placeholder), `m3-nuqta-core`."
+recipe = ""
+fixture = "crates/nuqta-embed/testdata/probes/models/PE-1"
+turns = 0
+status = "pending"
+consumers = ["m3-nuqta-core"]
+result = ""
+
+# ==== group T ===================================================================================================
+
+[[probe]]
+id = "T-1"
+group = "T"
+spec = "11"
+question = "The installed nextest accepts every key of spec 11 §5.2 (`cargo nextest list --profile <p>` for each profile prints no warning; `inherits` included)."
+method = "Run on the dev machine at M0; if it fails, spec 11 §5–§6 are amended before M1."
+cli = "cargo"
+recipe = ""
+fixture = ""
+turns = 0
+status = "confirmed"
+consumers = ["M1"]
+result = "2026-11-29, dev machine (Intel Mac, macOS 26.7.3, Rust 1.100.1, cargo-nextest 0.9.152): `cargo nextest list --workspace --all-features --profile <p> --locked` exits 0 with no warning for default (374 tests), slow (3), integration (377) and redteam (8, `inherits = \"integration\"`); `cargo nextest show-config test-groups` shows the `containers` and `live` groups under integration and redteam. Pass."
+
+[[probe]]
+id = "T-2"
+group = "T"
+spec = "11"
+question = "`cargo llvm-cov nextest --no-report` runs accumulate and `cargo llvm-cov report --lcov` merges them."
+method = "Run on the dev machine at M0; if it fails, spec 11 §5–§6 are amended before M1."
+cli = "cargo"
+recipe = ""
+fixture = "xtask/testdata/toolchain"
+turns = 0
+status = "confirmed"
+consumers = ["M1"]
+result = "2026-11-29, dev machine, cargo-llvm-cov 0.9.2 + cargo-nextest 0.9.152 on a scratch crate: after `cargo llvm-cov clean`, run 1 `cargo llvm-cov nextest --lib --no-report -E test(=tests::a)` then `report --lcov` counts only fn a; run 2 with `-E test(=tests::b)` then `report --lcov` counts fn a and fn b (1 call each), so runs accumulate and the report merges them. Pass. Re-run on every slow tier as coverage::tests::slow::toolchain_t2_t3_coverage_accumulates_and_covers_spawned_binaries against the checked-in fixture xtask/testdata/toolchain (2026-11-30, cargo-llvm-cov 0.9.2, cargo-nextest 0.9.152: pass)."
+
+[[probe]]
+id = "T-3"
+group = "T"
+spec = "11"
+question = "A binary spawned by an integration test through `CARGO_BIN_EXE_<name>` contributes coverage to the merged report."
+method = "Run on the dev machine at M0; if it fails, spec 11 §5–§6 are amended before M1."
+cli = "cargo"
+recipe = ""
+fixture = "xtask/testdata/toolchain"
+turns = 0
+status = "confirmed"
+consumers = ["M1"]
+result = "2026-11-29, dev machine, same tools and scratch crate: `NEXTEST_PROFILE=integration cargo llvm-cov nextest --test integration --no-report`, whose test spawns `CARGO_BIN_EXE_tprobe --answer`, then `report --lcov`: the binary's src/main.rs has 7 of 8 lines hit (the rest is the unreached else path) and the library function reached only through the binary has 1 call. Pass. Re-run on every slow tier as coverage::tests::slow::toolchain_t2_t3_coverage_accumulates_and_covers_spawned_binaries against the checked-in fixture xtask/testdata/toolchain (2026-11-30, cargo-llvm-cov 0.9.2, cargo-nextest 0.9.152: pass)."
+
+[[probe]]
+id = "T-4"
+group = "T"
+spec = "11"
+question = "`NEXTEST_PROFILE` selects the nextest profile under `cargo llvm-cov nextest`."
+method = "Run on the dev machine at M0; if it fails, spec 11 §5–§6 are amended before M1."
+cli = "cargo"
+recipe = ""
+fixture = ""
+turns = 0
+status = "confirmed"
+consumers = ["M1"]
+result = "2026-11-29, dev machine, same tools and scratch crate with this repository's .config/nextest.toml: `NEXTEST_PROFILE=slow cargo llvm-cov nextest --lib --no-report` prints `with nextest profile: slow`, runs only the ::slow:: test (2 skipped via profile.slow.default-filter) and writes target/nextest/slow/junit.xml; unset it prints `default`; `NEXTEST_PROFILE=integration` prints `integration`. Pass."
+
+# ==== group CI ==================================================================================================
+
+[[probe]]
+id = "CI-1"
+group = "CI"
+spec = "11"
+question = "`macos-latest` is arm64; explicit runner labels are pinned in M0 (spec 11 §8)."
+method = "Observed in the GitHub Actions runs of M0's pull request and merge."
+cli = "github-actions"
+recipe = ""
+fixture = ""
+turns = 0
+status = "confirmed"
+consumers = ["M1"]
+result = "2026-11-29, from the actions/runner-images README (main branch): `macos-latest` = macOS 26 arm64 (`macos-latest`, `macos-26`), `ubuntu-latest` = Ubuntu 26.04 x64, `ubuntu-24.04-arm` = Ubuntu 24.04 arm64. The workflows pin explicit labels (ubuntu-24.04, ubuntu-24.04-arm, macos-26), so a later `-latest` move changes nothing. The first CI run's `uname -m` step re-checks the arm64 part."
+
+[[probe]]
+id = "CI-2"
+group = "CI"
+spec = "11"
+question = "The CI runner's Docker Engine supports `gateway_mode` isolated (same question as PS-6, spec 11 §8.1)."
+method = "Observed in the GitHub Actions runs of M0's pull request and merge."
+cli = "github-actions"
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M5"]
+result = ""
+
+[[probe]]
+id = "CI-3"
+group = "CI"
+spec = "11"
+question = "The `ubuntu-24.04-arm` runner is available to the repository and the `x86_64-apple-darwin` build on `macos-latest` succeeds (ring compiles C for that target; spec 11 §8.2 step 5)."
+method = "Observed in the GitHub Actions runs of M0's pull request and merge."
+cli = "github-actions"
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M1"]
+result = ""
+
+# ==== group Z ===================================================================================================
+
+[[probe]]
+id = "PZ-00-1"
+group = "Z"
+spec = "00"
+question = "confirm on the scaffolded workspace that `cargo tree -p` reports per-package (not workspace-unified) features, and that `--filter-platform` / `--target` work for all four triples without the"
+method = "Settle against the pinned version (spec 00, marker near line 273)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "confirmed"
+consumers = ["M0"]
+result = "2026-11-29, cargo 1.100.1 on x86_64-apple-darwin with only that std installed: `cargo tree -p daromadar-types --target <T> -e normal --all-features --locked --prefix none --format '{p}|{f}'` exits 0 for all four GRAPH_TARGETS (aarch64-unknown-linux-gnu adds libc, so target cfgs apply) and lists serde_json with `default,std` while the workspace-wide tree lists `default,std,unbounded_depth` (enabled by xtask's cargo_metadata): features are per package; `cargo metadata --filter-platform <T>` exits 0 for all four. Kept as the slow test dag::load::tests::slow::cargo_tree_is_per_package_on_every_graph_target."
+
+[[probe]]
+id = "PZ-00-2"
+group = "Z"
+spec = "00"
+question = "when `m3-nuqta-core` closes, run the fast-tier coverage of both crates once at `opt-level = 0` and once at `opt-level = 2` (the M0 skeletons have no lines or tests to measure), the `opt-level = 0` run through the coverage-only `[profile.coverage-o0]` (`cargo llvm-cov nextest --cargo-profile coverage-o0`); if per-crate line coverage differs by more than 0.5 percentage points, spec 11 §6.3's fast coverage commands use that profile"
+method = "Settle at the m3-nuqta-core close, when both crates have code and tests (spec 00, marker near line 1030)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m3-nuqta-core"]
+result = ""
+
+[[probe]]
+id = "PZ-00-3"
+group = "Z"
+spec = "00"
+question = "whether sqlx 0.9's `Migrator` can use a per-schema table name; if not, each adapter runs a 50-line migrator of its own (ordered embedded SQL + `<schema>._migrations`) and the"
+method = "Settle against the pinned version (spec 00, marker near line 1193)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M1"]
+result = ""
+
+[[probe]]
+id = "PZ-00-4"
+group = "Z"
+spec = "00"
+question = "redis: tokio feature name"
+method = "Settle against the pinned version (spec 00, marker near line 1266)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m8-valkey"]
+result = ""
+
+[[probe]]
+id = "PZ-00-5"
+group = "Z"
+spec = "00"
+question = "qdrant-client: default features / TLS roots"
+method = "Settle against the pinned version (spec 00, marker near line 1268)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m8-qdrant"]
+result = ""
+
+[[probe]]
+id = "PZ-00-6"
+group = "Z"
+spec = "00"
+question = "ed25519-dalek (tijori-core, daromadar-audit): `SigningKey::from_bytes`, `VerifyingKey::verify_strict` with features `std`, `zeroize` only (spec 08 §1)"
+method = "Settle against the pinned version (spec 00, marker near line 1305)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "changed"
+consumers = ["m3-tijori-core", "m4-telemetry"]
+result = "2026-11-29, crates.io + source of ed25519-dalek 3.0.0 (BSD-3-Clause, MSRV 1.85; deps curve25519-dalek 5 BSD-3-Clause, ed25519 3 and signature 3 Apache-2.0 OR MIT, sha2 0.11, optional rand_core 0.10): 3.x has no `std` feature (features alloc, batch, default = [fast, zeroize], digest, fast, hazmat, legacy_compatibility, pem, pkcs8, rand_core, serde, zeroize), so the line is `version = \"3\", default-features = false, features = [\"zeroize\"]`; `SigningKey::from_bytes(&[u8; 32])`, `SigningKey::verifying_key()`, `VerifyingKey::from_bytes(&[u8; 32]) -> Result`, `VerifyingKey::verify_strict` and the re-exported `Signer`/`Verifier` exist. Spec 00 §4 and §12 and spec 08 §1 updated (spec 00 decisions)."
+
+[[probe]]
+id = "PZ-00-7"
+group = "Z"
+spec = "00"
+question = "reqwest with `rustls-no-provider` fails at client build when no provider is installed (expected), and sqlx `tls-rustls-ring-*` works with the process-default ring provider."
+method = "Settle against the pinned version (spec 00, marker near line 1341)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PZ-00-8"
+group = "Z"
+spec = "00"
+question = "at scaffold, `cargo tree -i reqwest -e features` shows no reqwest default feature (no aws-lc-rs `rustls`) under the OTel crates."
+method = "Settle against the pinned version (spec 00, marker near line 1347)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-telemetry"]
+result = ""
+
+[[probe]]
+id = "PZ-01-1"
+group = "Z"
+spec = "01"
+question = "in sqlx 0.9, confirm the API names (`connect`, `listen`, `recv`, `try_recv`) and that `try_recv` reports a lost connection distinctly (e.g. `Ok(None)`) so the"
+method = "Settle against the pinned version (spec 01, marker near line 1278)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M1"]
+result = ""
+
+[[probe]]
+id = "PZ-01-2"
+group = "Z"
+spec = "01"
+question = "this PostgreSQL behaviour is confirmed by the integration-tier run of the contract case `enqueue_caller_run_id_concurrent_one_row`. If the"
+method = "Settle against the pinned version (spec 01, marker near line 1306)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PZ-01-3"
+group = "Z"
+spec = "01"
+question = "the `redis` crate's async pub/sub entry points and the feature name for tokio support in the version resolved at scaffold; reconnect detection on the pub/sub stream."
+method = "Settle against the pinned version (spec 01, marker near line 1324)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m8-valkey"]
+result = ""
+
+[[probe]]
+id = "PZ-01-4"
+group = "Z"
+spec = "01"
+question = "croner 5's exact parse/next-occurrence API under the `jiff` feature, which field counts it accepts (5-field and optional seconds), and its behaviour on DST gaps and overlaps. zaamin's required"
+method = "Settle against the pinned version (spec 01, marker near line 1348)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M1"]
+result = ""
+
+[[probe]]
+id = "PZ-01-5"
+group = "Z"
+spec = "01"
+question = "croner 5 (features `std`,`jiff`): does it have a previous-occurrence or backward-iteration API for finding the latest occurrence ≤ t? If so, back `CronExpr::latest_at_or_before` with it. If not, keep the bounded"
+method = "Settle against the pinned version (spec 01, marker near line 1353)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M1"]
+result = ""
+
+[[probe]]
+id = "PZ-02-1"
+group = "Z"
+spec = "02"
+question = "qdrant-client's TLS feature selection must not pull aws-lc-rs or native-tls (brief §1 one `ring` provider); local Qdrant on loopback uses plaintext gRPC. The api key is supplied by the composition root and never logged;"
+method = "Settle against the pinned version (spec 02, marker near line 1155)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m8-qdrant"]
+result = ""
+
+[[probe]]
+id = "PZ-02-2"
+group = "Z"
+spec = "02"
+question = "Qdrant's allowed name characters accept `.` and `:`; otherwise map them to `_` and keep the mapping injective by rejecting nuqta names that would collide)."
+method = "Settle against the pinned version (spec 02, marker near line 1165)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m8-qdrant"]
+result = ""
+
+[[probe]]
+id = "PZ-02-3"
+group = "Z"
+spec = "02"
+question = "the exact qdrant-client field names above (`ScalarQuantization`, `Datatype::Float16`, `MinShould`, `SearchParams { hnsw_ef, exact, quantization }`) at the pinned version."
+method = "Settle against the pinned version (spec 02, marker near line 1178)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m8-qdrant"]
+result = ""
+
+[[probe]]
+id = "PZ-02-4"
+group = "Z"
+spec = "02"
+question = "a `Float` with an integral value (e.g. 2.0) reads back as double, not integer. - Vectors: Cosine vectors are normalised by the adapter before upload (so `get` returns the §6.3 form);"
+method = "Settle against the pinned version (spec 02, marker near line 1185)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m8-qdrant"]
+result = ""
+
+[[probe]]
+id = "PZ-02-5"
+group = "Z"
+spec = "02"
+question = "Qdrant returns the stored vector unchanged for Cosine collections."
+method = "Settle against the pinned version (spec 02, marker near line 1186)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m8-qdrant"]
+result = ""
+
+[[probe]]
+id = "PZ-02-6"
+group = "Z"
+spec = "02"
+question = "Qdrant's Euclid score is the non-squared L2 distance ordered ascending."
+method = "Settle against the pinned version (spec 02, marker near line 1188)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m8-qdrant"]
+result = ""
+
+[[probe]]
+id = "PZ-02-7"
+group = "Z"
+spec = "02"
+question = "Qdrant scroll order for UUID ids equals nuqta's byte order; if not, the adapter returns `Unsupported(\"scroll order\")` and the contract case is"
+method = "Settle against the pinned version (spec 02, marker near line 1192)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m8-qdrant"]
+result = ""
+
+[[probe]]
+id = "PZ-02-8"
+group = "Z"
+spec = "02"
+question = "Qdrant `is_empty`/`is_null` definitions)."
+method = "Settle against the pinned version (spec 02, marker near line 1217)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m8-qdrant"]
+result = ""
+
+[[probe]]
+id = "PZ-02-9"
+group = "Z"
+spec = "02"
+question = "confirm the exact instruction string on the model card at the pinned revision."
+method = "Settle against the pinned version (spec 02, marker near line 1289)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m3-nuqta-core"]
+result = ""
+
+[[probe]]
+id = "PZ-02-10"
+group = "Z"
+spec = "02"
+question = "candle's `BertModel::forward` signature and the safetensors-from-bytes loader name at the pinned candle version; how to bound candle's CPU thread count."
+method = "Settle against the pinned version (spec 02, marker near line 1290)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m3-nuqta-core"]
+result = ""
+
+[[probe]]
+id = "PZ-02-11"
+group = "Z"
+spec = "02"
+question = "names), checking shape, normalisation, prefix application, truncation and batch equality (`embed_passages([a,b])[0] == embed_passages([a])[0]` within 1e-6)."
+method = "Settle against the pinned version (spec 02, marker near line 1531)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m3-nuqta-core"]
+result = ""
+
+[[probe]]
+id = "PZ-03-1"
+group = "Z"
+spec = "03"
+question = "PostgreSQL treats `NaN` as equal to `NaN` in comparisons, so the `NOT IN ('NaN'::float8, …)` check rejects NaN; covered by the integration test `pg_rejects_non_finite_float`."
+method = "Settle against the pinned version (spec 03, marker near line 1140)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M4"]
+result = ""
+
+[[probe]]
+id = "PZ-03-2"
+group = "Z"
+spec = "03"
+question = "confirm that `VACUUM FULL` writes new table files without the dead row versions and that a byte search of the old relation files no longer finds the value after the rewrite (integration test `pg_redaction_physical`). WAL segments and backups are outside the"
+method = "Settle against the pinned version (spec 03, marker near line 1335)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M4"]
+result = ""
+
+[[probe]]
+id = "PZ-03-3"
+group = "Z"
+spec = "03"
+question = "confirm that redb 5's default durability fsyncs on commit and record the exact API in `crates/silsila-redb/testdata/probes/durability.md`."
+method = "Settle against the pinned version (spec 03, marker near line 1384)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m3-silsila-adapters"]
+result = ""
+
+[[probe]]
+id = "PZ-03-4"
+group = "Z"
+spec = "03"
+question = "confirm the exact redb 5 compaction signature, and confirm that after compaction a byte search of the file no longer finds the overwritten value (integration test `redb_redaction_physical`). If it is still found,"
+method = "Settle against the pinned version (spec 03, marker near line 1393)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M4"]
+result = ""
+
+[[probe]]
+id = "PZ-04-1"
+group = "Z"
+spec = "04"
+question = "the `sha1` and `ed25519-dalek` releases that sit on the digest 0.11 / rand_core 0.10 line, and their licences (spec 00 table)."
+method = "Settle against the pinned version (spec 04, marker near line 46)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m3-tijori-core"]
+result = ""
+
+[[probe]]
+id = "PZ-04-2"
+group = "Z"
+spec = "04"
+question = "argon2 0.6 API (`Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(m, t, p, Some(32)))`, `hash_password_into`)."
+method = "Settle against the pinned version (spec 04, marker near line 203)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m3-tijori-core"]
+result = ""
+
+[[probe]]
+id = "PZ-04-3"
+group = "Z"
+spec = "04"
+question = "`OsKeychain` (the tijori-cli and daromadar-daemon impls) under launchd (macOS) and a systemd user service (Linux, Secret Service) before and after login; record the error the `keyring` crate returns and pin its mapping to"
+method = "Settle against the pinned version (spec 04, marker near line 227)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m3-tijori-adapters"]
+result = ""
+
+[[probe]]
+id = "PZ-04-4"
+group = "Z"
+spec = "04"
+question = "the age 0.12 feature names needed for X25519 recipients without plugin support."
+method = "Settle against the pinned version (spec 04, marker near line 237)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m3-tijori-core"]
+result = ""
+
+[[probe]]
+id = "PZ-04-5"
+group = "Z"
+spec = "04"
+question = "chacha20poly1305 0.11 / aead 0.6 call shapes (`XChaCha20Poly1305::new`, `encrypt(&nonce, Payload { msg, aad })`)."
+method = "Settle against the pinned version (spec 04, marker near line 443)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m3-tijori-core"]
+result = ""
+
+[[probe]]
+id = "PZ-04-6"
+group = "Z"
+spec = "04"
+question = "27: `url` behaviour)"
+method = "Settle against the pinned version (spec 04, marker near line 798)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m3-tijori-core"]
+result = ""
+
+[[probe]]
+id = "PZ-04-7"
+group = "Z"
+spec = "04"
+question = "redb 5.0 API names (`begin_write`, `open_table`, `range`, durability defaults) at scaffold."
+method = "Settle against the pinned version (spec 04, marker near line 1332)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m3-tijori-adapters"]
+result = ""
+
+[[probe]]
+id = "PZ-04-8"
+group = "Z"
+spec = "04"
+question = "that age 0.12 enables x25519-dalek's `zeroize` feature). pub struct AgeIdentity(/* age::x25519::Identity */);"
+method = "Settle against the pinned version (spec 04, marker near line 1374)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m3-tijori-core"]
+result = ""
+
+[[probe]]
+id = "PZ-04-9"
+group = "Z"
+spec = "04"
+question = "the age 0.12 calls (`age::x25519::Recipient::from_str`, `age::x25519::Identity::from_str`, `Encryptor::with_recipients`, `wrap_output` + `finish`, `Decryptor::new` + `decrypt`) and that the error type"
+method = "Settle against the pinned version (spec 04, marker near line 1413)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m3-tijori-core"]
+result = ""
+
+[[probe]]
+id = "PZ-07-1"
+group = "Z"
+spec = "07"
+question = "the cedarschema spelling of the IP extension type (`ipaddr`) and the `entity X = { … }` attribute form are taken from Cedar's documented grammar but are not covered by the research notes; test S1 parses this exact text, so a"
+method = "Settle against the pinned version (spec 07, marker near line 216)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-policy"]
+result = ""
+
+[[probe]]
+id = "PZ-07-2"
+group = "Z"
+spec = "07"
+question = "exact constructor names and the schema-checked `Request::new(principal, action, resource, context, Some(&schema))` signature are not in the research notes beyond"
+method = "Settle against the pinned version (spec 07, marker near line 348)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PZ-07-3"
+group = "Z"
+spec = "07"
+question = "the accessor is `Diagnostics::errors()`; confirm on docs.rs. - If the decision is Deny: if the reason set contains forbids → `Deny(Forbidden{rule_ids})`, else"
+method = "Settle against the pinned version (spec 07, marker near line 387)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PZ-07-4"
+group = "Z"
+spec = "07"
+question = "on a Deny caused by a forbid, `Diagnostics::reason()` lists the satisfied forbids; test E3 pins the behaviour."
+method = "Settle against the pinned version (spec 07, marker near line 389)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-policy"]
+result = ""
+
+[[probe]]
+id = "PZ-07-5"
+group = "Z"
+spec = "07"
+question = "Cedar `ipaddr` method names (`isIpv6`, `isInRange`) and the behaviour of `isInRange` with mixed address families; test G2 checks both. If a mixed-family comparison errors, step 3 turns it into Deny (fail closed), which is"
+method = "Settle against the pinned version (spec 07, marker near line 845)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m5-egress"]
+result = ""
+
+[[probe]]
+id = "PZ-07-6"
+group = "Z"
+spec = "07"
+question = "Cedar's policy `Display`/round-trip keeps annotations and conditions — if not, raw-file policies cannot be override targets and the loader rejects such an override)."
+method = "Settle against the pinned version (spec 07, marker near line 1005)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-policy"]
+result = ""
+
+[[probe]]
+id = "PZ-08-1"
+group = "Z"
+spec = "08"
+question = "`cargo tree -e features -i opentelemetry-otlp` shows no `rustls`, `aws-lc-rs` or `native-tls` edge, and cargo-deny `[bans]` passes."
+method = "Settle against the pinned version (spec 08, marker near line 64)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-telemetry"]
+result = ""
+
+[[probe]]
+id = "PZ-08-2"
+group = "Z"
+spec = "08"
+question = "these names on the version pinned in spec 00's verified lines, with features `std` and `zeroize` only."
+method = "Settle against the pinned version (spec 08, marker near line 77)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "changed"
+consumers = ["m4-telemetry"]
+result = "2026-11-29, settled with PZ-00-6: ed25519-dalek 3.0.0 has every API name listed in spec 08 §1 but no `std` feature; the line uses feature `zeroize` only. Spec 08 §1 updated."
+
+[[probe]]
+id = "PZ-08-3"
+group = "Z"
+spec = "08"
+question = "lightweight `DELETE FROM` is supported on the pinned ClickHouse and removes the rows from `SELECT` results immediately;"
+method = "Settle against the pinned version (spec 08, marker near line 1275)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-telemetry"]
+result = ""
+
+[[probe]]
+id = "PZ-08-4"
+group = "Z"
+spec = "08"
+question = "builder method names and the full-URL endpoint convention against the pinned 0.33 crate (a compile test plus an integration test that sees one span arrive in the collector)."
+method = "Settle against the pinned version (spec 08, marker near line 1383)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-memory"]
+result = ""
+
+[[probe]]
+id = "PZ-08-5"
+group = "Z"
+spec = "08"
+question = "the SDK honours an explicit span id from `SpanBuilder` (`with_span_id`). If it does not, the root span is omitted and children keep the virtual parent."
+method = "Settle against the pinned version (spec 08, marker near line 1443)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-telemetry"]
+result = ""
+
+[[probe]]
+id = "PZ-08-6"
+group = "Z"
+spec = "08"
+question = "S8: core semconv names `server.address`, `server.port`, `http.request.method` against semantic-conventions v1.45.0"
+method = "Settle against the pinned version (spec 08, marker near line 1465)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-telemetry"]
+result = ""
+
+[[probe]]
+id = "PZ-08-7"
+group = "Z"
+spec = "08"
+question = "claude`, `api:anthropic: well-known value list in v0.1.0"
+method = "Settle against the pinned version (spec 08, marker near line 1553)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-telemetry"]
+result = ""
+
+[[probe]]
+id = "PZ-08-8"
+group = "Z"
+spec = "08"
+question = "JSONEachRow accepts that format for `DateTime64(3,'UTC')` without extra settings. - Enum-like columns are `LowCardinality(String)` carrying the brief's snake_case vocabulary."
+method = "Settle against the pinned version (spec 08, marker near line 1668)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-telemetry"]
+result = ""
+
+[[probe]]
+id = "PZ-08-9"
+group = "Z"
+spec = "08"
+question = "`SHOW CREATE TABLE default.otel_traces` on the pinned exporter version matches the column names used by purge (§9.2: `TraceId`) and by the console's trace link."
+method = "Settle against the pinned version (spec 08, marker near line 1886)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-telemetry"]
+result = ""
+
+[[probe]]
+id = "PZ-08-10"
+group = "Z"
+spec = "08"
+question = "the header names, and the status mapping of a malformed-row error, on the pinned ClickHouse. - **Backlog limit:** when pending rows exceed `outbox.max_pending_rows` (default 1,000,000), the oldest pending rows are"
+method = "Settle against the pinned version (spec 08, marker near line 1980)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-telemetry"]
+result = ""
+
+[[probe]]
+id = "PZ-08-11"
+group = "Z"
+spec = "08"
+question = "`otelcol-contrib validate --config` accepts spec 10's rendered file on the pinned version (exporter key names `create_schema`, `ttl`; default table names `otel_traces`/`otel_logs`), `bearertokenauth` rejects a missing"
+method = "Settle against the pinned version (spec 08, marker near line 2042)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-telemetry"]
+result = ""
+
+[[probe]]
+id = "PZ-08-12"
+group = "Z"
+spec = "08"
+question = "the `<grants>` syntax in users.d for `ALTER MODIFY TTL` / `ALTER ADD COLUMN` without the wider `ALTER` grant on the pinned ClickHouse, and the exact objects `create_schema: true` creates on the pinned otelcol-contrib"
+method = "Settle against the pinned version (spec 08, marker near line 2063)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-telemetry"]
+result = ""
+
+[[probe]]
+id = "PZ-08-13"
+group = "Z"
+spec = "08"
+question = "collector schema and grants. On the otelcol-contrib and ClickHouse versions pinned in spec 10, run with `create_schema: true` as a user holding only `CREATE TABLE, INSERT, SELECT ON default.*`. Record whether start fails"
+method = "Settle against the pinned version (spec 08, marker near line 2068)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-telemetry"]
+result = ""
+
+[[probe]]
+id = "PZ-08-14"
+group = "Z"
+spec = "08"
+question = "in-memory exporter availability under the SDK's testing feature in 0.33. - Outbox consumer with `MemOutboxSource` + `FakeSink` (simulated clock, seeded entropy):"
+method = "Settle against the pinned version (spec 08, marker near line 2508)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-telemetry"]
+result = ""
+
+[[probe]]
+id = "PZ-09-1"
+group = "Z"
+spec = "09"
+question = "the exact tower-http 0.6 layer name for sensitive headers)."
+method = "Settle against the pinned version (spec 09, marker near line 105)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PZ-09-2"
+group = "Z"
+spec = "09"
+question = "current Chrome, Firefox and Safari accept and send a `Secure` cookie on `http://127.0.0.1`. If all do, the default can flip to `true` with no other"
+method = "Settle against the pinned version (spec 09, marker near line 205)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-console"]
+result = ""
+
+[[probe]]
+id = "PZ-09-3"
+group = "Z"
+spec = "09"
+question = "confirm in target browsers). Any other web server on `127.0.0.1` receives the console cookie when the owner's browser visits it. Mitigations: the cookie lives only on"
+method = "Settle against the pinned version (spec 09, marker near line 208)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-console"]
+result = ""
+
+[[probe]]
+id = "PZ-09-4"
+group = "Z"
+spec = "09"
+question = "HTML: htmx 2 acts on `HX-Redirect` for a 4xx; if not, use `200`). Then CSRF (§3.5) on unsafe methods"
+method = "Settle against the pinned version (spec 09, marker near line 346)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-console"]
+result = ""
+
+[[probe]]
+id = "PZ-09-5"
+group = "Z"
+spec = "09"
+question = "`responseHandling` syntax in the vendored htmx 2 version)."
+method = "Settle against the pinned version (spec 09, marker near line 362)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-console"]
+result = ""
+
+[[probe]]
+id = "PZ-09-6"
+group = "Z"
+spec = "09"
+question = "the published SHA-384 hashes of the two files at scaffold (the htmx-config keys are probed below)."
+method = "Settle against the pinned version (spec 09, marker near line 382)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-console"]
+result = ""
+
+[[probe]]
+id = "PZ-09-7"
+group = "Z"
+spec = "09"
+question = "the other keys exist with these meanings in the vendored version. `historyCacheSize: 0` plus `hx-history=\"false\"` on `<body>`"
+method = "Settle against the pinned version (spec 09, marker near line 396)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-console"]
+result = ""
+
+[[probe]]
+id = "PZ-09-8"
+group = "Z"
+spec = "09"
+question = "`hx-disable` semantics in htmx 2). v1 renders no Markdown or HTML, and untrusted URLs are not auto-linked."
+method = "Settle against the pinned version (spec 09, marker near line 405)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-console"]
+result = ""
+
+[[probe]]
+id = "PZ-09-9"
+group = "Z"
+spec = "09"
+question = "confirm with Chrome, Firefox and Safari `EventSource`). State events are idempotent snapshots of one object. A client applies them by replacing that object, so order between different objects does not matter and"
+method = "Settle against the pinned version (spec 09, marker near line 995)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-console"]
+result = ""
+
+[[probe]]
+id = "PZ-09-10"
+group = "Z"
+spec = "09"
+question = "htmx-ext-sse reconnect behaviour in the vendored version). The panel's `snapshot_seq` sets the stream cursor (§8.3 step 3), so"
+method = "Settle against the pinned version (spec 09, marker near line 1110)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-console"]
+result = ""
+
+[[probe]]
+id = "PZ-09-11"
+group = "Z"
+spec = "09"
+question = "3: available at the workspace MSRV 1.94) | exit 6 \"already running\""
+method = "Settle against the pinned version (spec 09, marker near line 1445)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PZ-10-1"
+group = "Z"
+spec = "10"
+question = "Qdrant: server version compatible with `qdrant-client` 1.20 [research: deps Q1-other-majors]) | `127.0.0.1:6333` / `6334`"
+method = "Settle against the pinned version (spec 10, marker near line 45)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m8-qdrant"]
+result = ""
+
+[[probe]]
+id = "PZ-10-2"
+group = "Z"
+spec = "10"
+question = "PostgreSQL ≥ 16: current Intel builds and offered majors) | PostgreSQL License ("
+method = "Settle against the pinned version (spec 10, marker near line 91)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-3"
+group = "Z"
+spec = "10"
+question = "PostgreSQL ≥ 16: confirm text at postgresql.org)"
+method = "Settle against the pinned version (spec 10, marker near line 91)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-4"
+group = "Z"
+spec = "10"
+question = "collector: checksum asset name) | Apache-2.0 components [research: clickstack C5]"
+method = "Settle against the pinned version (spec 10, marker near line 93)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-5"
+group = "Z"
+spec = "10"
+question = "Colima + Lima: asset names, and that `colima start --vm-type vz` needs no QEMU) | Homebrew `colima` (sonoma bottle only) | MIT / Apache-2.0"
+method = "Settle against the pinned version (spec 10, marker near line 94)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-6"
+group = "Z"
+spec = "10"
+question = "docker CLI + compose plugin: URLs and plugin path `~/.docker/cli-plugins/`) | none | Apache-2.0 (**Probe**)"
+method = "Settle against the pinned version (spec 10, marker near line 95)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-7"
+group = "Z"
+spec = "10"
+question = "flag names on 0.10.3). - The daemon's egress proxy on host `127.0.0.1:3128` is reached from the VM as `host.lima.internal`; Lima forwards the"
+method = "Settle against the pinned version (spec 10, marker near line 103)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-8"
+group = "Z"
+spec = "10"
+question = "from Colima specifically). - Ports published by compose as `127.0.0.1:<p>:<p>` bind the VM's loopback; Lima forwards them to the macOS loopback"
+method = "Settle against the pinned version (spec 10, marker near line 105)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m5-sandbox"]
+result = ""
+
+[[probe]]
+id = "PZ-10-9"
+group = "Z"
+spec = "10"
+question = "forwarding of loopback-published ports and of `/run/secrets` file modes through Colima mounts). - If PostgreSQL runs inside Colima, Colima must be running before `daromadar serve` can start; the daemon waits up to"
+method = "Settle against the pinned version (spec 10, marker near line 107)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-10"
+group = "Z"
+spec = "10"
+question = "asset exists for 0.165.0). Or use the compose file in Colima as on Intel."
+method = "Settle against the pinned version (spec 10, marker near line 118)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-11"
+group = "Z"
+spec = "10"
+question = "PostgreSQL ≥ 16: package names per distro) | compose service"
+method = "Settle against the pinned version (spec 10, marker near line 136)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-12"
+group = "Z"
+spec = "10"
+question = "ClickHouse ≥ 26.2: Linux route)"
+method = "Settle against the pinned version (spec 10, marker near line 138)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-13"
+group = "Z"
+spec = "10"
+question = "collector: asset names)"
+method = "Settle against the pinned version (spec 10, marker near line 139)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-14"
+group = "Z"
+spec = "10"
+question = "file layout). 4. `$HOME/.colima/default/docker.sock` [research: sandbox Q7a]."
+method = "Settle against the pinned version (spec 10, marker near line 153)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m5-sandbox"]
+result = ""
+
+[[probe]]
+id = "PZ-10-15"
+group = "Z"
+spec = "10"
+question = "path; bollard supports Podman as a first-class runtime [research: sandbox Q2b])."
+method = "Settle against the pinned version (spec 10, marker near line 156)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m5-sandbox"]
+result = ""
+
+[[probe]]
+id = "PZ-10-16"
+group = "Z"
+spec = "10"
+question = "(Linux file permissions) on Linux Docker Engine with the rendered compose file (secrets 0600, owner uid 1000), confirm three things:"
+method = "Settle against the pinned version (spec 10, marker near line 244)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-17"
+group = "Z"
+spec = "10"
+question = "the `<grants>` syntax in users.d, in particular whether `ALTER MODIFY TTL` (per table) and `ALTER ADD COLUMN` can be granted on the pinned ClickHouse"
+method = "Settle against the pinned version (spec 10, marker near line 415)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-telemetry", "m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-18"
+group = "Z"
+spec = "10"
+question = "(collector schema and grants) on the pinned otelcol-contrib 0.165.0 with ClickHouse 26.8, run with `create_schema: true` as a user holding only `CREATE TABLE, INSERT, SELECT ON default.*`. Record whether start fails on"
+method = "Settle against the pinned version (spec 10, marker near line 419)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-telemetry", "m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-19"
+group = "Z"
+spec = "10"
+question = "launchd honours `Core` in `HardResourceLimits` for user agents on macOS 14 and 26). - Commands used by `service` ("
+method = "Settle against the pinned version (spec 10, marker near line 702)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-20"
+group = "Z"
+spec = "10"
+question = "on macOS 14 and 26): `launchctl bootstrap gui/<uid> <plist>`, `launchctl kickstart -k gui/<uid>/daromadar.serve`, `launchctl bootout gui/<uid>/daromadar.serve`,"
+method = "Settle against the pinned version (spec 10, marker near line 703)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-21"
+group = "Z"
+spec = "10"
+question = "clickhouse.grants: `SHOW GRANTS` output format on the pinned ClickHouse) | Degrades"
+method = "Settle against the pinned version (spec 10, marker near line 823)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-22"
+group = "Z"
+spec = "10"
+question = "providers.claude.managed_settings: location per OS) | none | present (summary names the file) | — | DoctorOnly"
+method = "Settle against the pinned version (spec 10, marker near line 839)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-23"
+group = "Z"
+spec = "10"
+question = "disk.encryption: detection method per OS); the summary also prints the sizes of `<data>/providers/*` and `<data>/artifacts` (spec 14 R-15) | on | off or unknown | — | DoctorOnly"
+method = "Settle against the pinned version (spec 10, marker near line 847)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-24"
+group = "Z"
+spec = "10"
+question = "`pg_restore --list` on a non-seekable custom-format stream). An encrypted backup verified without an identity reports \"ciphertext verified, contents not checked\" and exits 0; a mismatch exits 9."
+method = "Settle against the pinned version (spec 10, marker near line 1229)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-25"
+group = "Z"
+spec = "10"
+question = "`--single-transaction` restore of a custom-format dump from stdin). Any error, including an `age_decrypt_with` error, which aborts `pg_restore` (spec 04 §17.2) → cleanup, exit 1. ACLs in the dump are"
+method = "Settle against the pinned version (spec 10, marker near line 1260)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-10-26"
+group = "Z"
+spec = "10"
+question = "`claude auth logout`; `codex logout`) so tokens are revoked server-side where the vendor supports it; then delete `<data>/providers/`. Remove the"
+method = "Settle against the pinned version (spec 10, marker near line 1377)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-13-1"
+group = "Z"
+spec = "13"
+question = "`sqlx::raw_sql` in sqlx 0.9 executes a multi-statement script within an open transaction; fallback is splitting on a `-- daromadar:stmt` marker."
+method = "Settle against the pinned version (spec 13, marker near line 159)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PZ-13-2"
+group = "Z"
+spec = "13"
+question = "PostgreSQL performs referential actions with the privileges of the table owner, so the cascade works although `daromadar_app` has no `DELETE` on `grants`, and the `SET NULL (column)` actions work without column `UPDATE`"
+method = "Settle against the pinned version (spec 13, marker near line 284)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PZ-13-3"
+group = "Z"
+spec = "13"
+question = "whether inserting into a table with a `GENERATED ALWAYS AS IDENTITY` column needs `USAGE` on the identity sequence; the sequence grant above"
+method = "Settle against the pinned version (spec 13, marker near line 286)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PZ-13-4"
+group = "Z"
+spec = "13"
+question = "`ON DELETE SET NULL (column)` is accepted on composite foreign keys on PostgreSQL 16 (feature introduced in 15)."
+method = "Settle against the pinned version (spec 13, marker near line 943)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PZ-13-5"
+group = "Z"
+spec = "13"
+question = "the column name `row` is accepted unquoted in `CREATE TABLE`, `INSERT` column lists and `RETURNING` (it is a non-reserved keyword); fallback is"
+method = "Settle against the pinned version (spec 13, marker near line 1806)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PZ-13-6"
+group = "Z"
+spec = "13"
+question = "a `STORED` generated column using `to_tsvector` with a constant `regconfig` is accepted as immutable on PostgreSQL 16; and spec 15's `lexical_pg_tokenization_parity` probe for non-ASCII terms."
+method = "Settle against the pinned version (spec 13, marker near line 2029)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-memory"]
+result = ""
+
+[[probe]]
+id = "PZ-14-1"
+group = "Z"
+spec = "14"
+question = "R-15: detection method per OS); `daromadar backup create` encrypts to `backup.age_recipient` and refuses without one unless `--unencrypted` is given (spec 10; sheet B10). | Doctor `disk.encryption`."
+method = "Settle against the pinned version (spec 14, marker near line 797)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m7-ops"]
+result = ""
+
+[[probe]]
+id = "PZ-14-2"
+group = "Z"
+spec = "14"
+question = "R-16: where managed settings live on each OS). | Init gate; doctor `providers.claude.managed_settings`."
+method = "Settle against the pinned version (spec 14, marker near line 798)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
+id = "PZ-15-1"
+group = "Z"
+spec = "15"
+question = "compare bge-small query embeddings between 1 and N threads on the dev machine. If they differ, the daemon pins the embedder's thread count (config `memory.embedder.threads`)."
+method = "Settle against the pinned version (spec 15, marker near line 468)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-memory"]
+result = ""
+
+[[probe]]
+id = "PZ-15-2"
+group = "Z"
+spec = "15"
+question = "check that PostgreSQL's `simple` parser splits our pre-analysed non-ASCII terms (Arabic script, CJK, accented Latin) exactly at the spaces under the database's locale. The integration test"
+method = "Settle against the pinned version (spec 15, marker near line 1279)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["m4-vault-wiring"]
+result = ""
+
+[[probe]]
+id = "PZ-16-1"
+group = "Z"
+spec = "16"
+question = "at the pinned version, `cargo tree -i chrono -e normal` is empty and these feature names exist."
+method = "Settle against the pinned version (spec 16, marker near line 170)."
+recipe = ""
+fixture = ""
+turns = 0
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+# ==== marker mappings ================================================================================
+# One per **Probe:** marker of specs/*.md, in spec and line order. `contains` is a substring of the
+# marker text (see xtask/src/probes/markers.rs); `probe` is an entry id or alias.
+
+# ---- spec 00 ----
+
+[[marker]]
+spec = "00"
+contains = "confirm on the scaffolded"
+probe = "PZ-00-1"
+
+[[marker]]
+spec = "00"
+contains = "the `cargo tree` `{f}` format"
+probe = "PZ-00-1"
+
+[[marker]]
+spec = "00"
+contains = "when `m3-nuqta-core` closes, run the fast-tier"
+probe = "PZ-00-2"
+
+[[marker]]
+spec = "00"
+contains = "whether sqlx 0.9's `Migrator`"
+probe = "PZ-00-3"
+
+[[marker]]
+spec = "00"
+contains = "tokio feature name |"
+probe = "PZ-00-4"
+
+[[marker]]
+spec = "00"
+contains = "default features / TLS roots"
+probe = "PZ-00-5"
+
+[[marker]]
+spec = "00"
+contains = "`SigningKey::from_bytes`,"
+probe = "PZ-00-6"
+
+[[marker]]
+spec = "00"
+contains = "reqwest with `rustls-no-provider`"
+probe = "PZ-00-7"
+
+[[marker]]
+spec = "00"
+contains = "at scaffold, `cargo tree"
+probe = "PZ-00-8"
+
+# ---- spec 01 ----
+
+[[marker]]
+spec = "01"
+contains = "in sqlx 0.9, confirm the"
+probe = "PZ-01-1"
+
+[[marker]]
+spec = "01"
+contains = "this PostgreSQL behaviour"
+probe = "PZ-01-2"
+
+[[marker]]
+spec = "01"
+contains = "the `redis` crate's async"
+probe = "PZ-01-3"
+
+[[marker]]
+spec = "01"
+contains = "croner 5's exact parse/next-occurrence"
+probe = "PZ-01-4"
+
+[[marker]]
+spec = "01"
+contains = "croner 5 (features `std`,`jiff`):"
+probe = "PZ-01-5"
+
+# ---- spec 02 ----
+
+[[marker]]
+spec = "02"
+contains = "qdrant-client's TLS feature"
+probe = "PZ-02-1"
+
+[[marker]]
+spec = "02"
+contains = "Qdrant's allowed name characters"
+probe = "PZ-02-2"
+
+[[marker]]
+spec = "02"
+contains = "the exact qdrant-client field"
+probe = "PZ-02-3"
+
+[[marker]]
+spec = "02"
+contains = "a `Float` with an integral"
+probe = "PZ-02-4"
+
+[[marker]]
+spec = "02"
+contains = "Qdrant returns the stored"
+probe = "PZ-02-5"
+
+[[marker]]
+spec = "02"
+contains = "Qdrant's Euclid score is"
+probe = "PZ-02-6"
+
+[[marker]]
+spec = "02"
+contains = "Qdrant scroll order for UUID"
+probe = "PZ-02-7"
+
+[[marker]]
+spec = "02"
+contains = "Qdrant `is_empty`/`is_null`"
+probe = "PZ-02-8"
+
+[[marker]]
+spec = "02"
+contains = "confirm the exact instruction"
+probe = "PZ-02-9"
+
+[[marker]]
+spec = "02"
+contains = "candle's `BertModel::forward`"
+probe = "PZ-02-10"
+
+[[marker]]
+spec = "02"
+contains = "the Model2Vec file names,"
+probe = "PE-1"
+
+[[marker]]
+spec = "02"
+contains = "the resolve URL form serves"
+probe = "PE-1"
+
+[[marker]]
+spec = "02"
+contains = "the origins the resolve URL"
+probe = "PE-1"
+
+[[marker]]
+spec = "02"
+contains = "each model's pinned commit"
+probe = "PE-1"
+
+[[marker]]
+spec = "02"
+contains = "names), checking shape, normalisation,"
+probe = "PZ-02-11"
+
+# ---- spec 03 ----
+
+[[marker]]
+spec = "03"
+contains = "PostgreSQL treats `NaN` as"
+probe = "PZ-03-1"
+
+[[marker]]
+spec = "03"
+contains = "confirm that `VACUUM FULL`"
+probe = "PZ-03-2"
+
+[[marker]]
+spec = "03"
+contains = "confirm that redb 5's default"
+probe = "PZ-03-3"
+
+[[marker]]
+spec = "03"
+contains = "confirm the exact redb 5"
+probe = "PZ-03-4"
+
+# ---- spec 04 ----
+
+[[marker]]
+spec = "04"
+contains = "the `sha1` and `ed25519-dalek`"
+probe = "PZ-04-1"
+
+[[marker]]
+spec = "04"
+contains = "argon2 0.6 API (`Argon2::new(Algorithm::Argon2id,"
+probe = "PZ-04-2"
+
+[[marker]]
+spec = "04"
+contains = "`OsKeychain` (the tijori-cli"
+probe = "PZ-04-3"
+
+[[marker]]
+spec = "04"
+contains = "the age 0.12 feature names"
+probe = "PZ-04-4"
+
+[[marker]]
+spec = "04"
+contains = "chacha20poly1305 0.11 / aead"
+probe = "PZ-04-5"
+
+[[marker]]
+spec = "04"
+contains = "`url` behaviour) |"
+probe = "PZ-04-6"
+
+[[marker]]
+spec = "04"
+contains = "(spec 06 P-SBX-09 extension)"
+probe = "P-SBX-09"
+
+[[marker]]
+spec = "04"
+contains = "redb 5.0 API names (`begin_write`,"
+probe = "PZ-04-7"
+
+[[marker]]
+spec = "04"
+contains = "that age 0.12 enables x25519-dalek's"
+probe = "PZ-04-8"
+
+[[marker]]
+spec = "04"
+contains = "the age 0.12 calls (`age::x25519::Recipient::from_str`,"
+probe = "PZ-04-9"
+
+# ---- spec 05 ----
+
+[[marker]]
+spec = "05"
+contains = "P-SYS-01. Tests use `ScriptedSpawner`"
+probe = "P-SYS-01"
+
+[[marker]]
+spec = "05"
+contains = "P-AG-01 |"
+probe = "P-AG-01"
+
+[[marker]]
+spec = "05"
+contains = "P-CX-08, P-AG-12. `Graceful`"
+probe = "P-CX-08"
+
+[[marker]]
+spec = "05"
+contains = "P-CX-05, P-AG-11."
+probe = "P-CX-05"
+
+[[marker]]
+spec = "05"
+contains = "P-CL-15), `--betas` (API"
+probe = "P-CL-15"
+
+[[marker]]
+spec = "05"
+contains = "P-CL-08."
+probe = "P-CL-08"
+
+[[marker]]
+spec = "05"
+contains = "P-CL-02 (whether an `initialize`"
+probe = "P-CL-02"
+
+[[marker]]
+spec = "05"
+contains = "P-CL-03, P-CL-09) |"
+probe = "P-CL-03"
+
+[[marker]]
+spec = "05"
+contains = "P-CL-03) |"
+probe = "P-CL-03"
+
+[[marker]]
+spec = "05"
+contains = "P-CL-01). Tool-less turns"
+probe = "P-CL-01"
+
+[[marker]]
+spec = "05"
+contains = "P-CL-11), usage §9.3, `stop_reason`,"
+probe = "P-CL-11"
+
+[[marker]]
+spec = "05"
+contains = "P-CX-04, which is why `sandbox_mode=\"read-only\"`"
+probe = "P-CX-04"
+
+[[marker]]
+spec = "05"
+contains = "P-CX-09. Until it passes,"
+probe = "P-CX-09"
+
+[[marker]]
+spec = "05"
+contains = "P-CX-03). `features list`"
+probe = "P-CX-03"
+
+[[marker]]
+spec = "05"
+contains = "P-CX-14) into `init_baseline.models[]`."
+probe = "P-CX-14"
+
+[[marker]]
+spec = "05"
+contains = "P-CX-01, P-CX-02, P-CX-14)."
+probe = "P-CX-01"
+
+[[marker]]
+spec = "05"
+contains = "P-CX-05) |"
+probe = "P-CX-05"
+
+[[marker]]
+spec = "05"
+contains = "P-CX-13. - Failure (spawn"
+probe = "P-CX-13"
+
+[[marker]]
+spec = "05"
+contains = "P-AG-13."
+probe = "P-AG-13"
+
+[[marker]]
+spec = "05"
+contains = "P-AG-01 (sheet B5). If it"
+probe = "P-AG-01"
+
+[[marker]]
+spec = "05"
+contains = "P-AG-06)."
+probe = "P-AG-06"
+
+[[marker]]
+spec = "05"
+contains = "P-AG-03, P-AG-04). Whether"
+probe = "P-AG-03"
+
+[[marker]]
+spec = "05"
+contains = "P-AG-09."
+probe = "P-AG-09"
+
+[[marker]]
+spec = "05"
+contains = "P-AG-07). Hooks in `~/.gemini/antigravity-cli/settings.json`"
+probe = "P-AG-07"
+
+[[marker]]
+spec = "05"
+contains = "P-AG-03) and contains every"
+probe = "P-AG-03"
+
+[[marker]]
+spec = "05"
+contains = "P-AG-17)."
+probe = "P-AG-17"
+
+[[marker]]
+spec = "05"
+contains = "P-AG-08. `authentication"
+probe = "P-AG-08"
+
+[[marker]]
+spec = "05"
+contains = "P-AG-10). It is run after"
+probe = "P-AG-10"
+
+[[marker]]
+spec = "05"
+contains = "P-API-01: `POST <base_url>/v1/messages`"
+probe = "P-API-01"
+
+[[marker]]
+spec = "05"
+contains = "P-API-01)."
+probe = "P-API-01"
+
+[[marker]]
+spec = "05"
+contains = "P-API-02..04: `POST <base_url>/chat/completions`"
+probe = "P-API-02"
+
+[[marker]]
+spec = "05"
+contains = "P-API-04)."
+probe = "P-API-04"
+
+[[marker]]
+spec = "05"
+contains = "P-CL-04. Until confirmed:"
+probe = "P-CL-04"
+
+[[marker]]
+spec = "05"
+contains = "P-CL-07. - Codex: error text"
+probe = "P-CL-07"
+
+[[marker]]
+spec = "05"
+contains = "P-API-05). - Prompt fallback,"
+probe = "P-API-05"
+
+[[marker]]
+spec = "05"
+contains = "P-CL-11, P-CX-12, P-AG-15)."
+probe = "P-CL-11"
+
+[[marker]]
+spec = "05"
+contains = "P-CX-11 confirms this mapping"
+probe = "P-CX-11"
+
+[[marker]]
+spec = "05"
+contains = "P-AG-02. - `api_key`: the"
+probe = "P-AG-02"
+
+# ---- spec 06 ----
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-01."
+probe = "P-SBX-01"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-05. - Podman maps `host.containers.internal`"
+probe = "P-SBX-05"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-05; `egress.bind` is"
+probe = "P-SBX-05"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-03. - The bridge gateway"
+probe = "P-SBX-03"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-04. - The relay is"
+probe = "P-SBX-04"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-15."
+probe = "P-SBX-15"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-21) → `ByoDocker`,"
+probe = "P-SBX-21"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-06. `egress.browser_identity"
+probe = "P-SBX-06"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-18) | `65532:65532`"
+probe = "P-SBX-18"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-11. Before `create`"
+probe = "P-SBX-11"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-16. Chromium still"
+probe = "P-SBX-16"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-14. 2. `POST /exec/{id}/start`"
+probe = "P-SBX-14"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-12 [research: sandbox"
+probe = "P-SBX-12"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-17, which also confirms"
+probe = "P-SBX-17"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-13. Profiles named"
+probe = "P-SBX-13"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-18."
+probe = "P-SBX-18"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-06. If the probe finds"
+probe = "P-SBX-06"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-06 names the option"
+probe = "P-SBX-06"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-10 |"
+probe = "P-SBX-10"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-07. 2. `notifications/initialized`."
+probe = "P-SBX-07"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-10); raw intake cap"
+probe = "P-SBX-10"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-09."
+probe = "P-SBX-09"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-09 (extension) also"
+probe = "P-SBX-09"
+
+[[marker]]
+spec = "06"
+contains = "P-BROWSER-BACK-1 (live Playwright"
+probe = "P-BROWSER-BACK-1"
+
+[[marker]]
+spec = "06"
+contains = "P-SBX-08 confirms the check"
+probe = "P-SBX-08"
+
+# ---- spec 07 ----
+
+[[marker]]
+spec = "07"
+contains = "the cedarschema spelling"
+probe = "PZ-07-1"
+
+[[marker]]
+spec = "07"
+contains = "P-BROWSER-BACK-1 (live Playwright"
+probe = "P-BROWSER-BACK-1"
+
+[[marker]]
+spec = "07"
+contains = "exact constructor names and"
+probe = "PZ-07-2"
+
+[[marker]]
+spec = "07"
+contains = "the accessor is `Diagnostics::errors()`;"
+probe = "PZ-07-3"
+
+[[marker]]
+spec = "07"
+contains = "on a Deny caused by a forbid,"
+probe = "PZ-07-4"
+
+[[marker]]
+spec = "07"
+contains = "Cedar `ipaddr` method names"
+probe = "PZ-07-5"
+
+[[marker]]
+spec = "07"
+contains = "Cedar's policy `Display`/round-trip"
+probe = "PZ-07-6"
+
+# ---- spec 08 ----
+
+[[marker]]
+spec = "08"
+contains = "`cargo tree -e features -i"
+probe = "PZ-08-1"
+
+[[marker]]
+spec = "08"
+contains = "these names on the version"
+probe = "PZ-08-2"
+
+[[marker]]
+spec = "08"
+contains = "lightweight `DELETE FROM`"
+probe = "PZ-08-3"
+
+[[marker]]
+spec = "08"
+contains = "builder method names and"
+probe = "PZ-08-4"
+
+[[marker]]
+spec = "08"
+contains = "the SDK honours an explicit"
+probe = "PZ-08-5"
+
+[[marker]]
+spec = "08"
+contains = "core semconv names `server.address`,"
+probe = "PZ-08-6"
+
+[[marker]]
+spec = "08"
+contains = "well-known value list in"
+probe = "PZ-08-7"
+
+[[marker]]
+spec = "08"
+contains = "`inputTokens` excludes the"
+probe = "P-CL-14"
+
+[[marker]]
+spec = "08"
+contains = "decide from `total_tokens`"
+probe = "P-AG-11"
+
+[[marker]]
+spec = "08"
+contains = "P-CL-05 (listed in spec 05's"
+probe = "P-CL-05"
+
+[[marker]]
+spec = "08"
+contains = "JSONEachRow accepts that"
+probe = "PZ-08-8"
+
+[[marker]]
+spec = "08"
+contains = "`SHOW CREATE TABLE default.otel_traces`"
+probe = "PZ-08-9"
+
+[[marker]]
+spec = "08"
+contains = "the header names, and the"
+probe = "PZ-08-10"
+
+[[marker]]
+spec = "08"
+contains = "`otelcol-contrib validate"
+probe = "PZ-08-11"
+
+[[marker]]
+spec = "08"
+contains = "the `<grants>` syntax in"
+probe = "PZ-08-12"
+
+[[marker]]
+spec = "08"
+contains = "collector schema and grants."
+probe = "PZ-08-13"
+
+[[marker]]
+spec = "08"
+contains = "`utilization` is a 0..1 fraction"
+probe = "P-CL-04"
+
+[[marker]]
+spec = "08"
+contains = "in-memory exporter availability"
+probe = "PZ-08-14"
+
+# ---- spec 09 ----
+
+[[marker]]
+spec = "09"
+contains = "the exact tower-http 0.6"
+probe = "PZ-09-1"
+
+[[marker]]
+spec = "09"
+contains = "current Chrome, Firefox and"
+probe = "PZ-09-2"
+
+[[marker]]
+spec = "09"
+contains = "confirm in target browsers)."
+probe = "PZ-09-3"
+
+[[marker]]
+spec = "09"
+contains = "htmx 2 acts on `HX-Redirect`"
+probe = "PZ-09-4"
+
+[[marker]]
+spec = "09"
+contains = "`responseHandling` syntax"
+probe = "PZ-09-5"
+
+[[marker]]
+spec = "09"
+contains = "the published SHA-384 hashes"
+probe = "PZ-09-6"
+
+[[marker]]
+spec = "09"
+contains = "the other keys exist with"
+probe = "PZ-09-7"
+
+[[marker]]
+spec = "09"
+contains = "`hx-disable` semantics in"
+probe = "PZ-09-8"
+
+[[marker]]
+spec = "09"
+contains = "confirm with Chrome, Firefox"
+probe = "PZ-09-9"
+
+[[marker]]
+spec = "09"
+contains = "htmx-ext-sse reconnect behaviour"
+probe = "PZ-09-10"
+
+[[marker]]
+spec = "09"
+contains = "P-AG-07 / PA-5 (agy 1.5.18,"
+probe = "P-AG-07"
+
+[[marker]]
+spec = "09"
+contains = "P-CX-11 (extended): `codex"
+probe = "P-CX-11"
+
+[[marker]]
+spec = "09"
+contains = "P-AG-02, which of the two"
+probe = "P-AG-02"
+
+[[marker]]
+spec = "09"
+contains = "available at the workspace"
+probe = "PZ-09-11"
+
+# ---- spec 10 ----
+
+[[marker]]
+spec = "10"
+contains = "server version compatible"
+probe = "PZ-10-1"
+
+[[marker]]
+spec = "10"
+contains = "current Intel builds and"
+probe = "PZ-10-2"
+
+[[marker]]
+spec = "10"
+contains = "confirm text at postgresql.org)"
+probe = "PZ-10-3"
+
+[[marker]]
+spec = "10"
+contains = "checksum asset name) | Apache-2.0"
+probe = "PZ-10-4"
+
+[[marker]]
+spec = "10"
+contains = "asset names, and that `colima"
+probe = "PZ-10-5"
+
+[[marker]]
+spec = "10"
+contains = "URLs and plugin path `~/.docker/cli-plugins/`)"
+probe = "PZ-10-6"
+
+[[marker]]
+spec = "10"
+contains = "flag names on 0.10.3). -"
+probe = "PZ-10-7"
+
+[[marker]]
+spec = "10"
+contains = "from Colima specifically)."
+probe = "PZ-10-8"
+
+[[marker]]
+spec = "10"
+contains = "forwarding of loopback-published"
+probe = "PZ-10-9"
+
+[[marker]]
+spec = "10"
+contains = "asset exists for 0.165.0)."
+probe = "PZ-10-10"
+
+[[marker]]
+spec = "10"
+contains = "package names per distro)"
+probe = "PZ-10-11"
+
+[[marker]]
+spec = "10"
+contains = "Linux route) |"
+probe = "PZ-10-12"
+
+[[marker]]
+spec = "10"
+contains = "asset names) |"
+probe = "PZ-10-13"
+
+[[marker]]
+spec = "10"
+contains = "file layout). 4. `$HOME/.colima/default/docker.sock`"
+probe = "PZ-10-14"
+
+[[marker]]
+spec = "10"
+contains = "path; bollard supports Podman"
+probe = "PZ-10-15"
+
+[[marker]]
+spec = "10"
+contains = "(Linux file permissions)"
+probe = "PZ-10-16"
+
+[[marker]]
+spec = "10"
+contains = "the `<grants>` syntax in"
+probe = "PZ-10-17"
+
+[[marker]]
+spec = "10"
+contains = "(collector schema and grants)"
+probe = "PZ-10-18"
+
+[[marker]]
+spec = "10"
+contains = "HOME override vs keychain"
+probe = "P-AG-01"
+
+[[marker]]
+spec = "10"
+contains = "(P-CX-11, extended) confirm"
+probe = "P-CX-11"
+
+[[marker]]
+spec = "10"
+contains = "launchd honours `Core` in"
+probe = "PZ-10-19"
+
+[[marker]]
+spec = "10"
+contains = "on macOS 14 and 26): `launchctl"
+probe = "PZ-10-20"
+
+[[marker]]
+spec = "10"
+contains = "`SHOW GRANTS` output format"
+probe = "PZ-10-21"
+
+[[marker]]
+spec = "10"
+contains = "location per OS) | none |"
+probe = "PZ-10-22"
+
+[[marker]]
+spec = "10"
+contains = "detection method per OS);"
+probe = "PZ-10-23"
+
+[[marker]]
+spec = "10"
+contains = "`pg_restore --list` on a"
+probe = "PZ-10-24"
+
+[[marker]]
+spec = "10"
+contains = "`--single-transaction` restore"
+probe = "PZ-10-25"
+
+[[marker]]
+spec = "10"
+contains = "`claude auth logout`; `codex"
+probe = "PZ-10-26"
+
+# ---- spec 11 ----
+
+[[marker]]
+spec = "11"
+contains = "(T-1) the installed nextest"
+probe = "T-1"
+
+[[marker]]
+spec = "11"
+contains = "(T-2) `cargo llvm-cov nextest"
+probe = "T-2"
+
+[[marker]]
+spec = "11"
+contains = "(T-3) a binary spawned by"
+probe = "T-3"
+
+[[marker]]
+spec = "11"
+contains = "(T-4) `NEXTEST_PROFILE` selects"
+probe = "T-4"
+
+[[marker]]
+spec = "11"
+contains = "P-CX-14 (entry PX-9). In"
+probe = "P-CX-14"
+
+[[marker]]
+spec = "11"
+contains = "P-CX-11 extension (entry"
+probe = "P-CX-11"
+
+[[marker]]
+spec = "11"
+contains = "P-CL-05 (entry PC-7). Two"
+probe = "P-CL-05"
+
+[[marker]]
+spec = "11"
+contains = "P-AG-07 (entry PA-5), one"
+probe = "P-AG-07"
+
+[[marker]]
+spec = "11"
+contains = "P-AG-06 (entry PA-3). `agentMode:"
+probe = "P-AG-06"
+
+[[marker]]
+spec = "11"
+contains = "P-AG-05 (entry PA-4). Whether"
+probe = "P-AG-05"
+
+[[marker]]
+spec = "11"
+contains = "P-AG-17 (own group A entry)."
+probe = "P-AG-17"
+
+[[marker]]
+spec = "11"
+contains = "P-SBX-09 extension (group"
+probe = "P-SBX-09"
+
+[[marker]]
+spec = "11"
+contains = "(CI-1) confirm that `macos-latest`"
+probe = "CI-1"
+
+[[marker]]
+spec = "11"
+contains = "(CI-2) the runner's Docker"
+probe = "CI-2"
+
+[[marker]]
+spec = "11"
+contains = "(CI-3) the `ubuntu-24.04-arm`"
+probe = "CI-3"
+
+# ---- spec 12 ----
+
+[[marker]]
+spec = "12"
+contains = "PR-16-01..03, spec 16); otherwise"
+probe = "PR-16-01"
+
+[[marker]]
+spec = "12"
+contains = "P-CL-05 (listed in spec 05"
+probe = "P-CL-05"
+
+[[marker]]
+spec = "12"
+contains = "`thread.started.thread_id`"
+probe = "P-CX-05"
+
+# ---- spec 13 ----
+
+[[marker]]
+spec = "13"
+contains = "`sqlx::raw_sql` in sqlx 0.9"
+probe = "PZ-13-1"
+
+[[marker]]
+spec = "13"
+contains = "PostgreSQL performs referential"
+probe = "PZ-13-2"
+
+[[marker]]
+spec = "13"
+contains = "whether inserting into a"
+probe = "PZ-13-3"
+
+[[marker]]
+spec = "13"
+contains = "P-CX-14 (owned by spec 05)."
+probe = "P-CX-14"
+
+[[marker]]
+spec = "13"
+contains = "`ON DELETE SET NULL (column)`"
+probe = "PZ-13-4"
+
+[[marker]]
+spec = "13"
+contains = "the column name `row` is"
+probe = "PZ-13-5"
+
+[[marker]]
+spec = "13"
+contains = "a `STORED` generated column"
+probe = "PZ-13-6"
+
+[[marker]]
+spec = "13"
+contains = "P-CL-05 (spec 05 §15): run"
+probe = "P-CL-05"
+
+# ---- spec 14 ----
+
+[[marker]]
+spec = "14"
+contains = "content of `init.tools` under"
+probe = "P-AG-03"
+
+[[marker]]
+spec = "14"
+contains = "P-AG-07: one `-p` turn under"
+probe = "P-AG-07"
+
+[[marker]]
+spec = "14"
+contains = "P-AG-17: the raw `step_update`"
+probe = "P-AG-17"
+
+[[marker]]
+spec = "14"
+contains = "PR-16-01..03, spec 16 §3.1;"
+probe = "PR-16-01"
+
+[[marker]]
+spec = "14"
+contains = "P-SBX-09 (extended): `browser_evaluate`"
+probe = "P-SBX-09"
+
+[[marker]]
+spec = "14"
+contains = "P-SBX-06; if not, `egress.browser_identity"
+probe = "P-SBX-06"
+
+[[marker]]
+spec = "14"
+contains = "native-tool inventory and"
+probe = "P-CX-01"
+
+[[marker]]
+spec = "14"
+contains = "P-CX-01, P-CX-02, P-CX-14,"
+probe = "P-CX-01"
+
+[[marker]]
+spec = "14"
+contains = "HOME-override profile isolation"
+probe = "P-AG-01"
+
+[[marker]]
+spec = "14"
+contains = "whether global stdio MCP"
+probe = "P-AG-09"
+
+[[marker]]
+spec = "14"
+contains = "lazy MCP loading under the"
+probe = "P-AG-04"
+
+[[marker]]
+spec = "14"
+contains = "stderr format); doctor `providers.agy.global_config`."
+probe = "P-AG-08"
+
+[[marker]]
+spec = "14"
+contains = "Colima `host.lima.internal`"
+probe = "P-SBX-03"
+
+[[marker]]
+spec = "14"
+contains = "detection method per OS);"
+probe = "PZ-14-1"
+
+[[marker]]
+spec = "14"
+contains = "where managed settings live"
+probe = "PZ-14-2"
+
+[[marker]]
+spec = "14"
+contains = "P-CX-14 (R-02; spec 05 owns"
+probe = "P-CX-14"
+
+[[marker]]
+spec = "14"
+contains = "`init.tools`). | Abort. |"
+probe = "P-AG-03"
+
+[[marker]]
+spec = "14"
+contains = "P-AG-06: it yields `init.permission_mode"
+probe = "P-AG-06"
+
+[[marker]]
+spec = "14"
+contains = "P-AG-05 on whether strict"
+probe = "P-AG-05"
+
+[[marker]]
+spec = "14"
+contains = "format). | Recorded as native-tool"
+probe = "P-AG-08"
+
+[[marker]]
+spec = "14"
+contains = "userns availability in Colima"
+probe = "P-SBX-08"
+
+[[marker]]
+spec = "14"
+contains = "P-CX-14 proves the catalog"
+probe = "P-CX-14"
+
+[[marker]]
+spec = "14"
+contains = "P-SBX-06). This answers the"
+probe = "P-SBX-06"
+
+[[marker]]
+spec = "14"
+contains = "lazy loading under the recipe)?"
+probe = "P-AG-04"
+
+[[marker]]
+spec = "14"
+contains = "P-AG-07)? If it fails open,"
+probe = "P-AG-07"
+
+[[marker]]
+spec = "14"
+contains = "P-CX-14)? If no catalog override"
+probe = "P-CX-14"
+
+# ---- spec 15 ----
+
+[[marker]]
+spec = "15"
+contains = "compare bge-small query embeddings"
+probe = "PZ-15-1"
+
+[[marker]]
+spec = "15"
+contains = "check that PostgreSQL's `simple`"
+probe = "PZ-15-2"
+
+[[marker]]
+spec = "15"
+contains = "the candle thread-determinism"
+probe = "PZ-15-2"
+
+# ---- spec 16 ----
+
+[[marker]]
+spec = "16"
+contains = "at the pinned version, `cargo"
+probe = "PZ-16-1"
+
+[[marker]]
+spec = "16"
+contains = "P-AG-07 / PA-5 (spec 05 owns"
+probe = "P-AG-07"
+
+[[marker]]
+spec = "16"
+contains = "PR-16-01..03); otherwise"
+probe = "PR-16-01"

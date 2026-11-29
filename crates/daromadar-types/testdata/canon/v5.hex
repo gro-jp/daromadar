@@ -1,0 +1,4 @@
+# V5: "test.set": 1 Set([Str("b"), Str("a")]) (37 bytes)
+# Source: spec 00 §10.6 (v5). Hex of the complete encoding below; checked byte-exact by canon::tests.
+# sha256 e617515f80343383d97726d8224df2afb73d1eb596b30117aafa095296c933ea
+4452434E010000000008746573742E736574010000000E0000000200000001610000000162

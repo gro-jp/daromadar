@@ -1,0 +1,73 @@
+{
+  "rule": "R3: in the core, core-ish and pure crates, the per-package resolved tokio feature set (normal closure) contains none of net, process, fs, full",
+  "cases": [
+    {
+      "name": "tokio with sync only passes without running cargo tree",
+      "expect": [],
+      "members": [{ "name": "zaamin-core" }],
+      "graphs": [{ "packages": [{ "name": "tokio", "version": "1.54.1", "features": ["sync", "time"] }], "edges": [["zaamin-core", "tokio", "normal"]] }]
+    },
+    {
+      "name": "tokio net in a core's normal closure fails",
+      "expect": ["R3"],
+      "contains": ["DAG-R3 zaamin-core [x86_64-apple-darwin] normal: `tokio 1.54.1` resolved with feature(s) `net` via zaamin-core -> tokio 1.54.1"],
+      "members": [{ "name": "zaamin-core" }],
+      "graphs": [{ "packages": [{ "name": "tokio", "version": "1.54.1", "features": ["net", "sync"] }], "edges": [["zaamin-core", "tokio", "normal"]] }],
+      "trees": [
+        { "crate": "zaamin-core", "edges": "normal", "output": "zaamin-core v0.0.0 (/ws/crates/zaamin-core)|\ntokio v1.54.1|libc,mio,net,socket2,sync\n" }
+      ]
+    },
+    {
+      "name": "tokio full through an intermediate crate fails",
+      "expect": ["R3"],
+      "members": [{ "name": "nuqta-hnsw" }],
+      "graphs": [
+        {
+          "packages": [{ "name": "tokio", "version": "1.54.1", "features": ["full"] }],
+          "edges": [["nuqta-hnsw", "helper", "normal"], ["helper", "tokio", "normal"]]
+        }
+      ],
+      "trees": [
+        { "crate": "nuqta-hnsw", "edges": "normal", "output": "nuqta-hnsw v0.0.0 (/ws/crates/nuqta-hnsw)|\nhelper v1.0.0|\ntokio v1.54.1|full,fs,net,process,sync\n" }
+      ]
+    },
+    {
+      "name": "unified tokio net enabled by another member, absent per package, passes",
+      "expect": [],
+      "members": [{ "name": "tijori-core" }],
+      "graphs": [{ "packages": [{ "name": "tokio", "version": "1.54.1", "features": ["net", "sync"] }], "edges": [["tijori-core", "tokio", "normal"]] }],
+      "trees": [{ "crate": "tijori-core", "edges": "normal", "output": "tijori-core v0.0.0 (/ws/crates/tijori-core)|\ntokio v1.54.1|sync\n" }]
+    },
+    {
+      "name": "tokio/net reached only through a dev edge of a core: R3 passes and the R2 dev check still runs",
+      "expect": ["R2"],
+      "members": [{ "name": "silsila-core" }],
+      "graphs": [
+        {
+          "packages": [{ "name": "tokio", "version": "1.54.1", "features": ["net", "sync"] }],
+          "edges": [["silsila-core", "tokio", "normal"], ["silsila-core", "tokio", "dev"], ["silsila-core", "test-server", "dev"], ["test-server", "tokio", "normal"], ["test-server", "hyper", "normal"]]
+        }
+      ],
+      "trees": [
+        { "crate": "silsila-core", "edges": "normal", "output": "silsila-core v0.0.0 (/ws/crates/silsila-core)|\ntokio v1.54.1|sync\n" },
+        {
+          "crate": "silsila-core",
+          "edges": "normal,dev",
+          "output": "silsila-core v0.0.0 (/ws/crates/silsila-core)|\ntokio v1.54.1|net,sync\ntest-server v1.0.0|\nhyper v1.0.0|\ntokio v1.54.1|net,sync (*)\n"
+        }
+      ]
+    },
+    {
+      "name": "tokio/net reached only through a dev edge with an I/O-free dev closure passes",
+      "expect": [],
+      "members": [{ "name": "silsila-core" }],
+      "graphs": [
+        {
+          "packages": [{ "name": "tokio", "version": "1.54.1", "features": ["net", "sync"] }],
+          "edges": [["silsila-core", "tokio", "normal"], ["silsila-core", "tokio", "dev"]]
+        }
+      ],
+      "trees": [{ "crate": "silsila-core", "edges": "normal", "output": "silsila-core v0.0.0 (/ws/crates/silsila-core)|\ntokio v1.54.1|sync\n" }]
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+# The two profiles the T-2/T-3 runs use; the repository's own profiles are in /.config/nextest.toml.
+[profile.default]
+fail-fast = false
+
+[profile.integration]
+fail-fast = false

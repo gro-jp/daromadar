@@ -1,0 +1,47 @@
+{
+  "rule": "R9: in the resolved closure of daromadar-cli and daromadar-daemon, serde_json does not have arbitrary_precision",
+  "cases": [
+    {
+      "name": "serde_json/arbitrary_precision in the cli closure fails",
+      "expect": ["R9"],
+      "contains": ["DAG-R9 daromadar-cli [x86_64-apple-darwin] normal: `serde_json 1.0.154` resolved with feature(s) `arbitrary_precision` via daromadar-cli -> some-client 2.0.0 -> serde_json 1.0.154"],
+      "members": [{ "name": "daromadar-cli" }],
+      "graphs": [
+        {
+          "packages": [{ "name": "serde_json", "version": "1.0.154", "features": ["arbitrary_precision", "std"] }, { "name": "some-client", "version": "2.0.0" }],
+          "edges": [["daromadar-cli", "some-client", "normal"], ["some-client", "serde_json", "normal"]]
+        }
+      ],
+      "trees": [
+        {
+          "crate": "daromadar-cli",
+          "edges": "normal",
+          "output": "daromadar-cli v0.0.0 (/ws/crates/daromadar-cli)|\nsome-client v2.0.0|\nserde_json v1.0.154|arbitrary_precision,std\n"
+        }
+      ]
+    },
+    {
+      "name": "serde_json without arbitrary_precision passes",
+      "expect": [],
+      "members": [{ "name": "daromadar-daemon" }],
+      "graphs": [
+        {
+          "packages": [{ "name": "serde_json", "version": "1.0.154", "features": ["arbitrary_precision", "std"] }],
+          "edges": [["daromadar-daemon", "serde_json", "normal"]]
+        }
+      ],
+      "trees": [{ "crate": "daromadar-daemon", "edges": "normal", "output": "daromadar-daemon v0.0.0 (/ws/crates/daromadar-daemon)|\nserde_json v1.0.154|std\n" }]
+    },
+    {
+      "name": "other crates are not checked",
+      "expect": [],
+      "members": [{ "name": "daromadar-otel" }],
+      "graphs": [
+        {
+          "packages": [{ "name": "serde_json", "version": "1.0.154", "features": ["arbitrary_precision"] }],
+          "edges": [["daromadar-otel", "serde_json", "normal"]]
+        }
+      ]
+    }
+  ]
+}

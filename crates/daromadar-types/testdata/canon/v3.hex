@@ -1,0 +1,4 @@
+# V3: V2 with field 4 omitted (None) (46 bytes)
+# Source: spec 00 §10.6 (v3). Hex of the complete encoding below; checked byte-exact by canon::tests.
+# sha256 68574eeb658e25c89ef149b458b4395f4e3bba34b84e3bda15cf483d7021d81c
+4452434E01000000000B746573742E6669656C647301000000080000000000000001020000000161030000000101

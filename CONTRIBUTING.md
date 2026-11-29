@@ -5,13 +5,15 @@ the code is built and tested, and how a change gets from your branch into `main`
 
 ## Status
 
-daromadar is **pre-alpha**. The specification suite (`specs/00` to `specs/16`) is complete and reviewed.
-Implementation starts with milestone M0 (workspace scaffold and quality gates), then M1 (the `zaamin` durable
-engine) and M2 (the first end-to-end slice). **Nothing is installable or runnable yet.**
+daromadar is **pre-alpha**. The specification suite (`specs/00` to `specs/16`) is complete and reviewed. Milestone M0
+(workspace scaffold and quality gates) is in the tree: the Cargo workspace with all 32 crates plus `xtask`,
+`daromadar-types` implemented and tested, the `cargo xtask` tooling and the GitHub workflows. Every other crate is
+still an empty skeleton. Next come M1 (the `zaamin` durable engine) and M2 (the first end-to-end slice). **There is
+nothing to use yet:** the `daromadar` and `tijori` programs only answer `--version`.
 
-Every `cargo` and `cargo xtask` command in this guide is the planned interface from the specs. Each one is labelled
-with the milestone that makes it available. Before M0 lands, the repository contains no Rust code, so none of them
-work yet.
+The `cargo` and `cargo xtask` commands in this guide work today unless they are labelled with a later milestone.
+A few `cargo xtask` subcommands exist already but are stubs that print `not yet implemented (milestone <Mn>)` and
+exit 0 until their milestone; [`xtask/README.md`](xtask/README.md) lists which.
 
 ### Where the specs came from
 
@@ -28,10 +30,10 @@ wrong, open an issue that explains why.
 
 ## Ways to help now
 
-Until M0 lands there is no code, so the useful contributions are spec reviews, fact checks and documentation fixes.
-Open issues are at <https://github.com/gro-jp/daromadar/issues>. To ask a question, open an issue with the label
-`question`. Before you start on the M0 scaffold, search the issues for an M0 tracking issue and comment there, so
-that nobody builds the scaffold twice.
+The scaffold (M0) exists, so besides spec reviews, fact checks and documentation fixes you can now pick up a
+milestone task. Open issues are at <https://github.com/gro-jp/daromadar/issues>. To ask a question, open an issue
+with the label `question`. Before you start on a milestone, search the issues for its tracking issue and comment
+there, so that nobody builds the same thing twice.
 
 | What | How |
 |---|---|
@@ -51,8 +53,8 @@ You need:
 | Tool | Why | Available from |
 |---|---|---|
 | Rust via `rustup` | `rust-toolchain.toml` pins the toolchain (1.100.1). The declared MSRV (minimum supported Rust version) is 1.94. Edition 2024. | M0 |
-| C compiler | `ring`, the single TLS crypto provider, compiles C and assembly ([spec 00 §13](specs/00-WORKSPACE-AND-CRATE-DAG.md)) | M0 |
-| `cargo-deny`, `cargo-llvm-cov`, `cargo-nextest` | licence and dependency checks, coverage, test runner | M0 |
+| C compiler | `ring`, the single TLS crypto provider, compiles C and assembly ([spec 00 §13](specs/00-WORKSPACE-AND-CRATE-DAG.md)). The M0 workspace has no `ring` yet and builds without one; install it now anyway | M2 |
+| `cargo-deny`, `cargo-llvm-cov`, `cargo-nextest` | licence and dependency checks, coverage, test runner (`cargo xtask install-tools`) | M0 |
 | PostgreSQL 16 or later | integration tests of the `*-pg` adapters | M1 |
 | A container runtime | sandbox, egress and browser tests (tests in `containers` modules) | M5 |
 
@@ -84,16 +86,27 @@ PostgreSQL and the container runtime are only needed for the integration tier. T
    rustup toolchain install 1.94 --profile minimal        # for the MSRV check in `verify --full`
    ```
 
-4. **Install the cargo tools:**
+4. **Install the cargo tools** at the exact versions of [spec 00 §12](specs/00-WORKSPACE-AND-CRATE-DAG.md)
+   (cargo-deny 0.22.2, cargo-llvm-cov 0.9.2, cargo-nextest 0.9.152), plus the 1.94 toolchain for the MSRV check:
 
    ```bash
-   cargo install --locked cargo-deny cargo-llvm-cov cargo-nextest
+   cargo xtask install-tools
    ```
 
-   From M0 on, `cargo xtask install-tools` does the same at the exact versions in
-   [spec 00 §12](specs/00-WORKSPACE-AND-CRATE-DAG.md), and also installs the 1.94 toolchain. Prefer it once it exists.
+   It runs `cargo install --locked <tool> --version <pinned>` for each tool and
+   `rustup toolchain install 1.94 --profile minimal`, and skips anything already installed at the pinned version,
+   so it is safe to run again. The first run compiles the three tools, which takes several minutes.
 
-5. **Install PostgreSQL 16 or later** (needed from M1 for integration tests).
+5. **Check that the workspace builds:**
+
+   ```bash
+   cargo build --workspace --all-targets --locked
+   ./target/debug/daromadar --version     # daromadar 0.0.0
+   ./target/debug/tijori --version        # tijori 0.0.0
+   cargo xtask verify                     # the per-task verification loop (see below)
+   ```
+
+6. **Install PostgreSQL 16 or later** (needed from M1 for integration tests).
 
    - **Apple silicon:** `brew install postgresql@18`, then start it with `brew services start postgresql@18`.
    - **Intel:** Homebrew places Intel macOS 26 in Tier 3, its lowest support level. On this platform it has no
@@ -115,7 +128,7 @@ PostgreSQL and the container runtime are only needed for the integration tier. T
      minimum).
    - Whatever route you use, make sure PostgreSQL listens on loopback only (`listen_addresses = 'localhost'`).
 
-6. **Install a container runtime** (needed from M5). On macOS the supported runtime is Colima.
+7. **Install a container runtime** (needed from M5). On macOS the supported runtime is Colima.
 
    - **Apple silicon:** `brew install colima docker docker-compose`.
    - **Intel:** Homebrew has only an older (sonoma) bottle for Colima and none for Lima or Docker. Use the Colima
@@ -134,7 +147,7 @@ PostgreSQL and the container runtime are only needed for the integration tier. T
 ### Linux (x86_64, aarch64)
 
 1. Install a C compiler (`gcc` or `clang`) and the usual build tools from your distribution.
-2. Install Rust with rustup, as in macOS steps 2 to 4.
+2. Install Rust with rustup and the cargo tools, as in macOS steps 2 to 5.
 3. **PostgreSQL 16 or later:** use the distribution package, or the PostgreSQL project's apt or yum repository if your
    distribution ships an older major. Check with `psql --version`. Set `listen_addresses = 'localhost'`
    ([spec 10 §3.4](specs/10-OPS-AND-DEPLOYMENT.md)).
@@ -178,13 +191,14 @@ holds data you care about.
    export DAROMADAR_IT_PG_URL=postgres://daromadar_it:it@127.0.0.1:5432/postgres
    ```
 
-The test container from macOS step 5 already has a superuser `postgres` with password `it`, so on that route you can
+The test container from macOS step 6 already has a superuser `postgres` with password `it`, so on that route you can
 skip step 1 and use `postgres://postgres:it@127.0.0.1:5432/postgres` instead. CI uses the same container URL.
 
 ## Repository layout
 
-Today the repository holds the specs, the review record and the top-level documents. The tree below is the planned
-layout from [spec 00 §1](specs/00-WORKSPACE-AND-CRATE-DAG.md). M0 creates it, with a skeleton for every crate.
+The tree below is the layout of [spec 00 §1](specs/00-WORKSPACE-AND-CRATE-DAG.md). M0 created the workspace files,
+`.github/`, `xtask/` and a skeleton for every crate. Entries marked "later" do not exist yet; where a milestone is
+named, that milestone adds them.
 
 ```text
 daromadar/
@@ -192,17 +206,17 @@ daromadar/
 ├── rust-toolchain.toml         pinned toolchain and components
 ├── clippy.toml, deny.toml      lint and licence/dependency rules
 ├── .config/nextest.toml        test tiers (text owned by spec 11 §5.2)
-├── LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY
+├── LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY (later: m7-console)
 ├── .github/                    pull-request template and three workflows, all from M0 (spec 11 §8):
 │                               workflows/ci.yml (checks on every pull request and push to `main`),
 │                               workflows/nightly.yml (slow tier and full integration run, daily and on demand),
 │                               workflows/release.yml (one release at a time, started by each push to `main`)
 ├── specs/                      00–16, the specification suite
 ├── docs/review/                review record, research and consultant answers
-├── config/                     example configs copied by `daromadar init`
-├── deploy/                     infrastructure compose file and templates (spec 10)
-├── containers/                 relay, workspace and browser images (spec 06)
-├── xtask/                      repository tooling (`cargo xtask …`)
+├── config/                     example configs copied by `daromadar init` (later)
+├── deploy/                     infrastructure compose file and templates, spec 10 (later: m7-ops)
+├── containers/                 relay, workspace and browser images, spec 06 (later: M5)
+├── xtask/                      repository tooling (`cargo xtask …`); its README lists every subcommand
 └── crates/
     ├── zaamin-core  zaamin-pg  zaamin-valkey
     ├── nuqta-core  nuqta-hnsw  nuqta-embed  nuqta-pg  nuqta-redb  nuqta-qdrant
@@ -269,21 +283,29 @@ Run this before every push. `cargo xtask verify` runs the same list, in this ord
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo deny check
-cargo xtask asset-licences     # no-op until vendored assets exist (m7-console)
+cargo xtask asset-licences     # a stub until vendored assets exist (m7-console)
 cargo xtask dag                # crate dependency rules R1–R12 of spec 00 §3
-cargo xtask lint-deploy        # no-op until deploy/compose.yaml exists (m7-ops)
+cargo xtask lint-deploy        # a stub until deploy/compose.yaml exists (m7-ops)
 cargo xtask invariants         # spec 14 ids vs red-team tests; a stub before M2
 cargo nextest run --workspace --lib --locked
-cargo xtask test-budget        # checks every fast test stays within its time budget
-cargo xtask coverage fast      # per-crate 95 % line gate (Fast95)
+cargo xtask test-budget        # every fast test within 100 ms, the whole tier within 5 s
+cargo xtask coverage fast      # per-crate 95 % line gate (Fast95); runs the llvm-cov commands itself
 ```
 
+The last step cleans the coverage build and rebuilds the workspace with instrumentation, so the first `verify` of
+a session takes a few minutes; the steps before it take well under a minute on a warm build. `verify` prints a
+summary table with each step's result and time. `cargo xtask verify --ci` runs what the CI `lint`, `test` and
+`coverage` jobs run (the list above with CI's per-test budget of 300 ms, plus the doctests and the MSRV check), for
+reproducing a CI failure locally.
+
 `cargo xtask verify --full` adds doctests, the slow tier, the MSRV check (`cargo +1.94 check …`), a planted-violation
-check of the DAG tooling, the integration tier with merged coverage, and the fixture, probe and schema checks
-([spec 11 §7.2](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)). It is required on the dev machine before every pull
-request that changes code is merged, including after CI exists, because CI cannot run the Intel Mac build or the live
-tests (spec 11 G1). From M2 on,
-`cargo xtask verify --release` also checks that shipped binaries contain no test or dev features.
+check of the DAG tooling (it copies the workspace to a temporary directory, adds a forbidden dependency and expects
+`cargo xtask dag` and `cargo deny` to fail), `cargo xtask it-setup`, the integration tier with merged coverage, and
+the fixture, probe, CI-image and schema checks ([spec 11 §7.2](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)).
+Settings for the integration services can live in `.config/it.env` (see below). It is required on the dev machine
+before every pull request that changes code is merged, including after CI exists, because CI cannot run the Intel
+Mac build or the live tests (spec 11 G1). From M2 on, `cargo xtask verify --release` also checks that shipped
+binaries contain no test or dev features.
 
 ### Coverage
 
@@ -292,6 +314,9 @@ alone** (gate `Fast95`). Adapters and binaries are measured in a merged fast + i
 below their recorded floor (gate `Ratchet`). The gates are per crate, so one well-covered crate cannot hide another.
 `system` modules are excluded from the fast gate and measured in the merged run.
 
+`cargo xtask coverage fast` runs these four steps; the last one alone, with `--input`, only evaluates an existing
+report:
+
 ```bash
 cargo llvm-cov clean --workspace
 cargo llvm-cov nextest --workspace --lib --no-report
@@ -299,7 +324,9 @@ cargo llvm-cov report --lcov --output-path target/coverage/fast.lcov
 cargo xtask coverage fast --input target/coverage/fast.lcov
 ```
 
-The merged commands and the ratchet rules are in [spec 11 §6](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md).
+It prints one row per crate. Skeleton crates are reported as "not gated until its milestone"; a milestone switches
+its crates on in `xtask/src/crates.rs` when it closes. The merged commands and the ratchet rules are in
+[spec 11 §6](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md).
 
 ### Running integration tests
 
@@ -321,11 +348,14 @@ variable adds a row there first. redb tests need no variable; they always run, i
 
 ```bash
 export DAROMADAR_IT_PG_URL=postgres://daromadar_it:it@127.0.0.1:5432/postgres
-cargo xtask it-setup                                          # creates the test roles (idempotent)
-cargo nextest run --workspace --all-features --profile integration --test integration
-cargo nextest run -p zaamin-pg --all-features --profile integration --test integration   # one crate (from M1)
+cargo xtask it-setup                                          # creates the test roles (idempotent; needs psql)
+cargo nextest run --workspace --all-features --profile integration --test integration     # from M1
+cargo nextest run -p zaamin-pg --all-features --profile integration --test integration    # one crate (from M1)
 cargo xtask it-clean                                          # drops leftover test databases
 ```
+
+At M0 no crate has an integration target yet, so the two `nextest` lines have nothing to run. Without
+`DAROMADAR_IT_PG_URL`, `it-setup` skips the PostgreSQL step with a notice.
 
 You can keep these values in `.config/it.env`, which is git-ignored and loaded by `cargo xtask verify --full`. If a
 variable is set but its service is unreachable, the test fails: a configured service that is down is an error.
@@ -352,14 +382,18 @@ it then exits 0 and looks like a pass.
 ### Probes
 
 A probe checks one `**Probe:**` fact against the installed vendor CLIs and saves the scrubbed wire transcript as a
-test fixture. Probes are run with `cargo xtask probes run <group>` (available from step P). The rules:
+test fixture. `cargo xtask probes list` prints the registry (`xtask/probes.toml`) and the milestones that pending
+probes block; `cargo xtask probes list --check` checks that every marker in the specs is mapped. Probes are run with
+`cargo xtask probes run [--milestone <id>] [--max-turns <n>]` (available from step P; a stub until then). The rules:
 
 - You log the dedicated profile in yourself, through the vendor's own login flow. Tooling never reads, copies or
   prints vendor credentials.
 - Every model turn counts against a cap (40 per milestone by default). Only you can raise it, explicitly, on the
   command line.
 - Raw captures stay under `target/probes/raw/`. Only output of `cargo xtask fixtures scrub` is committed.
-  `cargo xtask fixtures check` rejects home paths, e-mail addresses, tokens and real ids.
+  `cargo xtask fixtures check` rejects home paths, e-mail addresses, tokens and real ids. It also rejects every
+  hidden file under `testdata/probes/` and `testdata/golden/`: vendor profile files such as `.claude.json` or
+  `.codex/auth.json` are dotfiles and hold OAuth tokens, so never copy one into the tree.
 - Using a subscription CLI through tooling carries vendor-terms risk. [Spec 14 §9](specs/14-THREAT-MODEL.md) records
   the vendors' text. Read it before you run probes on your own account.
 
@@ -450,12 +484,14 @@ shared branch either.
     unmerged).
 
 From milestone M0 on, CI ([spec 11 §8](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md), `.github/workflows/ci.yml`) runs on
-every pull request and every push to `main`: lint (`fmt`, `clippy`, `cargo deny check`, `cargo xtask dag`,
-`cargo xtask asset-licences`), the fast tier on Linux x86_64 and macOS arm64, and the per-crate coverage gate on
-Linux; from M1/M2 on also the integration tier on Linux against a PostgreSQL 16+ service container. A separate
-workflow, `.github/workflows/nightly.yml`, runs daily and on manual dispatch: the slow tier on Linux and macOS, and a
-full integration run with a fresh advisory database. `ci.yml` has no schedule. GitHub offers no free Intel macOS
-runners, so the Intel Mac is verified locally with `cargo xtask verify --full`. Live tests never run in CI.
+every pull request and every push to `main`: lint (`fmt`, `clippy`, `cargo deny check`, `cargo xtask dag`, `cargo
+xtask asset-licences`, `lint-deploy`, `invariants`, and the MSRV check with Rust 1.94), the fast tier with its time
+budget and the doctests on Linux x86_64 and macOS arm64, and the per-crate coverage gate on Linux. The integration job
+runs on Linux against PostgreSQL 16 and 18 service containers; until M1 adds the first integration target it has
+nothing to run and passes. A separate workflow, `.github/workflows/nightly.yml`, runs daily and on manual dispatch:
+the slow tier on Linux and macOS, and a full integration run with a fresh advisory database. `ci.yml` has no schedule.
+GitHub offers no free Intel macOS runners, so the Intel Mac is verified locally with `cargo xtask verify --full`. Live
+tests never run in CI.
 
 ### Releases
 
@@ -478,7 +514,7 @@ releases automatically ([spec 11 §8.2](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md
   `cargo xtask set-version <v>` before building, so `daromadar --version` and `tijori --version` report the release
   number (`CARGO_PKG_VERSION`). This holds from v0.0.1 on: even the M0 skeleton `main` of each CLI answers
   `--version` by printing that number and exiting 0. Nothing is pushed back to `main`.
-- **Gates.** The job runs `cargo xtask verify` before building (from M2 on, `cargo xtask verify --release` too).
+- **Gates.** The job runs `cargo xtask verify --ci` before building (from M2 on, `cargo xtask verify --release` too).
 - **Artifacts.** For each target (Linux and macOS, x86_64 and aarch64) a `daromadar-<version>-<target>.tar.gz` holds
   the binaries that exist at that milestone, `LICENSE-MIT`, `LICENSE-APACHE` and `README.md`. The binaries are
   `daromadar`, built from `daromadar-cli`, and `tijori`, built from `tijori-cli`. Each crate declares its binary

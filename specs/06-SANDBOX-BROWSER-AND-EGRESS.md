@@ -430,6 +430,7 @@ pub struct BlockedRange { pub cidr: &'static str, pub name: &'static str, pub ov
 pub enum Overridable { Never, DaemonScopeOnly, Yes }
 pub static BLOCKED_V4: &[BlockedRange];
 pub static BLOCKED_V6: &[BlockedRange];
+pub static OUTSIDE_GLOBAL_UNICAST_V6: BlockedRange;                             // step (3) below; not in BLOCKED_V6
 pub fn builtin_block(ip: std::net::IpAddr) -> Option<&'static BlockedRange>;   // after the IPv6 steps below
 
 // daromadar-egress::ip
@@ -444,44 +445,51 @@ classify `Public`; (3) anything outside `2000::/3` → blocked (all other IPv6 s
 (4) the sub-blocks of `2000::/3` below → blocked. Then the operator allowlist (§6.5) may turn `Blocked` into
 `OperatorAllowed` if the range's `overridable` permits it for the scope.
 
+The `name` column is `BlockedRange::name`, verbatim: one row per range, every name unique and kebab-case. An IPv6
+address outside `2000::/3` that no row covers (step 3) is reported as `outside-global-unicast-v6` (cidr `2000::/3`, `Never`;
+`daromadar_types::netblocks::OUTSIDE_GLOBAL_UNICAST_V6`, matched by complement and not a row of `BLOCKED_V6`).
+
 IPv4 blocked ranges:
 
-| range | name | why | overridable |
+| range | name | what and why | overridable |
 |---|---|---|---|
-| `0.0.0.0/8` | this-network (RFC 1122) | `connect()` to `0.0.0.0` reaches the local host | Never |
-| `10.0.0.0/8` | private (RFC 1918) | LAN and container subnets | Yes |
-| `100.64.0.0/10` | shared address space / CGNAT (RFC 6598) | provider-internal addresses; overlay VPNs also use it | Yes |
-| `127.0.0.0/8` | loopback | daemon console/API on `127.0.0.1:3939`, MCP server, Colima host loopback | DaemonScopeOnly |
-| `169.254.0.0/16` | link-local (RFC 3927) | cloud metadata `169.254.169.254`; pasta host map `169.254.1.2` [research: sandbox Q1d] | Never |
-| `172.16.0.0/12` | private (RFC 1918) | Docker default bridge subnets | Yes |
-| `192.0.0.0/24` | IETF protocol assignments (RFC 6890) | special-purpose, not global | Never |
-| `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` | documentation (RFC 5737) | never legitimately routed | Never |
-| `192.88.99.0/24` | 6to4 relay anycast (RFC 7526, deprecated) | tunnels into other address spaces | Never |
-| `192.168.0.0/16` | private (RFC 1918) | home LAN; Lima host address `192.168.5.2` is the relay target on Colima [research: sandbox Q1d] | Yes |
-| `198.18.0.0/15` | benchmarking (RFC 2544) | not global | Never |
-| `224.0.0.0/4` | multicast | no unicast TCP service | Never |
-| `240.0.0.0/4` | reserved, includes broadcast `255.255.255.255` | not routable | Never |
+| `0.0.0.0/8` | `this-network` | this network (RFC 1122): `connect()` to `0.0.0.0` reaches the local host | Never |
+| `10.0.0.0/8` | `private-10` | private (RFC 1918): LAN and container subnets | Yes |
+| `100.64.0.0/10` | `shared-address-space` | shared address space / CGNAT (RFC 6598): provider-internal addresses; overlay VPNs also use it | Yes |
+| `127.0.0.0/8` | `loopback` | loopback: daemon console/API on `127.0.0.1:3939`, MCP server, Colima host loopback | DaemonScopeOnly |
+| `169.254.0.0/16` | `link-local` | link-local (RFC 3927): cloud metadata `169.254.169.254`; pasta host map `169.254.1.2` [research: sandbox Q1d] | Never |
+| `172.16.0.0/12` | `private-172-16` | private (RFC 1918): Docker default bridge subnets | Yes |
+| `192.0.0.0/24` | `ietf-protocol-assignments` | IETF protocol assignments (RFC 6890): special-purpose, not global | Never |
+| `192.0.2.0/24` | `documentation-test-net-1` | documentation TEST-NET-1 (RFC 5737): never legitimately routed | Never |
+| `198.51.100.0/24` | `documentation-test-net-2` | documentation TEST-NET-2 (RFC 5737): never legitimately routed | Never |
+| `203.0.113.0/24` | `documentation-test-net-3` | documentation TEST-NET-3 (RFC 5737): never legitimately routed | Never |
+| `192.88.99.0/24` | `6to4-relay-anycast` | 6to4 relay anycast (RFC 7526, deprecated): tunnels into other address spaces | Never |
+| `192.168.0.0/16` | `private-192-168` | private (RFC 1918): home LAN; Lima host address `192.168.5.2` is the relay target on Colima [research: sandbox Q1d] | Yes |
+| `198.18.0.0/15` | `benchmarking` | benchmarking (RFC 2544): not global | Never |
+| `224.0.0.0/4` | `multicast` | multicast: no unicast TCP service | Never |
+| `240.0.0.0/4` | `reserved` | reserved, includes broadcast `255.255.255.255`: not routable | Never |
 
 IPv6 blocked ranges:
 
-| range | name | why | overridable |
+| range | name | what and why | overridable |
 |---|---|---|---|
-| `::/128` | unspecified | may reach the local host | Never |
-| `::1/128` | loopback | local daemon services | DaemonScopeOnly |
-| `::ffff:0:0/96` | IPv4-mapped | re-checked as IPv4 (step 1), never a bypass | (as IPv4) |
-| `::/96` | IPv4-compatible (deprecated, RFC 4291) | embeds IPv4 | Never |
-| `64:ff9b::/96` | NAT64 well-known prefix (RFC 6052) | a NAT64 gateway translates to the embedded IPv4, which may be private or metadata | via `allow_nat64` only |
-| `64:ff9b:1::/48` | local-use NAT64 (RFC 8215) | same, operator-defined mapping | Never |
-| `100::/64` | discard-only (RFC 6666) | not a service | Never |
-| `2001::/32` | Teredo (RFC 4380) | tunnel with an embedded (obfuscated) IPv4 endpoint | Never |
-| `2001:2::/48` | benchmarking (RFC 5180) | not global | Never |
-| `2001:10::/28`, `2001:20::/28` | ORCHID / ORCHIDv2 (RFC 7343) | non-routable identifiers | Never |
-| `2001:db8::/32` | documentation (RFC 3849) | not routed | Never |
-| `2002::/16` | 6to4 (RFC 3056) | embeds an IPv4 address in bits 16–47; deprecated relay path | Never |
-| `fc00::/7` | unique local (RFC 4193) | IPv6 LAN | Yes |
-| `fe80::/10` | link-local | local segment | Never |
-| `fec0::/10` | site-local (deprecated, RFC 3879) | local | Never |
-| `ff00::/8` | multicast | no unicast TCP service | Never |
+| `::/128` | `unspecified` | unspecified: may reach the local host | Never |
+| `::1/128` | `loopback-v6` | loopback: local daemon services | DaemonScopeOnly |
+| `::ffff:0:0/96` | `ipv4-mapped` | IPv4-mapped: re-checked as IPv4 (step 1), never a bypass; `builtin_block` never returns this row | (as IPv4) |
+| `::/96` | `ipv4-compatible` | IPv4-compatible (deprecated, RFC 4291): embeds IPv4 | Never |
+| `64:ff9b::/96` | `nat64` | NAT64 well-known prefix (RFC 6052): a NAT64 gateway translates to the embedded IPv4, which may be private or metadata | via `allow_nat64` only |
+| `64:ff9b:1::/48` | `nat64-local-use` | local-use NAT64 (RFC 8215): same, operator-defined mapping | Never |
+| `100::/64` | `discard-only` | discard-only (RFC 6666): not a service | Never |
+| `2001::/32` | `teredo` | Teredo (RFC 4380): tunnel with an embedded (obfuscated) IPv4 endpoint | Never |
+| `2001:2::/48` | `benchmarking-v6` | benchmarking (RFC 5180): not global | Never |
+| `2001:10::/28` | `orchid` | ORCHID, the deprecated first version (RFC 7343): non-routable identifiers | Never |
+| `2001:20::/28` | `orchid-v2` | ORCHIDv2 (RFC 7343): non-routable identifiers | Never |
+| `2001:db8::/32` | `documentation-v6` | documentation (RFC 3849): not routed | Never |
+| `2002::/16` | `6to4` | 6to4 (RFC 3056): embeds an IPv4 address in bits 16–47; deprecated relay path | Never |
+| `fc00::/7` | `unique-local` | unique local (RFC 4193): IPv6 LAN | Yes |
+| `fe80::/10` | `link-local-v6` | link-local: local segment | Never |
+| `fec0::/10` | `site-local` | site-local (deprecated, RFC 3879): local | Never |
+| `ff00::/8` | `multicast-v6` | multicast: no unicast TCP service | Never |
 
 Additionally `egress.extra_blocked_cidrs` (operator list, e.g. the host's own public addresses) is blocked with
 `Never`, and the uplink subnet and every `dmr-net-*` subnet are blocked with `Never` (the proxy learns them from the
@@ -2471,6 +2479,12 @@ require `DAROMADAR_IT_OTLP_URL` and read the capture at `DAROMADAR_IT_OTLP_CAPTU
 48. `[trust].origins` (including the default package registries) make a destination trusted only for
     `egress_connect` with `source = workspace`; tool-level destinations use `trusted_origins` and `[trust]
     .tool_origins` (spec 07 §10.4 class 3w).
+49. §6.4's `name` column is `BlockedRange::name` verbatim: one row per range with a unique kebab-case name
+    (`private-10`, `private-172-16`, `private-192-168`, `documentation-test-net-1` … `-3`, `orchid`, `orchid-v2`,
+    the `-v6` suffix where an IPv4 name repeats), as `daromadar_types::netblocks` implements it in M0. The earlier
+    descriptive names repeated (`private` three times, `loopback`, `link-local`, `multicast`, `benchmarking` and
+    `documentation` in both tables) and two rows held several ranges. Addresses outside `2000::/3` that no row
+    covers report `outside-global-unicast-v6`.
 
 ## Changes from the Gemini draft
 

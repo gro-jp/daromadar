@@ -361,12 +361,15 @@ Planned (step P, which runs after M0 alongside M1).
 
 Facts about the vendor CLIs that the specs mark `**Probe:**` are confirmed against the installed binaries before code
 depends on them. The chapter will cover the registry `xtask/probes.toml` (one entry per probe, with status
-`pending`, `confirmed`, `refuted`, `changed` or `not-run`), `cargo xtask probes server` (a small MCP test server on
+`pending`, `confirmed`, `refuted`, `changed` or `not-run`, and in `consumers` the milestones or branches a
+pending entry blocks; `cargo xtask probes list --check` rejects a pending entry that blocks nothing),
+`cargo xtask probes server` (a small MCP test server on
 loopback), `cargo xtask probes run` and its quota cap (default 40 model turns per milestone, raised only by the
 owner), the canary technique for proving a CLI loads no user configuration, and how a refuted probe updates the
 owning spec before any code relies on it. Fixtures: `cargo xtask fixtures scrub` turns a raw capture into a committed
 fixture with ids, tokens, paths, e-mail addresses and timestamps replaced; `cargo xtask fixtures check` fails on
-anything that looks personal; captured files are never edited by hand (spec 11 §3.2, §9).
+anything that looks personal or like a credential, and on any hidden file (vendor profile files are dotfiles);
+captured files are never edited by hand (spec 11 §3.2, §9).
 
 ### 8. Release process
 

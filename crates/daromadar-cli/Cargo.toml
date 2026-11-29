@@ -1,0 +1,18 @@
+[package]
+name = "daromadar-cli"
+description = "The daromadar command-line program"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false                # daromadar-* crates are not published (spec 00 R10)
+autobins = false               # the shipped binary is named below, not after the package (spec 00 §4)
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "daromadar"             # integration tests use CARGO_BIN_EXE_daromadar
+path = "src/main.rs"
