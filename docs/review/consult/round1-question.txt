@@ -1,0 +1,132 @@
+INDEPENDENT DESIGN REVIEW REQUEST: "Munshi" specification suite (Rust, pre-implementation)
+
+WHAT THIS IS
+A specification suite for a self-hosted personal AI agent ("munshi" CLI + "munshid" daemon) plus four standalone
+Rust engine libraries was drafted by another AI model during a design chat. No code exists yet. Before anything is
+built, the owner wants the specs checked spec by spec: keep what is sound, replace what is wrong or weak.
+
+Your answer will be compared with two other independent reviews and used to rewrite the specs. So an honest
+"this part is fine" is as useful as a criticism, and a wrong claim from you costs us time. Say how sure you are.
+
+READ THESE YOURSELF (absolute paths; treat /Volumes/data/munshi as READ-ONLY, change nothing there)
+  /Volumes/data/munshi/CLAUDE.md
+  /Volumes/data/munshi/README.md
+  /Volumes/data/munshi/specs/00-WORKSPACE-AND-UNIX-DAG.md
+  /Volumes/data/munshi/specs/01-ZAAMIN-DURABLE-ENGINE.md
+  /Volumes/data/munshi/specs/02-SURAAGH-VECTOR-ENGINE.md
+  /Volumes/data/munshi/specs/03-SILSILA-BITEMPORAL-GRAPH.md
+  /Volumes/data/munshi/specs/04-TIJORI-CAPABILITY-VAULT.md
+  /Volumes/data/munshi/specs/05-SUBSCRIPTION-MULTIPLEXER-AND-MCP.md
+  /Volumes/data/munshi/specs/06-SANDBOX-PLAYWRIGHT-AND-EGRESS.md
+  /Volumes/data/munshi/specs/07-POLICY-APPROVALS-AND-BUDGETS.md
+  /Volumes/data/munshi/specs/08-AUDIT-LEDGER-AND-CLICKSTACK.md
+  /Volumes/data/munshi/specs/09-HARM-UI-AND-CHANNELS.md
+  /Volumes/data/munshi/specs/10-DOCKER-COMPOSE-AND-OPS.md
+  /Volumes/data/munshi/specs/11-PHASED-CLAUDE-CODE-PROMPTS.md
+Also read the file next to this question: context-verified-facts.md (environment, decisions the owner already made,
+and facts about the three vendor CLIs and the candidate names that were gathered today).
+
+RULES
+- Do not modify, create or delete anything under /Volumes/data/munshi. Write only your answer file.
+- You may browse the web and run read-only local commands (for example `<cli> --help`, `--version`, crates.io
+  lookups). Do not start agent sessions with the vendor CLIs, do not log in or out, do not install anything.
+- If you ARE one of the vendor CLIs discussed (Codex or Antigravity), use what you know about your own protocol,
+  configuration and terms, and be specific (exact config keys, method names, flags).
+- Separate what you verified from what you believe. Mark unverified claims "(unverified)".
+- Do not pad. No praise, no restating the specs.
+
+PART 1: YOUR OWN REVIEW, SPEC BY SPEC
+For each of CLAUDE.md, README.md and specs 00 to 11, list the problems you find: correctness bugs, claims that cannot
+be true, security holes, missing pieces, internal contradictions between specs, stale or invented facts, and
+over-engineering. For each problem give: severity (blocker / major / minor), where it is (file and section, or a
+short quote), why it is a problem, and the concrete fix you would write into the spec. If a spec is sound, say so in
+one line and name what you checked.
+
+PART 2: OPEN DESIGN QUESTIONS
+Answer each. Form: Recommendation (1 to 4 sentences), then Reasoning, then Confidence (high / medium / low), then
+"Would change my mind" (one line).
+
+Q1  Durable engine API (spec 01). Is `WorkflowContext::awakeable(name, timeout) -> Result<(AwakeableId, T), ZaaminControl>`
+    workable for a human-approval flow in which the approval card sent to the human must carry the awakeable id?
+    What should the durable-promise API look like? What does the `JournalStore` trait lack for correctness (think
+    about a worker whose lease expired but which is still running, a resolve that arrives before the run has
+    suspended, awakeable timeouts, lock release, cancellation, workflow code changing while runs are suspended)?
+Q2  Non-idempotent steps (spec 01). A worker can crash after performing a side effect (a browser click that submits
+    a form, a sent message, a payment) and before the journal row commits. What guarantee should the engine state,
+    and what mechanism should it offer for such steps?
+Q3  Valkey and multi-worker (specs 00, 01, 02, 03). The daemon must run on the host where the vendor CLIs are logged
+    in. Should Valkey be a required dependency (wake signals, cooldowns, delta notifications), or should PostgreSQL
+    LISTEN/NOTIFY be the default and Valkey an optional adapter? Is multi-process `munshid` with in-memory HNSW and
+    graph replicas converging by tailing a BIGSERIAL `seq_no` sound, and is it worth having in the first version?
+Q4  Vector index (spec 02). Wrap the `hnsw_rs` crate, or implement HNSW from first principles (with
+    `#![forbid(unsafe_code)]`, tombstones, filter-aware search, f32 / f16 / int8 storage with rescoring,
+    deterministic builds)? Is holding the whole index in `ArcSwap` and swapping on write right, versus a lock? Can the
+    spec's Recall@10 gate (5,000 vectors x 128 dims, 3 metrics x 3 quantizations x filtered/unfiltered) live inside a
+    "unit tests under 2 seconds" budget?
+Q5  Local embeddings (spec 02). Which default would you choose on this machine and for a pure-Rust-leaning project:
+    fastembed / ONNX Runtime, candle with a small BERT model, static embeddings (model2vec), something else? Which
+    crate should own the embedder?
+Q6  Bi-temporal model (spec 03). Is the "Bi-Temporal Contradiction Invalidation Rule" correct? Under it, does
+    `TemporalQuery::LedgerAsOf { ledger_ms, valid_ms }` return exactly what the agent believed at `ledger_ms` for
+    every pair of times, and can live recall still answer "what was true last year"? If not, give the smallest model
+    that is correct. Is `Cardinality` on each edge the right place? Should objects be nodes only?
+Q7  Personalized PageRank (spec 03). Is "under 200 microseconds" consistent with power iteration (20 iterations) on
+    100k nodes / 500k edges? Which algorithm and which stated target would you put in the spec? Is cloning the
+    whole graph on every write (immutable snapshot in ArcSwap) acceptable?
+Q8  Memory composition (spec 03 section 4). How should the graph write and the vector write be kept consistent?
+    What should be embedded (nodes, facts, free-text notes)? The suite has no lexical search at all: does that
+    matter for an agent's memory, and what is the cheapest fix? How should memory written during a run that has read
+    untrusted web content be treated?
+Q9  Vault (spec 04). Review the key hierarchy (KEK derived directly from the passphrase versus a random master key
+    with key slots), the AAD construction, rollback to an older secret version by someone who can write to the
+    database, wildcard domain pins, and what `browser_fill_secret` must check beyond the top-level page URL. The
+    output scrubber needs every secret value as a pattern in memory: is that compatible with the spec's zeroization
+    claims, and how should a streaming scrubber handle chunk boundaries and encodings? How should the daemon unseal
+    the vault after a reboot when nobody is at the keyboard (manual passphrase only, OS keychain, age identity file)?
+    Is "zero-knowledge" an accurate term for this design?
+Q10 Approval while a vendor CLI turn is live (specs 01, 05, 07). The model, running inside a vendor CLI process, calls
+    one of the daemon's MCP tools; policy says ASK; the human may answer in five seconds or in three days, and the
+    daemon may restart meanwhile. What should happen, step by step? Consider: holding the MCP call open (see the
+    client timeouts in the context file), returning a "pending approval" result so the turn ends and the daemon
+    executes the approved action later and starts a new turn, vendor-specific deferral (Claude Code PreToolUse
+    `defer`), or a mix. How do you keep side effects safe when the daemon crashes in the middle of a turn that has
+    already executed some tool calls?
+Q11 Tool lockdown (spec 05). For each of claude, codex and agy: the tightest configuration that leaves the model with
+    only the daemon's MCP tools and loads none of the operator's own configuration, and the risk that remains
+    (for example reading host files). Is the spec's "single chokepoint" claim achievable for all three?
+Q12 Subscription terms (spec 05). Given the policy quotes in the context file (and anything you know about OpenAI's
+    terms for Codex with ChatGPT-plan login), how should the product treat each of the three subscription providers:
+    on or off by default, allowed for unattended runs or not, and what fallback? Is the spec's "ToS guardrail" for
+    Antigravity (interactive allowed, unattended blocked) the right rule?
+Q13 Policy engine (spec 07). Is mapping ASK to an `@ask` annotation on Cedar `permit` policies sound? State exactly
+    how ALLOW / ASK / DENY should be computed when several permits match (some with the annotation, some without),
+    when a run is tainted, and when a run-scoped or permanent grant exists. Should token budgets be Cedar context or
+    separate code? Is `blocked_shell_binaries` a meaningful guardrail? The default policy lets a tainted run GET any
+    URL: is that an acceptable default against data exfiltration, and what default would you ship?
+Q14 Sandbox (specs 06, 10). Check the network design ("internal: true" network plus a relay to a proxy on the host)
+    on macOS with Colima or Podman and on Linux. How should the daemon talk to a worker in a container that has no
+    routable network? Long-lived shared containers or one per run? For the browser: a custom Node worker script, or
+    the official Playwright MCP server running in the container with the daemon as its MCP client and policy proxy?
+    How do you keep a filled password out of Playwright traces and screenshots? Is `ipc: host` acceptable?
+Q15 Audit (spec 08). Is the hash-chain formula sound, and what makes it tamper-evident against someone who can write
+    to PostgreSQL? Should typed ClickHouse tables be fed by materialized views over OTel spans, by direct inserts, or
+    both? Which store is the system of record, and must the agent keep working when ClickStack is down?
+Q16 MCP server (spec 05). Hand-roll a minimal tools-only Streamable HTTP server, or use the official Rust SDK
+    (`rmcp`)? Which tools are missing from the list in spec 05 section 4 for a useful personal agent?
+Q17 Quality gates (CLAUDE.md 1.4). Are "`cargo test --workspace --lib` under 2 seconds" and "95% line coverage via
+    `cargo llvm-cov --workspace --lib`" achievable as written, given property tests, HNSW recall tests, Argon2id and
+    the adapter crates (PostgreSQL, redb, Qdrant, containers, chat networks)? Restate them the way you would.
+Q18 Scope and build order (specs 00, 11). Is a 25-crate workspace built engines-first over nine phases the right plan?
+    What would you cut or defer from the first version, in what order would you build to lower integration risk, and
+    what is your realistic size estimate (lines of Rust, including tests)?
+Q19 Missing specs. What does the suite not specify at all that must exist before building (for example the agent run
+    loop, transcript storage, context assembly, "skills", the control-plane schema `0005_munshi_control_plane.sql`)?
+Q20 Names. For a public GitHub project: `munshi` or `daromadar` for the app? `nuqta` or `qurb` for the vector
+    library? Use the collision facts in the context file. One line each on why.
+
+PART 3: YOUR TOP TEN
+The ten changes you would make first, ranked, one line each.
+
+FORM OF THE ANSWER
+Markdown. Headings "Part 1", "Part 2", "Part 3". In Part 1 use one sub-heading per file. Keep the whole answer under
+about 6,000 words; depth on the blockers matters more than coverage of the minor points.
