@@ -27,7 +27,7 @@ coverage gate (spec 00 §9.1, spec 11 §3.1).
 | `dag [--target <triple>]... [--json]` | checks the crate dependency rules R1–R12 (spec 00 §3) and that `src/crates.rs` matches the workspace members; output format and fixtures: [testdata/dag/README.md](testdata/dag/README.md) | M0 | implemented |
 | `coverage {fast\|merged\|ratchet} [--input <lcov>]` | per-crate line-coverage gates from LCOV (spec 11 §6); without `--input` it runs the llvm-cov commands itself | M0 | implemented |
 | `coverage-merged-ci` | CI integration job: merged coverage plus the ratchet check; skips the integration run while no crate has an `integration` target | M0 | implemented |
-| `test-budget [--max-ms <n>] [--total-s <n>]` | fast-tier time budget from nextest JUnit (defaults 100 ms, 5 s) | M0 | implemented |
+| `test-budget [--max-ms <n>] [--total-s <n>]` | fast-tier time budget from nextest JUnit (defaults 100 ms per test, 5 s in total). A test over 100 ms in the parallel run is re-run alone in the nextest profile `budget-recheck`; if it is still over, it runs alone once more. It fails only when the faster of the two runs is over 100 ms. The total is not judged when the 1-minute load was already above half the physical cores, for example above 4 on 8 cores (`verify` samples it before it builds anything); it then prints `NOT MEASURABLE` as a warning. With `CI` set, the old rule applies: raw times, no re-run, no load check (CI passes `--max-ms 300 --total-s 0`) | M0 | implemented |
 | `verify [--ci] [--full] [--release]` | the verification loop; `--release` checks shipped binaries | M0 (`--release`: M2) | implemented (`--release` reports "skipped until M2") |
 | `fixtures {scrub [<raw-dir> --out <fixture-dir>]\|check}` | scrub captured fixtures; check them for leaked data | M0 | implemented |
 | `probes {list [--check]\|server\|run [--milestone <id>] [--max-turns <n>]}` | live-probe registry; `run` uses subscription quota and asks first | M0 (`list`), P | `list` implemented; `server`, `run` stubs until step P |
@@ -56,6 +56,12 @@ flag, reported by clap).
 - `src/crates.rs` is the crate table of spec 11 §6.2: every workspace crate with its kind, coverage gate,
   implementing milestone and `active` flag, plus `COVERAGE_EXEMPT_FILES`. `dag` checks it against the members and
   spec 00 §2's kinds, `coverage` gates by it, and each milestone sets its crates `active = true` when it closes.
+- `src/root.rs` finds the repository root that every other module resolves its paths against. It uses the
+  `CARGO_MANIFEST_DIR` that `cargo run` (and so `cargo xtask`) sets when xtask starts, if that names an `xtask`
+  directory with a `Cargo.toml` inside a directory with a `Cargo.toml`. Otherwise it falls back to the path xtask
+  was compiled from. The runtime value matters because cargo can reuse a binary built in another copy of the
+  workspace, for example a worktree that shares `CARGO_TARGET_DIR`, or the copy that `verify --full` plants a
+  violation in. The compile-time path then names the wrong tree.
 - `src/output.rs` is the only place that prints (the workspace denies `print_stdout` and `print_stderr` elsewhere).
 - `testdata/` holds the recorded `cargo metadata`/`cargo tree` output and synthetic graphs of the `dag` tests, and
   `testdata/disallowed/`, a crate outside the workspace that calls seven disallowed methods. The slow-tier test

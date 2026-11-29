@@ -95,9 +95,26 @@ checks that the shipped binaries contain no test or dev code. The chapter will e
 
 | tier | what runs | rule |
 |---|---|---|
-| fast | unit tests, in-memory contract runs, bounded property tests, golden transcripts | no network, databases, containers or real sleeps; budget about 5 s warm |
+| fast | unit tests, in-memory contract runs, bounded property tests, golden transcripts | no network, databases, containers or real sleeps; budget 100 ms per test and about 5 s warm in total, checked by `cargo xtask test-budget` |
 | slow | large property tests, real Argon2id parameters, crash fuzzing, recall matrix | modules named `slow`; nightly and before a milestone closes |
 | integration | real PostgreSQL, redb files, Qdrant, Valkey, ClickHouse, containers; live vendor CLIs in `live` modules | skips cleanly when its service variable is unset |
+
+The fast-tier budget is checked from the JUnit report of the parallel run, where a busy machine makes every test
+look slow. So `cargo xtask test-budget` does not fail a test for one slow parallel time:
+
+- A test over 100 ms in the parallel run is re-run alone (nextest profile `budget-recheck`, one test at a time).
+- If it is still over 100 ms, it runs alone once more. It fails only when the faster of the two runs is over
+  100 ms. Load only adds time, so the faster run is the better measure; a really slow test is slow both times.
+- The 5 s total is not judged when the machine was already busy: the 1-minute load average above half the number
+  of physical cores (above 4 on an 8-core Mac; exactly 4 is still judged). Once outside work holds about half the
+  CPU, the total measures the cores that are left, not the tests. `cargo xtask verify` reads the load once, before
+  it builds anything, and prints it. A busy machine turns the total into a `NOT MEASURABLE` warning instead of a
+  failure. Right after another heavy build, the load can still count as busy; re-run on a quiet machine to check
+  the total.
+- In CI (`CI` set) none of this applies: raw times against 300 ms, no re-run, and CI does not check the total.
+
+A test that is over budget moves to a module named `slow` or gets faster; there is no allowlist
+([spec 11 §5.2](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)).
 
 Live tests never run in CI. `DAROMADAR_IT_LIVE_PROVIDERS` names the providers they may use (a comma list of
 `claude`, `codex`, `agy`, `api:<name>`); every entry except the free, local `api:ollama` uses the owner's quota or API

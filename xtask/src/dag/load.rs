@@ -22,17 +22,7 @@ use super::model::{
 };
 use super::rules::text::REGISTRY_CALL;
 
-/// The repository root: the parent of the `xtask` crate directory.
-///
-/// # Errors
-///
-/// Fails if the compile-time manifest directory has no parent (never for this repository layout).
-pub fn workspace_root() -> anyhow::Result<PathBuf> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(Path::to_path_buf)
-        .context("xtask's manifest directory has no parent")
-}
+pub use crate::root::workspace_root;
 
 /// The `cargo` to run: the one that started xtask (`$CARGO`), else `cargo` from `PATH`.
 fn cargo() -> OsString {
@@ -726,7 +716,7 @@ mod tests {
         /// `daromadar-types` too.
         #[test]
         fn cargo_tree_is_per_package_on_every_graph_target() {
-            let mut trees = CargoTree::new(&workspace_root().unwrap());
+            let mut trees = CargoTree::new(&workspace_root());
             for target in GRAPH_TARGETS {
                 let types = trees
                     .packages("daromadar-types", target, TreeEdges::Normal)

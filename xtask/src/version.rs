@@ -39,10 +39,11 @@
 //! Only the release workflow runs `set-version` without `--check`, in a throwaway checkout; nothing is
 //! pushed back.
 
+use crate::root::workspace_root;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
@@ -789,14 +790,6 @@ fn cargo_program() -> OsString {
     std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"))
 }
 
-/// The repository root: the parent of this crate's directory.
-fn workspace_root() -> anyhow::Result<PathBuf> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(Path::to_path_buf)
-        .context("xtask's manifest directory has no parent")
-}
-
 /// Whether `set-version` writes the real checkout. Unit-test builds never do: the lib.rs command
 /// tests may run `set-version 0.0.7`, and the repository must keep `0.0.0` (spec 00 §4.1). In those
 /// builds the command still reads both files and checks the occurrence count (a dry run).
@@ -854,7 +847,7 @@ pub fn release_version(text: &str) -> anyhow::Result<Version> {
 /// Fails when the version sequence is exhausted, a tag or version is malformed, the rewrite count
 /// does not match, or `git` / `cargo metadata` fails.
 pub fn run(task: VersionTask) -> anyhow::Result<()> {
-    let root = workspace_root()?;
+    let root = workspace_root();
     match task {
         VersionTask::Next(_) => {
             let tags = git_tags(&root)?;
@@ -1074,7 +1067,7 @@ mod tests {
 
     #[test]
     fn the_release_workflow_uses_the_same_tag_pattern() {
-        let root = workspace_root().unwrap();
+        let root = workspace_root();
         let workflow = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
         let line = workflow
             .lines()
@@ -1489,7 +1482,7 @@ dependencies = [
     /// That the repository itself holds `0.0.0` is checked by ci.yml's lint job, not here.
     #[test]
     fn real_workspace_files_rewrite_cleanly() {
-        let root = workspace_root().unwrap();
+        let root = workspace_root();
         let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
         let lockfile = fs::read_to_string(root.join("Cargo.lock")).unwrap();
         let current = workspace_version(&manifest);
@@ -1523,7 +1516,7 @@ dependencies = [
 
     #[test]
     fn dry_run_reads_but_never_writes() {
-        let root = workspace_root().unwrap();
+        let root = workspace_root();
         let before = fs::read_to_string(root.join("Cargo.toml")).unwrap();
         let stamped = stamp_checkout(&root, v(0, 0, 7), false).unwrap();
         assert_eq!(stamped.to, v(0, 0, 7));
@@ -1554,22 +1547,22 @@ dependencies = [
         use super::super::*;
 
         /// A fresh temporary directory for one slow test.
-        fn temp(name: &str) -> PathBuf {
+        fn temp(name: &str) -> std::path::PathBuf {
             let tmp = std::env::temp_dir().join(format!("xtask-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&tmp);
             fs::create_dir_all(&tmp).unwrap();
             tmp
         }
 
-        fn temp_copy(name: &str) -> PathBuf {
+        fn temp_copy(name: &str) -> std::path::PathBuf {
             let tmp = temp(name);
-            copy_workspace(&workspace_root().unwrap(), &tmp).unwrap();
+            copy_workspace(&workspace_root(), &tmp).unwrap();
             tmp
         }
 
         #[test]
         fn set_version_0_0_7_in_a_temp_copy_makes_daromadar_report_0_0_7() {
-            let root = workspace_root().unwrap();
+            let root = workspace_root();
             let tmp = temp_copy("set-version");
             let real_before = fs::read_to_string(root.join("Cargo.toml")).unwrap();
 

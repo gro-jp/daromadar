@@ -33,6 +33,7 @@
 pub mod check;
 pub mod scrub;
 
+use crate::root::workspace_root;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -501,21 +502,13 @@ fn local_user() -> Option<String> {
     std::env::var("USER").ok().filter(|u| !u.is_empty())
 }
 
-/// The repository root: the parent of this crate's directory.
-fn workspace_root() -> anyhow::Result<PathBuf> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(Path::to_path_buf)
-        .context("xtask's manifest directory has no parent")
-}
-
 /// Runs a fixture action.
 ///
 /// # Errors
 ///
 /// Fails when a fixture is not clean, or a scrub cannot read or write its files.
 pub fn run(args: FixturesArgs) -> anyhow::Result<()> {
-    let root = workspace_root()?;
+    let root = workspace_root();
     match args.action {
         FixturesAction::Scrub {
             raw_dir: Some(raw),
@@ -768,7 +761,7 @@ mod tests {
 
     #[test]
     fn the_repository_fixtures_are_clean() {
-        let (_, findings) = check_tree(&workspace_root().unwrap(), None).unwrap();
+        let (_, findings) = check_tree(&workspace_root(), None).unwrap();
         let lines: Vec<String> = findings.iter().map(ToString::to_string).collect();
         assert!(lines.is_empty(), "{}", lines.join("\n"));
     }

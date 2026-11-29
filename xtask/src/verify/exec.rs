@@ -15,22 +15,12 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use anyhow::Context as _;
 
-/// The repository root: the parent of the `xtask/` directory this crate was compiled from.
-///
-/// Every path xtask reads or writes (`target/coverage/`, `.config/it.env`,
-/// `xtask/coverage-ratchet.toml`, …) is resolved against it, so `cargo xtask` behaves the same from
-/// any working directory inside the repository.
-pub fn workspace_root() -> PathBuf {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .map_or_else(|| manifest_dir.to_path_buf(), Path::to_path_buf)
-}
+pub use crate::root::workspace_root;
 
 /// One external command: program, arguments, extra environment and working directory.
 #[derive(Debug, Clone, PartialEq, Eq)]

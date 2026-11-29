@@ -384,7 +384,7 @@ mod tests {
 
     #[test]
     fn the_real_specs_load_and_contain_markers() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../specs");
+        let dir = crate::root::workspace_root().join("specs");
         let specs = load_specs(&dir).unwrap();
         assert!(specs.len() >= 17);
         assert!(specs.windows(2).all(|w| w[0].file < w[1].file));
