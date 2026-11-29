@@ -15,7 +15,8 @@ cargo xtask dag --json                           # machine-readable output
 ```
 
 - Exit status 0: no rule is violated. Exit status 1: at least one violation (or Cargo failed).
-- It runs against the committed `Cargo.lock` (`--locked`); it never changes it.
+- It runs offline against the committed `Cargo.lock` (`--locked --offline`); it never changes it and never
+  touches the network. If Cargo reports a missing package, prefetch with `cargo fetch --locked` first.
 - Targets need no installed standard library: `cargo metadata --filter-platform`, `cargo tree --target` and
   `rustc --print cfg --target` all work without one.
 - `cargo xtask verify` runs it after `cargo deny check` (spec 11 §7.1); CI's lint job runs it too.
@@ -59,21 +60,21 @@ The summary line (members, targets, `cargo tree` runs, counts) goes to standard 
 | R5 | adapters (`*-pg`, `*-redb`, `nuqta-qdrant`, `zaamin-valkey`, `daromadar-store-pg`) are dependencies of the daemon, the CLI or (tijori) `tijori-cli` only | wire the adapter in the daemon and pass a trait object down |
 | R6 | only `daromadar-tools` (and the daemon) declares egress, sandbox, memory and `tijori-core` together; the runtime never declares sandbox or `tijori-core` | use the re-exports of `daromadar-tools` |
 | R7 | only `ring` builds native code (`cc`, `cmake`, `bindgen`, `pkg-config`, `vcpkg` build edges) | pick the pure-Rust feature of the dependency (spec 00 §13) |
-| R8 | `test-util`, `testkit`, `mock`, `dev-tools`, `scripted-cli` only on dev edges or from other test features, never from `default`; `tijori-core/reveal` only from `tijori-cli` | enable the feature in `[dev-dependencies]` |
+| R8 | `test-util`, `testkit`, `mock`, `dev-tools`, `scripted-cli` only on dev edges or from other test features, never from `default` or any other feature outside that list (in the crate's own `[features]` too: `clock-support = ["test-util"]` fails); `tijori-core/reveal` only from `tijori-cli` | enable the feature in `[dev-dependencies]` |
 | R9 | `serde_json` never gets `arbitrary_precision` under the CLI or the daemon | drop the feature; it changes `canon` digests |
-| R10 | licence `MIT OR Apache-2.0`, `rust-version`/`edition`/`license` from the workspace, `[lints] workspace = true`, `#![forbid(unsafe_code)]` at the top of every lib and bin root, `publish = false` on `daromadar-*` and `xtask` | copy the member manifest template of spec 00 §4 |
-| R11 | `deny.toml` licence exceptions never allow GPL/LGPL/AGPL, BUSL-1.1 or SSPL-1.0; an MPL-2.0 exception names one crate and has a `# reason:` comment on the line before | remove the exception; find another crate |
-| R12 | only the runtime and the daemon declare `daromadar-tools`; `ToolRegistry::new` only in `crates/daromadar-daemon/src/wiring.rs` (or `src/wiring/`) and in `daromadar-tools` itself; `clippy.toml` disallows it | call tools through the dispatcher |
+| R10 | licence `MIT OR Apache-2.0`, `version`/`rust-version`/`edition`/`license` from the workspace, `[lints] workspace = true`, `#![forbid(unsafe_code)]` at the top of every lib and bin root, `publish = false` on `daromadar-*` and `xtask` | copy the member manifest template of spec 00 §4 |
+| R11 | `deny.toml` licence exceptions never allow GPL/LGPL/AGPL, BUSL-1.1, SSPL-1.0 or `0BSD` (D9: 0BSD only for vendored front-end assets); an MPL-2.0 exception names one crate and has a `# reason:` comment on the line before | remove the exception; find another crate |
+| R12 | only the runtime and the daemon declare `daromadar-tools`; `ToolRegistry::new` only in `crates/daromadar-daemon/src/wiring.rs` (or `src/wiring/`) and in `daromadar-tools` itself; `clippy.toml` disallows it, without `allow-invalid` | call tools through the dispatcher |
 
 ## How the check works
 
-1. `cargo metadata --all-features --locked` gives every member's declared dependencies (all kinds, all
+1. `cargo metadata --all-features --locked --offline` gives every member's declared dependencies (all kinds, all
    `[target.*]` tables, optional ones included) and `[features]` tables: R1, R4, R5, R6, R8, R12a.
 2. For each target, `cargo metadata --filter-platform <triple>` gives the resolved graph. Edge kinds whose
    `cfg(..)` does not hold for the triple (from `rustc --print cfg`) are dropped. From it the normal, dev and
    build closures of each crate are computed: R2, R7, R12a.
 3. Every hit of step 2, and every crate whose unified feature set could break R3, R8(d) or R9, is checked again
-   with `cargo tree -p <crate> --target <triple> --all-features --locked` (`--edges normal`, `normal,dev`, or
+   with `cargo tree -p <crate> --target <triple> --all-features --locked --offline` (`--edges normal`, `normal,dev`, or
    `-i <helper>` for R7). That is what `cargo build -p <crate>` would really build.
 4. Member manifests, crate roots, `crates/*/src/**/*.rs`, `deny.toml` and `clippy.toml` are read as text: R10,
    R11, R12b, R12c. `ToolRegistry::new` inside `//` comments does not count.

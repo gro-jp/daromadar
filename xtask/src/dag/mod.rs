@@ -4,7 +4,7 @@
 //!
 //! What one run does:
 //!
-//! 1. **Declared graph** — `cargo metadata --all-features --locked`: every member's dependency entries (all
+//! 1. **Declared graph** — `cargo metadata --all-features --locked --offline`: every member's dependency entries (all
 //!    kinds, all `[target.*]` tables, optional ones included) and `[features]` tables → R1, R4, R5, R6, R8,
 //!    R12a. The member list is also compared with spec 00 §2's crate map and with `crate::crates::CRATES`
 //!    (names and kinds; `MAP`, spec 11 §6.2).

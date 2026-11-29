@@ -26,43 +26,34 @@
 use std::fmt;
 use std::str::FromStr;
 
-/// Longest input echoed in an error message.
-const ECHO_LIMIT: usize = 64;
-
-/// A config value that does not follow the value rule. The message says what is expected.
+/// A config value that does not follow the value rule. The message names the kind of value and
+/// says what is expected; it never echoes the rejected input (spec 00 §11.3), because a value
+/// pasted into the wrong key may be a secret.
+///
+/// A future config loader (spec 10 §9.2) must keep the same rule for its own errors: report the
+/// key path plus line and column, not the `toml` crate's source snippet, since that snippet quotes
+/// the offending line and so the value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConfigValueError {
     /// Not a duration string.
     #[error(
-        "invalid duration {value:?}: write a whole number followed by ms, s, m, h or d \
+        "invalid duration: write a whole number followed by ms, s, m, h or d \
          (for example \"30s\" or \"12h\")"
     )]
-    Duration {
-        /// The rejected text (at most 64 characters).
-        value: String,
-    },
+    Duration,
     /// Not a size string.
     #[error(
-        "invalid size {value:?}: write a whole number followed by B, KiB, MiB or GiB \
+        "invalid size: write a whole number followed by B, KiB, MiB or GiB \
          (for example \"800KiB\" or \"4MiB\")"
     )]
-    Size {
-        /// The rejected text (at most 64 characters).
-        value: String,
-    },
+    Size,
     /// The number does not fit in 64 bits after applying the unit.
-    #[error("{kind} {value:?} is too large")]
+    #[error("{kind} is too large")]
     Overflow {
         /// `"duration"` or `"size"`.
         kind: &'static str,
-        /// The rejected text (at most 64 characters).
-        value: String,
     },
-}
-
-fn echo(text: &str) -> String {
-    text.chars().take(ECHO_LIMIT).collect()
 }
 
 /// Splits `"<digits><unit>"`; `None` if there are no leading digits.
@@ -116,17 +107,14 @@ pub fn parse_duration_ms(text: &str) -> Result<u64, ConfigValueError> {
     if text == "0" {
         return Ok(0);
     }
-    let bad = || ConfigValueError::Duration { value: echo(text) };
+    let bad = || ConfigValueError::Duration;
     let (digits, unit) = split_number(text).ok_or_else(bad)?;
     let factor = DURATION_UNITS
         .iter()
         .find(|(name, _)| *name == unit)
         .map(|(_, f)| *f)
         .ok_or_else(bad)?;
-    let overflow = || ConfigValueError::Overflow {
-        kind: "duration",
-        value: echo(text),
-    };
+    let overflow = || ConfigValueError::Overflow { kind: "duration" };
     digits
         .parse::<u64>()
         .ok()
@@ -182,17 +170,14 @@ impl ByteSize {
 
 /// Parses a size string into bytes (see the [module docs](self)).
 pub fn parse_size_bytes(text: &str) -> Result<u64, ConfigValueError> {
-    let bad = || ConfigValueError::Size { value: echo(text) };
+    let bad = || ConfigValueError::Size;
     let (digits, unit) = split_number(text).ok_or_else(bad)?;
     let factor = SIZE_UNITS
         .iter()
         .find(|(name, _)| *name == unit)
         .map(|(_, f)| *f)
         .ok_or_else(bad)?;
-    let overflow = || ConfigValueError::Overflow {
-        kind: "size",
-        value: echo(text),
-    };
+    let overflow = || ConfigValueError::Overflow { kind: "size" };
     digits
         .parse::<u64>()
         .ok()
@@ -302,9 +287,7 @@ mod tests {
         ] {
             assert_eq!(
                 parse_duration_ms(bad),
-                Err(ConfigValueError::Duration {
-                    value: bad.to_owned()
-                }),
+                Err(ConfigValueError::Duration),
                 "{bad:?}"
             );
         }
@@ -320,12 +303,9 @@ mod tests {
             Err(ConfigValueError::Overflow { .. })
         ));
         let long = format!("{}x", "1".repeat(100));
-        let Err(ConfigValueError::Duration { value }) = parse_duration_ms(&long) else {
-            panic!("expected an error");
-        };
-        assert_eq!(value.len(), ECHO_LIMIT);
-        let msg = ConfigValueError::Duration { value: "30".into() }.to_string();
-        assert!(msg.contains("\"30\"") && msg.contains("ms, s, m, h or d"));
+        assert_eq!(parse_duration_ms(&long), Err(ConfigValueError::Duration));
+        let msg = ConfigValueError::Duration.to_string();
+        assert!(msg.starts_with("invalid duration:") && msg.contains("ms, s, m, h or d"));
     }
 
     #[test]
@@ -366,9 +346,7 @@ mod tests {
         ] {
             assert_eq!(
                 parse_size_bytes(bad),
-                Err(ConfigValueError::Size {
-                    value: bad.to_owned()
-                }),
+                Err(ConfigValueError::Size),
                 "{bad:?}"
             );
         }
@@ -376,19 +354,11 @@ mod tests {
             parse_size_bytes("17179869184GiB"),
             Err(ConfigValueError::Overflow { kind: "size", .. })
         ));
-        assert!(
-            ConfigValueError::Overflow {
-                kind: "size",
-                value: "x".into()
-            }
-            .to_string()
-            .contains("too large")
+        assert_eq!(
+            ConfigValueError::Overflow { kind: "size" }.to_string(),
+            "size is too large"
         );
-        assert!(
-            ConfigValueError::Size { value: "1".into() }
-                .to_string()
-                .contains("KiB")
-        );
+        assert!(ConfigValueError::Size.to_string().contains("KiB"));
     }
 
     #[test]
@@ -432,5 +402,82 @@ mod tests {
         assert!(err.to_string().contains("a size string"), "{err}");
         let err = serde_json::from_str::<Cfg>(r#"{"wait":"30","size":"1B"}"#).unwrap_err();
         assert!(err.to_string().contains("invalid duration"), "{err}");
+    }
+
+    /// A value that looks like a secret, pasted into the wrong key.
+    const MARKER: &str = "sk-ant-SECRETSECRET";
+
+    fn assert_no_echo(what: &str, err: &dyn std::fmt::Debug, display: &str) {
+        assert!(
+            !display.contains(MARKER),
+            "{what}: Display echoes input: {display}"
+        );
+        let debug = format!("{err:?}");
+        assert!(
+            !debug.contains(MARKER),
+            "{what}: Debug echoes input: {debug}"
+        );
+        assert!(
+            !display.contains("SECRET") && !debug.contains("SECRET"),
+            "{what}"
+        );
+    }
+
+    #[test]
+    fn errors_never_echo_the_rejected_input() {
+        let cases = [
+            ("duration", format!("30{MARKER}"), true),
+            ("duration", format!("{MARKER}30s"), true),
+            (
+                "duration overflow",
+                "99999999999999999999d".to_owned(),
+                true,
+            ),
+            ("size", format!("1{MARKER}"), false),
+            ("size", format!("{MARKER}1KiB"), false),
+            ("size overflow", "99999999999999999999GiB".to_owned(), false),
+        ];
+        for (what, text, is_duration) in cases {
+            if is_duration {
+                let err = text.parse::<DurationMs>().unwrap_err();
+                assert_no_echo(what, &err, &err.to_string());
+                assert!(!err.to_string().contains("99999"), "{what}: {err}");
+            } else {
+                let err = text.parse::<ByteSize>().unwrap_err();
+                assert_no_echo(what, &err, &err.to_string());
+                assert!(!err.to_string().contains("99999"), "{what}: {err}");
+            }
+        }
+        // the overflow variants still name the kind
+        assert_eq!(
+            "99999999999999999999d"
+                .parse::<DurationMs>()
+                .unwrap_err()
+                .to_string(),
+            "duration is too large"
+        );
+        assert_eq!(
+            "99999999999999999999GiB"
+                .parse::<ByteSize>()
+                .unwrap_err()
+                .to_string(),
+            "size is too large"
+        );
+    }
+
+    #[test]
+    fn serde_errors_never_echo_the_rejected_input() {
+        use std::collections::BTreeMap;
+        for value in [format!("30{MARKER}"), MARKER.to_owned()] {
+            let doc = format!(r#"{{"wait":"{value}"}}"#);
+            let err = serde_json::from_str::<BTreeMap<String, DurationMs>>(&doc).unwrap_err();
+            assert_no_echo("serde duration", &err, &err.to_string());
+            assert!(err.to_string().starts_with("invalid duration:"), "{err}");
+
+            let doc = format!(r#"{{"size":"{value}"}}"#);
+            let err = serde_json::from_str::<BTreeMap<String, ByteSize>>(&doc).unwrap_err();
+            assert_no_echo("serde size", &err, &err.to_string());
+            assert!(err.to_string().starts_with("invalid size:"), "{err}");
+        }
     }
 }

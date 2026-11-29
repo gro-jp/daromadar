@@ -6,7 +6,7 @@
 //! logic and its unit tests sit in this library and run under `cargo nextest run --lib`.
 //!
 //! M0 implements `dag`, `coverage`, `coverage-merged-ci`, `test-budget`, `verify` (`--release`
-//! from M2), `fixtures`, `probes list`, `it-setup`/`it-clean` (roles), `next-version`,
+//! from M2), `fixtures`, `probes list`, `it-setup`/`it-clean` (roles), `next-version`, `tag-version`,
 //! `set-version`, `install-tools` and `ci-images`. The others (`probes server|run`, `invariants`,
 //! `schema-snapshot`, `images`, `lint-deploy`, `asset-licences`) print
 //! `not yet implemented (milestone <Mn>)` and exit 0, as spec 11 §3.1 requires for stubs called
@@ -38,6 +38,7 @@ pub mod test_budget;
 pub mod tools;
 pub mod verify;
 pub mod version;
+pub mod workflows;
 
 mod stub;
 
@@ -78,6 +79,8 @@ pub enum Command {
     ItClean(it::ItCleanArgs),
     /// Print the next release tag from the existing tags (spec 00 §4.1).
     NextVersion(version::NextVersionArgs),
+    /// Print the version of a release tag (`v0.1.9` gives `0.1.9`); any other tag fails (spec 00 §4.1).
+    TagVersion(version::TagVersionArgs),
     /// Stamp a release version into this checkout (spec 00 §4.1); release workflow only.
     SetVersion(version::SetVersionArgs),
     /// Install cargo-deny, cargo-llvm-cov, cargo-nextest and the 1.94 toolchain (spec 00 §7, §12).
@@ -113,6 +116,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         Command::ItSetup(args) => it::run(it::ItTask::Setup(args)),
         Command::ItClean(args) => it::run(it::ItTask::Clean(args)),
         Command::NextVersion(args) => version::run(version::VersionTask::Next(args)),
+        Command::TagVersion(args) => version::run(version::VersionTask::Tag(args)),
         Command::SetVersion(args) => version::run(version::VersionTask::Set(args)),
         Command::InstallTools(args) => tools::run(args),
         Command::CiImages(args) => ci_images::run(args),
@@ -188,7 +192,9 @@ mod tests {
         &["it-setup"],
         &["it-clean"],
         &["next-version"],
+        &["tag-version", "v0.0.7"],
         &["set-version", "0.0.7"],
+        &["set-version", "--check", "0.0.7"],
         &["install-tools"],
         &["ci-images", "--check"],
         &["invariants"],
@@ -261,11 +267,55 @@ mod tests {
     #[test]
     fn set_version_requires_a_version() {
         assert!(parse(&["set-version"]).is_err());
+        assert!(parse(&["tag-version"]).is_err());
+    }
+
+    #[test]
+    fn set_version_0_0_0_and_a_padded_tag_are_errors() {
+        let cli = parse(&["set-version", "0.0.0"]).expect("parses");
+        assert!(run(cli).is_err());
+        let cli = parse(&["tag-version", "v0.00.01"]).expect("parses");
+        assert!(run(cli).is_err());
     }
 
     #[test]
     fn coverage_requires_a_gate_name() {
         assert!(parse(&["coverage"]).is_err());
+    }
+
+    /// The `path`s of a `disallowed-methods` list (clippy.toml text or the spec's copy of it).
+    fn disallowed_paths(text: &str) -> std::collections::BTreeSet<String> {
+        let start = text
+            .find("disallowed-methods = [")
+            .expect("a disallowed-methods list");
+        let list = &text[start..];
+        let end = list.find("\n]").expect("the list ends");
+        list[..end]
+            .lines()
+            .filter(|l| l.trim_start().starts_with('{'))
+            .filter_map(|l| {
+                let at = l.find("path = \"")? + "path = \"".len();
+                l[at..].split('"').next().map(str::to_owned)
+            })
+            .collect()
+    }
+
+    /// `clippy.toml` holds exactly spec 00 §5's `disallowed-methods` paths, and never bans reading
+    /// the command line (`std::env::args`/`args_os`: every `main` parses its arguments).
+    #[test]
+    fn clippy_toml_matches_spec_00_section_5() {
+        let root = crate::verify::exec::workspace_root();
+        let clippy = std::fs::read_to_string(root.join("clippy.toml")).unwrap();
+        let spec =
+            std::fs::read_to_string(root.join("specs/00-WORKSPACE-AND-CRATE-DAG.md")).unwrap();
+        let section = &spec[spec.find("## 5. `clippy.toml`").unwrap()..];
+        let ours = disallowed_paths(&clippy);
+        let specified = disallowed_paths(section);
+        assert!(ours.len() > 20, "{ours:?}");
+        assert_eq!(ours, specified, "clippy.toml differs from spec 00 §5");
+        for allowed in ["std::env::args", "std::env::args_os"] {
+            assert!(!ours.contains(allowed), "{allowed} must stay allowed");
+        }
     }
 
     /// Slow tier (`cargo nextest run --workspace --lib --profile slow`): these spawn cargo.
@@ -275,9 +325,13 @@ mod tests {
         use crate::verify::exec::workspace_root;
 
         /// Spec 11 §3.1 Exit: `cargo clippy` on `xtask/testdata/disallowed/` (a crate outside the
-        /// workspace calling `SystemTime::now`, `Uuid::new_v4` and `std::process::Command::new`)
-        /// fails with `disallowed_methods` under the repository's `clippy.toml`. The fixture's
-        /// lockfile holds only crates of the workspace lockfile, so the run is offline.
+        /// workspace calling `SystemTime::now`, `SystemTime::UNIX_EPOCH.elapsed()`,
+        /// `Instant::elapsed`, `std::env::temp_dir`, `std::env::current_dir`, `Uuid::new_v4` and
+        /// `std::process::Command::new`) fails with `disallowed_methods`, one error per call, under
+        /// the repository's `clippy.toml`. No `clippy.toml` entry for a `std` path may be dead
+        /// ("does not refer to a reachable function"): a renamed std function would silently drop
+        /// its ban. The fixture's lockfile holds only crates of the workspace lockfile, so the run
+        /// is offline.
         #[test]
         fn clippy_rejects_the_disallowed_methods_fixture() {
             let root = workspace_root();
@@ -297,11 +351,30 @@ mod tests {
                 "clippy accepted the fixture:\n{stderr}"
             );
             assert!(stderr.contains("disallowed_methods"), "{stderr}");
-            for method in [
+            const EXPECTED: [&str; 7] = [
                 "std::time::SystemTime::now",
+                "std::time::SystemTime::elapsed",
+                "std::time::Instant::elapsed",
+                "std::env::temp_dir",
+                "std::env::current_dir",
                 "uuid::Uuid::new_v4",
                 "std::process::Command::new",
-            ] {
+            ];
+            assert_eq!(
+                stderr.matches("use of a disallowed method").count(),
+                EXPECTED.len(),
+                "one error per call:\n{stderr}"
+            );
+            for line in stderr
+                .lines()
+                .filter(|l| l.contains("does not refer to a reachable"))
+            {
+                assert!(
+                    !line.contains("`std::"),
+                    "dead std entry in clippy.toml: {line}"
+                );
+            }
+            for method in EXPECTED {
                 let line = format!("use of a disallowed method `{method}`");
                 assert!(stderr.contains(&line), "missing `{line}` in:\n{stderr}");
             }

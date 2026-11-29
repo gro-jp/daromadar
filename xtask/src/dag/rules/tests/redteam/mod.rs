@@ -3,7 +3,7 @@
 //! - SEC-DSP-03: tool handlers are reachable only through the dispatcher. Fixture workspaces where
 //!   `daromadar-mcp` or `daromadar-providers` reach `daromadar-tools`, or `ToolRegistry::new` is called outside
 //!   the daemon's wiring module, fail R12; the daemon's `wiring.rs` passes; a `clippy.toml` without the
-//!   `disallowed-methods` entry fails.
+//!   `disallowed-methods` entry, or with `allow-invalid = true` on it, fails.
 //! - SEC-VLT-09: `tijori-core`'s `reveal` feature never reaches a `daromadar-*` crate. Fixture workspaces where
 //!   the daemon enables it (directly, or through its own feature that `daromadar-cli` turns on) fail R8(d), on
 //!   the manifest check and on the resolved-feature check.
@@ -72,6 +72,17 @@ fn sec_dsp_03_clippy_toml_without_registry_entry_fails_r12() {
         "clippy.toml without the ToolRegistry::new entry fails",
     ));
     assert_eq!(errors_of(&report, "R12")[0].path, ["clippy.toml"]);
+}
+
+#[test]
+fn sec_dsp_03_clippy_toml_with_allow_invalid_registry_entry_fails_r12() {
+    let report = assert_case(&case_named(
+        R12,
+        "clippy.toml with allow-invalid on the ToolRegistry::new entry fails",
+    ));
+    let r12 = errors_of(&report, "R12");
+    assert_eq!(r12.len(), 1);
+    assert_eq!(r12[0].path, ["clippy.toml"]);
 }
 
 /// Both checks of R8(d) fire: the manifest one (no target) and the resolved-feature one (with a target).

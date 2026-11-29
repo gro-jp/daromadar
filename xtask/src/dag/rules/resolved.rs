@@ -81,6 +81,10 @@ fn push_hit(graph: &Graph, reach: &Reach, hit: Hit<'_>, confirmed: bool, out: &m
 }
 
 /// R2: no I/O crate in the normal or dev closure of a core, core-ish or pure crate.
+///
+/// A name is reported at most once as an error and at most once as a warning per crate. Only a confirmed
+/// error stops the later passes from looking at the name again: a hit that `--edges normal` does not
+/// confirm (a warning) is still checked with `--edges normal,dev`, which may confirm it as a `dev` error.
 fn r2(graph: &Graph, trees: &mut dyn TreeSource, out: &mut Vec<Violation>) -> anyhow::Result<()> {
     for krate in CORE_SET {
         let Some(start) = graph.member_index(krate) else {
@@ -88,17 +92,25 @@ fn r2(graph: &Graph, trees: &mut dyn TreeSource, out: &mut Vec<Violation>) -> an
         };
         let normal = graph.normal_closure(start);
         let dev = graph.dev_closure(start);
-        let mut reported = BTreeSet::new();
+        let mut errors = BTreeSet::new();
+        let mut warned = BTreeSet::new();
         for (reach, kind, edges) in [
             (&normal, EdgeKind::Normal, TreeEdges::Normal),
             (&dev, EdgeKind::Dev, TreeEdges::NormalDev),
         ] {
+            // Several versions of one crate are one hit per pass.
+            let mut seen = BTreeSet::new();
             for node in reach.nodes() {
                 let name = graph.packages[node].name.as_str();
-                if !IO_CRATES.contains(&name) || !reported.insert(name) {
+                if !IO_CRATES.contains(&name) || errors.contains(name) || !seen.insert(name) {
                     continue;
                 }
                 let ok = confirmed(trees, krate, &graph.target, edges, name)?;
+                if ok {
+                    errors.insert(name);
+                } else if !warned.insert(name) {
+                    continue;
+                }
                 push_hit(
                     graph,
                     reach,

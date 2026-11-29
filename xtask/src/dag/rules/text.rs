@@ -46,7 +46,9 @@ fn inherited(table: Option<&toml::Table>, key: &str) -> bool {
         == Some(true)
 }
 
-/// R10 for one member.
+/// R10 for one member. `version` is inherited too (spec 00 §4.1: members take `version.workspace = true`), so
+/// `cargo xtask set-version` stamps every member through the one workspace key; a literal member version, even
+/// `0.0.0`, would keep its old value in the manifest while the stamped lockfile row moves on.
 fn r10(member: &Member, out: &mut Vec<Violation>) {
     let name = member.name.as_str();
     let manifest = member.manifest_path.as_str();
@@ -63,7 +65,7 @@ fn r10(member: &Member, out: &mut Vec<Violation>) {
         Err(err) => out.push(fail(format!("{manifest} does not parse: {err}"))),
         Ok(doc) => {
             let package = doc.get("package").and_then(toml::Value::as_table);
-            for key in ["rust-version", "edition", "license"] {
+            for key in ["version", "rust-version", "edition", "license"] {
                 if !inherited(package, key) {
                     out.push(fail(format!(
                         "`{key}` must come from the workspace (`{key}.workspace = true`)"
@@ -280,8 +282,17 @@ fn has_reason_comment(text: &str, index: usize, name: Option<&str>) -> bool {
         })
 }
 
-/// R11: no `[[licenses.exceptions]]` entry allows a GPL/LGPL/AGPL, BUSL-1.1 or SSPL-1.0 identifier, and an
-/// `MPL-2.0` exception names one crate and has a `reason` comment on the preceding line.
+/// Whether one licence-expression token is `0BSD` (any case).
+fn is_0bsd(token: &str) -> bool {
+    token.trim_end_matches('+').eq_ignore_ascii_case("0BSD")
+}
+
+/// R11: no `[[licenses.exceptions]]` entry allows a GPL/LGPL/AGPL, BUSL-1.1, SSPL-1.0 or `0BSD` identifier,
+/// and an `MPL-2.0` exception names one crate and has a `reason` comment on the preceding line.
+///
+/// `0BSD` is refused because owner decision D9 accepts it only for vendored front-end assets, which
+/// `cargo xtask asset-licences` checks; a Rust crate under 0BSD stays denied. Other identifiers outside the
+/// allowlist (for example `CDLA-Permissive-2.0`) may get a reasoned exception (spec 00 §6).
 #[must_use]
 pub fn r11(text: &str) -> Vec<Violation> {
     let fail = |message: String| {
@@ -298,6 +309,12 @@ pub fn r11(text: &str) -> Vec<Violation> {
             if licence_tokens(id).any(is_copyleft_or_source_available) {
                 out.push(fail(format!(
                     "licence exception for `{label}` allows `{id}`; GPL/LGPL/AGPL, BUSL-1.1 and SSPL-1.0 never get one"
+                )));
+            }
+            if licence_tokens(id).any(is_0bsd) {
+                out.push(fail(format!(
+                    "licence exception for `{label}` allows `0BSD`; D9 accepts 0BSD only for vendored front-end \
+                     assets (asset-licences), never a Rust crate"
                 )));
             }
             if licence_tokens(id).any(|t| t.trim_end_matches('+') == "MPL-2.0") {
@@ -325,7 +342,8 @@ pub fn r11(text: &str) -> Vec<Violation> {
 
 /// The `deny.toml` content check of spec 11 §3.1 Exit and §Tests: every required `[bans] deny` entry is
 /// present, the licence allowlist equals brief §11's list exactly, no denied licence family is allowed
-/// globally, every licence exception has a reason, and R11 holds. Returns one message per problem.
+/// globally, every licence exception has a reason, and R11 holds (so no exception allows a denied family or
+/// `0BSD`). Returns one message per problem.
 #[must_use]
 pub fn deny_content_problems(text: &str) -> Vec<String> {
     let doc = match toml::from_str::<toml::Table>(text) {
@@ -451,7 +469,9 @@ pub fn r12b(files: &[SourceFile]) -> Vec<Violation> {
     out
 }
 
-/// R12c: `clippy.toml` lists `daromadar_tools::ToolRegistry::new` in `disallowed-methods`.
+/// R12c: `clippy.toml` lists `daromadar_tools::ToolRegistry::new` in `disallowed-methods`, without
+/// `allow-invalid = true`. That option makes clippy accept a path it cannot resolve without a word, so a
+/// renamed or moved constructor would silently leave the guard checking nothing.
 #[must_use]
 pub fn r12c(text: &str) -> Vec<Violation> {
     let fail = |message: String| {
@@ -461,25 +481,42 @@ pub fn r12c(text: &str) -> Vec<Violation> {
         Ok(doc) => doc,
         Err(err) => return vec![fail(format!("clippy.toml does not parse: {err}"))],
     };
-    let listed = doc
+    let entries: Vec<&toml::Value> = doc
         .get("disallowed-methods")
         .and_then(toml::Value::as_array)
-        .is_some_and(|entries| {
-            entries.iter().any(|e| match e {
-                toml::Value::String(s) => s == REGISTRY_DISALLOWED_PATH,
-                toml::Value::Table(t) => {
-                    t.get("path").and_then(toml::Value::as_str) == Some(REGISTRY_DISALLOWED_PATH)
-                }
-                _ => false,
-            })
-        });
-    if listed {
-        Vec::new()
-    } else {
-        vec![fail(format!(
+        .map(|entries| {
+            entries
+                .iter()
+                .filter(|e| match e {
+                    toml::Value::String(s) => s == REGISTRY_DISALLOWED_PATH,
+                    toml::Value::Table(t) => {
+                        t.get("path").and_then(toml::Value::as_str)
+                            == Some(REGISTRY_DISALLOWED_PATH)
+                    }
+                    _ => false,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    if entries.is_empty() {
+        out.push(fail(format!(
             "clippy.toml `disallowed-methods` lacks `{REGISTRY_DISALLOWED_PATH}`"
-        ))]
+        )));
     }
+    let silenced = entries.iter().any(|e| {
+        e.as_table()
+            .and_then(|t| t.get("allow-invalid"))
+            .and_then(toml::Value::as_bool)
+            == Some(true)
+    });
+    if silenced {
+        out.push(fail(format!(
+            "clippy.toml `disallowed-methods` entry `{REGISTRY_DISALLOWED_PATH}` sets `allow-invalid = true`; \
+             `allow-invalid` would hide a broken R12 guard"
+        )));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -563,6 +600,53 @@ mod tests {
         assert!(r12c("disallowed-methods = [{ path = \"daromadar_tools::ToolRegistry::new\", reason = \"r\" }]").is_empty());
         assert_eq!(r12c("disallowed-methods = []").len(), 1);
         assert_eq!(r12c("= nope").len(), 1);
+    }
+
+    #[test]
+    fn r12c_rejects_allow_invalid_on_the_registry_entry() {
+        let silenced = r12c(
+            "disallowed-methods = [{ path = \"daromadar_tools::ToolRegistry::new\", reason = \"x\", allow-invalid = true }]",
+        );
+        assert_eq!(silenced.len(), 1);
+        assert_eq!(silenced[0].rule, "R12");
+        assert!(
+            silenced[0].message.contains("allow-invalid"),
+            "{}",
+            silenced[0].message
+        );
+        assert!(
+            r12c("disallowed-methods = [{ path = \"daromadar_tools::ToolRegistry::new\", reason = \"x\" }]")
+                .is_empty()
+        );
+        assert!(
+            r12c("disallowed-methods = [{ path = \"daromadar_tools::ToolRegistry::new\", reason = \"x\", allow-invalid = false }]")
+                .is_empty()
+        );
+        // `allow-invalid` on another entry is that entry's business.
+        assert!(
+            r12c("disallowed-methods = [\"daromadar_tools::ToolRegistry::new\", { path = \"rand::rng\", allow-invalid = true }]")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn r11_rejects_0bsd_exception() {
+        assert_eq!(
+            r11("# reason: x\n[[licenses.exceptions]]\ncrate = \"a\"\nallow = [\"0BSD\"]\n").len(),
+            1
+        );
+        let inline = "[licenses]\nexceptions = [\n  # reason: x\n  { crate = \"a\", allow = [\"0BSD\"] },\n]\n";
+        assert_eq!(r11(inline).len(), 1);
+        for expression in ["MIT AND 0BSD", "(MIT AND 0bsd)"] {
+            let text = format!(
+                "# reason: x\n[[licenses.exceptions]]\ncrate = \"a\"\nallow = [\"{expression}\"]\n"
+            );
+            assert_eq!(r11(&text).len(), 1, "{expression}");
+        }
+        assert!(
+            r11("# reason: x\n[[licenses.exceptions]]\ncrate = \"a\"\nallow = [\"CDLA-Permissive-2.0\"]\n")
+                .is_empty()
+        );
     }
 
     #[test]

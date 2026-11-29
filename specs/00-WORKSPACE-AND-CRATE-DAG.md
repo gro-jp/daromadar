@@ -23,7 +23,9 @@ daromadar/
 ├── .github/workflows/          # delivered in M0; text owned by spec 11 §8 (owner decisions D10, D11)
 │   ├── ci.yml                  # pull_request + push to main: lint, fast tier, coverage, later integration
 │   ├── nightly.yml             # schedule + workflow_dispatch: slow tier, integration-full with fresh advisories
-│   └── release.yml             # push to main: next version (§4.1), stamp, gates, per-package builds, tag + GitHub Release
+│   ├── release.yml             # push to main: next version (§4.1), stamp, gates, per-package builds, tag + GitHub Release
+│   └── scripts/                # release.yml's shell logic (version tags, notes range, publish state, "Latest" flag)
+│                               # and its fake-gh tests, test.sh, run by ci.yml's lint job (spec 11 §8.2)
 ├── LICENSE-MIT
 ├── LICENSE-APACHE
 ├── THIRD-PARTY                 # notices for vendored non-Rust files (htmx 2.0.11 + SSE extension, 0BSD; spec 09 §4.4)
@@ -141,7 +143,7 @@ use; general-purpose crates (`serde`, `serde_json`, `thiserror`, `tracing`, `asy
 | 30 | `daromadar-console` | lib | Axum + Maud + HTMX 2 + SSE console and `/api/v1`; its own service traits (spec 09 §6, implemented by `daromadar-daemon`); `wire` module (DTOs + SSE decoder) shared with the CLI; fakes in module `test_util` under feature `test-util` (spec 09 §1) | `daromadar-types` | `axum`, `maud` (`axum` feature), `tower`, `tower-http`, `tokio` (net, sync, time), `sha2`, `base64`, `zeroize` |
 | 31 | `daromadar-daemon` | root | composition root for `daromadar serve`: config, wiring (the only `ToolRegistry::new` call, R12), self-tests, supervision, signals; `system::OsKeychain`; `system::OsEntropy` (the production `daromadar_types::Entropy`, §11.2); `system` sets `RLIMIT_CORE` to 0 at `serve` start (spec 10 §7); egress → `ModelHttpClient` adapter (calls `HttpClient::execute_streaming` with `EgressPurpose::Provider`, building spec 06's `RunHolder` from `ModelHttpRequest.run: Option<RunAttemptRef>`, §15.6); implements `EgressSink` (over `OutboxWriter` + `AuditLog`, spec 06 §6.8) and `ControlMacKey` (HMAC-SHA256 under tijori `derive_subkey("daromadar.control-mac/v1")`, §15.5); `RunLifecycle` over `SandboxManager`'s `SandboxLifecycle`; `SandboxTrustStore` over spec 13's `VolumeTrustStore` and `RunStore` (spec 06 §12.2; mapping and tests moved from spec 12 §17.4); `offline` module for the CLI's offline commands; enables `tijori-core/fs`; default-off feature `age` = `["tijori-core/age"]` (backup/restore encryption, resolution B10); never `tijori-core/reveal` (R8(d)) | every crate except `daromadar-cli`, `daromadar-relay`, `tijori-cli`, `xtask` | `tokio` (full), `rustls`, `keyring`, `toml`, `rustix` (`process`; `setrlimit`), `hmac`, `sha2` (control MAC), `getrandom` (`system::OsEntropy` only) |
 | 32 | `daromadar-cli` | binary | the `daromadar` binary (clap): binary target `[[bin]] name = "daromadar" path = "src/main.rs"` (`autobins = false`, §4; `CARGO_BIN_EXE_daromadar`); local-API client; `serve` and every offline command (including `audit verify` and `policy check --file`) delegate to `daromadar_daemon::offline` (spec 09 §1); binary target `daromadar-scripted-cli` (`required-features = ["scripted-cli"]`, spec 11 §3.4); default feature `age` = `["daromadar-daemon/age"]` (B4, B10) | `daromadar-daemon`, `daromadar-types`, `daromadar-console` (`wire` DTOs only), `daromadar-providers` (optional, enabled only by feature `scripted-cli`, for `daromadar_providers::scripted`), any adapter crate (R5 allowlist; spec 09 uses none directly) | `clap`, `reqwest`, `rpassword`, `rustls`, `tokio`, `jiff` |
-| 33 | `xtask` | binary | repository tooling (§9); subcommands and their tests in `src/lib.rs`, `src/main.rs` thin; `models` module provisions the integration model cache (§9.1 `it-setup`) by spawning `curl --proto '=https' --proto-redir '=https' -fL --max-filesize <size>` on `https://huggingface.co/{model_id}/resolve/{revision}/{path}`, writing `<path>.partial`, checking size and SHA-256, then renaming, in spec 02 §20.3's `FsModelCache` layout; no Rust HTTP client | `nuqta-embed` (`default-features = false`; reads the `ModelManifest` consts and `MODEL_ORIGINS` only) | `cargo_metadata` (tooling only), `toml`, `sha2` |
+| 33 | `xtask` | binary | repository tooling (§9); subcommands and their tests in `src/lib.rs`, `src/main.rs` thin; `models` module provisions the integration model cache (§9.1 `it-setup`) by spawning `curl --proto '=https' --proto-redir '=https' -fL --max-filesize <size>` on `https://huggingface.co/{model_id}/resolve/{revision}/{path}`, writing `<path>.partial`, checking size and SHA-256, then renaming, in spec 02 §20.3's `FsModelCache` layout; no Rust HTTP client | `nuqta-embed` (`default-features = false`; reads the `ModelManifest` consts and `MODEL_ORIGINS` only) | `cargo_metadata` (tooling only), `toml`, `sha2`, and the tooling-only `clap`, `anyhow`, `regex`, `semver`, `toml_edit` (comment-preserving manifest edits) and `walkdir` (§12 rows marked "xtask only") |
 
 Where shared vocabulary lives (decision, so that specs 05/07/08/12/13/16 import from one place):
 - `daromadar-types`: ids, `TrustLevel`, `TaintSet`, `ToolClass`, `TriggerOrigin`, `ProviderId`; the dispatch-facing
@@ -236,21 +238,22 @@ There is no `ToolBridge` port.
 | R5 | Adapter crates (`*-pg`, `*-redb`, `nuqta-qdrant`, `zaamin-valkey`, `daromadar-store-pg`) are normal deps only of `daromadar-daemon`, `daromadar-cli`, or — inside the tijori family — `tijori-cli`. Dev edges to an adapter come only from crates of the same family or from those three. | declared deps |
 | R6 | Apart from the composition root `daromadar-daemon`, only `daromadar-tools` declares all four of `daromadar-egress`, `daromadar-sandbox`, `daromadar-memory`, `tijori-core` (brief §2). `daromadar-runtime` declares `daromadar-egress` and `daromadar-memory` only, never `daromadar-sandbox` or `tijori-core`; it implements no sandbox port and reaches the tijori scrubber types through `daromadar-tools` re-exports, and never names `SandboxLifecycle` (resolution A8). | declared deps |
 | R7 | Native build code: in any member's normal closure, a build edge to `cc`, `cmake`, `bindgen`, `pkg-config` or `vcpkg` is allowed only from a package in `NATIVE_ALLOW = ["ring"]` (§13). Catches `onig_sys`, `esaxx-rs/cpp`, `aws-lc-sys`, `ort-sys` [research: vector Q4f]. | resolved, per target, build edges |
-| R8 | Test and dev features stay off shipped builds. `TEST_FEATURES = ["test-util", "testkit", "mock", "dev-tools", "scripted-cli"]` (the same list as spec 11 §7.4). (a) No `[dependencies]` or `[build-dependencies]` entry names a `TEST_FEATURES` member in its `features`. (b) A `[features]` entry that enables `dep/<f>` or `dep?/<f>` with `f` in `TEST_FEATURES` is itself named in `TEST_FEATURES`. (c) No `default` feature reaches a `TEST_FEATURES` member, directly or through other features. (d) Restricted features: `RESTRICTED_FEATURES = [("tijori-core", "reveal", ["tijori-cli"])]`. Only the listed crates may enable the feature, in a dependency's `features` list (any edge kind) or in a `[features]` entry (`tijori-core/reveal`, `tijori-core?/reveal`); and the feature is absent from `tijori-core`'s resolved features in the normal and dev closure of every `daromadar-*` crate (spec 04 §11.1, resolution B4, spec 14 SEC-VLT-09). Details and the release check: §3.4. | declared deps + manifest `[features]`; per-package feature resolution for (d) |
+| R8 | Test and dev features stay off shipped builds. `TEST_FEATURES = ["test-util", "testkit", "mock", "dev-tools", "scripted-cli"]` (the same list as spec 11 §7.4). (a) No `[dependencies]` or `[build-dependencies]` entry names a `TEST_FEATURES` member in its `features`. (b) A `[features]` entry that enables `dep/<f>` or `dep?/<f>` with `f` in `TEST_FEATURES` is itself named in `TEST_FEATURES`. (c) No `default` feature reaches a `TEST_FEATURES` member, directly or through other features. (d) Restricted features: `RESTRICTED_FEATURES = [("tijori-core", "reveal", ["tijori-cli"])]`. Only the listed crates may enable the feature, in a dependency's `features` list (any edge kind) or in a `[features]` entry (`tijori-core/reveal`, `tijori-core?/reveal`); and the feature is absent from `tijori-core`'s resolved features in the normal and dev closure of every `daromadar-*` crate (spec 04 §11.1, resolution B4, spec 14 SEC-VLT-09). (e) A `[features]` entry not named in `TEST_FEATURES` does not reach a `TEST_FEATURES` member through the crate's own features (directly or through other features). With (a) and (b), a workspace crate's test feature is then enabled only by dev edges or by other test features, including across crates: `clock-support = ["test-util"]` fails (e) in the crate that defines it, so another crate's `default` or normal edge cannot reach `test-util` by enabling `clock-support`, while a dev edge that enables `test-util` passes. Until the M2 release check (§3.4) runs, (a)–(e) are the only gate. Details and the release check: §3.4. | declared deps + manifest `[features]`; per-package feature resolution for (d) |
 | R9 | In the resolved closure of `daromadar-cli` and `daromadar-daemon`, `serde_json` does not have `arbitrary_precision` (it changes `Value` numbers and therefore `canon` digests, §10.5). | per-package feature resolution, per target |
-| R10 | Every member: `license` = `MIT OR Apache-2.0`; `rust-version`, `edition` and `license` come from the workspace; manifest has `[lints] workspace = true`; crate root files (lib/bin targets from metadata `targets[].src_path`) contain `#![forbid(unsafe_code)]` before any item. `publish = false` on `daromadar-*` and `xtask`. | manifests + source text |
-| R11 | `deny.toml` sanity: no `[[licenses.exceptions]]` entry allows a GPL/LGPL/AGPL, BUSL-1.1 or SSPL-1.0 identifier; any `MPL-2.0` exception names one crate and has a `reason` comment on the preceding line. | `deny.toml` text |
-| R12 | Tool handlers are reachable only through the dispatcher (spec 14 INV-05, SEC-DSP-03). (a) Only `daromadar-runtime` and `daromadar-daemon` declare `daromadar-tools` (normal, build or dev); `daromadar-tools` is not in the normal closure of `daromadar-mcp` or `daromadar-providers`. (b) The text `ToolRegistry::new` occurs outside `crates/daromadar-tools/src/` only in `crates/daromadar-daemon/src/wiring.rs` (or `src/wiring/`), and inside `daromadar-tools` only in its definition and in its `test_util` module (feature `test-util`, kept out of shipped builds by R8). (c) `clippy.toml` lists `daromadar_tools::ToolRegistry::new` in `disallowed-methods` (§5). | declared deps, resolved normal closure, source text, `clippy.toml` text |
+| R10 | Every member: `license` = `MIT OR Apache-2.0`; `version`, `rust-version`, `edition` and `license` come from the workspace (`version.workspace = true`, §4.1); manifest has `[lints] workspace = true`; crate root files (lib/bin targets from metadata `targets[].src_path`) contain `#![forbid(unsafe_code)]` before any item. `publish = false` on `daromadar-*` and `xtask`. | manifests + source text |
+| R11 | `deny.toml` sanity: no `[[licenses.exceptions]]` entry allows a GPL/LGPL/AGPL, BUSL-1.1, SSPL-1.0 or `0BSD` identifier (owner decision D9 accepts 0BSD for vendored front-end assets only, checked by `cargo xtask asset-licences`, §6, §9.1; never for a crate); any `MPL-2.0` exception names one crate and has a `reason` comment on the preceding line. | `deny.toml` text |
+| R12 | Tool handlers are reachable only through the dispatcher (spec 14 INV-05, SEC-DSP-03). (a) Only `daromadar-runtime` and `daromadar-daemon` declare `daromadar-tools` (normal, build or dev); `daromadar-tools` is not in the normal closure of `daromadar-mcp` or `daromadar-providers`. (b) The text `ToolRegistry::new` occurs outside `crates/daromadar-tools/src/` only in `crates/daromadar-daemon/src/wiring.rs` (or `src/wiring/`), and inside `daromadar-tools` only in its definition and in its `test_util` module (feature `test-util`, kept out of shipped builds by R8). (c) `clippy.toml` lists `daromadar_tools::ToolRegistry::new` in `disallowed-methods` without `allow-invalid` (§5), so a rename of the constructor shows up as clippy's "does not refer to a reachable function" warning instead of silently dropping the guard. | declared deps, resolved normal closure, source text, `clippy.toml` text |
 
 ### 3.2 How `cargo xtask dag` checks them
 
 `cargo xtask dag [--target <triple>]... [--json]`. With no `--target`, it runs every check for each triple in
 `GRAPH_TARGETS = ["x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-unknown-linux-gnu",
 "aarch64-unknown-linux-gnu"]` (the same list as `deny.toml [graph] targets`). It runs offline against the committed
-lockfile and exits 1 on any violation.
+lockfile (every `cargo metadata` and `cargo tree` call passes `--locked --offline`), so it expects every package to be
+fetched already (`cargo fetch --locked`; the error says so when one is missing), and exits 1 on any violation.
 
 1. **Declared graph (R1, R4, R5, R6, R8, R10, R12a).** `cargo_metadata::MetadataCommand::new().features(CargoOpt::AllFeatures)
-   .other_options(["--locked"])` (no `--no-deps`: the Gemini draft's `--no-deps` omits the resolved graph
+   .other_options(["--locked", "--offline"])` (no `--no-deps`: the Gemini draft's `--no-deps` omits the resolved graph
    [consult: codex P1 specs/00]). For each workspace member, read `packages[].dependencies[]` (`name`, `kind` ∈
    {normal, dev, build}, `target`, `optional`, `features`). Edges whose `name` is a workspace member are the declared
    workspace graph. Optional and target-specific edges count: a forbidden edge is a violation even if disabled.
@@ -266,14 +269,14 @@ lockfile and exits 1 on any violation.
    A hit in step 2 is therefore confirmed by step 3 before it fails the run; an unconfirmed hit is printed as
    `warning (unified-only)`.
 3. **Per-package feature resolution (R2 confirmation, R3, R8(d), R9).** For each checked crate C and triple T:
-   `cargo tree -p C --target T --edges normal --all-features --locked --prefix none --format "{p}|{f}"`
+   `cargo tree -p C --target T --edges normal --all-features --locked --offline --prefix none --format "{p}|{f}"`
    (add `--edges dev` for the dev-closure part of R2 and R8(d); for R8(d) C ranges over every `daromadar-*`
    member). Parse each line into (package name, version, feature set).
    Cargo resolves features for the selected package only, so this is the closure that `cargo build -p C` would
    build. **Probe:** confirm on the scaffolded workspace that `cargo tree -p` reports per-package (not
    workspace-unified) features, and that `--filter-platform` / `--target` work for all four triples without the
    target's standard library installed.
-4. **Manifest and source text (R8 `[features]`, R10, R11, R12b, R12c).** Parse each member's `Cargo.toml` with the
+4. **Manifest and source text (R8 `[features]`: (a)–(c) and (e), R10, R11, R12b, R12c).** Parse each member's `Cargo.toml` with the
    `toml` crate (lint opt-in and the `[features]` table are read from the manifest), read crate root files, scan
    `crates/*/src/**/*.rs` for `ToolRegistry::new`, parse `deny.toml` and `clippy.toml`.
 
@@ -417,6 +420,12 @@ mem_forget = "deny"                          # would skip zeroize-on-drop
 cast_possible_truncation = "warn"
 cast_sign_loss = "warn"
 
+[workspace.lints.cargo]
+# Cargo 1.100 warns about `[workspace.dependencies]` entries that no member uses yet. This table lists
+# the full §12 set from M0 on, while most crates are still skeletons, so that warning is
+# silenced. Unused dependencies declared by a member (`cargo::unused_dependencies`) still warn.
+unused_workspace_dependencies = "allow"
+
 [workspace.dependencies]
 # ---- internal (path + version; `cargo xtask set-version` rewrites the version with the workspace version, §4.1) ----
 zaamin-core        = { path = "crates/zaamin-core",          version = "0.0.0" }
@@ -551,6 +560,12 @@ cargo_metadata = { version = "<pin at scaffold>" }
 proptest       = { version = "<pin at scaffold>" }
 insta          = { version = "<pin at scaffold>", features = ["json"] }
 tempfile       = { version = "<pin at scaffold>" }   # dev-only; Probe: line
+# xtask-only tooling crates (§12 rows marked "xtask only"; no library crate depends on them)
+anyhow    = { version = "<pin at scaffold>" }
+regex     = { version = "<pin at scaffold>" }
+semver    = { version = "<pin at scaffold>" }
+toml_edit = { version = "<pin at scaffold>" }
+walkdir   = { version = "<pin at scaffold>" }
 
 [profile.dev.package."*"]
 opt-level = 2                    # dependencies (argon2, candle, sha2) optimised in dev/test builds [consult: agy Q17]
@@ -649,17 +664,36 @@ mains is unchanged.
   (no bump commits; the `main` ruleset admits changes only through pull requests, spec 11 §4).
 - `cargo xtask next-version` (module `xtask/src/version.rs`, pure function `next_version(tags: &[&str]) ->
   Result<Version, VersionError>`, reading `git tag --list`) keeps only tags matching
-  `^v[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,2}$` and takes the highest by numeric order. No tag gives `v0.0.1`. Otherwise it
-  adds one to the last part; a part above 99 becomes 0 and carries into the part before it; a carry out of the first
-  part fails with `VersionError::SequenceExhausted` (exit 1). Examples: `v0.0.1 → v0.0.2`, `v0.0.99 → v0.1.0`,
-  `v0.99.99 → v1.0.0`, `v99.99.99 →` error. It prints the tag.
-- `cargo xtask set-version <x.y.z>` checks that every part is in `0..=99`, then rewrites, from the current workspace
+  `^v(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$` other than `v0.0.0`, and takes the highest by numeric order.
+  The parts have no leading zeroes, so every version has exactly one tag spelling; `v0.0.0` (the repository's own
+  version) is never a release tag; any other tag (`v0.01.0`, `v00.1.0`, `v0.0.0`, `v1.2`, …) is ignored. No tag gives
+  `v0.0.1`. Otherwise it adds one to the last part; a part above 99 becomes 0 and carries into the part before it; a
+  carry out of the first part fails with `VersionError::SequenceExhausted` (exit 1). Examples: `v0.0.1 → v0.0.2`,
+  `v0.0.99 → v0.1.0`, `v0.99.99 → v1.0.0`, `v99.99.99 →` error. It prints the tag.
+- `cargo xtask set-version <x.y.z>` checks that every part is in `0..=99` and has no leading zero (`0.01.0` is
+  rejected) and that the version is not `0.0.0`, then rewrites, from the current workspace
   version to the new one: `[workspace.package] version`, the `version` of every internal `[workspace.dependencies]`
   entry (each entry whose `path` is under `crates/`; a path dependency must match its requirement, so both move
-  together), and the `version` of every workspace-member `[[package]]` entry in `Cargo.lock` (the entries without
-  `source`), so later `--locked` commands pass without network access. It is a textual rewrite of exact strings. It
-  fails if the number of rewritten occurrences differs from the expected count (1 + internal entries + members), or if
-  `cargo metadata --locked --offline --no-deps` fails afterwards.
+  together), the `version` of every workspace-member `[[package]]` entry in `Cargo.lock`, and every
+  version-qualified reference `"<member> <from>"` inside a `Cargo.lock` `dependencies` array (Cargo writes that form
+  when two packages share a name). Lockfile packages are selected by identity: a `[[package]]` without `source` whose
+  name is a workspace member; a registry or git package or reference is never touched, even when its name or version
+  matches. This keeps later `--locked` commands passing without network access. It edits the exact strings with
+  `toml_edit`, which keeps comments and layout. It fails without writing if the number of rewritten occurrences
+  differs from the expected count (1 + internal entries + members); the version-qualified references are not part
+  of that count, because their number depends on name collisions, and are validated by the post-stamp check
+  instead. It fails after writing if that check, `cargo metadata --locked --offline --no-deps`, fails or reports a
+  member whose version is not the stamped one. Because members inherit the version (R10), a member manifest that
+  writes its own `version` fails `cargo xtask dag` on the pull request instead of failing `set-version` in the
+  release workflow.
+- `cargo xtask set-version --check <x.y.z>` does the same in a temporary copy of the workspace (the checkout keeps
+  `0.0.0`; nothing is built) and then runs a full `cargo metadata --locked --offline` in the copy, which compares
+  the rewritten `Cargo.lock` with every manifest (it needs the crates in the local cache, `cargo fetch --locked`).
+  `ci.yml`'s `lint` job runs it with `0.0.1` (spec 11 §8.1), so a change that would break the release stamp fails
+  its pull request.
+- `cargo xtask tag-version <tag>` prints the version of a release tag (`v0.1.9 → 0.1.9`) and nothing else; any
+  other tag (non-canonical, `v0.0.0`) exits 1 with nothing on standard output. The release workflow uses it as the
+  one reading of a tag (spec 11 §8.2).
 - Only the release workflow (and the later publish job) runs `set-version`, in its own checkout, after
   `next-version`; nothing is pushed back (spec 11 §8 owns the workflow steps). A released `daromadar --version` or
   `tijori --version` prints the stamped version (`CARGO_PKG_VERSION`); a local build prints `0.0.0`. This holds from
@@ -684,32 +718,54 @@ allow-print-in-tests = true
 disallowed-methods = [
   { path = "std::time::SystemTime::now",   reason = "inject a Clock (now_ms) so time is deterministic in tests" },
   { path = "std::time::Instant::now",      reason = "inject a Clock; monotonic reads only in `system` modules" },
+  { path = "std::time::SystemTime::elapsed", reason = "reads the wall clock; inject a Clock" },
+  { path = "std::time::Instant::elapsed",  reason = "reads the monotonic clock; inject a Clock (monotonic reads only in `system` modules)" },
   { path = "jiff::Timestamp::now",         reason = "inject a Clock" },
-  { path = "jiff::Zoned::now",             reason = "inject a Clock" },
+  { path = "jiff::ZonedDateTime::now",     reason = "inject a Clock" },  # jiff 1.x name of the 0.2 `Zoned`
+  { path = "jiff::tz::TimeZone::system",   reason = "time zones come from an explicit IANA name (spec 01 CronExpr::parse); the host zone is read only in a system module" },
+  { path = "jiff::tz::TimeZone::try_system", reason = "time zones come from an explicit IANA name (spec 01 CronExpr::parse); the host zone is read only in a system module" },
   { path = "uuid::Uuid::new_v4",           reason = "ids are UUIDv7 from an injected IdGen", allow-invalid = true },  # workspace uuid has no `v4` feature
   { path = "uuid::Uuid::now_v7",           reason = "use the injected IdGen so ids replay deterministically" },
   { path = "uuid::Uuid::new_v7",           reason = "use the injected IdGen (new_v7 draws OS randomness)" },
   { path = "uuid::Timestamp::now",         reason = "inject a Clock" },
-  { path = "rand::thread_rng",             reason = "inject Entropy; deterministic in tests, OS CSPRNG in production" },
-  { path = "rand::rng",                    reason = "inject Entropy" },
+  { path = "rand::thread_rng",             reason = "inject Entropy; deterministic in tests, OS CSPRNG in production", allow-invalid = true },  # rand 0.8 line only (age); gone in 0.10
+  { path = "rand::rng",                    reason = "inject Entropy", allow-invalid = true },  # rand 0.10 feature `thread_rng`; off in the tree
+  { path = "rand::random",                 reason = "inject Entropy", allow-invalid = true },  # thread-local RNG; rand 0.10 feature `thread_rng`
+  { path = "rand::random_range",           reason = "inject Entropy", allow-invalid = true },  # rand 0.10 feature `thread_rng`
+  { path = "rand::random_iter",            reason = "inject Entropy", allow-invalid = true },  # rand 0.10 feature `thread_rng`
   { path = "getrandom::fill",              reason = "only system::OsEntropy may read the OS CSPRNG" },
   { path = "getrandom::fill_uninit",       reason = "only system::OsEntropy may read the OS CSPRNG" },
   { path = "getrandom::u32",               reason = "only system::OsEntropy" },
   { path = "getrandom::u64",               reason = "only system::OsEntropy" },
   { path = "std::process::Command::new",   reason = "spawn through the injected process-spawner trait (golden transcripts)" },
-  { path = "tokio::process::Command::new", reason = "spawn through the injected process-spawner trait" },
+  { path = "tokio::process::Command::new", reason = "spawn through the injected process-spawner trait", allow-invalid = true },  # tokio feature `process`; off in most crates
   { path = "std::env::var",                reason = "read the environment only in system::env (config loading)" },
   { path = "std::env::var_os",             reason = "read the environment only in system::env" },
   { path = "std::env::vars",               reason = "read the environment only in system::env" },
   { path = "std::env::vars_os",            reason = "read the environment only in system::env" },
   { path = "std::env::home_dir",           reason = "directories are resolved from injected env (§11.6)" },
+  { path = "std::env::temp_dir",           reason = "reads TMPDIR; read the environment only in system::env" },
+  { path = "std::env::current_dir",        reason = "reads the working directory; read the environment only in system::env" },
   { path = "std::thread::sleep",           reason = "use the injected clock/timer; blocking sleeps stall the runtime" },
+  # Until daromadar-tools defines ToolRegistry::new (M2), clippy prints one non-fatal "does not refer to a
+  # reachable function" warning for that crate. No `allow-invalid` on purpose: a later rename shows up
+  # instead of silently dropping the R12 guard (spec 00 §5).
   { path = "daromadar_tools::ToolRegistry::new", reason = "only the daemon wiring module builds the registry and its PermitMint (R12, spec 14 INV-05)" },
 ]
 ```
 
-The `std::env::var_os` … `std::thread::sleep` entries and the `ToolRegistry::new` entry go beyond the brief's list
-(see Decisions). `ToolRegistry::new` is the one disallowed method allowed outside a `system` module: its single
+The `std::env::var_os` … `std::thread::sleep` entries, the `elapsed`, `TimeZone`, `rand::random*`, `temp_dir` and
+`current_dir` entries and the `ToolRegistry::new` entry go beyond the brief's list (see Decisions). `elapsed` reads
+the clock as surely as `now` does (`SystemTime::UNIX_EPOCH.elapsed()` is a wall-clock read), so both
+`std::time` types have their `elapsed` listed; `tokio::time::Instant::elapsed` stays allowed, like
+`tokio::time::Instant::now` (below). jiff 1.x names its zoned type `ZonedDateTime` (0.2's `Zoned`); the host time
+zone (`TimeZone::system`, `try_system`) is environment input, so zones come from an explicit IANA name. The
+`rand::random*` entries carry `allow-invalid = true` because rand's `thread_rng` feature is off in the tree.
+`std::env::args` and `args_os` are deliberately not listed: the M0 skeleton mains of `daromadar-cli` and `tijori-cli`
+read `args_os()` directly, and clap, which replaces them, reads the arguments inside a dependency where the lint does
+not apply. Until `daromadar-tools` defines `ToolRegistry::new` (M2), clippy prints one non-fatal "does not refer to a
+reachable function" warning for that crate; the entry deliberately has no `allow-invalid`, so a later rename shows up
+as that warning instead of silently dropping the R12 guard. `ToolRegistry::new` is the one disallowed method allowed outside a `system` module: its single
 production call site is `crates/daromadar-daemon/src/wiring.rs` (or `src/wiring/`), with
 `#[allow(clippy::disallowed_methods)]` and a `// WIRING:` comment; the only other site is the `test_util` module of
 `daromadar-tools` (feature `test-util`). R12(b) checks the call sites by text, so a second `#[allow]` elsewhere fails
@@ -753,8 +809,9 @@ allow = [
 ]
 # OR-expressions pass when one side is allowed: "Unlicense OR MIT" (jiff, memchr, aho-corasick), "Apache-2.0 OR BSL-1.0"
 # (ryu), "MIT OR Apache-2.0 OR LGPL-2.1-or-later" (r-efi), "Apache-2.0 OR GPL-2.0-only" (self_cell)
-# [research: deps Q2-license-sweep]. GPL/LGPL/AGPL-only, BUSL-1.1, SSPL-1.0 and MPL-2.0 are denied by omission; R11
-# forbids exceptions for them (MPL-2.0 only as a named, reasoned exception).
+# [research: deps Q2-license-sweep]. GPL/LGPL/AGPL-only, BUSL-1.1, SSPL-1.0, MPL-2.0 and 0BSD are denied by omission;
+# R11 forbids exceptions for them (MPL-2.0 only as a named, reasoned exception; 0BSD never, because owner decision
+# D9 accepts it for vendored front-end assets only, checked by `cargo xtask asset-licences`).
 
 # Per-crate exceptions: add ONLY if the crate appears in the resolved graph, each with a reason.
 # reason: CA bundle data; licence moved from MPL-2.0 to CDLA-Permissive-2.0 [research: deps Q2-webpki].
@@ -876,7 +933,10 @@ profile = "minimal"
   llvm-tools installed [research: deps Q0-msrv]; rustup installs the listed components on first use).
 - `rust-version = "1.94"` is the declared MSRV. `cargo xtask verify --full` runs `cargo +1.94 check --workspace
   --all-targets --all-features --locked` (the 1.94 toolchain is installed by `cargo xtask install-tools`); CI runs the
-  same command where spec 11 §8 schedules it. Clippy's `incompatible_msrv` lint reads `rust-version` and flags
+  same command where spec 11 §8 schedules it. Cargo 1.94 does not know the `[workspace.lints.cargo]` table of §4, so
+  that check prints a harmless warning "unused manifest key `lints.cargo` (may be supported in a future version)"
+  once per manifest (34 at M0: the root and every member); this is expected and does not fail the check.
+  Clippy's `incompatible_msrv` lint reads `rust-version` and flags
   std APIs newer than 1.94. Consequence: `f32::algebraic_*` (stable since 1.98 [research: vector Q8c]) is not used;
   nuqta's f32 kernels keep deterministic multi-accumulator loops and the MSRV stays 1.94 (resolution B1).
   `std::simd` is nightly-only and is not used [research: vector Q8a].
@@ -936,7 +996,8 @@ each subcommand's milestone and the order inside `verify`.
 | `probes {list [--check]\|server\|run [--milestone <id>] [--max-turns <n>]}` | live-probe registry (build step P); `run` refuses past the per-milestone turn cap (default 40, resolution B15) | spec 11 §3.1, §3.2 |
 | `it-setup`, `it-clean` | integration databases and roles; with `DAROMADAR_IT_MODELS_DIR` set, the pinned embedding-model cache (download, then size and SHA-256 check; row 33) | spec 11 §5.3 |
 | `next-version` | prints the next release tag from the existing tags (§4.1) | §4.1, spec 11 §8 |
-| `set-version <x.y.z>` | stamps the workspace version, internal dependency requirements and member lock entries (§4.1) | §4.1, spec 11 §8 |
+| `tag-version <tag>` | prints the version of a canonical release tag, exit 1 for any other tag (§4.1) | §4.1, spec 11 §8 |
+| `set-version [--check] <x.y.z>` | stamps the workspace version, internal dependency requirements and member lock entries (§4.1); `--check` stamps a temporary copy and checks its lockfile instead | §4.1, spec 11 §8 |
 | `install-tools` | cargo-deny, cargo-llvm-cov, cargo-nextest at the §12 versions, and the 1.94 toolchain for the MSRV check | spec 11 §3.1 |
 
 `verify` always runs `asset-licences` next to `cargo deny`, and `lint-deploy` and `invariants` after `dag` (order per
@@ -968,10 +1029,16 @@ are excluded from the fast gate and measured in the merged report.
 - `nuqta-core` and `nuqta-hnsw` are built with `opt-level = 2` in test builds (§4 profiles). Their `Fast95`
   measurement stays valid: rustc's source-based coverage (`-C instrument-coverage`, used by cargo-llvm-cov) places
   its counters and region map before LLVM optimisation, and unused functions are still emitted as zero-count records.
-  **Probe:** at scaffold, run the fast-tier coverage of both crates once at `opt-level = 0` and once at
-  `opt-level = 2` (`--config 'profile.dev.package.nuqta-core.opt-level=0'`, same for `nuqta-hnsw`); if per-crate line
-  coverage differs by more than 0.5 percentage points, spec 11 §6.3's coverage commands pass that `--config`
-  override and the slow tier keeps the optimised profile.
+  **Probe:** when `m3-nuqta-core` closes, run the fast-tier coverage of both crates once at `opt-level = 0` and once at
+  `opt-level = 2` (the M0 skeletons have no lines or tests to measure, so the probe cannot run at scaffold). The
+  `opt-level = 0` run needs a coverage-only profile in the root manifest, `[profile.coverage-o0]` with
+  `inherits = "dev"` and `package.nuqta-core.opt-level = 0` (same for `nuqta-hnsw`), selected with
+  `cargo llvm-cov nextest --cargo-profile coverage-o0` (forwarded to cargo's `--profile`). A flag or a variable does
+  not work, as observed with cargo 1.100.1 and cargo-llvm-cov 0.9.2 on 2026-11-30: cargo-llvm-cov has no `--config`, a
+  `cargo --config '…'` placed before an external subcommand (`llvm-cov`, `nextest`) is not passed on to it, and
+  `CARGO_PROFILE_DEV_PACKAGE_NUQTA_CORE_OPT_LEVEL=0` leaves the package at `opt-level = 2`. If per-crate line coverage
+  differs by more than 0.5 percentage points, spec 11 §6.3's fast coverage commands use that profile and the slow
+  tier keeps the optimised one.
 - `COVERAGE_EXEMPT_FILES` in xtask lists any further file with a reason. Expected entries:
   `crates/nuqta-embed/src/candle_bert.rs` and `crates/nuqta-embed/src/static_embedder.rs` (feature-gated model
   runners, checked against real model files in the integration tier; spec 02 §20.4). No others.
@@ -994,7 +1061,9 @@ domain        = 1*64( %x61-7A / %x30-39 / "." / "_" / "-" )   ; e.g. "daromadar.
 ```
 
 A field whose `Option` is `None` is omitted; `Some(empty)` is present with `len = 0`, so the two never collide.
-Maximum total size 16 MiB (`CanonError::TooLarge`).
+Maximum total size 16 MiB (`CanonError::TooLarge`). The size budget is checked while values are encoded, before a
+`Set` or `Map` is sorted, so a `Set` or `Map` that is both too large and has a duplicate fails with `TooLarge`, not
+`DuplicateElement` or `DuplicateKey`. Only the error differs; no accepted value encodes differently.
 
 ### 10.2 Value encodings
 
@@ -1230,11 +1299,17 @@ precedence (highest first):
 | none | the OS defaults in the table above |
 
 `state` follows `data` when `DAROMADAR_DATA_DIR` is set on macOS (same directory) and stays on its XDG default on
-Linux. An override that is not an absolute path → `PathsError::RelativePath { var }` (unlike `XDG_*`, an explicit
-daromadar override is never silently ignored). This table is the complete override set for the one resolver: spec 10
-§9.1 lists the same four variables with the same precedence, and a service unit that pins directories (spec 10 §7)
-exports only variables from this table. No other daromadar directory variable exists. Inside data:
-`providers/<name>/`, `artifacts/`, `models/`, `checkpoints/`, `run/` (per-turn scratch), `local-api.token`.
+Linux. One exception on Linux: when `DAROMADAR_LOG_DIR` is set and `state` has no source (no `DAROMADAR_HOME`, no
+absolute `XDG_STATE_HOME`, no `HOME`), `state` = `data` (as on macOS) instead of `PathsError::NoHome`, so a service
+unit's exported variables alone (`DAROMADAR_CONFIG_DIR`, `DAROMADAR_DATA_DIR`, `DAROMADAR_LOG_DIR`; spec 10 §7)
+resolve. Without `DAROMADAR_LOG_DIR` the default `logs` needs `state`, so a missing `HOME` stays `NoHome`. An override
+that is not an absolute path → `PathsError::RelativePath { var }` (unlike `XDG_*`, an explicit daromadar override is
+never silently ignored). This table is the complete override set for the one resolver: spec 10 §9.1 lists the same
+four variables with the same precedence, and a service unit that pins directories (spec 10 §7) exports only variables
+from this table. No other daromadar directory variable exists. Inside data: `providers/<name>/` (`<name>` is a vendor
+CLI `ProviderId`: `claude`, `codex` or `agy`; `Dirs::provider_dir` takes `&ProviderId`, not free text, and returns
+`None` for an `api:<name>` provider, which has no profile directory, so the helper cannot resolve outside
+`<data>/providers`), `artifacts/`, `models/`, `checkpoints/`, `run/` (per-turn scratch), `local-api.token`.
 Directories are created `0700`; `local-api.token` and anything under `checkpoints/` is `0600`.
 
 ### 11.7 Ports (loopback only)
@@ -1246,6 +1321,10 @@ written into per-turn client configs. Egress proxy: macOS `127.0.0.1:3128` (reac
 
 Taken from the research record; "line to use" is the caret line written into `Cargo.toml` at scaffold. Rows marked
 **Probe** were not covered by research and are confirmed at scaffold (version line, licence, features) before use.
+Their `Cargo.toml` lines are scaffold pins: each such row is settled here (line, licence, MSRV, resolved version and
+date) by the milestone that first uses the crate, before that milestone closes. Rows marked "xtask only" are tooling
+dependencies of `xtask` alone (§9.1), never of a library crate; they were added at M0 for xtask's own code and
+recorded here in the M0 review.
 
 | crate | line to use | licence | MSRV | note |
 |---|---|---|---|---|
@@ -1304,11 +1383,17 @@ Taken from the research record; "line to use" is the caret line written into `Ca
 | rpassword | 7.5 | Apache-2.0 | — | 7.5.5 |
 | rcgen (only if spec 06 needs local certs) | 0.14 | MIT OR Apache-2.0 | 1.88 | 0.14.10; default features use ring; never `aws_lc_rs`/`fips` |
 | cargo_metadata | 0.23 | MIT | 1.86 | 0.23.1 |
+| anyhow | 1 | MIT OR Apache-2.0 | 1.68 | 1.0.105; xtask only (error handling in the subcommands) |
+| regex | 1 | MIT OR Apache-2.0 | 1.65 | 1.13.2; xtask only (probe markers, fixture scrub rules, CI image references) |
+| semver | 1 | MIT OR Apache-2.0 | 1.68 | 1.0.28; xtask only (`version.rs`); also a dependency of `cargo_metadata` |
+| toml_edit | 0.25 | MIT OR Apache-2.0 | 1.85 | 0.25.21; xtask only: comment-preserving edits (`set-version`, `fixtures`, the coverage ratchet, the planted-violation copy) |
+| walkdir | 2 | Unlicense OR MIT | — | 2.5.1 (declared `Unlicense/MIT`); xtask only (tree walks); not an R2 crate: R2 is about network and database I/O, and xtask is outside the closure rules |
 | proptest | 1 | MIT OR Apache-2.0 | 1.88 | 1.12.0 |
 | insta | 1 | Apache-2.0 | — | 1.49.0 |
 | ed25519-dalek (tijori-core, daromadar-audit) | 3 | BSD-3-Clause | 1.85 | 3.0.0; `default-features = false, features = ["zeroize"]` (3.x has no `std` feature; it is no_std + alloc); deps curve25519-dalek 5 (BSD-3-Clause), ed25519 3 and signature 3 (Apache-2.0 OR MIT), sha2 0.11, optional rand_core 0.10; **Probe:** `SigningKey::from_bytes`, `VerifyingKey::verify_strict` with features `std`, `zeroize` only (spec 08 §1) — settled `changed` 2026-11-29: the names exist, the feature list is `zeroize` only |
-| sha1, base64, hyper-util, http, tempfile | **Probe** | **Probe** | — | not in research |
-| tokio-util | **Probe** | **Probe** | — | not in research; `CancellationToken` in daromadar-types and daromadar-mcp (spec 16 §7.1); confirm no default feature pulls tokio `net`/`fs` (R3) |
+| sha1, hyper-util, http, tempfile | **Probe** | **Probe** | — | not in research |
+| base64 | 0.23 | MIT OR Apache-2.0 | 1.71 | 0.23.1; daromadar-types (`hash_presented`), daromadar-audit, daromadar-mcp, daromadar-runtime; not tijori-core (spec 04) — settled 2026-11-30 from the M0 lockfile |
+| tokio-util | 0.7 | MIT | 1.85 | 0.7.20; `CancellationToken` in daromadar-types and daromadar-mcp (spec 16 §7.1); `default-features = false`: its `default` is empty and it enables only tokio `sync` (no `net`/`fs`, R3) — settled 2026-11-30 from the M0 lockfile |
 | image | **Probe** | **Probe** | — | not in research; `default-features = false`, features `png`, `jpeg` (spec 16 §6.5); check the licences of its codec dependencies and that none builds C (R7) |
 | rustix | **Probe** | **Probe** | — | not in research; feature `process` for process-group signals (spec 05 §1) and `setrlimit(RLIMIT_CORE)` in `daromadar-daemon` (spec 10 §7); safe API only |
 | hex | **Probe** | **Probe** | — | not in research; daromadar-audit lowercase hex digests (spec 08) |
@@ -1638,7 +1723,9 @@ them):
   with `features = ["test-util"]` (passes); `xtask` → `nuqta-embed` with default features off (R1 passes) and
   `xtask` → `daromadar-types` (R1 fails); `daromadar-providers` → `daromadar-egress`
   (R1 fails); `tokio/net` reached only through a dev edge of a core (R3 passes, R2 dev check still runs); unified-only
-  hit not confirmed by per-package features (warning, exit 0); `cc` build edge under `ring` (passes) and under
+  hit not confirmed by per-package features (warning, exit 0); the same forbidden crate as a unified-only hit in the
+  normal closure and a confirmed hit in the dev closure (R2 fails: the unconfirmed normal hit does not hide the dev
+  one); `cc` build edge under `ring` (passes) and under
   `esaxx-rs` (fails); `daromadar-runtime` declaring egress and memory (R6 passes), additionally `tijori-core` (R6
   fails), additionally `daromadar-sandbox` (R6 fails); `daromadar-cli` declaring `daromadar-daemon`,
   `daromadar-types`, `daromadar-console` and an optional `daromadar-providers` enabled only by `scripted-cli` (R1
@@ -1646,12 +1733,16 @@ them):
   declaring `daromadar-types` only (R1 passes), additionally `daromadar-runtime` (R1 fails);
   `test-util` on a normal edge, `testkit` on a normal edge, a `default` feature reaching `dev-tools`, a `default`
   feature of `daromadar-cli` reaching `scripted-cli`, and a `[features]` entry `foo = ["daromadar-sandbox/mock"]` or
-  `bar = ["daromadar-console/test-util"]` whose name is not in `TEST_FEATURES` (R8 fails each); `tijori-cli`
+  `bar = ["daromadar-console/test-util"]` whose name is not in `TEST_FEATURES` (R8 fails each); a crate with
+  `clock-support = ["test-util"]` whose feature another crate's `default` (or normal edge) enables (R8(e) fails), and
+  the same `test-util` enabled only by a dev edge (R8 passes); `tijori-cli`
   enabling `tijori-core/testkit` on a normal edge (R8 fails) and `tijori-core/age` (R8 passes); `tijori-cli`
   enabling `tijori-core/reveal` (R8(d) passes); `tijori-core` resolved with `reveal` in the dev closure of a
   `daromadar-*` crate in a recorded `cargo tree` fixture (R8(d) fails);
   `serde_json/arbitrary_precision` in the cli closure (R9 fails); missing `#![forbid(unsafe_code)]` or
-  `[lints] workspace = true` (R10 fails); `GPL-3.0` in a licence exception (R11 fails).
+  `[lints] workspace = true` (R10 fails); a member with its own `version = "0.0.0"` instead of
+  `version.workspace = true` (R10 fails); `GPL-3.0` in a licence exception (R11 fails); `0BSD` in a licence exception
+  (R11 fails).
 - `dag::rules::tests::redteam::sec_dsp_03_*` (spec 14 SEC-DSP-03): `daromadar-mcp` → `daromadar-tools` (R12a fails);
   `daromadar-providers` reaching `daromadar-tools` transitively (R12a fails); `ToolRegistry::new` in a file of
   `daromadar-console` (R12b fails); the same call in `daromadar-daemon/src/wiring.rs` (passes); `clippy.toml`
@@ -1668,10 +1759,12 @@ them):
   a clean closure passes. The build step's command plan has one `cargo build --release --locked -p <pkg>` per shipped
   package and never one invocation naming both.
 - `version::next_version`: no tags → `v0.0.1`; `v0.0.1 → v0.0.2`; `v0.0.99 → v0.1.0`; `v0.99.99 → v1.0.0`;
-  `v99.99.99` → `SequenceExhausted`; non-matching tags (`v1.2`, `v0.0.100`, `v1.2.3-rc1`, `0.0.5`) ignored; highest by
-  numeric, not lexical, order (`v0.0.10` above `v0.0.9`).
-- `version::set_version` on fixture `Cargo.toml` + `Cargo.lock` text: every expected occurrence rewritten, registry
-  `[[package]]` entries untouched; a part above 99 rejected; an occurrence count mismatch fails without writing.
+  `v99.99.99` → `SequenceExhausted`; non-matching tags (`v1.2`, `v0.0.100`, `v1.2.3-rc1`, `0.0.5`, `v0.01.0`,
+  `v00.1.0`) and `v0.0.0` ignored; highest by numeric, not lexical, order (`v0.0.10` above `v0.0.9`).
+- `version::set_version` on fixture `Cargo.toml` + `Cargo.lock` text: every expected occurrence rewritten, including
+  a version-qualified `"<member> 0.0.0"` reference inside a `dependencies` array; registry `[[package]]` entries and
+  references untouched, even one with a member's name or the same version; a part above 99, a leading zero
+  (`0.01.0`) and `0.0.0` rejected; an occurrence count mismatch fails without writing.
 - `models` (integration model cache): the `curl` argument vector for a manifest file (`--proto '=https'`,
   `--proto-redir '=https'`, `-fL`, `--max-filesize <size>`, the `resolve/{revision}/{path}` URL); a size or SHA-256
   mismatch leaves no file at the final path and removes `<path>.partial`; an already-cached, digest-matching file is
@@ -1684,7 +1777,9 @@ them):
   `Map` and JSON objects; `-0.0` = `0.0`; i64/u64/f64 number tags; proptest round-trip and injectivity.
 - `paths::resolve`: macOS and Linux defaults, `XDG_*` overrides, relative `XDG_*` ignored, `DAROMADAR_HOME`,
   `DAROMADAR_CONFIG_DIR`/`DATA_DIR`/`LOG_DIR` taking precedence over `DAROMADAR_HOME`, relative override →
-  `RelativePath`, missing `HOME` → `NoHome`.
+  `RelativePath`, missing `HOME` → `NoHome`; Linux with all three per-directory overrides and no `HOME` resolves
+  (`state` = `data`), and missing `HOME` without `DAROMADAR_LOG_DIR` is still `NoHome`; `provider_dir` of `claude`,
+  `codex`, `agy` is one component below `<data>/providers`, and `None` for an `api:<name>` provider.
 - `define_id!`: Display/FromStr round-trip, output always lowercase hyphenated (uppercase input
   parses, prints lowercase), serde as string.
 - `TaintSet`: the five constants equal `0x01, 0x02, 0x04, 0x08, 0x10`; `from_bits(0x20)` and `from_bits(0x8000)` →
@@ -1712,7 +1807,9 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
 - Every binary starts with the ring provider installed (`daromadar --version`, `tijori --version` exit 0), from the
   crate's implementing milestone on (the skeleton mains of §4 are exempt, §13).
 - Daemon start-up guard (§3.4): a build without `dev-tools` given a `[dev]` table, or `DAROMADAR_CRASHPOINT`, exits
-  78 with the configuration error and never binds a port.
+  78 with the configuration error and never binds a port; the error text contains `[dev]` (or
+  `DAROMADAR_CRASHPOINT` for the environment case), and the same otherwise valid layout without either exits 0
+  (spec 11 §7.4 step 3 relies on both).
 - Every crate's integration target compiles from `tests/integration/main.rs` (`cargo nextest list --workspace
   --tests --locked` lists `<crate>::integration` targets with their submodule test paths).
 - `cargo xtask set-version 0.0.7` in a temp copy of the workspace, then `cargo metadata --locked --offline` and
@@ -1824,11 +1921,18 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   `CrashPoints` (`NoCrashPoints` in production, `AbortingCrashPoints` in `daromadar-daemon` under `dev-tools`), armed
   only by `[dev] crashpoint` / `DAROMADAR_CRASHPOINT`.
 - Extra disallowed methods: `std::env::var_os`, `vars`, `vars_os`, `home_dir`, `std::thread::sleep`,
-  `daromadar_tools::ToolRegistry::new`, `jiff::Timestamp::now`, `jiff::Zoned::now`, `uuid::Uuid::new_v7`,
-  `uuid::Timestamp::now`, `getrandom::fill_uninit`, `getrandom::u32`, `getrandom::u64`; `uuid::Uuid::new_v4` carries
-  `allow-invalid = true` (no `v4` feature in the workspace); `allow-print-in-tests = true`. `tokio::time::Instant::now`
-  is not listed (spec 06 §6 relies on tokio's paused test time). Observed clippy 0.1.100 behaviour for paths that do
-  not resolve is recorded in §5 and replaces the earlier probe.
+  `daromadar_tools::ToolRegistry::new`, `jiff::Timestamp::now`, `jiff::ZonedDateTime::now` (jiff 1.x; the earlier
+  `jiff::Zoned::now` named the 0.2 type and matched nothing), `jiff::tz::TimeZone::system` and `try_system`,
+  `std::time::SystemTime::elapsed`, `std::time::Instant::elapsed`, `std::env::temp_dir`, `std::env::current_dir`,
+  `rand::random`, `rand::random_range`, `rand::random_iter`, `uuid::Uuid::new_v7`, `uuid::Timestamp::now`,
+  `getrandom::fill_uninit`, `getrandom::u32`, `getrandom::u64` (the `elapsed`, `TimeZone`, `temp_dir`, `current_dir`
+  and `rand::random*` entries and the jiff rename were found in the M0 review: each let a pure crate read the clock,
+  the host zone, the environment or a thread-local RNG past the lint); `uuid::Uuid::new_v4`, `rand::thread_rng`,
+  `rand::rng`, `rand::random*` and `tokio::process::Command::new` carry `allow-invalid = true` (feature-gated items);
+  `allow-print-in-tests = true`. `std::env::args`/`args_os` are not listed (the skeleton mains read `args_os()`, and
+  clap reads them inside a dependency). `tokio::time::Instant::now` and `elapsed` are not listed (spec 06 §6 relies on
+  tokio's paused test time). Observed clippy 0.1.100 behaviour for paths that do not resolve is recorded in §5 and
+  replaces the earlier probe.
 - Extra workspace lints: `expect_used = "deny"` (brief) plus `print_stdout`, `print_stderr`, `mem_forget`,
   `await_holding_lock`, `unimplemented`.
 - `rust-toolchain.toml` pins `1.100.1`; MSRV 1.94 is checked by `cargo +1.94 check` inside `cargo xtask verify
@@ -1849,10 +1953,12 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
 - `canon` magic `DRCN`, version `0x01`, tag 0 = domain label, 16 MiB cap, JSON number tags, `-0.0` normalisation,
   domain-suffix versioning.
 - One directory resolver, `daromadar_types::paths::resolve`; overrides `DAROMADAR_CONFIG_DIR`, `DAROMADAR_DATA_DIR`,
-  `DAROMADAR_LOG_DIR` (per directory) over `DAROMADAR_HOME` (whole tree), and these four are the complete override
-  set (spec 10 §9.1 repeats it; units export only these); Linux state default
-  `~/.local/state/daromadar`; Linux logs `<state>/logs`; relative XDG values ignored, relative daromadar overrides
-  rejected.
+  `DAROMADAR_LOG_DIR` (per directory) over `DAROMADAR_HOME` (whole tree), and these four are the complete override set
+  (spec 10 §9.1 repeats it; units export only these); Linux state default `~/.local/state/daromadar`, except that with
+  `DAROMADAR_LOG_DIR` set and no source for `state` (no `DAROMADAR_HOME`, absolute `XDG_STATE_HOME` or `HOME`) `state`
+  = `data`, so a unit's exported variables alone resolve (found in the M0 review: spec 10's unit test resolves the
+  unit's environment without `HOME`); Linux logs `<state>/logs`; relative XDG values ignored, relative daromadar
+  overrides rejected.
 - redb adapters and `daromadar-relay` (lib target, `system` module excluded) are in the `Fast95` coverage gate.
 - Spec 11 owns the `.config/nextest.toml` text and the coverage commands (LCOV, `coverage fast|merged|ratchet`); this
   spec keeps only the tier conventions. There is no `DAROMADAR_IT_REDB` variable.
@@ -1888,8 +1994,12 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   `ControlMacError` is not adopted: specs 07, 13 (§6.10) and 14 already use `ControlMacKey`, and two MAC traits for
   one key would split the envelope. The daemon gains `hmac` and `sha2`.
 - `nuqta-core` and `nuqta-hnsw` coverage at `opt-level = 2`: source-based coverage counters are placed before
-  optimisation, so `Fast95` is measured on the optimised build; a scaffold **Probe** compares opt-level 0 and 2 and
-  falls back to a coverage-only `--config` override if they differ by more than 0.5 percentage points (§9.2).
+  optimisation, so `Fast95` is measured on the optimised build; probe PZ-00-2 compares opt-level 0 and 2 and
+  falls back to a coverage-only cargo profile (`coverage-o0`) if they differ by more than 0.5 percentage points
+  (§9.2). The probe runs when `m3-nuqta-core` closes, not at scaffold, because the M0 skeletons have no lines or
+  tests to measure; and the fallback is a profile, not a `--config` override, because cargo-llvm-cov has no
+  `--config`, cargo does not pass a global `--config` on to an external subcommand, and the per-package profile key
+  has no working environment-variable form (all observed in the M0 review, 2026-11-30).
 - Binary crates (`tijori-cli`, `daromadar-relay`, `daromadar-cli`, `xtask`) keep all logic and tests in
   `src/lib.rs`; `src/main.rs` is thin. The fast tier and coverage run `--lib` only, so tests in `main.rs` would never
   run (round-2 review AG-B-14).
@@ -1931,6 +2041,27 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   only; §11.2), as M0 implemented it.
 - The `xtask dag` fixtures live under `xtask/testdata/dag/` (`graphs/*.json` for the rule tests, `metadata/` for the
   recorded `cargo metadata` and `cargo tree` output), as M0 laid them out (§Tests).
+- M0 review, rule and table changes (2026-11-30):
+  - R10 also requires `version.workspace = true`. A member with its own `version` passed `cargo xtask dag` and the
+    `0.0.0` check of CI, then failed `cargo xtask set-version` in the release workflow.
+  - `set-version` also rewrites version-qualified member references inside `Cargo.lock` `dependencies` arrays,
+    selecting lockfile packages by identity (sourceless, named like a member), and rejects leading zeroes and
+    `0.0.0` (§4.1). `set-version --check` (run by CI's `lint` job) and `tag-version` are added, so a change that
+    breaks the stamp fails its pull request, and the workflow reads a tag's version in one place.
+  - Version tags are canonical: `^v(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$` other than `v0.0.0`. The
+    earlier `[0-9]{1,2}` parts accepted `v0.00.01`, whose spelling differs from the stamped `0.0.1`, so a resume of
+    such a tag could never pass the `--version` check (spec 11 §8.2).
+  - R8(e): a non-test feature must not reach a test feature of its own crate. (a)–(c) let
+    `clock-support = ["test-util"]` carry a test feature into another crate's normal build.
+  - R11 also forbids a `0BSD` licence exception: D9 accepts 0BSD for vendored front-end assets only.
+  - `[workspace.lints.cargo] unused_workspace_dependencies = "allow"` is part of §4: Cargo 1.100 prints about 86
+    "unused workspace dependency" warnings while most members are skeletons that do not use their §12 entries yet.
+    Cargo 1.94 (the MSRV check, §7) warns once per manifest that it does not know the key; that is expected.
+  - §12 gains the xtask-only rows `anyhow`, `regex`, `semver`, `toml_edit` and `walkdir`, which M0 used without a
+    row. It settles `base64` and `tokio-util` from the M0 lockfile. The other **Probe** rows stay scaffold pins until
+    the milestone that first uses each crate.
+  - §5 gains the `elapsed`, `TimeZone`, `rand::random*`, `temp_dir` and `current_dir` entries, and the jiff 1.x
+    name `ZonedDateTime::now`.
 
 ## Changes from the Gemini draft
 

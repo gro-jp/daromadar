@@ -19,9 +19,13 @@
 //! unreachable, or a missing `psql`, is always an error (spec 11 §5.3: an explicitly configured
 //! service that is down is an error whatever `REQUIRED` says).
 //!
-//! **`it-clean`** drops leftover `it_*` test databases (for example after a run with
-//! `DAROMADAR_IT_KEEP=1` or a crashed test). It keeps the test roles and never deletes the model
-//! cache directory.
+//! **`it-clean`** drops leftover test databases of the integration harness (for example after a run
+//! with `DAROMADAR_IT_KEEP=1` or a crashed test): only databases named exactly
+//! `it_<crate>_<pid>_<n>` ([`pg::is_test_database`]), owned by `daromadar_owner` and with no
+//! connected session, and never `WITH (FORCE)`. Every other `it_*` database (a foreign
+//! `it_reporting`, one of another owner, one in use, or one a session reaches between the listing
+//! and the drop) is listed with the reason and left alone (spec 11 §5.4). It keeps the test roles and
+//! never deletes the model cache directory.
 //!
 //! Example (local PostgreSQL with a superuser `postgres`):
 //!
@@ -155,17 +159,29 @@ pub fn setup(exec: &mut dyn Exec, env: &EnvView) -> anyhow::Result<()> {
 /// As [`run`].
 pub fn clean(exec: &mut dyn Exec, env: &EnvView) -> anyhow::Result<()> {
     if let Some(url) = admin_url(env, "it-clean")? {
-        let leftovers: Vec<String> = pg::rows(&pg::query(exec, &url, pg::LEFTOVER_DATABASES_SQL)?)
-            .into_iter()
-            .filter(|name| pg::is_test_database(name))
-            .collect();
-        for name in &leftovers {
-            pg::query(exec, &url, &pg::drop_database_sql(name))?;
-            output::notice(&format!("it-clean: dropped {name}"));
+        let listed = pg::classify(&pg::query(exec, &url, pg::LEFTOVER_DATABASES_SQL)?);
+        let (mut dropped, mut kept) = (0_usize, 0_usize);
+        for leftover in &listed {
+            match leftover {
+                pg::Leftover::Drop(name) => match pg::drop_database(exec, &url, name)? {
+                    pg::DropOutcome::Dropped => {
+                        dropped += 1;
+                        output::notice(&format!("it-clean: dropped {name}"));
+                    }
+                    pg::DropOutcome::InUse => {
+                        kept += 1;
+                        output::notice(&format!("it-clean: skipped {name} (in use)"));
+                    }
+                },
+                pg::Leftover::Keep { name, reason } => {
+                    kept += 1;
+                    output::notice(&format!("it-clean: left {name} ({reason})"));
+                }
+            }
         }
         output::notice(&format!(
-            "it-clean: {} leftover test database(s) dropped; test roles kept",
-            leftovers.len()
+            "it-clean: {dropped} leftover test database(s) dropped, {kept} other it_* database(s) \
+             left alone; test roles kept"
         ));
     }
     if let Some(dir) = env.get(MODELS_DIR) {
@@ -301,16 +317,144 @@ mod tests {
     }
 
     #[test]
-    fn clean_drops_only_test_databases() {
+    fn clean_drops_only_idle_harness_databases_of_the_owner_role() {
         let mut exec = FakeExec::new();
-        exec.reply(0, "it_zaamin_pg_77_0\nit_Weird\nit_tijori_pg_8_3\n", "");
+        exec.reply(
+            0,
+            "it_reporting|f|f\nit_zaamin_pg_77_0|t|f\nit_analytics_2025|t|f\nit_Weird|t|f\n\
+             it_tijori_pg_8_3|t|f\nit_tijori_pg_9_3|f|f\nit_tijori_pg_10_3|t|t\n",
+            "",
+        );
         clean(&mut exec, &EnvView::isolated([(PG_URL, URL)])).unwrap();
         assert_eq!(
             sql_of(&exec)[1..],
             [
-                "DROP DATABASE IF EXISTS \"it_zaamin_pg_77_0\" WITH (FORCE)".to_owned(),
-                "DROP DATABASE IF EXISTS \"it_tijori_pg_8_3\" WITH (FORCE)".to_owned(),
+                "DROP DATABASE IF EXISTS \"it_zaamin_pg_77_0\"".to_owned(),
+                "DROP DATABASE IF EXISTS \"it_tijori_pg_8_3\"".to_owned(),
             ]
         );
+        assert!(exec.lines().iter().all(|l| !l.contains("FORCE")));
+    }
+
+    #[test]
+    fn clean_skips_a_database_that_a_session_reached_meanwhile() {
+        let mut exec = FakeExec::new();
+        exec.reply(
+            0,
+            "it_reporting|t|f\nit_zaamin_pg_77_0|t|f\nit_analytics_2025|t|f\n",
+            "",
+        )
+        .reply(
+            1,
+            "",
+            "ERROR:  55006: database \"it_zaamin_pg_77_0\" is being accessed by other users\n",
+        );
+        clean(&mut exec, &EnvView::isolated([(PG_URL, URL)])).unwrap();
+        assert_eq!(
+            sql_of(&exec)[1..],
+            ["DROP DATABASE IF EXISTS \"it_zaamin_pg_77_0\"".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_query_password_never_reaches_a_message() {
+        let url = "postgres://postgres@127.0.0.1:5432/postgres?password=QSECRET&sslmode=disable";
+        let mut exec = FakeExec::new();
+        exec.reply(0, "150008\n", "");
+        let err = setup(&mut exec, &EnvView::isolated([(PG_URL, url)]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("PostgreSQL 16 is the supported minimum"),
+            "{err}"
+        );
+        assert!(!err.contains("QSECRET"), "{err}");
+        assert!(exec.lines().iter().all(|l| !l.contains("QSECRET")));
+        let err = setup(
+            &mut FakeExec::new(),
+            &EnvView::isolated([(PG_URL, "postgres://u:UPW@h/db?password=QPW")]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains("UPW") && !err.contains("QPW"), "{err}");
+    }
+
+    /// Slow tier, against a real server: needs `DAROMADAR_IT_PG_URL` (a superuser) and skips
+    /// without it unless `DAROMADAR_IT_REQUIRED=1` (spec 11 §5.3).
+    mod slow {
+        use super::*;
+        use crate::verify::exec::SystemExec;
+
+        /// `url` with its database replaced by `db`.
+        fn with_database(url: &str, db: &str) -> String {
+            let (base, query) = url
+                .split_once('?')
+                .map_or((url, None), |(b, q)| (b, Some(q)));
+            let host_start = base.find("://").map_or(0, |i| i + 3);
+            let path_start = base[host_start..]
+                .find('/')
+                .map_or(base.len(), |i| i + host_start);
+            let query = query.map(|q| format!("?{q}")).unwrap_or_default();
+            format!("{}/{db}{query}", &base[..path_start])
+        }
+
+        #[test]
+        fn it_clean_drops_only_idle_owner_databases_and_keeps_sessions() {
+            let env = EnvView::process();
+            let Some(text) = env.get(PG_URL) else {
+                assert!(!env.flag(REQUIRED), "{PG_URL} is unset and {REQUIRED}=1");
+                return;
+            };
+            let url = PgUrl::parse(&text).unwrap();
+            let mut exec = SystemExec::new();
+            setup(&mut exec, &EnvView::isolated([(PG_URL, text.as_str())])).unwrap();
+            let pid = std::process::id();
+            let foreign = format!("it_reporting_{pid}");
+            let busy = format!("it_zaamin_pg_{pid}_1");
+            let idle = format!("it_zaamin_pg_{pid}_2");
+            let sql = |s: &str| pg::query(&mut SystemExec::new(), &url, s).unwrap();
+            sql(&format!("CREATE DATABASE \"{foreign}\""));
+            sql(&format!("CREATE DATABASE \"{busy}\" OWNER {OWNER_ROLE}"));
+            sql(&format!("CREATE DATABASE \"{idle}\" OWNER {OWNER_ROLE}"));
+            // An open session on `busy`: psql reading from a pipe that stays open.
+            let session_url = with_database(&url.without_password(), &busy);
+            let mut session = std::process::Command::new("psql")
+                .args(["-X", "-q", "-d", &session_url])
+                .envs(url.password().map(|p| ("PGPASSWORD", p)))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let connected = (0..100).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                sql(&format!(
+                    "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE datname = '{busy}'"
+                ))
+                .trim()
+                    != "0"
+            });
+            assert!(connected, "the session on {busy} never connected");
+
+            clean(&mut exec, &EnvView::isolated([(PG_URL, text.as_str())])).unwrap();
+            let exists = |name: &str| {
+                sql(&format!(
+                    "SELECT count(*) FROM pg_catalog.pg_database WHERE datname = '{name}'"
+                ))
+                .trim()
+                    == "1"
+            };
+            assert!(exists(&foreign), "a foreign it_* database was dropped");
+            assert!(exists(&busy), "a database in use was dropped");
+            assert!(!exists(&idle), "the idle harness database was kept");
+            assert!(
+                session.try_wait().unwrap().is_none(),
+                "the session was terminated"
+            );
+
+            drop(session.stdin.take());
+            let _ = session.wait();
+            sql(&format!("DROP DATABASE IF EXISTS \"{foreign}\""));
+            sql(&format!("DROP DATABASE IF EXISTS \"{busy}\""));
+        }
     }
 }

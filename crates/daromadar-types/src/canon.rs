@@ -119,9 +119,15 @@ pub enum Value<'a> {
     /// `count:u32be`, then per element `len:u32be bytes`, in the given order.
     List(Vec<Value<'a>>),
     /// Like `List`, elements sorted by encoded bytes; a duplicate is [`CanonError::DuplicateElement`].
+    ///
+    /// The size budget is checked while the elements are encoded, before they are sorted, so a set
+    /// that is both too large and has a duplicate is [`CanonError::TooLarge`].
     Set(Vec<Value<'a>>),
     /// `count:u32be`, then per entry `klen k vlen v`, sorted by key bytes; a duplicate key is
     /// [`CanonError::DuplicateKey`].
+    ///
+    /// As with `Set`, a map that is both too large and has a duplicate key is
+    /// [`CanonError::TooLarge`].
     Map(Vec<(Value<'a>, Value<'a>)>),
     /// The `jv` JSON encoding: tagged null/bool/number/string/array/object, object keys sorted.
     Json(&'a serde_json::Value),
@@ -171,8 +177,14 @@ impl Encoder {
     /// Writes field `tag` (1..=255, greater than every tag written before).
     pub fn field(&mut self, tag: u8, v: Value<'_>) -> Result<&mut Self, CanonError> {
         self.check_tag(tag)?;
+        // The value may use what is left of MAX_LEN after everything already written and this
+        // field's header; the budget is passed down so no nested part copies past it.
+        let budget = MAX_LEN
+            .saturating_sub(HEADER_LEN)
+            .saturating_sub(self.buf.len())
+            .saturating_sub(FIELD_HEADER_LEN);
         let mut value = Vec::new();
-        encode_value(&v, &mut value)?;
+        encode_value(&v, &mut value, budget)?;
         if HEADER_LEN + self.buf.len() + FIELD_HEADER_LEN + value.len() > MAX_LEN {
             return Err(CanonError::TooLarge);
         }
@@ -379,95 +391,123 @@ fn put_len(buf: &mut Vec<u8>, n: usize) {
     buf.extend_from_slice(&n.to_be_bytes());
 }
 
-fn check_len(out: &[u8]) -> Result<(), CanonError> {
-    if out.len() > MAX_LEN {
+/// `TooLarge` if `out` has grown past `limit`.
+fn check_len(out: &[u8], limit: usize) -> Result<(), CanonError> {
+    if out.len() > limit {
         Err(CanonError::TooLarge)
     } else {
         Ok(())
     }
 }
 
-fn put_count(out: &mut Vec<u8>, n: usize) -> Result<(), CanonError> {
-    if n > MAX_LEN {
+/// Appends a `count:u32be`, refusing a count above [`MAX_LEN`] or no room left under `limit`.
+fn put_count(out: &mut Vec<u8>, n: usize, limit: usize) -> Result<(), CanonError> {
+    if n > MAX_LEN || out.len().saturating_add(4) > limit {
         return Err(CanonError::TooLarge);
     }
     put_len(out, n);
     Ok(())
 }
 
-fn encode_value(v: &Value<'_>, out: &mut Vec<u8>) -> Result<(), CanonError> {
+/// What is left for one element after `used` bytes and `overhead` bytes of length prefixes.
+fn remaining(limit: usize, used: usize, overhead: usize) -> usize {
+    limit.saturating_sub(used).saturating_sub(overhead)
+}
+
+/// Encodes `v` onto `out`. `limit` is the most bytes `out` may reach: every part checks it before
+/// it copies, and aggregates check the running total after each element, so an oversized value
+/// fails as soon as the budget is spent. The work is bounded by `limit` (times the nesting depth,
+/// since nested elements are encoded into a temporary buffer first), never by how many times a
+/// borrowed buffer is repeated in the input.
+fn encode_value(v: &Value<'_>, out: &mut Vec<u8>, limit: usize) -> Result<(), CanonError> {
     match v {
         Value::Bool(b) => out.push(u8::from(*b)),
         Value::U32(n) => out.extend_from_slice(&n.to_be_bytes()),
         Value::U64(n) => out.extend_from_slice(&n.to_be_bytes()),
         Value::I64(n) => out.extend_from_slice(&n.to_be_bytes()),
-        Value::Bytes(b) => put_raw(out, b)?,
-        Value::Str(s) => put_raw(out, s.as_bytes())?,
+        Value::Bytes(b) => put_raw(out, b, limit)?,
+        Value::Str(s) => put_raw(out, s.as_bytes(), limit)?,
         Value::Uuid(u) => out.extend_from_slice(u.as_bytes()),
         Value::Digest(d) => out.extend_from_slice(&d[..]),
-        Value::Record(r) => out.extend_from_slice(&r.bytes),
+        Value::Record(r) => put_raw(out, &r.bytes, limit)?,
         Value::List(items) => {
-            put_count(out, items.len())?;
+            put_count(out, items.len(), limit)?;
             for item in items {
                 let mut elem = Vec::new();
-                encode_value(item, &mut elem)?;
-                put_elem(out, &elem)?;
+                encode_value(item, &mut elem, remaining(limit, out.len(), 4))?;
+                put_elem(out, &elem, limit)?;
             }
         }
         Value::Set(items) => {
-            let mut elems = items
-                .iter()
-                .map(|item| {
-                    let mut elem = Vec::new();
-                    encode_value(item, &mut elem).map(|()| elem)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            // count, then `len elem` per element; the total does not depend on the order, so it
+            // is checked here, before sorting.
+            let mut used = out.len().saturating_add(4);
+            let mut elems = Vec::with_capacity(items.len());
+            for item in items {
+                let mut elem = Vec::new();
+                encode_value(item, &mut elem, remaining(limit, used, 4))?;
+                used = used.saturating_add(4).saturating_add(elem.len());
+                if used > limit {
+                    return Err(CanonError::TooLarge);
+                }
+                elems.push(elem);
+            }
             elems.sort_unstable();
             if elems.windows(2).any(|w| w[0] == w[1]) {
                 return Err(CanonError::DuplicateElement);
             }
-            put_count(out, elems.len())?;
+            put_count(out, elems.len(), limit)?;
             for elem in &elems {
-                put_elem(out, elem)?;
+                put_elem(out, elem, limit)?;
             }
         }
         Value::Map(entries) => {
-            let mut pairs = entries
-                .iter()
-                .map(|(k, v)| {
-                    let (mut kb, mut vb) = (Vec::new(), Vec::new());
-                    encode_value(k, &mut kb)?;
-                    encode_value(v, &mut vb)?;
-                    Ok((kb, vb))
-                })
-                .collect::<Result<Vec<_>, CanonError>>()?;
+            let mut used = out.len().saturating_add(4);
+            let mut pairs = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let (mut kb, mut vb) = (Vec::new(), Vec::new());
+                encode_value(k, &mut kb, remaining(limit, used, 8))?;
+                encode_value(
+                    v,
+                    &mut vb,
+                    remaining(limit, used, 8).saturating_sub(kb.len()),
+                )?;
+                used = used
+                    .saturating_add(8)
+                    .saturating_add(kb.len())
+                    .saturating_add(vb.len());
+                if used > limit {
+                    return Err(CanonError::TooLarge);
+                }
+                pairs.push((kb, vb));
+            }
             pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             if pairs.windows(2).any(|w| w[0].0 == w[1].0) {
                 return Err(CanonError::DuplicateKey);
             }
-            put_count(out, pairs.len())?;
+            put_count(out, pairs.len(), limit)?;
             for (k, v) in &pairs {
-                put_elem(out, k)?;
-                put_elem(out, v)?;
+                put_elem(out, k, limit)?;
+                put_elem(out, v, limit)?;
             }
         }
-        Value::Json(j) => encode_json(j, out)?,
+        Value::Json(j) => encode_json(j, out, limit)?,
     }
-    check_len(out)
+    check_len(out, limit)
 }
 
-/// Appends raw bytes, refusing before copying anything that would pass [`MAX_LEN`].
-fn put_raw(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CanonError> {
-    if out.len().saturating_add(bytes.len()) > MAX_LEN {
+/// Appends raw bytes, refusing before copying anything that would pass `limit`.
+fn put_raw(out: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), CanonError> {
+    if out.len().saturating_add(bytes.len()) > limit {
         return Err(CanonError::TooLarge);
     }
     out.extend_from_slice(bytes);
     Ok(())
 }
 
-/// Appends `len:u32be bytes`, refusing before copying anything that would pass [`MAX_LEN`].
-fn put_elem(out: &mut Vec<u8>, elem: &[u8]) -> Result<(), CanonError> {
-    if out.len().saturating_add(4).saturating_add(elem.len()) > MAX_LEN {
+/// Appends `len:u32be bytes`, refusing before copying anything that would pass `limit`.
+fn put_elem(out: &mut Vec<u8>, elem: &[u8], limit: usize) -> Result<(), CanonError> {
+    if out.len().saturating_add(4).saturating_add(elem.len()) > limit {
         return Err(CanonError::TooLarge);
     }
     put_len(out, elem.len());
@@ -488,7 +528,9 @@ mod jv {
     pub(super) const OBJECT: u8 = 0x08;
 }
 
-fn encode_json(v: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), CanonError> {
+/// Appends the `jv` encoding of `v` to `out`, never letting `out` pass `limit` (see
+/// [`encode_value`]).
+fn encode_json(v: &serde_json::Value, out: &mut Vec<u8>, limit: usize) -> Result<(), CanonError> {
     use serde_json::Value as J;
     match v {
         J::Null => out.push(jv::NULL),
@@ -511,27 +553,27 @@ fn encode_json(v: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), CanonErro
         }
         J::String(s) => {
             out.push(jv::STRING);
-            put_elem(out, s.as_bytes())?;
+            put_elem(out, s.as_bytes(), limit)?;
         }
         J::Array(items) => {
             out.push(jv::ARRAY);
-            put_count(out, items.len())?;
+            put_count(out, items.len(), limit)?;
             for item in items {
-                encode_json(item, out)?;
+                encode_json(item, out, limit)?;
             }
         }
         J::Object(map) => {
             out.push(jv::OBJECT);
             let mut entries: Vec<_> = map.iter().collect();
             entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            put_count(out, entries.len())?;
+            put_count(out, entries.len(), limit)?;
             for (key, value) in entries {
-                put_elem(out, key.as_bytes())?;
-                encode_json(value, out)?;
+                put_elem(out, key.as_bytes(), limit)?;
+                encode_json(value, out, limit)?;
             }
         }
     }
-    check_len(out)
+    check_len(out, limit)
 }
 
 #[cfg(test)]
@@ -912,29 +954,129 @@ mod tests {
             Value::Set(vec![Value::Bytes(&over)]),
             Value::Map(vec![(Value::Bytes(b"k"), Value::Bytes(&over))]),
         ] {
-            assert_eq!(encode_value(&v, &mut Vec::new()), Err(CanonError::TooLarge));
+            assert_eq!(
+                encode_value(&v, &mut Vec::new(), MAX_LEN),
+                Err(CanonError::TooLarge)
+            );
         }
         let s = String::from_utf8(vec![b'x'; MAX_LEN]).unwrap();
         assert_eq!(
-            encode_value(&Value::Str(&s), &mut vec![0]),
+            encode_value(&Value::Str(&s), &mut vec![0], MAX_LEN),
             Err(CanonError::TooLarge)
         );
         let json = serde_json::Value::String(s);
         assert_eq!(
-            encode_value(&Value::Json(&json), &mut Vec::new()),
+            encode_value(&Value::Json(&json), &mut Vec::new(), MAX_LEN),
             Err(CanonError::TooLarge)
         );
         let mut out = vec![0u8; MAX_LEN - 3];
-        assert_eq!(put_elem(&mut out, b""), Err(CanonError::TooLarge));
+        assert_eq!(put_elem(&mut out, b"", MAX_LEN), Err(CanonError::TooLarge));
         assert_eq!(out.len(), MAX_LEN - 3, "nothing appended");
         assert_eq!(
-            put_count(&mut Vec::new(), MAX_LEN + 1),
+            put_count(&mut Vec::new(), MAX_LEN + 1, MAX_LEN),
             Err(CanonError::TooLarge)
         );
         let mut full = vec![0u8; MAX_LEN];
-        assert_eq!(check_len(&full), Ok(()));
+        assert_eq!(check_len(&full, MAX_LEN), Ok(()));
         full.push(0);
-        assert_eq!(check_len(&full), Err(CanonError::TooLarge));
+        assert_eq!(check_len(&full, MAX_LEN), Err(CanonError::TooLarge));
+        assert_eq!(
+            put_count(&mut vec![0u8; 7], 0, 10),
+            Err(CanonError::TooLarge)
+        );
+    }
+
+    fn field_1(v: Value<'_>) -> Result<Vec<u8>, CanonError> {
+        let mut e = Encoder::new("test.budget")?;
+        e.field(1, v)?;
+        Ok(e.finish())
+    }
+
+    fn dup_set() -> Value<'static> {
+        Value::Set(vec![Value::Str("a"), Value::Str("a")])
+    }
+
+    /// The running total of a map is checked after each entry, so the third entry (which would
+    /// fail with DuplicateElement) is never encoded and the second big value is never copied.
+    #[test]
+    fn map_budget_stops_before_later_entries() {
+        let big = vec![0u8; MAX_LEN / 2];
+        let map = Value::Map(vec![
+            (Value::U64(0), Value::Bytes(&big)),
+            (Value::U64(1), Value::Bytes(&big)),
+            (Value::U64(2), dup_set()),
+        ]);
+        assert_eq!(field_1(map), Err(CanonError::TooLarge));
+        // the same entries, small, still report the duplicate
+        let map = Value::Map(vec![
+            (Value::U64(0), Value::Bytes(b"x")),
+            (Value::U64(2), dup_set()),
+        ]);
+        assert_eq!(field_1(map), Err(CanonError::DuplicateElement));
+    }
+
+    #[test]
+    fn set_budget_stops_before_later_elements() {
+        let big = vec![0u8; MAX_LEN / 2];
+        let set = Value::Set(vec![
+            Value::List(vec![Value::U64(0), Value::Bytes(&big)]),
+            Value::List(vec![Value::U64(1), Value::Bytes(&big)]),
+            dup_set(),
+        ]);
+        assert_eq!(field_1(set), Err(CanonError::TooLarge));
+        // Json values borrow too; repeating one is bounded the same way
+        let json = serde_json::Value::String(String::from_utf8(big).unwrap());
+        let set = Value::Set(vec![
+            Value::List(vec![Value::U64(0), Value::Json(&json)]),
+            Value::List(vec![Value::U64(1), Value::Json(&json)]),
+            dup_set(),
+        ]);
+        assert_eq!(field_1(set), Err(CanonError::TooLarge));
+    }
+
+    #[test]
+    fn budget_covers_counts_and_empty_elements() {
+        // with no room for the count or for an element's length prefix, even empty parts fail
+        for v in [
+            Value::List(vec![]),
+            Value::Set(vec![Value::Bytes(b"")]),
+            Value::Map(vec![(Value::Bytes(b""), Value::Bytes(b""))]),
+        ] {
+            assert_eq!(
+                encode_value(&v, &mut Vec::new(), 3),
+                Err(CanonError::TooLarge)
+            );
+        }
+        assert_eq!(
+            encode_value(
+                &Value::Set(vec![Value::Bytes(b""), Value::Bytes(b"x")]),
+                &mut Vec::new(),
+                12
+            ),
+            Err(CanonError::TooLarge)
+        );
+        let mut out = Vec::new();
+        encode_value(
+            &Value::Set(vec![Value::Bytes(b""), Value::Bytes(b"x")]),
+            &mut out,
+            13,
+        )
+        .unwrap();
+        assert_eq!(out, b"\0\0\0\x02\0\0\0\0\0\0\0\x01x");
+        let inner = Encoder::new("t").unwrap().finish_record();
+        assert_eq!(
+            encode_value(&Value::Record(inner.clone()), &mut Vec::new(), 5),
+            Err(CanonError::TooLarge)
+        );
+        let json = json!([[1], {"k": "v"}]);
+        let mut out = Vec::new();
+        encode_value(&Value::Json(&json), &mut out, MAX_LEN).unwrap();
+        let exact = out.len();
+        assert!(encode_value(&Value::Json(&json), &mut Vec::new(), exact).is_ok());
+        assert_eq!(
+            encode_value(&Value::Json(&json), &mut Vec::new(), exact - 1),
+            Err(CanonError::TooLarge)
+        );
     }
 
     #[test]
@@ -988,6 +1130,72 @@ mod tests {
                 CanonError::TooLarge
             );
         }
+
+        /// The budget left after earlier fields reaches nested map entries.
+        #[test]
+        fn nested_budget_follows_earlier_fields() {
+            let domain = "test.big";
+            let header = HEADER_LEN + FIELD_HEADER_LEN + domain.len() + FIELD_HEADER_LEN;
+            let first = vec![0u8; MAX_LEN - header - 64];
+            let mut e = Encoder::new(domain).unwrap();
+            e.field(1, Value::Bytes(&first)).unwrap();
+            let hundred = [0u8; 100];
+            let dup = Value::Set(vec![Value::Str("a"), Value::Str("a")]);
+            let map = Value::Map(vec![
+                (Value::U64(0), Value::Bytes(&hundred)),
+                (Value::U64(1), dup),
+            ]);
+            assert_eq!(e.field(2, map).unwrap_err(), CanonError::TooLarge);
+            // 59 bytes are left for field 2's value: count 4 + klen 4 + k 8 + vlen 4 + v 39
+            let small = [0u8; 39];
+            let fits = Value::Map(vec![(Value::U64(0), Value::Bytes(&small))]);
+            let mut ok = e.clone();
+            ok.field(2, fits).unwrap();
+            assert_eq!(ok.finish().len(), MAX_LEN);
+            let over = [0u8; 40];
+            let map = Value::Map(vec![(Value::U64(0), Value::Bytes(&over))]);
+            assert_eq!(e.field(2, map).unwrap_err(), CanonError::TooLarge);
+        }
+
+        /// A map whose encoding makes the whole document exactly MAX_LEN is accepted; one byte
+        /// more is TooLarge.
+        #[test]
+        fn map_of_exactly_max_len_is_accepted() {
+            let domain = "test.big";
+            let header = HEADER_LEN + FIELD_HEADER_LEN + domain.len() + FIELD_HEADER_LEN;
+            // count 4, then two entries of klen 4 + k 8 + vlen 4 + v
+            let room = MAX_LEN - header - 4 - 2 * (4 + 8 + 4);
+            let a = vec![1u8; room / 2];
+            let b = vec![2u8; room - room / 2];
+            let mut e = Encoder::new(domain).unwrap();
+            e.field(
+                1,
+                Value::Map(vec![
+                    (Value::U64(1), Value::Bytes(&b)),
+                    (Value::U64(0), Value::Bytes(&a)),
+                ]),
+            )
+            .unwrap();
+            let bytes = e.finish();
+            assert_eq!(bytes.len(), MAX_LEN);
+            assert_eq!(
+                decode(&bytes).unwrap().field(1).unwrap().len(),
+                MAX_LEN - header
+            );
+            let b = vec![2u8; room - room / 2 + 1];
+            let mut e = Encoder::new(domain).unwrap();
+            assert_eq!(
+                e.field(
+                    1,
+                    Value::Map(vec![
+                        (Value::U64(0), Value::Bytes(&a)),
+                        (Value::U64(1), Value::Bytes(&b)),
+                    ]),
+                )
+                .unwrap_err(),
+                CanonError::TooLarge
+            );
+        }
     }
 
     proptest! {
@@ -1003,6 +1211,43 @@ mod tests {
         fn distinct_field_lists_give_distinct_bytes(a in fields_strategy(), b in fields_strategy()) {
             prop_assume!(a != b);
             prop_assert_ne!(encode_fields(&a), encode_fields(&b));
+        }
+
+        /// Set, Map and JSON object bytes do not depend on input order, and their size matches
+        /// the layout (the running budget total equals the bytes written).
+        #[test]
+        fn aggregates_are_permutation_invariant(
+            items in prop::collection::btree_set(prop::collection::vec(any::<u8>(), 0..12), 0..8),
+            rotate in 0usize..8,
+        ) {
+            let items: Vec<Vec<u8>> = items.into_iter().collect();
+            let mut shuffled = items.clone();
+            if !shuffled.is_empty() {
+                let n = rotate % shuffled.len();
+                shuffled.rotate_left(n);
+                shuffled.reverse();
+            }
+            let set = |v: &[Vec<u8>]| field_1(Value::Set(v.iter().map(|b| Value::Bytes(b)).collect()));
+            let a = set(&items).unwrap();
+            prop_assert_eq!(&a, &set(&shuffled).unwrap());
+            let body: usize = items.iter().map(|b| 4 + b.len()).sum();
+            prop_assert_eq!(decode(&a).unwrap().field(1).unwrap().len(), 4 + body);
+
+            let map = |v: &[Vec<u8>]| {
+                field_1(Value::Map(
+                    v.iter().map(|b| (Value::Bytes(b), Value::Bool(b.is_empty()))).collect(),
+                ))
+            };
+            prop_assert_eq!(map(&items).unwrap(), map(&shuffled).unwrap());
+
+            let object = |v: &[Vec<u8>]| {
+                let obj: serde_json::Map<String, serde_json::Value> = v
+                    .iter()
+                    .map(|b| (crate::hex::encode(b), json!(b.len())))
+                    .collect();
+                json_doc(&serde_json::Value::Object(obj))
+            };
+            prop_assert_eq!(object(&items), object(&shuffled));
         }
     }
 }

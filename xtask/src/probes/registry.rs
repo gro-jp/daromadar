@@ -18,7 +18,7 @@ use super::markers::{IdUse, Marker, is_probe_id};
 
 /// Milestone labels a probe may name in `consumers`: `M0` … `M8`, `P`, or a branch name such as
 /// `m6-codex` (spec 11 §3).
-fn is_milestone_label(label: &str) -> bool {
+pub(crate) fn is_milestone_label(label: &str) -> bool {
     let bytes = label.as_bytes();
     match bytes {
         [b'P'] => true,

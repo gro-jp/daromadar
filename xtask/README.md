@@ -32,8 +32,9 @@ coverage gate (spec 00 §9.1, spec 11 §3.1).
 | `fixtures {scrub [<raw-dir> --out <fixture-dir>]\|check}` | scrub captured fixtures; check them for leaked data | M0 | implemented |
 | `probes {list [--check]\|server\|run [--milestone <id>] [--max-turns <n>]}` | live-probe registry; `run` uses subscription quota and asks first | M0 (`list`), P | `list` implemented; `server`, `run` stubs until step P |
 | `it-setup`, `it-clean` | integration roles, databases and the model cache; cleanup | M0, M1, M3 | roles implemented; databases M1, models M3 |
-| `next-version` | prints the next release tag (`v0.0.1` first, each part 0–99) | M0 | implemented |
-| `set-version <x.y.z>` | stamps a release version into the checkout (release workflow only) | M0 | implemented |
+| `next-version` | prints the next release tag (`v0.0.1` first, each part 0–99 without a leading zero; other tags are ignored) | M0 | implemented |
+| `tag-version <tag>` | prints the version of a canonical release tag (`v0.1.9` → `0.1.9`); any other tag fails with exit 1 and prints nothing on standard output (release workflow) | M0 | implemented |
+| `set-version [--check] <x.y.z>` | stamps a release version into the checkout (release workflow only); `--check` stamps a temporary copy instead and checks its lockfile, leaving this checkout untouched (CI `lint` job) | M0 | implemented |
 | `install-tools` | installs cargo-deny, cargo-llvm-cov, cargo-nextest and the 1.94 toolchain; skips what is already installed | M0 | implemented |
 | `ci-images --check` | CI service images match `deploy/compose.yaml`; a no-op until that file exists | M0 | implemented |
 | `invariants [--milestone <Mn>] [--listed]` | spec 14 ids against the red-team tests | M2 | stub |
@@ -57,9 +58,9 @@ flag, reported by clap).
   spec 00 §2's kinds, `coverage` gates by it, and each milestone sets its crates `active = true` when it closes.
 - `src/output.rs` is the only place that prints (the workspace denies `print_stdout` and `print_stderr` elsewhere).
 - `testdata/` holds the recorded `cargo metadata`/`cargo tree` output and synthetic graphs of the `dag` tests, and
-  `testdata/disallowed/`, a crate outside the workspace that calls three disallowed methods. The slow-tier test
+  `testdata/disallowed/`, a crate outside the workspace that calls seven disallowed methods. The slow-tier test
   `tests::slow::clippy_rejects_the_disallowed_methods_fixture` runs `cargo clippy` on it with the repository's
-  `clippy.toml` and expects `disallowed_methods` errors.
+  `clippy.toml` and expects one `disallowed_methods` error per call.
 
 Unit tests run with the fast tier: `cargo nextest run -p xtask --lib`; the slow ones with
 `cargo nextest run -p xtask --lib --profile slow`.

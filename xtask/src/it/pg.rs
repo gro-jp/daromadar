@@ -1,12 +1,22 @@
 //! PostgreSQL access for `it-setup` and `it-clean`, through the `psql` client.
 //!
 //! xtask has no database driver (spec 00 row 33: tooling only, no I/O crates), so it runs `psql`
-//! from `PATH`. The password of the admin URL is passed in `PGPASSWORD`, never on the command line,
-//! and every message shows the URL with the password masked.
+//! from `PATH`. The password of the admin URL, whether written in the user information
+//! (`postgres://u:pw@h/db`) or as a `password` query parameter (`?password=pw`, which libpq also
+//! honours), is passed in `PGPASSWORD`, never on the command line, and every message shows the URL
+//! without it. Parse errors never repeat any part of the URL.
+//!
+//! `it-clean` drops only what the integration harness creates (spec 11 §5.4): a database whose name
+//! has exactly the shape `it_<crate>_<pid>_<n>` ([`is_test_database`]), that `daromadar_owner` owns
+//! and that has no connected session. It never uses `DROP DATABASE … WITH (FORCE)`.
 
 use anyhow::{Context as _, bail};
 
-use crate::verify::exec::{Cmd, Exec, SpawnError};
+use crate::verify::exec::{Cmd, Exec, Output, SpawnError};
+
+/// Query parameters that carry a password. `password` moves to `PGPASSWORD`; `sslpassword` (the
+/// client key's passphrase) has no environment variable, so a URL with it is rejected.
+const PASSWORD_PARAMS: [&str; 2] = ["password", "sslpassword"];
 
 /// The owner test role (owns the per-test databases, runs migrations; spec 13 §4.1).
 pub const OWNER_ROLE: &str = "daromadar_owner";
@@ -23,16 +33,20 @@ pub struct PgUrl {
     scheme: String,
     user: Option<String>,
     password: Option<String>,
-    /// `host:port/database?params`, everything after the user information.
+    /// `host:port/database?params`, everything after the user information, without any password
+    /// parameter.
     rest: String,
 }
 
 impl PgUrl {
-    /// Parses a connection URL.
+    /// Parses a connection URL. A `password` query parameter is taken out of the URL and treated
+    /// like a password in the user information.
     ///
     /// # Errors
     ///
-    /// When the text is not a `postgres://` or `postgresql://` URL.
+    /// When the text is not a `postgres://` or `postgresql://` URL, a percent escape is invalid, the
+    /// URL holds a password both in the user information and in the query, or it has an
+    /// `sslpassword` parameter. No message contains any part of the URL.
     pub fn parse(url: &str) -> anyhow::Result<Self> {
         let (scheme, after) = ["postgresql://", "postgres://"]
             .iter()
@@ -47,15 +61,52 @@ impl PgUrl {
         let (user, password) = match userinfo {
             None => (None, None),
             Some(info) => match info.split_once(':') {
-                Some((user, password)) => (Some(user.to_owned()), Some(percent_decode(password)?)),
+                Some((user, password)) => (
+                    Some(user.to_owned()),
+                    Some(percent_decode(password, "the URL password")?),
+                ),
                 None => (Some(info.to_owned()), None),
             },
+        };
+        let (path, query) = match tail.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (tail, None),
+        };
+        let mut kept = Vec::new();
+        let mut query_password = None;
+        for pair in query.into_iter().flat_map(|q| q.split('&')) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let key_text = percent_decode(key, "a URL query parameter name")?;
+            match key_text.as_str() {
+                "password" => {
+                    if query_password.is_some() {
+                        bail!("the URL has more than one `password` query parameter; use one");
+                    }
+                    query_password = Some(percent_decode(value, "the URL password")?);
+                }
+                "sslpassword" => bail!(
+                    "the URL has an `sslpassword` query parameter; xtask passes only the login \
+                     password (through PGPASSWORD), so use an unencrypted client key for test servers"
+                ),
+                _ => kept.push(pair),
+            }
+        }
+        let password = match (password, query_password) {
+            (Some(_), Some(_)) => {
+                bail!("the URL has a password in both the user information and the query; use one")
+            }
+            (a, b) => a.or(b),
+        };
+        let rest = if kept.is_empty() {
+            format!("{host}{path}")
+        } else {
+            format!("{host}{path}?{}", kept.join("&"))
         };
         Ok(Self {
             scheme: scheme.to_owned(),
             user: user.filter(|u| !u.is_empty()),
             password,
-            rest: format!("{host}{tail}"),
+            rest,
         })
     }
 
@@ -67,12 +118,14 @@ impl PgUrl {
         }
     }
 
-    /// The URL with the password shown as `***`, for messages.
+    /// The URL with the password shown as `***`, for messages. As a second line of defence, any
+    /// query value of a password parameter (which [`PgUrl::parse`] already removes) is masked too.
     pub fn redacted(&self) -> String {
-        match (&self.user, &self.password) {
+        let shown = match (&self.user, &self.password) {
             (Some(user), Some(_)) => format!("{}{user}:***@{}", self.scheme, self.rest),
             _ => self.without_password(),
-        }
+        };
+        mask_password_params(&shown)
     }
 
     /// The decoded password, if the URL has one.
@@ -81,8 +134,26 @@ impl PgUrl {
     }
 }
 
-/// Decodes `%XX` escapes (URL user information).
-fn percent_decode(text: &str) -> anyhow::Result<String> {
+/// Replaces the value of every `password`/`sslpassword` query parameter of `url` with `***`.
+fn mask_password_params(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_owned();
+    };
+    let pairs: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, _)) if PASSWORD_PARAMS.contains(&key.to_ascii_lowercase().as_str()) => {
+                format!("{key}=***")
+            }
+            _ => pair.to_owned(),
+        })
+        .collect();
+    format!("{base}?{}", pairs.join("&"))
+}
+
+/// Decodes `%XX` escapes (URL user information and query). `what` names the part in errors, which
+/// never contain the text itself.
+fn percent_decode(text: &str, what: &str) -> anyhow::Result<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -90,10 +161,10 @@ fn percent_decode(text: &str) -> anyhow::Result<String> {
         if bytes[i] == b'%' {
             let hex = text
                 .get(i + 1..i + 3)
-                .context("truncated percent escape in the URL password")?;
+                .with_context(|| format!("truncated percent escape in {what}"))?;
             out.push(
                 u8::from_str_radix(hex, 16)
-                    .context("invalid percent escape in the URL password")?,
+                    .with_context(|| format!("invalid percent escape in {what}"))?,
             );
             i += 3;
         } else {
@@ -101,7 +172,7 @@ fn percent_decode(text: &str) -> anyhow::Result<String> {
             i += 1;
         }
     }
-    String::from_utf8(out).context("URL password is not UTF-8 after decoding")
+    String::from_utf8(out).with_context(|| format!("{what} is not UTF-8 after decoding"))
 }
 
 /// The `psql` command that runs `sql` against `url` and prints unaligned, tuples-only output.
@@ -124,8 +195,23 @@ pub fn psql(url: &PgUrl, sql: &str) -> Cmd {
 /// A missing `psql`, an unreachable server (psql exit 2) or a failed statement, each with a message
 /// that says what to do.
 pub fn query(exec: &mut dyn Exec, url: &PgUrl, sql: &str) -> anyhow::Result<String> {
-    let cmd = psql(url, sql);
-    let out = match exec.output(&cmd) {
+    let out = run_psql(exec, url, &psql(url, sql))?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        bail!(
+            "psql against {} failed ({}): {}",
+            url.redacted(),
+            out.status,
+            first_line(&out.stderr)
+        )
+    }
+}
+
+/// Runs a `psql` command; a missing `psql` and an unreachable server (exit 2) are errors, any other
+/// exit status is returned for the caller to judge.
+fn run_psql(exec: &mut dyn Exec, url: &PgUrl, cmd: &Cmd) -> anyhow::Result<Output> {
+    let out = match exec.output(cmd) {
         Ok(out) => out,
         Err(SpawnError::NotFound { .. }) => bail!(
             "psql (the PostgreSQL client) is not on PATH. it-setup and it-clean use it to reach the \
@@ -135,21 +221,15 @@ pub fn query(exec: &mut dyn Exec, url: &PgUrl, sql: &str) -> anyhow::Result<Stri
         ),
         Err(err) => return Err(err).context("starting psql"),
     };
-    match out.status.code {
-        Some(0) => Ok(out.stdout),
-        Some(2) => bail!(
+    if out.status.code == Some(2) {
+        bail!(
             "PostgreSQL at {} is not reachable: {}. Start the server or fix DAROMADAR_IT_PG_URL; a \
              configured service that is down is an error (spec 11 §5.3)",
             url.redacted(),
             first_line(&out.stderr)
-        ),
-        _ => bail!(
-            "psql against {} failed ({}): {}",
-            url.redacted(),
-            out.status,
-            first_line(&out.stderr)
-        ),
+        );
     }
+    Ok(out)
 }
 
 fn first_line(text: &str) -> &str {
@@ -166,9 +246,10 @@ pub const VERSION_SQL: &str = "SHOW server_version_num";
 pub const EXISTING_ROLES_SQL: &str = "SELECT rolname FROM pg_catalog.pg_roles \
      WHERE rolname IN ('daromadar_owner', 'daromadar_app') ORDER BY rolname";
 
-/// Lists leftover per-test databases (`it_<crate>_<pid>_<n>`, spec 11 §5.4).
-pub const LEFTOVER_DATABASES_SQL: &str =
-    r"SELECT datname FROM pg_catalog.pg_database WHERE datname LIKE 'it\_%' ORDER BY datname";
+/// Lists every `it_*` database as `name|owned|busy` (psql `-A -t` output): `owned` is `t` when
+/// `daromadar_owner` owns it, `busy` is `t` when a session is connected to it. [`classify`] decides
+/// what `it-clean` drops.
+pub const LEFTOVER_DATABASES_SQL: &str = r"SELECT d.datname, r.rolname = 'daromadar_owner', EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a WHERE a.datname = d.datname) FROM pg_catalog.pg_database d JOIN pg_catalog.pg_roles r ON r.oid = d.datdba WHERE d.datname LIKE 'it\_%' ORDER BY 1";
 
 /// The password of a test role: its own name. These roles exist only on integration-test servers
 /// (`DAROMADAR_IT_PG_URL`), so the test harness of M1 can derive `DAROMADAR_IT_PG_APP_URL` from
@@ -187,19 +268,121 @@ pub fn create_role_sql(role: &str) -> String {
     )
 }
 
-/// True for a leftover per-test database name: `it_` followed by lowercase letters, digits and `_`.
+/// True for exactly the names the integration harness creates (spec 11 §5.4):
+/// `it_<crate>_<pid>_<n>`, where `<crate>` is a workspace crate's package name with `-` replaced by
+/// `_` ([`crate::crates::CRATES`]), and `<pid>` and `<n>` are decimal numbers without sign or leading
+/// zero. `it_reporting`, `it_analytics_2025` or `it_zaamin_pg_01_0` are someone else's.
 pub fn is_test_database(name: &str) -> bool {
-    name.strip_prefix("it_").is_some_and(|rest| {
-        !rest.is_empty()
-            && rest
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    let Some(rest) = name.strip_prefix("it_") else {
+        return false;
+    };
+    crate::crates::CRATES.iter().any(|entry| {
+        let prefix = format!("{}_", entry.name.replace('-', "_"));
+        rest.strip_prefix(&prefix)
+            .and_then(|numbers| numbers.split_once('_'))
+            .is_some_and(|(pid, n)| is_decimal(pid) && is_decimal(n))
     })
 }
 
+/// A non-empty run of ASCII digits without a leading zero (`0` itself is allowed).
+fn is_decimal(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|b| b.is_ascii_digit())
+        && (text == "0" || !text.starts_with('0'))
+}
+
 /// `DROP DATABASE` for one leftover test database (names are checked by [`is_test_database`]).
+/// Never `WITH (FORCE)`: a session that connected meanwhile makes the drop fail, and the database
+/// is left alone.
 pub fn drop_database_sql(name: &str) -> String {
-    format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)")
+    format!("DROP DATABASE IF EXISTS \"{name}\"")
+}
+
+/// One `it_*` database and what `it-clean` does with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Leftover {
+    /// A harness database nobody uses: dropped.
+    Drop(String),
+    /// Left alone, with the reason.
+    Keep {
+        /// The database name.
+        name: String,
+        /// Why it is kept.
+        reason: &'static str,
+    },
+}
+
+/// Classifies the rows of [`LEFTOVER_DATABASES_SQL`] (`name|owned|busy`).
+pub fn classify(stdout: &str) -> Vec<Leftover> {
+    rows(stdout)
+        .into_iter()
+        .map(|row| {
+            // Split from the right: the two flags never contain `|`, a foreign name might.
+            let mut parts = row.rsplitn(3, '|');
+            let (busy, owned, name) = (parts.next(), parts.next(), parts.next());
+            let (Some(busy), Some(owned), Some(name)) = (busy, owned, name) else {
+                return Leftover::Keep {
+                    name: row.clone(),
+                    reason: "unexpected psql output",
+                };
+            };
+            let keep = |reason| Leftover::Keep {
+                name: name.to_owned(),
+                reason,
+            };
+            if !is_test_database(name) {
+                keep("not a harness name it_<crate>_<pid>_<n>")
+            } else if owned != "t" {
+                keep("not owned by daromadar_owner")
+            } else if busy != "f" {
+                keep("in use")
+            } else {
+                Leftover::Drop(name.to_owned())
+            }
+        })
+        .collect()
+}
+
+/// What a drop did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropOutcome {
+    /// The database is gone.
+    Dropped,
+    /// A session connected after the listing (SQLSTATE 55006); the database was left alone.
+    InUse,
+}
+
+/// Drops one leftover test database with [`drop_database_sql`].
+///
+/// # Errors
+///
+/// As [`query`], except that "being accessed by other users" (SQLSTATE 55006) is
+/// [`DropOutcome::InUse`].
+pub fn drop_database(exec: &mut dyn Exec, url: &PgUrl, name: &str) -> anyhow::Result<DropOutcome> {
+    // VERBOSITY=verbose makes psql print the SQLSTATE, so the check does not rely on the message
+    // language alone.
+    let cmd = psql(url, &drop_database_sql(name));
+    let cmd = Cmd {
+        args: [
+            vec!["-v".to_owned(), "VERBOSITY=verbose".to_owned()],
+            cmd.args.clone(),
+        ]
+        .concat(),
+        ..cmd
+    };
+    let out = run_psql(exec, url, &cmd)?;
+    if out.status.success() {
+        Ok(DropOutcome::Dropped)
+    } else if out.stderr.contains("55006") || out.stderr.contains("being accessed by other users") {
+        Ok(DropOutcome::InUse)
+    } else {
+        bail!(
+            "psql against {} failed ({}): {}",
+            url.redacted(),
+            out.status,
+            first_line(&out.stderr)
+        )
+    }
 }
 
 /// Parses `SHOW server_version_num` output.
@@ -256,10 +439,76 @@ mod tests {
         let url = PgUrl::parse("postgres://localhost").unwrap();
         assert_eq!(url.without_password(), "postgres://localhost");
 
+        let url = PgUrl::parse(
+            "postgres://postgres@127.0.0.1:5432/postgres?password=QSECRET&sslmode=disable",
+        )
+        .unwrap();
+        assert_eq!(url.password(), Some("QSECRET"));
+        assert_eq!(
+            url.without_password(),
+            "postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable"
+        );
+        assert!(!url.redacted().contains("QSECRET"), "{}", url.redacted());
+        let url = PgUrl::parse("postgres://u@h/db?password=p%40ss").unwrap();
+        assert_eq!(url.password(), Some("p@ss"));
+        assert_eq!(url.without_password(), "postgres://u@h/db");
+        let url = PgUrl::parse("postgres://h/db?sslmode=require&pass%77ord=x&application_name=a")
+            .unwrap();
+        assert_eq!(url.password(), Some("x"));
+        assert_eq!(
+            url.without_password(),
+            "postgres://h/db?sslmode=require&application_name=a"
+        );
+
         assert!(PgUrl::parse("host=localhost user=postgres").is_err());
         assert!(PgUrl::parse("postgres://u:%zz@h/db").is_err());
         assert!(PgUrl::parse("postgres://u:%4@h/db").is_err());
         assert!(PgUrl::parse("postgres://u:%ff@h/db").is_err());
+    }
+
+    #[test]
+    fn password_parse_errors_never_contain_a_value() {
+        for (url, secrets) in [
+            ("postgres://u:UPASS@h/db?password=QPASS", ["UPASS", "QPASS"]),
+            (
+                "postgres://u@h/db?password=QPASS&password=QPASS2",
+                ["QPASS", "QPASS2"],
+            ),
+            ("postgres://u@h/db?sslpassword=SPASS", ["SPASS", "SPASS"]),
+            ("postgres://u@h/db?password=Q%zzPASS", ["Q%zzPASS", "PASS"]),
+        ] {
+            let err = format!("{:#}", PgUrl::parse(url).unwrap_err());
+            for secret in secrets {
+                assert!(!err.contains(secret), "{url}: {err}");
+            }
+        }
+        let err = PgUrl::parse("postgres://u:UPASS@h/db?password=QPASS")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("both the user information and the query"),
+            "{err}"
+        );
+        assert_eq!(
+            mask_password_params("postgres://h/db?a=1&Password=x&sslpassword=y"),
+            "postgres://h/db?a=1&Password=***&sslpassword=***"
+        );
+        assert_eq!(mask_password_params("postgres://h/db"), "postgres://h/db");
+    }
+
+    #[test]
+    fn a_query_password_reaches_psql_through_the_environment_only() {
+        let url = PgUrl::parse(
+            "postgres://postgres@127.0.0.1:5432/postgres?password=QSECRET&sslmode=disable",
+        )
+        .unwrap();
+        let cmd = psql(&url, "SELECT 1");
+        assert!(cmd.args.iter().all(|a| !a.contains("QSECRET")));
+        assert!(!cmd.display().contains("QSECRET"));
+        assert!(
+            cmd.env
+                .contains(&("PGPASSWORD".to_owned(), "QSECRET".to_owned()))
+        );
     }
 
     #[test]
@@ -326,16 +575,102 @@ mod tests {
             "CREATE ROLE daromadar_app LOGIN PASSWORD 'daromadar_app'"
         );
         assert!(is_test_database("it_zaamin_pg_4242_0"));
-        assert!(!is_test_database("it_"));
-        assert!(!is_test_database("it_Bad"));
-        assert!(!is_test_database("it_x\"; DROP"));
-        assert!(!is_test_database("daromadar"));
+        assert!(is_test_database("it_tijori_pg_8_3"));
+        assert!(is_test_database("it_daromadar_store_pg_10_0"));
+        for foreign in [
+            "it_",
+            "it_Bad",
+            "it_x\"; DROP",
+            "daromadar",
+            "it_reporting",
+            "it_analytics_2025",
+            "it_zaamin_pg_x_0",
+            "it_unknowncrate_1_0",
+            "it_zaamin_pg_01_0",
+            "it_zaamin_pg_1_00",
+            "it_zaamin_pg_1_0_extra",
+            "it_zaamin_pg_1",
+            "it_zaamin_pg__0",
+            "it_zaamin-pg_1_0",
+        ] {
+            assert!(!is_test_database(foreign), "{foreign}");
+        }
         assert_eq!(
             drop_database_sql("it_a_1_2"),
-            "DROP DATABASE IF EXISTS \"it_a_1_2\" WITH (FORCE)"
+            "DROP DATABASE IF EXISTS \"it_a_1_2\""
         );
+        assert!(!drop_database_sql("it_a_1_2").contains("FORCE"));
         assert_eq!(parse_version_num(" 160004\n").unwrap(), 160_004);
         assert!(parse_version_num("16.4").is_err());
         assert_eq!(rows("a\n\n b \n"), ["a", "b"]);
+    }
+
+    #[test]
+    fn leftovers_are_classified_by_name_owner_and_sessions() {
+        let got = classify(
+            "it_zaamin_pg_77_0|t|f\nit_reporting|t|f\nit_zaamin_pg_78_0|f|f\n\
+             it_zaamin_pg_79_0|t|t\nweird\n",
+        );
+        assert_eq!(
+            got,
+            [
+                Leftover::Drop("it_zaamin_pg_77_0".to_owned()),
+                Leftover::Keep {
+                    name: "it_reporting".to_owned(),
+                    reason: "not a harness name it_<crate>_<pid>_<n>"
+                },
+                Leftover::Keep {
+                    name: "it_zaamin_pg_78_0".to_owned(),
+                    reason: "not owned by daromadar_owner"
+                },
+                Leftover::Keep {
+                    name: "it_zaamin_pg_79_0".to_owned(),
+                    reason: "in use"
+                },
+                Leftover::Keep {
+                    name: "weird".to_owned(),
+                    reason: "unexpected psql output"
+                },
+            ]
+        );
+        assert!(LEFTOVER_DATABASES_SQL.contains("daromadar_owner"));
+        assert!(LEFTOVER_DATABASES_SQL.contains("pg_stat_activity"));
+    }
+
+    #[test]
+    fn a_drop_that_races_a_new_session_is_reported_as_in_use() {
+        let url = PgUrl::parse("postgres://postgres:pw@127.0.0.1:5432/postgres").unwrap();
+        let mut exec = FakeExec::new();
+        exec.reply(0, "", "")
+            .reply(
+                1,
+                "",
+                "ERROR:  55006: database \"it_zaamin_pg_1_0\" is being accessed by other users\n",
+            )
+            .reply(
+                1,
+                "",
+                "ERROR:  database \"it_zaamin_pg_1_0\" is being accessed by other users\n",
+            )
+            .reply(1, "", "ERROR:  permission denied\n");
+        assert_eq!(
+            drop_database(&mut exec, &url, "it_zaamin_pg_1_0").unwrap(),
+            DropOutcome::Dropped
+        );
+        assert_eq!(
+            drop_database(&mut exec, &url, "it_zaamin_pg_1_0").unwrap(),
+            DropOutcome::InUse
+        );
+        assert_eq!(
+            drop_database(&mut exec, &url, "it_zaamin_pg_1_0").unwrap(),
+            DropOutcome::InUse
+        );
+        assert!(drop_database(&mut exec, &url, "it_zaamin_pg_1_0").is_err());
+        assert!(
+            exec.seen
+                .iter()
+                .all(|c| c.args.contains(&"VERBOSITY=verbose".to_owned()))
+        );
+        assert!(exec.lines().iter().all(|l| !l.contains("FORCE")));
     }
 }

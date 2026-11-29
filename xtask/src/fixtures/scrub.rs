@@ -20,6 +20,12 @@
 //! Model names, token counts, utilisation values, status strings and field names are kept: they are
 //! what the replay tests check. Every replacement is itself left alone by every rule, and the counters
 //! continue after the highest placeholder already present, so scrubbing twice equals scrubbing once.
+//!
+//! Rule 9 runs as one regex per fixture ([`HostMatcher`]): the scrubber's own placeholders come first
+//! as protected alternatives, then the host names, longest first. A host name such as `user`,
+//! `example`, `token`, `home` or `7000` therefore never rewrites a placeholder of an earlier rule
+//! (`user@example.invalid`, `REDACTED-TOKEN-1`, `/HOME`, a placeholder UUID), and `host.local` and
+//! `host` are replaced in one pass, so the output never holds `HOST-2-1`.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -98,11 +104,13 @@ fn re(pattern: &str) -> Regex {
 static BEARER: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(bearer)(\s+)([A-Za-z0-9._~+/=-]+)"));
 static SECRET_JSON: LazyLock<Regex> = LazyLock::new(|| re(&json_pair(SECRET_KEYS)));
 static SECRET_JSON_ESCAPED: LazyLock<Regex> = LazyLock::new(|| re(&escaped_json_pair(SECRET_KEYS)));
-static SECRET_HEADER: LazyLock<Regex> = LazyLock::new(|| {
-    re(&format!(
-        r"(?m)^([ \t]*(?i:{SECRET_KEYS})[ \t]*:[ \t]*)([^\r\n]*[^\s])"
-    ))
-});
+/// A header line `key: value` for one of the [`SECRET_KEYS`] (rule 2): group 1 is everything before
+/// the value, group 2 the value. `fixtures check` uses the same pattern, so the two cannot drift.
+pub fn secret_header_pattern() -> String {
+    format!(r"(?m)^([ \t]*(?i:{SECRET_KEYS})[ \t]*:[ \t]*)([^\r\n]*[^\s])")
+}
+
+static SECRET_HEADER: LazyLock<Regex> = LazyLock::new(|| re(&secret_header_pattern()));
 static SK_KEY: LazyLock<Regex> = LazyLock::new(|| re(r"(^|[^A-Za-z0-9])(sk-[A-Za-z0-9_-]*)"));
 static JWT: LazyLock<Regex> =
     LazyLock::new(|| re(r"(^|[^A-Za-z0-9+/=_-])(eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+){0,2})"));
@@ -238,6 +246,9 @@ impl ScrubState {
     }
 
     fn host(&mut self, raw: &str) -> String {
+        if is_numbered(raw, "HOST-") {
+            return raw.to_string();
+        }
         self.hosts
             .get(&raw.to_ascii_lowercase(), |n| format!("HOST-{n}"))
     }
@@ -254,20 +265,76 @@ fn is_numbered(value: &str, prefix: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The scrubber's own placeholders, which rule 9 must never rewrite (case-insensitive like the host
+/// names; `REDACTED-TOKEN-<n>` before `REDACTED`).
+const PROTECTED_PLACEHOLDERS: &str = r"HOST-[0-9]+|REDACTED-TOKEN-[0-9]+|REDACTED|ACCOUNT-[0-9]+|00000000-0000-7000-8000-[0-9]{12}|dmcp_A{43}|user@example\.invalid|/HOME\b|/TMP\b";
+
+/// Rule 9's single regex for one [`ScrubContext`]: protected placeholders (group `keep`) first,
+/// then the host names longest first (group `host`), all case-insensitive.
+#[derive(Debug, Clone)]
+pub struct HostMatcher {
+    re: Option<Regex>,
+}
+
+impl HostMatcher {
+    /// Builds the matcher; names shorter than two characters are ignored, and with no name left the
+    /// rule does nothing.
+    pub fn new(ctx: &ScrubContext) -> Self {
+        let mut names: Vec<&str> = ctx
+            .host_names
+            .iter()
+            .map(String::as_str)
+            .filter(|n| n.len() >= 2)
+            .collect();
+        names.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+        names.dedup();
+        if names.is_empty() {
+            return Self { re: None };
+        }
+        let hosts: Vec<String> = names.iter().map(|n| regex::escape(n)).collect();
+        let pattern = format!(
+            r"(?i)(?P<keep>{PROTECTED_PLACEHOLDERS})|\b(?P<host>{})\b",
+            hosts.join("|")
+        );
+        Self {
+            re: Regex::new(&pattern).ok(),
+        }
+    }
+
+    /// Replaces every host name of `text` that is not part of a placeholder.
+    fn apply(&self, text: &str, state: &mut ScrubState) -> String {
+        match &self.re {
+            None => text.to_string(),
+            Some(re) => re
+                .replace_all(text, |c: &Captures<'_>| match c.name("host") {
+                    Some(host) => state.host(host.as_str()),
+                    None => c[0].to_string(),
+                })
+                .into_owned(),
+        }
+    }
+}
+
 /// Scrubs every file of one fixture. `files` are `(relative path, text)` pairs; the result keeps the
 /// paths and is sorted by path.
 pub fn scrub_fixture(files: &[(String, String)], ctx: &ScrubContext) -> Vec<(String, String)> {
     let mut sorted: Vec<&(String, String)> = files.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut state = ScrubState::for_fixture(sorted.iter().map(|(_, text)| text.as_str()));
+    let hosts = HostMatcher::new(ctx);
     sorted
         .into_iter()
-        .map(|(path, text)| (path.clone(), scrub_text(text, &mut state, ctx)))
+        .map(|(path, text)| (path.clone(), scrub_with_hosts(text, &mut state, &hosts)))
         .collect()
 }
 
 /// Applies every rule to one text.
 pub fn scrub_text(text: &str, state: &mut ScrubState, ctx: &ScrubContext) -> String {
+    scrub_with_hosts(text, state, &HostMatcher::new(ctx))
+}
+
+/// [`scrub_text`] with rule 9's matcher built once per fixture.
+fn scrub_with_hosts(text: &str, state: &mut ScrubState, hosts: &HostMatcher) -> String {
     // 1. Bearer tokens.
     let text = BEARER.replace_all(text, |c: &Captures<'_>| {
         let token = &c[3];
@@ -341,17 +408,8 @@ pub fn scrub_text(text: &str, state: &mut ScrubState, ctx: &ScrubContext) -> Str
             EMAIL_PLACEHOLDER.to_string()
         }
     });
-    // 9. Host names of the dev machine.
-    let mut text = text.into_owned();
-    for name in ctx.host_names.iter().filter(|n| n.len() >= 2) {
-        let pattern = format!(r"(?i)\b{}\b", regex::escape(name));
-        let Ok(host_re) = Regex::new(&pattern) else {
-            continue;
-        };
-        text = host_re
-            .replace_all(&text, |c: &Captures<'_>| state.host(&c[0]))
-            .into_owned();
-    }
+    // 9. Host names of the dev machine, never inside a placeholder.
+    let text = hosts.apply(&text, state);
     // 10. Timestamps.
     match state.shift_ns {
         Some(shift) => rebase_timestamps(&text, shift),
@@ -659,6 +717,54 @@ mod tests {
             scrub_with("devbox.local DEVBOX lab-mac x", &ctx),
             "HOST-1.local HOST-1 HOST-2 x"
         );
+        let full = ScrubContext {
+            host_names: vec!["devbox.local".to_string(), "devbox".to_string()],
+        };
+        assert_eq!(scrub_with("devbox.local DEVBOX", &full), "HOST-1 HOST-2");
+    }
+
+    #[test]
+    fn host_rule_is_idempotent_for_overlapping_names() {
+        let ctx = ScrubContext {
+            host_names: vec!["host.local".to_string(), "host".to_string()],
+        };
+        let once = scrub_with("machine host.local and HOST", &ctx);
+        assert_eq!(once, "machine HOST-1 and HOST-2");
+        assert_eq!(scrub_with(&once, &ctx), once);
+        let up = scrub_with("machine host.local up", &ctx);
+        assert_eq!(up, "machine HOST-1 up");
+        assert_eq!(scrub_with(&up, &ctx), up);
+    }
+
+    #[test]
+    fn host_rule_leaves_every_placeholder_alone() {
+        let raw = concat!(
+            r#"{"email":"someone@corp.example.com","x-api-key":"k-123","account_id":"acct_9","#,
+            r#""cwd":"/Users/someone/w","tmp":"/tmp/run-1","id":"0190c3a1-2b3c-7d4e-8f50-123456789abc"}"#,
+            "\n",
+        );
+        for name in [
+            "user", "invalid", "example", "redacted", "token", "account", "home", "tmp", "7000",
+            "8000", "0000",
+        ] {
+            let ctx = ScrubContext {
+                host_names: vec![name.to_string()],
+            };
+            let once = scrub_with(raw, &ctx);
+            for kept in [
+                "user@example.invalid",
+                "REDACTED-TOKEN-1",
+                "ACCOUNT-1",
+                "/HOME/",
+                "/TMP/",
+                "00000000-0000-7000-8000-000000000001",
+            ] {
+                assert!(once.contains(kept), "{name}: {kept} lost in {once}");
+            }
+            assert_eq!(scrub_with(&once, &ctx), once, "{name}");
+            let findings = crate::fixtures::check::check_text("f.jsonl", &once, None);
+            assert!(findings.is_empty(), "{name}: {findings:?}");
+        }
     }
 
     #[test]

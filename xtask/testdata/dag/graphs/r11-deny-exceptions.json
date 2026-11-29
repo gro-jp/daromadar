@@ -1,5 +1,5 @@
 {
-  "rule": "R11: no [[licenses.exceptions]] entry allows a GPL/LGPL/AGPL, BUSL-1.1 or SSPL-1.0 identifier; an MPL-2.0 exception names one crate and has a reason comment on the preceding line",
+  "rule": "R11: no [[licenses.exceptions]] entry allows a GPL/LGPL/AGPL, BUSL-1.1, SSPL-1.0 or 0BSD identifier (D9 accepts 0BSD for vendored front-end assets only); an MPL-2.0 exception names one crate and has a reason comment on the preceding line",
   "cases": [
     {
       "name": "the repository deny.toml passes",
@@ -24,6 +24,13 @@
       "contains": ["`AGPL-3.0-only`", "`LGPL-2.1-or-later`", "`BUSL-1.1`", "`SSPL-1.0`"],
       "members": [{ "name": "zaamin-core" }],
       "deny_toml": "[licenses]\nexceptions = [\n  { crate = \"a\", allow = [\"AGPL-3.0-only\"] },\n  { crate = \"b\", allow = [\"LGPL-2.1-or-later\"] },\n  { crate = \"c\", allow = [\"BUSL-1.1\"] },\n  { crate = \"d\", allow = [\"SSPL-1.0\"] },\n]\n"
+    },
+    {
+      "name": "a reasoned 0BSD exception naming one crate fails",
+      "expect": ["R11"],
+      "contains": ["licence exception for `htmx-crate` allows `0BSD`"],
+      "members": [{ "name": "zaamin-core" }],
+      "deny_toml": "[licenses]\nallow = [\"MIT\"]\n\n# reason: same licence as the vendored htmx\n[[licenses.exceptions]]\ncrate = \"htmx-crate\"\nallow = [\"0BSD\"]\n"
     },
     {
       "name": "an MPL-2.0 exception naming one crate with a reason comment passes",

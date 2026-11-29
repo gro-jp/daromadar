@@ -33,8 +33,9 @@
 pub mod check;
 pub mod scrub;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, bail};
@@ -124,11 +125,45 @@ pub enum FixturesAction {
 /// One file of a fixture: its path relative to the fixture directory and its bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FixtureFile {
+    /// The key for sorting and scrubbing: the components joined with `/`.
     rel: String,
+    /// The path relative to the fixture directory, as found on disk; every read and write uses it.
+    rel_path: PathBuf,
     bytes: Vec<u8>,
 }
 
+/// The `/`-joined key of a relative path, or why the path cannot be a fixture file name: only
+/// normal components, each valid UTF-8 and without `\` (on POSIX a backslash is an ordinary name
+/// byte, so `a\..\..\x` would turn into `a/../../x` once joined with `/`).
+fn rel_key(rel: &Path) -> anyhow::Result<String> {
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            bail!("`{}` is not a plain relative path", rel.display());
+        };
+        let Some(name) = name.to_str() else {
+            bail!(
+                "`{}` has a name that is not UTF-8; rename it before scrubbing",
+                rel.display()
+            );
+        };
+        if name.contains('\\') {
+            bail!(
+                "`{}` has a backslash in a file name; rename it before scrubbing",
+                rel.display()
+            );
+        }
+        parts.push(name);
+    }
+    Ok(parts.join("/"))
+}
+
 /// Reads every non-hidden regular file below `dir` (recursively), sorted by relative path string.
+///
+/// # Errors
+///
+/// Fails when a file cannot be read, a name is not UTF-8 or holds a backslash ([`rel_key`]), or two
+/// files map to the same key.
 fn read_tree(dir: &Path) -> anyhow::Result<Vec<FixtureFile>> {
     let mut files = Vec::new();
     for entry in WalkDir::new(dir).sort_by_file_name() {
@@ -136,18 +171,29 @@ fn read_tree(dir: &Path) -> anyhow::Result<Vec<FixtureFile>> {
         if !entry.file_type().is_file() || is_hidden(entry.path(), dir) {
             continue;
         }
-        let rel = entry
+        let rel_path = entry
             .path()
             .strip_prefix(dir)
             .context("walked outside the directory")?
-            .to_string_lossy()
-            .replace('\\', "/");
+            .to_path_buf();
+        let rel = rel_key(&rel_path).with_context(|| format!("in {}", dir.display()))?;
         let bytes = fs::read(entry.path())
             .with_context(|| format!("reading {}", entry.path().display()))?;
-        files.push(FixtureFile { rel, bytes });
+        files.push(FixtureFile {
+            rel,
+            rel_path,
+            bytes,
+        });
     }
     // Plain string order (walkdir's per-directory order differs for names like `a-b/` vs `a/`).
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    if let Some(pair) = files.windows(2).find(|pair| pair[0].rel == pair[1].rel) {
+        bail!(
+            "two files in {} map to the same fixture path `{}`",
+            dir.display(),
+            pair[0].rel
+        );
+    }
     Ok(files)
 }
 
@@ -167,6 +213,10 @@ fn is_hidden(path: &Path, base: &Path) -> bool {
 /// Fails when `meta.toml` is not valid UTF-8 TOML, or a file is neither UTF-8 nor an image: such a
 /// file cannot be scrubbed, and copying it would copy every secret in it.
 fn scrub_files(files: &[FixtureFile], ctx: &ScrubContext) -> anyhow::Result<Vec<FixtureFile>> {
+    let paths: BTreeMap<&str, &Path> = files
+        .iter()
+        .map(|f| (f.rel.as_str(), f.rel_path.as_path()))
+        .collect();
     let mut texts = Vec::new();
     let mut out = Vec::new();
     for file in files {
@@ -174,6 +224,7 @@ fn scrub_files(files: &[FixtureFile], ctx: &ScrubContext) -> anyhow::Result<Vec<
             let text = std::str::from_utf8(&file.bytes).context("meta.toml is not UTF-8")?;
             out.push(FixtureFile {
                 rel: file.rel.clone(),
+                rel_path: file.rel_path.clone(),
                 bytes: stamp_scrub_version(text)?.into_bytes(),
             });
         } else {
@@ -188,16 +239,41 @@ fn scrub_files(files: &[FixtureFile], ctx: &ScrubContext) -> anyhow::Result<Vec<
             }
         }
     }
-    out.extend(
-        scrub_fixture(&texts, ctx)
-            .into_iter()
-            .map(|(rel, text)| FixtureFile {
-                rel,
-                bytes: text.into_bytes(),
-            }),
-    );
+    for (rel, text) in scrub_fixture(&texts, ctx) {
+        let rel_path = paths
+            .get(rel.as_str())
+            .map(|p| p.to_path_buf())
+            .context("the scrubber returned a path it was not given")?;
+        out.push(FixtureFile {
+            rel,
+            rel_path,
+            bytes: text.into_bytes(),
+        });
+    }
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
     Ok(out)
+}
+
+/// Every destination of `files` under `out`, checked before anything is written: each path stays
+/// under `out` (normal components only) and no two files share one.
+fn destinations(out: &Path, files: &[FixtureFile]) -> anyhow::Result<Vec<PathBuf>> {
+    let mut seen = BTreeSet::new();
+    let mut dests = Vec::with_capacity(files.len());
+    for file in files {
+        if !file
+            .rel_path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
+            bail!("`{}` would leave {}", file.rel, out.display());
+        }
+        let dest = out.join(&file.rel_path);
+        if !seen.insert(dest.clone()) {
+            bail!("two files would be written to {}", dest.display());
+        }
+        dests.push(dest);
+    }
+    Ok(dests)
 }
 
 /// Sets `scrub_version` in a `meta.toml` text, keeping its formatting.
@@ -235,12 +311,12 @@ pub fn scrub_into(raw: &Path, out: &Path, ctx: &ScrubContext) -> anyhow::Result<
         bail!("{} holds no files to scrub", raw.display());
     }
     let scrubbed = scrub_files(&files, ctx)?;
-    for file in &scrubbed {
-        let dest = out.join(&file.rel);
+    let dests = destinations(out, &scrubbed)?;
+    for (file, dest) in scrubbed.iter().zip(&dests) {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        fs::write(&dest, &file.bytes).with_context(|| format!("writing {}", dest.display()))?;
+        fs::write(dest, &file.bytes).with_context(|| format!("writing {}", dest.display()))?;
     }
     Ok(scrubbed.len())
 }
@@ -254,10 +330,18 @@ pub fn scrub_into(raw: &Path, out: &Path, ctx: &ScrubContext) -> anyhow::Result<
 pub fn scrub_in_place(dir: &Path, ctx: &ScrubContext) -> anyhow::Result<usize> {
     let files = read_tree(dir)?;
     let scrubbed = scrub_files(&files, ctx)?;
+    if files.len() != scrubbed.len()
+        || files
+            .iter()
+            .zip(&scrubbed)
+            .any(|(before, after)| before.rel_path != after.rel_path)
+    {
+        bail!("scrubbing {} changed its file list", dir.display());
+    }
     let mut rewritten = 0;
     for (before, after) in files.iter().zip(&scrubbed) {
         if before.bytes != after.bytes {
-            let path = dir.join(&after.rel);
+            let path = dir.join(&before.rel_path);
             fs::write(&path, &after.bytes)
                 .with_context(|| format!("writing {}", path.display()))?;
             rewritten += 1;
@@ -746,6 +830,93 @@ mod tests {
             })
             .is_ok()
         );
+    }
+
+    /// Nothing exists below `out`, or it is empty.
+    #[cfg(unix)]
+    fn absent_or_empty(dir: &Path) -> bool {
+        !dir.exists()
+            || WalkDir::new(dir)
+                .into_iter()
+                .filter_map(Result::ok)
+                .all(|e| e.file_type().is_dir())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scrub_into_rejects_backslash_names() {
+        let base = temp("backslash");
+        let raw = base.join("raw");
+        let out = base.join("work/out");
+        fs::create_dir_all(&raw).unwrap();
+        fs::write(raw.join(META_FILE), META).unwrap();
+        fs::write(raw.join("a\\..\\..\\escaped.txt"), "x\n").unwrap();
+        let err = scrub_into(&raw, &out, &ScrubContext::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("backslash"), "{err:#}");
+        assert!(!base.join("work/escaped.txt").exists());
+        assert!(absent_or_empty(&out));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scrub_into_rejects_colliding_names() {
+        let base = temp("collide");
+        let raw = base.join("raw");
+        let out = base.join("out");
+        fs::create_dir_all(raw.join("a")).unwrap();
+        fs::write(raw.join(META_FILE), META).unwrap();
+        fs::write(raw.join("a/b.txt"), "first\n").unwrap();
+        fs::write(raw.join("a\\b.txt"), "second\n").unwrap();
+        assert!(scrub_into(&raw, &out, &ScrubContext::default()).is_err());
+        assert!(absent_or_empty(&out));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scrub_in_place_never_writes_a_different_file() {
+        let dir = temp("in-place-other");
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::write(dir.join(META_FILE), META).unwrap();
+        fs::write(dir.join("a/b.txt"), "clean\n").unwrap();
+        fs::write(dir.join("a\\b.txt"), "key sk-abcdef\n").unwrap();
+        assert!(scrub_in_place(&dir, &ScrubContext::default()).is_err());
+        assert_eq!(fs::read(dir.join("a/b.txt")).unwrap(), b"clean\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_names_are_rejected_not_merged() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        let base = temp("non-utf8-names");
+        let raw = base.join("raw");
+        fs::create_dir_all(&raw).unwrap();
+        fs::write(raw.join(META_FILE), META).unwrap();
+        fs::write(raw.join(OsStr::from_bytes(b"x\xff.txt")), "a\n").unwrap();
+        fs::write(raw.join(OsStr::from_bytes(b"x\xfe.txt")), "b\n").unwrap();
+        let err = scrub_into(&raw, &base.join("out"), &ScrubContext::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("not UTF-8"), "{err:#}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rel_keys_join_normal_components_with_slashes() {
+        assert_eq!(rel_key(Path::new("a/b.txt")).unwrap(), "a/b.txt");
+        assert!(rel_key(Path::new("../x")).is_err());
+        assert!(rel_key(Path::new("/abs")).is_err());
+        assert!(rel_key(Path::new("a\\b")).is_err());
+        let file = |rel: &str| FixtureFile {
+            rel: rel.to_owned(),
+            rel_path: PathBuf::from(rel),
+            bytes: Vec::new(),
+        };
+        let out = Path::new("/o");
+        assert!(destinations(out, &[file("a/b"), file("c")]).is_ok());
+        assert!(destinations(out, &[file("a/../../x")]).is_err());
+        assert!(destinations(out, &[file("a"), file("a")]).is_err());
     }
 
     #[test]

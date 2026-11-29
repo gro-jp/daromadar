@@ -84,7 +84,7 @@
     },
     {
       "name": "memory -> nuqta-embed optional edge reached by a non-test feature through test-util fails",
-      "expect": ["R1"],
+      "expect": ["R1", "R8"],
       "members": [
         {
           "name": "daromadar-memory",

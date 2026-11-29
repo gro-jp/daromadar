@@ -1,4 +1,4 @@
-//! Rules over the declared graph and the `[features]` tables: R1, R4, R5, R6, R8 (a)–(d) manifest part,
+//! Rules over the declared graph and the `[features]` tables: R1, R4, R5, R6, R8 (a)–(e) manifest part,
 //! R12a declared part, and the crate-map check `MAP` (spec 11 §6.2).
 //!
 //! "Declared" means every entry of every dependency table: all kinds, all `[target.*]` tables, optional entries
@@ -446,7 +446,8 @@ fn r6(member: &Member, out: &mut Vec<Violation>) {
     }
 }
 
-/// R8 (a)–(d), manifest part.
+/// R8 (a)–(e), manifest part. (e): a `[features]` entry outside `TEST_FEATURES` (other than `default`, which
+/// (c) covers) reaches no own `TEST_FEATURES` member through other features.
 fn r8(member: &Member, out: &mut Vec<Violation>) {
     let from = member.name.as_str();
     // (a) no [dependencies] or [build-dependencies] entry names a test feature
@@ -501,6 +502,25 @@ fn r8(member: &Member, out: &mut Vec<Violation>) {
                         ),
                     ));
                 }
+            }
+        }
+    }
+    // (e) a feature outside TEST_FEATURES never reaches an own test feature (`default` is (c)'s). With (a) and
+    // (b) this means a member's test feature is enabled only by a dev edge or by another test feature, so a
+    // normal edge or a `dep/<f>` value cannot reach it through a harmless-looking feature name.
+    for name in member.features.keys() {
+        if name == "default" || is_test_feature(name) {
+            continue;
+        }
+        for reached in feature_closure(&member.features, name) {
+            if is_test_feature(reached) {
+                out.push(Violation::error(
+                    "R8",
+                    from,
+                    format!(
+                        "feature `{name}` is not in TEST_FEATURES but reaches test feature `{reached}`"
+                    ),
+                ));
             }
         }
     }

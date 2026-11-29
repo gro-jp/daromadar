@@ -502,6 +502,25 @@ fn unified_only_hit_is_a_warning_and_does_not_fail() {
     assert_eq!(report.warning_count(), 1);
 }
 
+/// R2 re-checks a name the normal pass left unconfirmed: the dev pass confirms it as an error, and a name
+/// neither pass confirms is one warning, not one per pass.
+#[test]
+fn unified_only_normal_hit_is_rechecked_in_the_dev_closure() {
+    let confirmed = assert_case(&case_named(
+        R02,
+        "unified-only normal hit does not hide a confirmed dev hit",
+    ));
+    assert_eq!((confirmed.error_count(), confirmed.warning_count()), (1, 1));
+    let unconfirmed = assert_case(&case_named(
+        R02,
+        "unified-only reqwest in a core's normal and dev closure is one warning",
+    ));
+    assert_eq!(
+        (unconfirmed.error_count(), unconfirmed.warning_count()),
+        (0, 1)
+    );
+}
+
 #[test]
 fn a_missing_recording_is_an_error_not_a_pass() {
     let mut case = case_named(
@@ -690,6 +709,14 @@ fn deny_content_check_catches_each_kind_of_gap() {
         "{problems:?}"
     );
     assert_eq!(deny_content_problems("[bans\n").len(), 1);
+    let bsd0_exception = format!(
+        "{REPO_DENY}\n# reason: vendored htmx\n[[licenses.exceptions]]\ncrate = \"x\"\nallow = [\"0BSD\"]\n"
+    );
+    let problems = deny_content_problems(&bsd0_exception);
+    assert!(
+        problems.iter().any(|p| p.contains("`0BSD`")),
+        "{problems:?}"
+    );
 }
 
 #[test]

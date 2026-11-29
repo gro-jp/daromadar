@@ -11,7 +11,10 @@
 //! | `Ratchet` | fast + integration (merged) | ≥ the crate's floor in `xtask/coverage-ratchet.toml`; also every crate's `system` module (`<crate>/system`) |
 //! | `None` | — | xtask is not measured |
 //!
-//! Only crates marked active can fail; skeletons are listed as such.
+//! Only crates marked active can fail; skeletons are listed as such. An active ratchet entry must have
+//! a floor: a crate is set active at its milestone close together with its first floor (spec 11
+//! §7.3 step 3), so an active entry without one fails the merged gate ("run `cargo xtask coverage
+//! ratchet`"), whatever it measures.
 //!
 //! The subcommands:
 //!
@@ -262,11 +265,13 @@ pub enum Verdict {
     NoData,
     /// The crate is a skeleton; reported, not gated.
     Inactive,
+    /// A ratchet entry of an active crate has no floor in `xtask/coverage-ratchet.toml`.
+    MissingFloor,
 }
 
 impl Verdict {
     const fn fails(self) -> bool {
-        matches!(self, Self::Fail | Self::NoData)
+        matches!(self, Self::Fail | Self::NoData | Self::MissingFloor)
     }
 }
 
@@ -324,6 +329,8 @@ pub fn render_fast(rows: &[FastRow]) -> Vec<String> {
                 "FAIL (active, but the report has no lines for crates/<name>/src/)".to_owned()
             }
             Verdict::Inactive => "skeleton, not gated until its milestone".to_owned(),
+            // Fast95 has no floors; evaluate_fast never yields it.
+            Verdict::MissingFloor => "FAIL (no floor)".to_owned(),
         };
         lines.push(format!(
             "  {:<22} {:>8} {:>8} {:>9}  {result}",
@@ -395,17 +402,25 @@ pub struct MergedRow {
     /// Its floor in tenths, if one is recorded.
     pub floor: Option<u64>,
     /// The verdict: `Pass`/`Fail` against the floor, `NoData` for a floor without lines,
-    /// `Inactive` when there is no floor (reported only).
+    /// `MissingFloor` for an active entry without a floor, `Inactive` for a skeleton's entry without
+    /// a floor (reported only).
     pub verdict: Verdict,
 }
 
 /// Evaluates the ratchet floors against a merged report.
 pub fn evaluate_merged(sums: &Attribution, floors: &Floors) -> Vec<MergedRow> {
-    ratchet::entries(sums, floors)
+    evaluate_entries(ratchet::entries(sums, floors), floors)
+}
+
+/// The verdict of each entry against `floors` (the pure core of [`evaluate_merged`]; an entry's
+/// `active` flag comes from the crate table, so tests set it directly).
+pub fn evaluate_entries(entries: Vec<ratchet::Entry>, floors: &Floors) -> Vec<MergedRow> {
+    entries
         .into_iter()
         .map(|entry| {
             let floor = floors.get(&entry.key).map(|f| f.tenths);
             let verdict = match floor {
+                None if entry.active => Verdict::MissingFloor,
                 None => Verdict::Inactive,
                 Some(_) if entry.lines.found == 0 => Verdict::NoData,
                 Some(tenths) if entry.lines.at_least(tenths) => Verdict::Pass,
@@ -453,9 +468,17 @@ pub fn render_merged(sums: &Attribution, rows: &[MergedRow]) -> Vec<String> {
             Verdict::Pass => "pass".to_owned(),
             Verdict::Fail => "FAIL (below floor)".to_owned(),
             Verdict::NoData => "FAIL (floor recorded, but no lines measured)".to_owned(),
-            Verdict::Inactive if row.entry.active => {
-                "no floor yet; `cargo xtask coverage ratchet` writes it at milestone close"
-                    .to_owned()
+            Verdict::MissingFloor => {
+                let earned = ratchet::earned_floor(row.entry.lines)
+                    .is_some_and(|t| t >= gates::FIRST_FLOOR_MIN_TENTHS);
+                format!(
+                    "FAIL (active entry has no floor; run `cargo xtask coverage ratchet`{})",
+                    if earned {
+                        ""
+                    } else {
+                        ", which needs a first floor >= 80.0"
+                    }
+                )
             }
             Verdict::Inactive => "skeleton, reported only".to_owned(),
         };
@@ -517,12 +540,24 @@ fn check_merged(root: &Path, path: &Path) -> anyhow::Result<()> {
         .filter(|r| r.verdict.fails())
         .map(|r| r.entry.key.as_str())
         .collect();
+    let missing: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.verdict == Verdict::MissingFloor)
+        .map(|r| r.entry.key.as_str())
+        .collect();
     if failing.is_empty() {
         output::notice("coverage merged: ok (no entry below its floor)");
         Ok(())
+    } else if failing.len() == missing.len() {
+        bail!(
+            "coverage merged: active entries without a floor: {}. Run `cargo xtask coverage ratchet` \
+             (first floors must be >= 80.0, spec 11 §6.3) and commit xtask/coverage-ratchet.toml",
+            missing.join(", ")
+        )
     } else {
         bail!(
-            "coverage merged: below the ratchet floor: {}. Add tests, or lower the floor with \
+            "coverage merged: below the ratchet floor or without one: {}. Add tests, write a missing \
+             floor with `cargo xtask coverage ratchet`, or lower one with \
              `cargo xtask coverage ratchet --lower <entry>=<value> --reason \"…\"` for the milestone review",
             failing.join(", ")
         )
@@ -911,6 +946,117 @@ mod tests {
         );
     }
 
+    fn entry(key: &str, found: u64, hit: u64, active: bool) -> ratchet::Entry {
+        ratchet::Entry {
+            key: key.to_owned(),
+            lines: Lines { found, hit },
+            active,
+        }
+    }
+
+    #[test]
+    fn an_active_entry_without_a_floor_fails_and_a_skeleton_is_reported() {
+        let rows = evaluate_entries(
+            vec![
+                entry("zaamin-pg", 100, 10, true),
+                entry("silsila-pg", 1_000, 803, true), // earns exactly 80.0
+                entry("nuqta-pg", 0, 0, true),
+                entry("tijori-pg", 100, 10, false),
+                entry("daromadar-types/system", 100, 0, true),
+            ],
+            &Floors::new(),
+        );
+        let verdicts: Vec<Verdict> = rows.iter().map(|r| r.verdict).collect();
+        assert_eq!(
+            verdicts,
+            [
+                Verdict::MissingFloor,
+                Verdict::MissingFloor,
+                Verdict::MissingFloor,
+                Verdict::Inactive,
+                Verdict::MissingFloor,
+            ]
+        );
+        let rendered = render_merged(&Attribution::new(), &rows);
+        let line = |key: &str| {
+            // The last line naming the key: the ratchet table follows the crate table.
+            rendered
+                .iter()
+                .rev()
+                .find(|l| l.trim_start().starts_with(key))
+                .cloned()
+                .unwrap()
+        };
+        assert!(line("zaamin-pg").contains("needs a first floor >= 80.0"));
+        assert!(line("silsila-pg").contains("FAIL (active entry has no floor"));
+        assert!(!line("silsila-pg").contains("needs a first floor"));
+        assert!(line("tijori-pg").contains("skeleton, reported only"));
+        // With a floor, an active entry with lines is judged against it.
+        let mut floors = Floors::new();
+        floors.insert(
+            "daromadar-types/system".to_owned(),
+            ratchet::Floor {
+                tenths: 885,
+                commit: "c".to_owned(),
+                date: "d".to_owned(),
+                reason: None,
+            },
+        );
+        let rows = evaluate_entries(
+            vec![
+                entry("daromadar-types/system", 27, 24, true),
+                entry("daromadar-types/system", 27, 23, true),
+            ],
+            &floors,
+        );
+        assert_eq!(rows[0].verdict, Verdict::Pass);
+        assert_eq!(rows[1].verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn merged_fails_for_an_active_system_module_without_a_floor() {
+        let dir = scratch_dir("coverage-merged-missing");
+        std::fs::create_dir_all(dir.join("xtask")).unwrap();
+        std::fs::write(dir.join(ratchet::RATCHET_FILE), "[floors]\n").unwrap();
+        let report = dir.join("merged.lcov");
+        std::fs::write(
+            &report,
+            format!(
+                "SF:{}/crates/daromadar-types/src/system.rs\nLF:100\nLH:0\nend_of_record\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        let err = merged(&mut FakeExec::new(), &dir, Some(&report)).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("daromadar-types/system"), "{text}");
+        assert!(text.contains("without a floor"), "{text}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn merged_rejects_a_misspelled_ratchet_key() {
+        let dir = scratch_dir("coverage-merged-typo");
+        std::fs::create_dir_all(dir.join("xtask")).unwrap();
+        std::fs::write(
+            dir.join(ratchet::RATCHET_FILE),
+            "[floors]\n\"zaamin-pgg\" = { lines = 90.0, commit = \"c\", date = \"d\" }\n",
+        )
+        .unwrap();
+        let report = dir.join("merged.lcov");
+        std::fs::write(
+            &report,
+            format!(
+                "SF:{}/crates/zaamin-pg/src/lib.rs\nLF:100\nLH:10\nend_of_record\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        let err = merged(&mut FakeExec::new(), &dir, Some(&report)).unwrap_err();
+        assert!(format!("{err:#}").contains("zaamin-pgg"), "{err:#}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn merged_with_input_uses_the_ratchet_file() {
         let dir = scratch_dir("coverage-merged");
@@ -1051,5 +1197,179 @@ mod tests {
         assert!(parse(&["--lower", "zaamin-pg=90.0"]).is_err());
         assert!(parse(&["--reason", "x"]).is_err());
         assert!(parse(&["--lower", "zaamin-pg=90.0", "--reason", "x"]).is_ok());
+    }
+
+    /// Slow tier: probes T-2 and T-3 (spec 11 §3.1 Exit) re-run against the checked-in two-crate
+    /// fixture `xtask/testdata/toolchain/`, so a cargo-llvm-cov or cargo-nextest upgrade that breaks
+    /// them fails here before it breaks the merged gate.
+    mod slow {
+        use std::process::Command;
+
+        use super::*;
+
+        /// Hit count per line of `file` (a path suffix) in an LCOV text, from its `DA:` records.
+        fn line_hits(lcov: &str, file: &str) -> std::collections::BTreeMap<u64, u64> {
+            let mut hits = std::collections::BTreeMap::new();
+            let mut inside = false;
+            for line in lcov.lines() {
+                if let Some(path) = line.strip_prefix("SF:") {
+                    inside = path.replace('\\', "/").ends_with(file);
+                } else if line == "end_of_record" {
+                    inside = false;
+                } else if inside && let Some(da) = line.strip_prefix("DA:") {
+                    let mut parts = da.split(',');
+                    if let (Some(l), Some(c)) = (parts.next(), parts.next())
+                        && let (Ok(l), Ok(c)) = (l.parse(), c.parse())
+                    {
+                        hits.insert(l, c);
+                    }
+                }
+            }
+            hits
+        }
+
+        /// The 1-based line of the first line of `source` that contains `needle`, plus one (the
+        /// function body, which carries the counter even when the signature line has none).
+        fn body_line(source: &str, needle: &str) -> u64 {
+            let at = source.lines().position(|l| l.contains(needle)).unwrap();
+            u64::try_from(at).unwrap() + 2
+        }
+
+        /// Runs `cargo <args>` in `dir` with a clean coverage environment (no outer llvm-cov or
+        /// nextest variables, a target directory inside `dir`).
+        fn cargo(dir: &Path, args: &[&str], profile: Option<&str>) {
+            let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+            for (key, _) in std::env::vars_os() {
+                let key = key.to_string_lossy().into_owned();
+                if key.starts_with("NEXTEST")
+                    || key.starts_with("CARGO_LLVM_COV")
+                    || key.starts_with("LLVM_")
+                    || [
+                        "RUSTFLAGS",
+                        "CARGO_ENCODED_RUSTFLAGS",
+                        "CARGO_BUILD_TARGET_DIR",
+                    ]
+                    .contains(&key.as_str())
+                {
+                    cmd.env_remove(&key);
+                }
+            }
+            if let Some(profile) = profile {
+                cmd.env("NEXTEST_PROFILE", profile);
+            }
+            let out = cmd
+                .args(args)
+                .current_dir(dir)
+                .env("CARGO_TARGET_DIR", dir.join("target"))
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "cargo {} failed:\n{}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        fn report(dir: &Path, name: &str) -> String {
+            let path = dir.join(name);
+            cargo(
+                dir,
+                &[
+                    "llvm-cov",
+                    "report",
+                    "--lcov",
+                    "--output-path",
+                    &path.display().to_string(),
+                ],
+                None,
+            );
+            std::fs::read_to_string(path).unwrap()
+        }
+
+        #[test]
+        fn toolchain_t2_t3_coverage_accumulates_and_covers_spawned_binaries() {
+            let fixture = workspace_root().join("xtask/testdata/toolchain");
+            let dir = scratch_dir("toolchain-t2-t3");
+            crate::version::copy_tree(&fixture, &dir).unwrap();
+            let lib = std::fs::read_to_string(dir.join("tlib/src/lib.rs")).unwrap();
+            let (a, b, via_bin) = (
+                body_line(&lib, "pub fn a()"),
+                body_line(&lib, "pub fn b()"),
+                body_line(&lib, "pub fn only_via_bin()"),
+            );
+            let lib_hits = |lcov: &str, line: u64| {
+                line_hits(lcov, "tlib/src/lib.rs")
+                    .get(&line)
+                    .copied()
+                    .unwrap_or(0)
+            };
+
+            // T-2: two --no-report runs accumulate, and one report merges them.
+            cargo(&dir, &["llvm-cov", "clean", "--workspace"], None);
+            let run = |filter: &str| {
+                cargo(
+                    &dir,
+                    &[
+                        "llvm-cov",
+                        "nextest",
+                        "--workspace",
+                        "--lib",
+                        "--no-report",
+                        "--locked",
+                        "--offline",
+                        "-E",
+                        filter,
+                    ],
+                    None,
+                );
+            };
+            run("test(=tests::a)");
+            let first = report(&dir, "run1.lcov");
+            assert!(
+                lib_hits(&first, a) > 0,
+                "a not covered after run 1:\n{first}"
+            );
+            assert_eq!(lib_hits(&first, b), 0, "b covered before its run");
+            run("test(=tests::b)");
+            let second = report(&dir, "run2.lcov");
+            assert!(lib_hits(&second, a) > 0, "run 1 was lost:\n{second}");
+            assert!(lib_hits(&second, b) > 0, "run 2 was not counted:\n{second}");
+            assert_eq!(lib_hits(&second, via_bin), 0);
+
+            // T-3: a binary spawned through CARGO_BIN_EXE_<name> contributes coverage.
+            cargo(
+                &dir,
+                &[
+                    "llvm-cov",
+                    "nextest",
+                    "--workspace",
+                    "--test",
+                    "integration",
+                    "--no-report",
+                    "--locked",
+                    "--offline",
+                ],
+                Some("integration"),
+            );
+            let merged = report(&dir, "merged.lcov");
+            let main_hits = line_hits(&merged, "tbin/src/main.rs");
+            assert!(
+                main_hits.values().any(|c| *c > 0),
+                "tbin/src/main.rs not covered:\n{merged}"
+            );
+            assert!(
+                lib_hits(&merged, via_bin) > 0,
+                "only_via_bin not covered:\n{merged}"
+            );
+            // The parsed report attributes the binary's lines like any other file.
+            let records = lcov::parse(&merged).unwrap();
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r.path.ends_with("tbin/src/main.rs") && r.lines.hit > 0)
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

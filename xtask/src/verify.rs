@@ -23,10 +23,12 @@
 //! `coverage` jobs.
 //!
 //! **`--full`** (spec 11 §7.2, the local gate before a code pull request is merged) loads
-//! `.config/it.env` when it exists, runs the per-task loop, then: the doctests; the slow tier; the
-//! MSRV check; the planted-violation check; `it-setup`; the merged coverage run; `invariants
-//! --listed`; `schema-snapshot --check`; `fixtures check`; `probes list --check`; `ci-images
-//! --check`.
+//! `.config/it.env` when it exists and always sets `DAROMADAR_IT_REQUIRED=1` on top of it (an it.env
+//! value included), so `it-setup`, the merged coverage run and every child process treat a missing
+//! integration service as an error instead of skipping it: the full gate never passes on skipped
+//! integration tests. It runs the per-task loop, then: the doctests; the slow tier; the MSRV check;
+//! the planted-violation check; `it-setup`; the merged coverage run; `invariants --listed`;
+//! `schema-snapshot --check`; `fixtures check`; `probes list --check`; `ci-images --check`.
 //!
 //! **`--release`** (spec 11 §7.4) checks that the shipped binaries carry no test or dev code; see
 //! [`release`]. Alone it runs only that check; with `--ci` or `--full` it runs after them. Until
@@ -470,6 +472,14 @@ pub fn load_it_env(root: &Path) -> anyhow::Result<Option<BTreeMap<String, String
     }
 }
 
+/// The environment of `verify --full`: the process environment, the values of `.config/it.env` (when
+/// it exists) on top, and `DAROMADAR_IT_REQUIRED=1` on top of both.
+pub fn full_env(it_env: Option<BTreeMap<String, String>>) -> EnvView {
+    let mut overlay = it_env.unwrap_or_default();
+    overlay.insert(crate::it::REQUIRED.to_owned(), "1".to_owned());
+    EnvView::with_overlay(overlay)
+}
+
 /// Runs the verification loop.
 ///
 /// # Errors
@@ -478,7 +488,8 @@ pub fn load_it_env(root: &Path) -> anyhow::Result<Option<BTreeMap<String, String
 pub fn run(args: VerifyArgs) -> anyhow::Result<()> {
     let root = workspace_root();
     let env = if args.full {
-        match load_it_env(&root)? {
+        let it_env = load_it_env(&root)?;
+        match &it_env {
             Some(values) => {
                 // Names only: the values may hold passwords.
                 let names: Vec<&str> = values.keys().map(String::as_str).collect();
@@ -490,15 +501,16 @@ pub fn run(args: VerifyArgs) -> anyhow::Result<()> {
                         names.join(", ")
                     }
                 ));
-                EnvView::with_overlay(values)
             }
-            None => {
-                output::notice(&format!(
-                    "verify: no {IT_ENV_FILE}; integration services come from the environment only"
-                ));
-                EnvView::process()
-            }
+            None => output::notice(&format!(
+                "verify: no {IT_ENV_FILE}; integration services come from the environment only"
+            )),
         }
+        output::notice(&format!(
+            "verify: --full sets {}=1: a missing integration service fails the gate",
+            crate::it::REQUIRED
+        ));
+        full_env(it_env)
     } else {
         EnvView::process()
     };
@@ -747,6 +759,57 @@ mod tests {
         std::fs::write(dir.join(IT_ENV_FILE), "garbage\n").unwrap();
         assert!(load_it_env(&dir).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn full_env_always_requires_the_integration_services() {
+        let it = crate::it::REQUIRED;
+        assert!(full_env(None).flag(it));
+        assert!(full_env(Some(BTreeMap::new())).flag(it));
+        let opted_out: BTreeMap<String, String> = [(it.to_owned(), "0".to_owned())].into();
+        let env = full_env(Some(opted_out));
+        assert!(env.flag(it));
+        assert_eq!(env.overlay().get(it).map(String::as_str), Some("1"));
+        let with_url: BTreeMap<String, String> = [(
+            "DAROMADAR_IT_PG_URL".to_owned(),
+            "postgres://u@h/d".to_owned(),
+        )]
+        .into();
+        let env = full_env(Some(with_url));
+        assert_eq!(
+            env.get("DAROMADAR_IT_PG_URL").as_deref(),
+            Some("postgres://u@h/d")
+        );
+    }
+
+    #[test]
+    fn full_it_setup_fails_without_a_postgres_url() {
+        // Empty values hide any URL of the process environment (an empty value counts as unset).
+        let it_env: BTreeMap<String, String> = [
+            ("DAROMADAR_IT_PG_URL".to_owned(), String::new()),
+            ("DAROMADAR_IT_PG_ADMIN_URL".to_owned(), String::new()),
+        ]
+        .into();
+        let mut runner = SystemRunner::new(workspace_root(), full_env(Some(it_env)));
+        let err = runner.run(&Action::ItSetup).unwrap_err().to_string();
+        assert!(
+            err.contains("DAROMADAR_IT_PG_URL is unset and DAROMADAR_IT_REQUIRED=1"),
+            "{err}"
+        );
+        // The --full plan still prepares the services before the merged coverage run.
+        let got = labels(&plan(&VerifyArgs {
+            full: true,
+            ..VerifyArgs::default()
+        }));
+        let setup = got
+            .iter()
+            .position(|l| l == "cargo xtask it-setup")
+            .unwrap();
+        let merged = got
+            .iter()
+            .position(|l| l == "cargo xtask coverage merged")
+            .unwrap();
+        assert!(setup < merged);
     }
 
     #[test]

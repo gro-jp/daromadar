@@ -39,28 +39,83 @@ fn cargo() -> OsString {
     std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"))
 }
 
-/// Runs `cargo metadata --all-features --locked` (with `--filter-platform <target>` when given) for the
-/// workspace at `root`. Without `--no-deps`, so the full resolve is included (spec 00 §3.2 step 1).
-///
-/// # Errors
-///
-/// Fails when Cargo fails (for example a lockfile that `--locked` refuses to update).
-pub fn metadata(root: &Path, target: Option<&str>) -> anyhow::Result<Metadata> {
-    let mut options = vec!["--locked".to_owned()];
+/// The hint added to every Cargo failure: the check never touches the network (spec 00 §3.2), so every
+/// package of the lockfile must already be in Cargo's cache.
+const OFFLINE_HINT: &str = "runs offline; prefetch the packages with `cargo fetch --locked`";
+
+/// The options `cargo metadata` gets besides `--all-features` and `--manifest-path`: `--locked --offline`
+/// (the committed lockfile, no network; spec 00 §3.2), plus `--filter-platform <target>` when given.
+#[must_use]
+pub fn metadata_options(target: Option<&str>) -> Vec<String> {
+    let mut options = vec!["--locked".to_owned(), "--offline".to_owned()];
     if let Some(target) = target {
         options.push("--filter-platform".to_owned());
         options.push(target.to_owned());
     }
+    options
+}
+
+/// Runs `cargo metadata --all-features --locked --offline` (with `--filter-platform <target>` when given) for
+/// the workspace at `root`. Without `--no-deps`, so the full resolve is included (spec 00 §3.2 step 1).
+///
+/// # Errors
+///
+/// Fails when Cargo fails (for example a lockfile that `--locked` refuses to update, or a package that is
+/// not in the local cache).
+pub fn metadata(root: &Path, target: Option<&str>) -> anyhow::Result<Metadata> {
     MetadataCommand::new()
         .cargo_path(cargo())
         .manifest_path(root.join("Cargo.toml"))
         .features(CargoOpt::AllFeatures)
-        .other_options(options)
+        .other_options(metadata_options(target))
         .exec()
         .with_context(|| match target {
-            Some(t) => format!("cargo metadata --filter-platform {t} failed"),
-            None => "cargo metadata failed".to_owned(),
+            Some(t) => format!("cargo metadata --filter-platform {t} failed ({OFFLINE_HINT})"),
+            None => format!("cargo metadata failed ({OFFLINE_HINT})"),
         })
+}
+
+/// What one `cargo tree` call lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeQuery<'a> {
+    /// Every package of the crate's resolution along these edges, with features (`--format "{p}|{f}"`).
+    Packages(TreeEdges),
+    /// The inverted tree of one `name@version` along normal and build edges, with depths
+    /// (`-i <spec> --prefix depth --format "{p}"`).
+    Parents(&'a str),
+}
+
+/// The arguments of `cargo tree` (after `tree`) for `krate` on `target`: always `--all-features --locked
+/// --offline` (spec 00 §3.2 step 3), so the answer is the committed lockfile's and needs no network.
+#[must_use]
+pub fn tree_args(krate: &str, target: &str, query: TreeQuery<'_>) -> Vec<String> {
+    let edges = match query {
+        TreeQuery::Packages(edges) => edges,
+        TreeQuery::Parents(_) => TreeEdges::NormalBuild,
+    };
+    let mut args: Vec<String> = [
+        "-p",
+        krate,
+        "--target",
+        target,
+        "--edges",
+        edges.as_arg(),
+        "--all-features",
+        "--locked",
+        "--offline",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    match query {
+        TreeQuery::Packages(_) => {
+            args.extend(["--prefix", "none", "--format", "{p}|{f}"].map(str::to_owned));
+        }
+        TreeQuery::Parents(spec) => {
+            args.extend(["--prefix", "depth", "--format", "{p}", "-i", spec].map(str::to_owned));
+        }
+    }
+    args
 }
 
 /// Reads a file to a string (the production reader for [`declared`]).
@@ -377,7 +432,7 @@ impl CargoTree {
         }
     }
 
-    fn run(&mut self, args: &[&str]) -> anyhow::Result<(bool, String, String)> {
+    fn run(&mut self, args: &[String]) -> anyhow::Result<(bool, String, String)> {
         self.runs += 1;
         let output = Command::new(cargo())
             .arg("tree")
@@ -404,23 +459,14 @@ impl TreeSource for CargoTree {
         if let Some(cached) = self.packages.get(&key) {
             return Ok(cached.clone());
         }
-        let args = [
-            "-p",
-            krate,
-            "--target",
-            target,
-            "--edges",
-            edges.as_arg(),
-            "--all-features",
-            "--locked",
-            "--prefix",
-            "none",
-            "--format",
-            "{p}|{f}",
-        ];
+        let args = tree_args(krate, target, TreeQuery::Packages(edges));
         let (ok, stdout, stderr) = self.run(&args)?;
         if !ok {
-            bail!("cargo tree {} failed: {}", args.join(" "), stderr.trim());
+            bail!(
+                "cargo tree {} failed ({OFFLINE_HINT}): {}",
+                args.join(" "),
+                stderr.trim()
+            );
         }
         let parsed = parse_tree_packages(&stdout)?;
         self.packages.insert(key, parsed.clone());
@@ -444,29 +490,18 @@ impl TreeSource for CargoTree {
             return Ok(cached.clone());
         }
         let spec = format!("{name}@{version}");
-        let args = [
-            "-p",
-            krate,
-            "--target",
-            target,
-            "--edges",
-            TreeEdges::NormalBuild.as_arg(),
-            "--all-features",
-            "--locked",
-            "--prefix",
-            "depth",
-            "--format",
-            "{p}",
-            "-i",
-            spec.as_str(),
-        ];
+        let args = tree_args(krate, target, TreeQuery::Parents(&spec));
         let (ok, stdout, stderr) = self.run(&args)?;
         let parsed = if ok {
             parse_tree_parents(&stdout)
         } else if stderr.contains("did not match any packages") {
             Vec::new() // not in this crate's own closure
         } else {
-            bail!("cargo tree {} failed: {}", args.join(" "), stderr.trim());
+            bail!(
+                "cargo tree {} failed ({OFFLINE_HINT}): {}",
+                args.join(" "),
+                stderr.trim()
+            );
         };
         self.parents.insert(key, parsed.clone());
         Ok(parsed)
@@ -607,6 +642,54 @@ mod tests {
             ["ring", "esaxx-rs"]
         );
         assert!(parse_tree_parents("").is_empty());
+    }
+
+    #[test]
+    fn metadata_runs_locked_and_offline() {
+        let host = metadata_options(None);
+        assert_eq!(host, ["--locked", "--offline"]);
+        let filtered = metadata_options(Some("aarch64-unknown-linux-gnu"));
+        assert_eq!(
+            filtered,
+            [
+                "--locked",
+                "--offline",
+                "--filter-platform",
+                "aarch64-unknown-linux-gnu"
+            ]
+        );
+    }
+
+    #[test]
+    fn cargo_tree_runs_locked_and_offline() {
+        let packages = tree_args(
+            "zaamin-core",
+            "x86_64-apple-darwin",
+            TreeQuery::Packages(TreeEdges::NormalDev),
+        );
+        let parents = tree_args(
+            "nuqta-embed",
+            "x86_64-unknown-linux-gnu",
+            TreeQuery::Parents("cc@1.2.0"),
+        );
+        for args in [&packages, &parents] {
+            for flag in ["--locked", "--offline", "--all-features"] {
+                assert!(args.iter().any(|a| a == flag), "{flag} missing: {args:?}");
+            }
+        }
+        assert_eq!(
+            packages.join(" "),
+            "-p zaamin-core --target x86_64-apple-darwin --edges normal,dev --all-features --locked --offline \
+             --prefix none --format {p}|{f}"
+        );
+        assert_eq!(
+            parents.join(" "),
+            format!(
+                "-p nuqta-embed --target x86_64-unknown-linux-gnu --edges {} --all-features --locked --offline \
+                 --prefix depth --format {{p}} -i cc@1.2.0",
+                TreeEdges::NormalBuild.as_arg()
+            )
+        );
     }
 
     #[test]

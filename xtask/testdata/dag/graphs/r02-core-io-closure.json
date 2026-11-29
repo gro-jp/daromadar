@@ -57,6 +57,51 @@
       ]
     },
     {
+      "name": "unified-only normal hit does not hide a confirmed dev hit",
+      "expect": ["R2"],
+      "warnings": ["R2"],
+      "contains": [
+        "warning (unified-only) DAG-R2 zaamin-core [x86_64-apple-darwin] normal: forbidden crate `hyper`",
+        "DAG-R2 zaamin-core [x86_64-apple-darwin] dev: forbidden crate `hyper` via zaamin-core -> devhelper 1.0.0 -> hyper 1.0.0"
+      ],
+      "members": [{ "name": "zaamin-core" }],
+      "graphs": [
+        {
+          "edges": [
+            ["zaamin-core", "helper", "normal"],
+            ["helper", "hyper", "normal"],
+            ["zaamin-core", "devhelper", "dev"],
+            ["devhelper", "hyper", "normal"]
+          ]
+        }
+      ],
+      "trees": [
+        { "crate": "zaamin-core", "edges": "normal", "output": "zaamin-core v0.0.0 (/ws/crates/zaamin-core)|\nhelper v1.0.0|\n" },
+        {
+          "crate": "zaamin-core",
+          "edges": "normal,dev",
+          "output": "zaamin-core v0.0.0 (/ws/crates/zaamin-core)|\nhelper v1.0.0|\ndevhelper v1.0.0|\nhyper v1.0.0|http1\n"
+        }
+      ]
+    },
+    {
+      "name": "unified-only reqwest in a core's normal and dev closure is one warning",
+      "expect": [],
+      "warnings": ["R2"],
+      "contains": ["warning (unified-only) DAG-R2 nuqta-core [x86_64-apple-darwin] normal: forbidden crate `reqwest`"],
+      "members": [{ "name": "nuqta-core" }],
+      "graphs": [
+        {
+          "packages": [{ "name": "reqwest", "version": "0.13.5" }],
+          "edges": [["nuqta-core", "u", "normal"], ["u", "reqwest@0.13.5", "normal"], ["nuqta-core", "reqwest@0.13.5", "dev"]]
+        }
+      ],
+      "trees": [
+        { "crate": "nuqta-core", "edges": "normal", "output": "nuqta-core v0.0.0 (/ws/crates/nuqta-core)|\nu v1.0.0|\n" },
+        { "crate": "nuqta-core", "edges": "normal,dev", "output": "nuqta-core v0.0.0 (/ws/crates/nuqta-core)|\nu v1.0.0|\n" }
+      ]
+    },
+    {
       "name": "dev edges of a dependency are not part of a core's dev closure",
       "expect": [],
       "members": [{ "name": "nuqta-core" }],

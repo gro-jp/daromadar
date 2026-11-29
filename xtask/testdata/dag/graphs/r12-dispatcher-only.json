@@ -1,5 +1,5 @@
 {
-  "rule": "R12: tool handlers are reachable only through the dispatcher (spec 14 INV-05, SEC-DSP-03): (a) only daromadar-runtime and daromadar-daemon declare daromadar-tools and it is not in the normal closure of daromadar-mcp or daromadar-providers; (b) ToolRegistry::new only in the daemon's wiring module, the tools definition and its test_util module; (c) clippy.toml disallows daromadar_tools::ToolRegistry::new",
+  "rule": "R12: tool handlers are reachable only through the dispatcher (spec 14 INV-05, SEC-DSP-03): (a) only daromadar-runtime and daromadar-daemon declare daromadar-tools and it is not in the normal closure of daromadar-mcp or daromadar-providers; (b) ToolRegistry::new only in the daemon's wiring module, the tools definition and its test_util module; (c) clippy.toml disallows daromadar_tools::ToolRegistry::new, without allow-invalid",
   "cases": [
     {
       "name": "runtime and daemon declaring daromadar-tools pass",
@@ -96,6 +96,13 @@
       "expect": ["R12"],
       "members": [{ "name": "daromadar-tools" }],
       "clippy_toml": "disallowed-methods = [\n  { path = \"std::time::SystemTime::now\", reason = \"inject a Clock\" },\n]\n"
+    },
+    {
+      "name": "clippy.toml with allow-invalid on the ToolRegistry::new entry fails",
+      "expect": ["R12"],
+      "contains": ["`allow-invalid` would hide a broken R12 guard"],
+      "members": [{ "name": "daromadar-tools" }],
+      "clippy_toml": "disallowed-methods = [\n  { path = \"daromadar_tools::ToolRegistry::new\", reason = \"R12\", allow-invalid = true },\n]\n"
     },
     {
       "name": "a missing clippy.toml fails",

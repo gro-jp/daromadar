@@ -16,8 +16,11 @@
 //! Overrides, highest precedence first: `DAROMADAR_CONFIG_DIR`, `DAROMADAR_DATA_DIR`,
 //! `DAROMADAR_LOG_DIR` replace that one directory; `DAROMADAR_HOME` sets config, data and state
 //! to itself and logs to `$DAROMADAR_HOME/logs`. On macOS `state` follows `data`; on Linux it stays
-//! on its own default. Relative or empty `XDG_*` values are ignored; a daromadar override that is
-//! not an absolute path is an error ([`PathsError::RelativePath`]), never silently ignored.
+//! on its own default, except that when `HOME` is unset and `DAROMADAR_LOG_DIR` is given (the
+//! rendered systemd unit's environment, spec 10 §7.2) `state` falls back to `data` instead of
+//! failing with [`PathsError::NoHome`]. Relative or empty `XDG_*` values are ignored; a daromadar
+//! override that is not an absolute path is an error ([`PathsError::RelativePath`]), never
+//! silently ignored, and a relative `HOME` stays an error too.
 //!
 //! ```
 //! use daromadar_types::paths::{self, MapEnv, Os};
@@ -33,6 +36,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+use crate::provider::ProviderId;
 
 /// `HOME`: the user's home directory.
 pub const HOME: &str = "HOME";
@@ -156,9 +161,28 @@ impl Dirs {
         self.config.join("skills")
     }
 
-    /// `<data>/providers/<name>` (a vendor CLI profile root, spec 05 §4.1).
-    pub fn provider_dir(&self, name: &str) -> PathBuf {
-        self.data.join("providers").join(name)
+    /// `<data>/providers/<id>`: the vendor CLI profile root of `claude`, `codex` or `agy`
+    /// (spec 05 §4.1). `None` for an `api:<name>` provider, which has no profile directory (its
+    /// `profile_dir` column is NULL, spec 05).
+    ///
+    /// The argument is a validated [`ProviderId`], not free text, so the result is always exactly
+    /// one normal component below `<data>/providers`: an absolute path, `..` or a `/` cannot reach
+    /// this helper because none of them parses as a provider id.
+    ///
+    /// ```
+    /// use daromadar_types::paths::{self, MapEnv, Os};
+    /// use daromadar_types::ProviderId;
+    /// let dirs = paths::resolve(Os::Linux, &MapEnv::new().with("DAROMADAR_HOME", "/d"))?;
+    /// let codex = dirs.provider_dir(&ProviderId::codex());
+    /// assert_eq!(codex.as_deref().and_then(|p| p.to_str()), Some("/d/providers/codex"));
+    /// assert_eq!(dirs.provider_dir(&ProviderId::api("ollama").unwrap()), None);
+    /// for bad in ["/etc", "../x", "claude/config"] {
+    ///     assert!(ProviderId::parse(bad).is_err());
+    /// }
+    /// # Ok::<(), daromadar_types::paths::PathsError>(())
+    /// ```
+    pub fn provider_dir(&self, id: &ProviderId) -> Option<PathBuf> {
+        (!id.is_api()).then(|| self.data.join("providers").join(id.as_str()))
     }
 
     /// `<data>/artifacts`.
@@ -238,7 +262,13 @@ pub fn resolve(os: Os, env: &dyn EnvSource) -> Result<Dirs, PathsError> {
         Os::Linux => {
             let config = level(&config_dir, &|| xdg(env, XDG_CONFIG_HOME, &[".config"]))?;
             let data = level(&data_dir, &|| xdg(env, XDG_DATA_HOME, &[".local", "share"]))?;
-            let state = level(&None, &|| xdg(env, XDG_STATE_HOME, &[".local", "state"]))?;
+            // `state` only matters for `logs` when no log override is given; with one, a missing
+            // HOME is not fatal and `state` falls back to `data` (spec 10 §7.2 unit environment).
+            let state = match level(&None, &|| xdg(env, XDG_STATE_HOME, &[".local", "state"])) {
+                Ok(state) => state,
+                Err(PathsError::NoHome) if log_dir.is_some() => data.clone(),
+                Err(e) => return Err(e),
+            };
             let logs = match &log_dir {
                 Some(dir) => dir.clone(),
                 None => state.join("logs"),
@@ -453,7 +483,59 @@ mod tests {
             ("DAROMADAR_LOG_DIR", "/l"),
         ]);
         assert!(resolve(Os::MacOs, &e).is_ok());
+        let linux = resolve(Os::Linux, &e).unwrap();
+        assert_eq!(linux.logs, p("/l"));
+        assert_eq!(
+            linux.state,
+            p("/d"),
+            "Linux state falls back to data without HOME"
+        );
         assert!(PathsError::NoHome.to_string().contains("DAROMADAR_HOME"));
+    }
+
+    /// Spec 10 §7.2: the rendered unit's environment alone resolves on both OSes.
+    #[test]
+    fn linux_unit_env_alone() {
+        let e = env(&[
+            ("PATH", "/usr/bin:/bin"),
+            ("DAROMADAR_CONFIG_DIR", "/etc/daromadar"),
+            ("DAROMADAR_DATA_DIR", "/var/lib/daromadar"),
+            ("DAROMADAR_LOG_DIR", "/var/log/daromadar"),
+        ]);
+        for os in [Os::MacOs, Os::Linux] {
+            let dirs = resolve(os, &e).unwrap();
+            assert_eq!(dirs.config, p("/etc/daromadar"), "{os:?}");
+            assert_eq!(dirs.data, p("/var/lib/daromadar"), "{os:?}");
+            assert_eq!(dirs.logs, p("/var/log/daromadar"), "{os:?}");
+            assert_eq!(dirs.state, p("/var/lib/daromadar"), "{os:?}");
+        }
+    }
+
+    #[test]
+    fn linux_state_fallback_is_narrow() {
+        // no log override: the default log dir needs state, so a missing HOME is still an error
+        let e = env(&[("DAROMADAR_CONFIG_DIR", "/c"), ("DAROMADAR_DATA_DIR", "/d")]);
+        assert_eq!(resolve(Os::Linux, &e), Err(PathsError::NoHome));
+        // a relative HOME is still reported, even with every directory overridden
+        let e = env(&[
+            ("HOME", "home"),
+            ("DAROMADAR_CONFIG_DIR", "/c"),
+            ("DAROMADAR_DATA_DIR", "/d"),
+            ("DAROMADAR_LOG_DIR", "/l"),
+        ]);
+        assert_eq!(
+            resolve(Os::Linux, &e),
+            Err(PathsError::RelativePath { var: HOME })
+        );
+        // with HOME present, Linux state keeps its own default even when logs are overridden
+        let e = env(&[
+            ("HOME", "/h"),
+            ("DAROMADAR_DATA_DIR", "/d"),
+            ("DAROMADAR_LOG_DIR", "/l"),
+        ]);
+        let linux = resolve(Os::Linux, &e).unwrap();
+        assert_eq!(linux.state, p("/h/.local/state/daromadar"));
+        assert_eq!(linux.logs, p("/l"));
     }
 
     #[test]
@@ -463,12 +545,38 @@ mod tests {
         assert_eq!(dirs.policy_file(), p("/d/policy.toml"));
         assert_eq!(dirs.routing_file(), p("/d/routing.toml"));
         assert_eq!(dirs.skills_dir(), p("/d/skills"));
-        assert_eq!(dirs.provider_dir("codex"), p("/d/providers/codex"));
+        assert_eq!(
+            dirs.provider_dir(&ProviderId::codex()),
+            Some(p("/d/providers/codex"))
+        );
         assert_eq!(dirs.artifacts_dir(), p("/d/artifacts"));
         assert_eq!(dirs.models_dir(), p("/d/models"));
         assert_eq!(dirs.checkpoints_dir(), p("/d/checkpoints"));
         assert_eq!(dirs.run_dir(), p("/d/run"));
         assert_eq!(dirs.local_api_token_file(), p("/d/local-api.token"));
+    }
+
+    #[test]
+    fn provider_dir_is_one_component_below_providers() {
+        use std::path::Component;
+        let dirs = resolve(Os::Linux, &env(&[("DAROMADAR_HOME", "/d")])).unwrap();
+        let providers = dirs.data.join("providers");
+        for id in [ProviderId::claude(), ProviderId::codex(), ProviderId::agy()] {
+            let dir = dirs.provider_dir(&id).unwrap();
+            assert_eq!(dir.parent(), Some(providers.as_path()), "{id}");
+            assert_eq!(dir.components().count(), providers.components().count() + 1);
+            let rest = dir.strip_prefix(&providers).unwrap();
+            assert!(
+                rest.components().all(|c| matches!(c, Component::Normal(_))),
+                "{id}"
+            );
+            assert_eq!(rest, Path::new(id.as_str()));
+        }
+        assert_eq!(dirs.provider_dir(&ProviderId::api("ollama").unwrap()), None);
+        // the type is the guard: path-like text never becomes a ProviderId
+        for bad in ["/etc", "../x", "claude/config", "..", "api:../x", "api:a/b"] {
+            assert!(ProviderId::parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -1,0 +1,13 @@
+# Fixture for the slow-tier xtask test `coverage::tests::slow::toolchain_t2_t3_coverage_accumulates_and_covers_spawned_binaries`
+# (spec 11 §3.1 Exit, probes T-2 and T-3): a two-crate workspace OUTSIDE the daromadar workspace. The test
+# copies it to a temporary directory and runs cargo-llvm-cov and cargo-nextest there. It has no dependencies,
+# so the run is offline, and it is never built by workspace commands.
+[workspace]
+resolver = "3"
+members = ["tlib", "tbin"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false

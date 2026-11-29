@@ -1,26 +1,43 @@
-//! `cargo xtask next-version` and `cargo xtask set-version <x.y.z>`: release versioning (spec 00
-//! §4.1, spec 11 §8.2 steps 1–3, owner decisions D10 and D11).
+//! `cargo xtask next-version`, `cargo xtask tag-version <tag>` and `cargo xtask set-version
+//! [--check] <x.y.z>`: release versioning (spec 00 §4.1, spec 11 §8.2 steps 1–3, owner decisions D10
+//! and D11).
 //!
 //! The repository always holds version `0.0.0`. Nothing bumps it in a commit; the release workflow
 //! computes the next version from the existing tags and stamps it into its own checkout only:
 //!
 //! - `next-version` reads `git tag --list`, keeps the tags matching [`TAG_PATTERN`]
-//!   (`^v[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,2}$`), takes the highest by numeric order and prints the next
-//!   tag on standard output. No tag gives `v0.0.1`. The last part goes up by one; a part above 99
-//!   becomes 0 and carries into the part before it (`v0.0.99 → v0.1.0`, `v0.99.99 → v1.0.0`); a carry
-//!   out of the first part fails with [`VersionError::SequenceExhausted`] (`v99.99.99`), exit 1.
-//! - `set-version <x.y.z>` (no leading `v`, each part 0–99) rewrites, from the current workspace
-//!   version to the new one, the `[workspace.package] version`, the `version` of every internal
-//!   `[workspace.dependencies]` entry (each entry whose `path` is under `crates/`) and the `version` of
-//!   every workspace-member `[[package]]` entry of `Cargo.lock` (the entries without `source`), so later
-//!   `--locked` commands pass offline. It edits with `toml_edit`, which keeps every comment, alignment
-//!   and blank line of both files. It fails without writing anything when the number of rewritten
-//!   occurrences differs from the expected `1 + internal entries + members`, and fails after writing
-//!   when `cargo metadata --locked` then rejects the checkout. That call resolves the whole dependency
-//!   graph against the rewritten `Cargo.lock` (no `--no-deps`: without the resolve, `--locked` compares
-//!   nothing), so a lockfile that no longer matches the manifests fails here and not in a later build.
+//!   (`^v(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$`: each part 0–99 without a leading zero),
+//!   drops `v0.0.0` (the unreleased repository version is never a release) and every tag that does not
+//!   read back as itself, takes the highest by numeric order and prints the next tag on standard
+//!   output. No tag gives `v0.0.1`. The last part goes up by one; a part above 99 becomes 0 and carries
+//!   into the part before it (`v0.0.99 → v0.1.0`, `v0.99.99 → v1.0.0`); a carry out of the first part
+//!   fails with [`VersionError::SequenceExhausted`] (`v99.99.99`), exit 1. Because a padded tag such
+//!   as `v0.00.01` is not a version tag, every version tag is canonical: the version the workflow
+//!   derives from it (`${tag#v}`) is exactly the text `set-version` stamps and `--version` prints.
+//! - `tag-version <tag>` prints the version of a release tag (`v0.1.9 → 0.1.9`) and nothing else; any
+//!   other tag fails with exit 1 and nothing on standard output, so the workflow can use it as the
+//!   one reading of a tag.
+//! - `set-version <x.y.z>` (no leading `v`, each part 0–99 without a leading zero, never `0.0.0`)
+//!   rewrites, from the current workspace version to the new one, the `[workspace.package] version`,
+//!   the `version` of every internal `[workspace.dependencies]` entry (each entry whose `path` is under
+//!   `crates/`), the `version` of every workspace-member `[[package]]` entry of `Cargo.lock` (the
+//!   entries without `source`), and every `"<member> <old>"` entry of a `Cargo.lock` `dependencies`
+//!   list (cargo writes the version there when two packages share a name), so later `--locked`
+//!   commands pass offline. It edits with `toml_edit`, which keeps every comment, alignment and blank
+//!   line of both files. It fails without writing anything when the number of rewritten occurrences
+//!   differs from the expected `1 + internal entries + members`, and fails after writing when
+//!   [`POST_STAMP_CHECK`] (`cargo metadata --locked --offline --no-deps`, spec 00 §4.1) fails or
+//!   reports a workspace member whose version is not the stamped one (a member with a literal
+//!   `version = "0.0.0"` instead of `version.workspace = true`). That command needs no network and no
+//!   crate cache, so it runs on a fresh release runner.
+//! - `set-version --check <x.y.z>` does the same in a temporary copy of the workspace (manifests,
+//!   sources, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`; never `target/`), then also runs a full
+//!   `cargo metadata --locked --offline` there, which compares the rewritten `Cargo.lock` with every
+//!   manifest (it needs the crates in the local cache, `cargo fetch --locked`). The real checkout keeps
+//!   `0.0.0`; nothing is built.
 //!
-//! Only the release workflow runs `set-version`, in a throwaway checkout; nothing is pushed back.
+//! Only the release workflow runs `set-version` without `--check`, in a throwaway checkout; nothing is
+//! pushed back.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -36,8 +53,27 @@ use toml_edit::{DocumentMut, Item, Value};
 
 use crate::output;
 
-/// The release tags `next-version` considers; every other tag is ignored (spec 00 §4.1).
-pub const TAG_PATTERN: &str = r"^v[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,2}$";
+/// The release tags `next-version` considers; every other tag is ignored (spec 00 §4.1). Each part is
+/// 0–99 without a leading zero, so a tag and its version are one-to-one. The release workflow's
+/// `VERSION_TAG_RE` (`grep -E`) must be this exact text; a unit test compares them.
+pub const TAG_PATTERN: &str = r"^v(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$";
+
+/// The command `set-version` runs after writing (spec 00 §4.1): it loads every manifest against the
+/// rewritten `Cargo.lock` without a network or a crate cache, and its `--no-deps` output lists every
+/// workspace member with the version cargo read for it.
+pub const POST_STAMP_CHECK: &[&str] = &[
+    "metadata",
+    "--locked",
+    "--offline",
+    "--no-deps",
+    "--format-version",
+    "1",
+];
+
+/// The extra command `set-version --check` runs in its temporary copy: a full resolve, so `--locked`
+/// compares the rewritten `Cargo.lock` with every manifest (needs the crates in the local cache).
+pub const FULL_LOCK_CHECK: &[&str] =
+    &["metadata", "--locked", "--offline", "--format-version", "1"];
 
 /// The largest value of each version part.
 pub const MAX_PART: u8 = 99;
@@ -56,9 +92,22 @@ pub struct NextVersionArgs {}
 /// Arguments of `cargo xtask set-version`.
 #[derive(Debug, Clone, Args)]
 pub struct SetVersionArgs {
-    /// The version to stamp, without a leading `v` (for example `0.0.7`); each part 0–99.
+    /// Stamp a temporary copy of the workspace instead of this checkout, then check the copy's
+    /// lockfile with a full `cargo metadata --locked --offline`; the checkout is never written.
+    #[arg(long)]
+    pub check: bool,
+    /// The version to stamp, without a leading `v` (for example `0.0.7`); each part 0–99 without a
+    /// leading zero, and never `0.0.0`.
     #[arg(value_name = "X.Y.Z")]
     pub version: String,
+}
+
+/// Arguments of `cargo xtask tag-version`.
+#[derive(Debug, Clone, Args)]
+pub struct TagVersionArgs {
+    /// A release tag such as `v0.1.9`.
+    #[arg(value_name = "TAG")]
+    pub tag: String,
 }
 
 /// What [`run`] does.
@@ -66,7 +115,9 @@ pub struct SetVersionArgs {
 pub enum VersionTask {
     /// `cargo xtask next-version`.
     Next(NextVersionArgs),
-    /// `cargo xtask set-version <x.y.z>`.
+    /// `cargo xtask tag-version <tag>`.
+    Tag(TagVersionArgs),
+    /// `cargo xtask set-version [--check] <x.y.z>`.
     Set(SetVersionArgs),
 }
 
@@ -85,6 +136,13 @@ pub struct Version {
 }
 
 impl Version {
+    /// `0.0.0`, the version the repository always holds; never a release (spec 00 §4.1).
+    pub const ZERO: Self = Self {
+        major: 0,
+        minor: 0,
+        patch: 0,
+    };
+
     /// The first release, used when no release tag exists yet.
     pub const FIRST: Self = Self {
         major: 0,
@@ -113,12 +171,14 @@ impl Version {
         })
     }
 
-    /// Parses `x.y.z` (no leading `v`): exactly three parts of ASCII digits, each at most 99.
+    /// Parses `x.y.z` (no leading `v`): exactly three parts of ASCII digits, each at most 99 and
+    /// without a leading zero (`0` itself is fine, `00` and `07` are not), so the text is exactly
+    /// what [`Display`](fmt::Display) prints.
     ///
     /// # Errors
     ///
-    /// [`VersionError::Malformed`] for any other shape, [`VersionError::PartOutOfRange`] for a part
-    /// above 99.
+    /// [`VersionError::Malformed`] for any other shape (a leading zero included),
+    /// [`VersionError::PartOutOfRange`] for a part above 99.
     pub fn parse(input: &str) -> Result<Self, VersionError> {
         let malformed = || VersionError::Malformed {
             input: input.to_string(),
@@ -130,6 +190,9 @@ impl Version {
         let mut values = [0_u8; 3];
         for (slot, text) in values.iter_mut().zip([major, minor, patch]) {
             if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(malformed());
+            }
+            if text.len() > 1 && text.starts_with('0') {
                 return Err(malformed());
             }
             // Digits only, so the only possible parse failure is overflow: out of range as well.
@@ -145,12 +208,15 @@ impl Version {
         Self::new(values[0], values[1], values[2])
     }
 
-    /// Reads a release tag. Returns `None` for any tag that does not match [`TAG_PATTERN`].
+    /// Reads a release tag. Returns `None` for any tag that does not match [`TAG_PATTERN`], for
+    /// `v0.0.0`, and for any tag that does not read back as itself (so the result never depends on
+    /// the pattern alone).
     pub fn from_tag(tag: &str) -> Option<Self> {
         if !TAG_RE.is_match(tag) {
             return None;
         }
-        Self::parse(&tag[1..]).ok()
+        let version = Self::parse(tag.strip_prefix('v')?).ok()?;
+        (version != Self::ZERO && version.tag() == tag).then_some(version)
     }
 
     /// The tag of this version: `v` followed by [`Display`](fmt::Display), for example `v0.1.0`.
@@ -220,7 +286,8 @@ impl fmt::Display for VersionError {
             ),
             Self::Malformed { input } => write!(
                 f,
-                "`{input}` is not a version of the form x.y.z (digits only, no leading `v`)"
+                "`{input}` is not a version of the form x.y.z (digits only, no leading zero, no \
+                 leading `v`)"
             ),
             Self::PartOutOfRange { input, part } => write!(
                 f,
@@ -262,10 +329,14 @@ pub struct Stamped {
     pub internal_entries: usize,
     /// Number of workspace-member `Cargo.lock` entries rewritten.
     pub lock_entries: usize,
+    /// Number of `"<member> <from>"` strings rewritten inside `Cargo.lock` `dependencies` lists
+    /// (cargo writes a version there only when two packages share a name).
+    pub lock_dependency_entries: usize,
 }
 
 impl Stamped {
-    /// Total occurrences rewritten: the workspace version, the internal entries and the lock entries.
+    /// Occurrences checked by the count rule: the workspace version, the internal entries and the
+    /// member lock entries (the dependency-list strings are extra and not counted).
     pub fn rewritten(&self) -> usize {
         1 + self.internal_entries + self.lock_entries
     }
@@ -337,8 +408,12 @@ impl std::error::Error for SetVersionError {}
 /// Pure: reads and returns text only. The current version is `[workspace.package] version`; every
 /// internal `[workspace.dependencies]` entry (with a `path` under `crates/`) and every `Cargo.lock`
 /// `[[package]]` entry without `source` must carry exactly that version string, and each is set to
-/// `to`. Registry and git entries of `Cargo.lock` are never touched. Formatting (comments, alignment,
-/// blank lines) is preserved.
+/// `to`. In the `dependencies` list of every `Cargo.lock` package, an entry `"<name> <from>"` without
+/// a source suffix, whose `<name>` is one of the rewritten members, becomes `"<name> <to>"`; that is
+/// how cargo names a member that shares its name with a registry crate (`"semver 0.0.0"` next to
+/// `"semver 1.0.28"`). Registry and git entries of `Cargo.lock`, and every dependency string with a
+/// `(registry+…)`/`(git+…)` suffix or another version, are never touched. Formatting (comments,
+/// alignment, blank lines) is preserved.
 ///
 /// # Errors
 ///
@@ -431,6 +506,7 @@ pub fn set_version(
             key: "package",
         })?;
     let mut lock_rewritten = 0;
+    let mut members_rewritten: Vec<String> = Vec::new();
     for package in packages.iter_mut() {
         if package.contains_key("source") {
             continue;
@@ -440,6 +516,33 @@ pub fn set_version(
         {
             replace_string(version, &new);
             lock_rewritten += 1;
+            if let Some(name) = package.get("name").and_then(Item::as_str) {
+                members_rewritten.push(name.to_owned());
+            }
+        }
+    }
+
+    let mut lock_dependency_rewritten = 0;
+    for package in packages.iter_mut() {
+        let Some(deps) = package.get_mut("dependencies").and_then(Item::as_array_mut) else {
+            continue;
+        };
+        for dep in deps.iter_mut() {
+            let Some(text) = dep.as_str() else {
+                continue;
+            };
+            // `"<name> <version>"` only: a third part is a source suffix and names another package.
+            let mut parts = text.split(' ');
+            let (Some(name), Some(version), None) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if version == from && members_rewritten.iter().any(|m| m == name) {
+                let decor = dep.decor().clone();
+                *dep = Value::from(format!("{name} {new}"));
+                *dep.decor_mut() = decor;
+                lock_dependency_rewritten += 1;
+            }
         }
     }
 
@@ -460,6 +563,7 @@ pub fn set_version(
         to,
         internal_entries: internal_rewritten,
         lock_entries: lock_rewritten,
+        lock_dependency_entries: lock_dependency_rewritten,
     })
 }
 
@@ -475,15 +579,26 @@ fn replace_string(item: &mut Item, new: &str) {
 /// Stamps `to` into the checkout at `root` (its `Cargo.toml` and `Cargo.lock`).
 ///
 /// With `write = false` it only reads both files and computes the rewrite (a dry run). With
-/// `write = true` it writes both files and then requires `cargo metadata --locked` to succeed in
-/// `root`. That command resolves the full graph, so `--locked` really compares `Cargo.lock` with the
-/// manifests; it may download crates the local cache lacks (the release jobs build them next anyway).
+/// `write = true` it writes both files and then runs [`POST_STAMP_CHECK`] in `root`: it must succeed,
+/// and every workspace member it lists must report version `to`.
 ///
 /// # Errors
 ///
-/// Fails when a file cannot be read or written, when [`set_version`] refuses, or when
-/// `cargo metadata` fails after the rewrite.
+/// Fails when a file cannot be read or written, when [`set_version`] refuses, when the post-stamp
+/// `cargo metadata` fails (its standard error is part of the message), or when a member keeps
+/// another version (each such member is named).
 pub fn stamp_checkout(root: &Path, to: Version, write: bool) -> anyhow::Result<Stamped> {
+    stamp_checkout_with_env(root, to, write, &[])
+}
+
+/// [`stamp_checkout`] with extra environment variables for the post-stamp `cargo metadata` (tests
+/// use it to run that command with an empty `CARGO_HOME` and an unreachable proxy).
+fn stamp_checkout_with_env(
+    root: &Path,
+    to: Version,
+    write: bool,
+    env: &[(&str, &Path)],
+) -> anyhow::Result<Stamped> {
     let manifest_path = root.join("Cargo.toml");
     let lock_path = root.join("Cargo.lock");
     let manifest = fs::read_to_string(&manifest_path)
@@ -498,20 +613,175 @@ pub fn stamp_checkout(root: &Path, to: Version, write: bool) -> anyhow::Result<S
         .with_context(|| format!("writing {}", manifest_path.display()))?;
     fs::write(&lock_path, &stamped.lockfile)
         .with_context(|| format!("writing {}", lock_path.display()))?;
-    let status = Command::new(cargo_program())
-        .args(["metadata", "--locked", "--format-version", "1"])
+    let out = Command::new(cargo_program())
+        .args(POST_STAMP_CHECK)
+        .envs(env.iter().copied())
         .current_dir(root)
-        .stdout(Stdio::null())
-        .status()
+        .stdin(Stdio::null())
+        .output()
         .context("running `cargo metadata`")?;
-    if !status.success() {
+    if !out.status.success() {
         bail!(
-            "`cargo metadata --locked` failed after stamping {to} ({status}); the rewritten \
-             Cargo.toml / Cargo.lock in {} are inconsistent",
-            root.display()
+            "`cargo {}` failed after stamping {to} in {} ({}): {}",
+            POST_STAMP_CHECK.join(" "),
+            root.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let stdout =
+        String::from_utf8(out.stdout).context("`cargo metadata` printed non-UTF-8 output")?;
+    let off = members_off_version(&stdout, to)?;
+    if !off.is_empty() {
+        bail!(
+            "after stamping {to}, these workspace members still report another version: {}. Each \
+             member must take `version.workspace = true` (spec 00 §4.1), not a literal version",
+            off.join(", ")
         );
     }
     Ok(stamped)
+}
+
+/// The workspace members of a `cargo metadata --no-deps --format-version 1` document whose version
+/// is not `to`, as `name (version)`, sorted.
+///
+/// # Errors
+///
+/// When the document is not JSON or lacks `packages` / `workspace_members`.
+pub fn members_off_version(metadata_json: &str, to: Version) -> anyhow::Result<Vec<String>> {
+    let doc: serde_json::Value =
+        serde_json::from_str(metadata_json).context("`cargo metadata` printed invalid JSON")?;
+    let members: Vec<&str> = doc
+        .get("workspace_members")
+        .and_then(serde_json::Value::as_array)
+        .context("`cargo metadata` output has no `workspace_members`")?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let packages = doc
+        .get("packages")
+        .and_then(serde_json::Value::as_array)
+        .context("`cargo metadata` output has no `packages`")?;
+    let want = to.to_string();
+    let mut off: Vec<String> = packages
+        .iter()
+        .filter(|p| {
+            p.get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| members.contains(&id))
+        })
+        .filter_map(|p| {
+            let name = p.get("name").and_then(serde_json::Value::as_str)?;
+            let version = p.get("version").and_then(serde_json::Value::as_str)?;
+            (version != want).then(|| format!("{name} ({version})"))
+        })
+        .collect();
+    off.sort();
+    Ok(off)
+}
+
+/// Top-level entries of the workspace a stamp check copies; `target/`, `.git/` and docs stay behind.
+const COPIED: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo",
+    "crates",
+    "xtask",
+];
+
+/// Copies the parts of the workspace at `from` that cargo reads into the empty directory `to`.
+/// `target/` directories are skipped at any depth; a missing optional entry (`.cargo`) is skipped.
+///
+/// # Errors
+///
+/// When a file cannot be read or written.
+pub fn copy_workspace(from: &Path, to: &Path) -> anyhow::Result<()> {
+    for entry in COPIED {
+        let source = from.join(entry);
+        if source.is_file() {
+            fs::copy(&source, to.join(entry))
+                .with_context(|| format!("copying {}", source.display()))?;
+            continue;
+        }
+        if source.is_dir() {
+            copy_tree(&source, &to.join(entry))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies the directory tree `from` into `to` (created as needed), skipping `target/` directories.
+///
+/// # Errors
+///
+/// When a file cannot be read or written.
+pub fn copy_tree(from: &Path, to: &Path) -> anyhow::Result<()> {
+    let walker = walkdir::WalkDir::new(from)
+        .into_iter()
+        .filter_entry(|e| e.file_name() != "target");
+    for item in walker {
+        let item = item.with_context(|| format!("walking {}", from.display()))?;
+        let rel = item
+            .path()
+            .strip_prefix(from)
+            .context("walked outside the tree")?;
+        let dest = to.join(rel);
+        if item.file_type().is_dir() {
+            fs::create_dir_all(&dest).with_context(|| format!("creating {}", dest.display()))?;
+        } else if item.file_type().is_file() {
+            fs::copy(item.path(), &dest)
+                .with_context(|| format!("copying {}", item.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// `set-version --check`: stamps `to` into a temporary copy of the workspace at `root` (with the
+/// post-stamp check), then runs [`FULL_LOCK_CHECK`] in the copy. The copy is removed afterwards;
+/// `root` is only read.
+///
+/// # Errors
+///
+/// As [`stamp_checkout`], or when the full lock check fails in the copy.
+pub fn stamp_check_in_copy(root: &Path, to: Version) -> anyhow::Result<Stamped> {
+    let tmp = std::env::temp_dir().join(format!("xtask-stamp-check-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    let result = copy_workspace(root, &tmp).and_then(|()| {
+        let stamped = stamp_checkout(&tmp, to, true)?;
+        full_lock_check(&tmp)?;
+        Ok(stamped)
+    });
+    let _ = fs::remove_dir_all(&tmp);
+    result
+}
+
+/// Runs [`FULL_LOCK_CHECK`] in `dir`.
+///
+/// # Errors
+///
+/// When the command fails, with its standard error.
+pub fn full_lock_check(dir: &Path) -> anyhow::Result<()> {
+    let out = Command::new(cargo_program())
+        .args(FULL_LOCK_CHECK)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+        .context("running `cargo metadata`")?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        bail!(
+            "`cargo {}` failed in {} ({}): {}. Run `cargo fetch --locked` first if the crate cache \
+             is cold",
+            FULL_LOCK_CHECK.join(" "),
+            dir.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
+    }
 }
 
 /// The cargo binary: `$CARGO` when run through cargo (as `cargo xtask` is), else `cargo` on `PATH`.
@@ -547,15 +817,42 @@ fn git_tags(root: &Path) -> anyhow::Result<Vec<String>> {
     Ok(text.lines().map(|l| l.trim().to_string()).collect())
 }
 
-/// Computes or stamps a release version.
-///
-/// `next-version` prints the tag (for example `v0.0.1`) on standard output and nothing else, so the
-/// release workflow can capture it.
+/// Reads a release tag for `tag-version`: the canonical `x.y.z`.
 ///
 /// # Errors
 ///
-/// Fails when the version sequence is exhausted, the version is malformed, the rewrite count does
-/// not match, or `git` / `cargo metadata` fails.
+/// A value-free message when `tag` is not a release tag (the tag itself is not repeated).
+pub fn tag_version(tag: &str) -> anyhow::Result<Version> {
+    Version::from_tag(tag).with_context(|| {
+        format!(
+            "not a release tag: release tags match {TAG_PATTERN} (each part 0-99 without a leading \
+             zero), and the unreleased repository version is never one"
+        )
+    })
+}
+
+/// The version `set-version` accepts: [`Version::parse`], and never [`Version::ZERO`].
+///
+/// # Errors
+///
+/// A malformed version, or `0.0.0`.
+pub fn release_version(text: &str) -> anyhow::Result<Version> {
+    let version = Version::parse(text)?;
+    if version == Version::ZERO {
+        bail!("0.0.0 is the unreleased repository version, never a release (spec 00 §4.1)");
+    }
+    Ok(version)
+}
+
+/// Computes, reads or stamps a release version.
+///
+/// `next-version` prints the tag (for example `v0.0.1`) and `tag-version` the version (for example
+/// `0.0.1`) on standard output and nothing else, so the release workflow can capture them.
+///
+/// # Errors
+///
+/// Fails when the version sequence is exhausted, a tag or version is malformed, the rewrite count
+/// does not match, or `git` / `cargo metadata` fails.
 pub fn run(task: VersionTask) -> anyhow::Result<()> {
     let root = workspace_root()?;
     match task {
@@ -566,22 +863,35 @@ pub fn run(task: VersionTask) -> anyhow::Result<()> {
             output::line(&next.tag());
             Ok(())
         }
+        VersionTask::Tag(args) => {
+            let version = tag_version(&args.tag)?;
+            output::line(&version.to_string());
+            Ok(())
+        }
         VersionTask::Set(args) => {
-            let to = Version::parse(&args.version)?;
-            let stamped = stamp_checkout(&root, to, WRITES_REAL_CHECKOUT)?;
-            let verb = if WRITES_REAL_CHECKOUT {
-                "stamped"
+            let to = release_version(&args.version)?;
+            let (stamped, verb) = if args.check {
+                (
+                    stamp_check_in_copy(&root, to)?,
+                    "checked in a temporary copy (this checkout untouched):",
+                )
+            } else if WRITES_REAL_CHECKOUT {
+                (stamp_checkout(&root, to, true)?, "stamped")
             } else {
-                "dry run (unit-test build, nothing written):"
+                (
+                    stamp_checkout(&root, to, false)?,
+                    "dry run (unit-test build, nothing written):",
+                )
             };
             output::notice(&format!(
                 "set-version: {verb} {} -> {} in {} occurrences (workspace version, {} internal \
-                 dependencies, {} Cargo.lock members)",
+                 dependencies, {} Cargo.lock members) and {} Cargo.lock dependency entries",
                 stamped.from,
                 stamped.to,
                 stamped.rewritten(),
                 stamped.internal_entries,
-                stamped.lock_entries
+                stamped.lock_entries,
+                stamped.lock_dependency_entries
             ));
             Ok(())
         }
@@ -670,8 +980,116 @@ mod tests {
     }
 
     #[test]
-    fn two_digit_parts_with_leading_zero_match_the_pattern() {
-        assert_eq!(Version::from_tag("v00.01.09"), Some(v(0, 1, 9)));
+    fn leading_zero_tags_are_ignored() {
+        for tag in [
+            "v00.01.09",
+            "v0.01.0",
+            "v01.0.0",
+            "v0.0.00",
+            "v0.00.01",
+            "v0.0.07",
+        ] {
+            assert_eq!(Version::from_tag(tag), None, "{tag}");
+        }
+        assert_eq!(
+            next_version(&["v0.0.99", "v0.01.0"]).unwrap().tag(),
+            "v0.1.0"
+        );
+    }
+
+    #[test]
+    fn v0_0_0_is_not_a_release_tag() {
+        assert_eq!(Version::from_tag("v0.0.0"), None);
+        assert_eq!(next_version(&["v0.0.0"]).unwrap().tag(), "v0.0.1");
+    }
+
+    /// Every value of each part (0..=99), combined with the edge values of the other two parts,
+    /// reads back from its tag; only `v0.0.0` does not. (All 10^6 versions would exceed the
+    /// fast-tier budget; the parts are independent, so this covers every part value.)
+    #[test]
+    fn every_version_round_trips_through_its_tag() {
+        const EDGES: [u8; 6] = [0, 1, 9, 10, 90, 99];
+        let mut versions = Vec::new();
+        for value in 0..=MAX_PART {
+            for a in EDGES {
+                for b in EDGES {
+                    versions.extend([v(value, a, b), v(a, value, b), v(a, b, value)]);
+                }
+            }
+        }
+        for version in versions {
+            let back = Version::from_tag(&version.tag());
+            if version == Version::ZERO {
+                assert_eq!(back, None);
+            } else {
+                assert_eq!(back, Some(version), "{version}");
+            }
+        }
+    }
+
+    // ---- tag-version ----
+
+    #[test]
+    fn tag_version_prints_the_canonical_version() {
+        for (tag, version) in [
+            ("v0.0.7", "0.0.7"),
+            ("v0.1.9", "0.1.9"),
+            ("v10.0.99", "10.0.99"),
+        ] {
+            assert_eq!(tag_version(tag).unwrap().to_string(), version, "{tag}");
+        }
+    }
+
+    #[test]
+    fn tag_version_rejects_every_other_tag_without_echoing_it() {
+        for tag in [
+            "v0.00.01",
+            "v00.01.09",
+            "v0.0.100",
+            "0.0.1",
+            "v0.0.1-rc1",
+            "v0.0.0",
+            "release-SECRETISH",
+        ] {
+            let err = tag_version(tag).unwrap_err().to_string();
+            assert!(err.contains("not a release tag"), "{tag}: {err}");
+            assert!(!err.contains(tag), "{tag} echoed in: {err}");
+        }
+        let run_tag = |tag: &str| {
+            run(VersionTask::Tag(TagVersionArgs {
+                tag: tag.to_owned(),
+            }))
+        };
+        assert!(run_tag("v0.0.7").is_ok());
+        assert!(run_tag("v0.00.01").is_err());
+    }
+
+    #[test]
+    fn release_version_rejects_0_0_0_and_padded_parts() {
+        let err = release_version("0.0.0").unwrap_err().to_string();
+        assert!(err.contains("never a release"), "{err}");
+        assert!(release_version("0.00.01").is_err());
+        assert_eq!(release_version("0.0.1").unwrap(), Version::FIRST);
+    }
+
+    #[test]
+    fn the_release_workflow_uses_the_same_tag_pattern() {
+        let root = workspace_root().unwrap();
+        let workflow = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+        let line = workflow
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("VERSION_TAG_RE:"))
+            .expect("release.yml sets VERSION_TAG_RE");
+        let value = line
+            .trim_start_matches("VERSION_TAG_RE:")
+            .trim()
+            .trim_matches('\'')
+            .trim_matches('"');
+        assert_eq!(
+            value, TAG_PATTERN,
+            "release.yml VERSION_TAG_RE differs from TAG_PATTERN"
+        );
     }
 
     // ---- Version parsing ----
@@ -713,6 +1131,9 @@ mod tests {
             "0.-1.0",
             "",
             "0.0.7-rc1",
+            "0.01.0",
+            "00.0.1",
+            "0.0.07",
         ] {
             assert!(
                 matches!(Version::parse(input), Err(VersionError::Malformed { .. })),
@@ -818,6 +1239,111 @@ version = "0.0.0"
                 .lockfile
                 .contains("name = \"serde\"\nversion = \"0.0.0\"\nsource = \"registry+")
         );
+    }
+
+    #[test]
+    fn padded_versions_are_never_stamped() {
+        // `0.00.01` would stamp as `0.0.1`, which the workflow (`${tag#v}`) would not match.
+        assert!(Version::parse("0.00.01").is_err());
+        let stamped = set_version(MANIFEST, LOCKFILE, Version::parse("0.0.1").unwrap()).unwrap();
+        assert!(stamped.manifest.contains("version = \"0.0.1\""));
+    }
+
+    #[test]
+    fn lock_dependency_strings_of_members_move_with_the_version() {
+        let manifest = r#"[workspace]
+members = ["crates/semver", "crates/app"]
+
+[workspace.package]
+version = "0.0.0"
+
+[workspace.dependencies]
+semver = { path = "crates/semver", version = "0.0.0" }
+"#;
+        let lockfile = r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.0.0"
+dependencies = [
+ "semver 0.0.0",
+ "semver 1.0.28",
+]
+
+[[package]]
+name = "semver"
+version = "0.0.0"
+
+[[package]]
+name = "semver"
+version = "1.0.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1111111111111111111111111111111111111111111111111111111111111111"
+
+[[package]]
+name = "uses-registry"
+version = "0.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = [
+ "semver 0.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+"#;
+        let stamped = set_version(manifest, lockfile, v(0, 0, 1)).unwrap();
+        assert_eq!(stamped.lock_entries, 2);
+        assert_eq!(stamped.lock_dependency_entries, 1);
+        assert!(
+            stamped
+                .lockfile
+                .contains("\"semver 0.0.1\",\n \"semver 1.0.28\",")
+        );
+        assert!(!stamped.lockfile.contains("\"semver 0.0.0\","));
+        // The registry row and a source-qualified dependency string are untouched.
+        assert!(
+            stamped
+                .lockfile
+                .contains("name = \"semver\"\nversion = \"1.0.28\"\nsource = \"registry+")
+        );
+        assert!(
+            stamped.lockfile.contains(
+                "\"semver 0.0.0 (registry+https://github.com/rust-lang/crates.io-index)\""
+            )
+        );
+        assert!(
+            stamped
+                .lockfile
+                .contains("name = \"uses-registry\"\nversion = \"0.0.0\"")
+        );
+    }
+
+    #[test]
+    fn post_stamp_check_is_the_spec_00_command() {
+        assert_eq!(
+            POST_STAMP_CHECK,
+            [
+                "metadata",
+                "--locked",
+                "--offline",
+                "--no-deps",
+                "--format-version",
+                "1"
+            ]
+        );
+    }
+
+    #[test]
+    fn members_with_another_version_are_named() {
+        let doc = r#"{"workspace_members":["a 0.0.1","b 0.0.0"],"packages":[
+            {"id":"a 0.0.1","name":"alpha","version":"0.0.1"},
+            {"id":"b 0.0.0","name":"beta","version":"0.0.0"},
+            {"id":"x","name":"not-a-member","version":"9.9.9"}]}"#;
+        assert_eq!(
+            members_off_version(doc, v(0, 0, 1)).unwrap(),
+            ["beta (0.0.0)"]
+        );
+        assert!(members_off_version(doc, v(0, 0, 0)).unwrap() == ["alpha (0.0.1)"]);
+        assert!(members_off_version("nope", v(0, 0, 1)).is_err());
+        assert!(members_off_version("{}", v(0, 0, 1)).is_err());
+        assert!(members_off_version(r#"{"workspace_members":[]}"#, v(0, 0, 1)).is_err());
     }
 
     #[test]
@@ -985,7 +1511,10 @@ version = "0.0.0"
             changed(&manifest, &stamped.manifest),
             1 + stamped.internal_entries
         );
-        assert_eq!(changed(&lockfile, &stamped.lockfile), stamped.lock_entries);
+        assert_eq!(
+            changed(&lockfile, &stamped.lockfile),
+            stamped.lock_entries + stamped.lock_dependency_entries
+        );
         // A no-op stamp reproduces both files byte for byte.
         let same = set_version(&manifest, &lockfile, Version::parse(&current).unwrap()).unwrap();
         assert_eq!(same.manifest, manifest);
@@ -1004,71 +1533,49 @@ version = "0.0.0"
     #[test]
     fn unit_test_builds_never_write_the_real_checkout() {
         const { assert!(!WRITES_REAL_CHECKOUT) };
-        let set = SetVersionArgs {
-            version: "0.0.7".to_string(),
+        let set = |version: &str| {
+            run(VersionTask::Set(SetVersionArgs {
+                check: false,
+                version: version.to_string(),
+            }))
         };
-        assert!(run(VersionTask::Set(set)).is_ok());
-        let bad = SetVersionArgs {
-            version: "0.0.100".to_string(),
-        };
-        assert!(run(VersionTask::Set(bad)).is_err());
+        assert!(set("0.0.7").is_ok());
+        assert!(set("0.0.100").is_err());
+        assert!(set("0.0.0").is_err());
+        assert!(set("0.00.01").is_err());
     }
 
     mod slow {
-        //! Slow tier: builds `daromadar-cli` in a temporary copy of the workspace (spec 00 §Tests,
-        //! spec 11 §3.1 exit: after `set-version 0.0.7`, `daromadar --version` prints 0.0.7).
+        //! Slow tier: stamps temporary copies of the workspace and runs cargo there (spec 00
+        //! §Tests, spec 11 §3.1 exit: after `set-version 0.0.7`, `daromadar --version` prints 0.0.7).
 
         use std::process::Command;
 
-        use walkdir::WalkDir;
-
         use super::super::*;
 
-        /// Top-level entries a build of the workspace needs; `target/`, `.git/` and docs stay behind.
-        const COPIED: &[&str] = &[
-            "Cargo.toml",
-            "Cargo.lock",
-            "rust-toolchain.toml",
-            ".cargo",
-            "crates",
-            "xtask",
-        ];
+        /// A fresh temporary directory for one slow test.
+        fn temp(name: &str) -> PathBuf {
+            let tmp = std::env::temp_dir().join(format!("xtask-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&tmp);
+            fs::create_dir_all(&tmp).unwrap();
+            tmp
+        }
 
-        fn copy_workspace(from: &Path, to: &Path) {
-            for entry in COPIED {
-                let source = from.join(entry);
-                if source.is_file() {
-                    fs::copy(&source, to.join(entry)).unwrap();
-                    continue;
-                }
-                let walker = WalkDir::new(&source)
-                    .into_iter()
-                    .filter_entry(|e| e.file_name() != "target");
-                for item in walker {
-                    let item = item.unwrap();
-                    let rel = item.path().strip_prefix(from).unwrap();
-                    let dest = to.join(rel);
-                    if item.file_type().is_dir() {
-                        fs::create_dir_all(&dest).unwrap();
-                    } else if item.file_type().is_file() {
-                        fs::copy(item.path(), &dest).unwrap();
-                    }
-                }
-            }
+        fn temp_copy(name: &str) -> PathBuf {
+            let tmp = temp(name);
+            copy_workspace(&workspace_root().unwrap(), &tmp).unwrap();
+            tmp
         }
 
         #[test]
         fn set_version_0_0_7_in_a_temp_copy_makes_daromadar_report_0_0_7() {
             let root = workspace_root().unwrap();
-            let tmp =
-                std::env::temp_dir().join(format!("xtask-set-version-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&tmp);
-            fs::create_dir_all(&tmp).unwrap();
-            copy_workspace(&root, &tmp);
+            let tmp = temp_copy("set-version");
             let real_before = fs::read_to_string(root.join("Cargo.toml")).unwrap();
 
             let stamped = stamp_checkout(&tmp, Version::parse("0.0.7").unwrap(), true).unwrap();
             assert_eq!(stamped.from, super::workspace_version(&real_before));
+            full_lock_check(&tmp).unwrap();
 
             let target = tmp.join("target");
             let status = Command::new(cargo_program())
@@ -1095,28 +1602,128 @@ version = "0.0.0"
             let _ = fs::remove_dir_all(&tmp);
         }
 
-        /// A checkout whose `Cargo.lock` no longer matches the manifests passes the occurrence count
-        /// but must fail the post-write `cargo metadata --locked` check. Here a member gains a
-        /// dependency its lock entry does not list (`--no-deps` would not notice).
+        /// Spec 00 §4.1's post-stamp check needs no network and no crate cache: it passes with an
+        /// empty `CARGO_HOME` and every proxy pointing at a closed port (a fresh release runner).
         #[test]
-        fn stamp_checkout_fails_when_the_lockfile_no_longer_matches() {
-            let root = workspace_root().unwrap();
-            let tmp = std::env::temp_dir()
-                .join(format!("xtask-set-version-stale-{}", std::process::id()));
+        fn post_stamp_check_runs_without_network_or_cache() {
+            let tmp = temp_copy("set-version-offline");
+            let home = tmp.join("empty-cargo-home");
+            fs::create_dir_all(&home).unwrap();
+            let proxy = Path::new("http://127.0.0.1:9");
+            let env = [
+                ("CARGO_HOME", home.as_path()),
+                ("https_proxy", proxy),
+                ("http_proxy", proxy),
+                ("HTTPS_PROXY", proxy),
+                ("HTTP_PROXY", proxy),
+            ];
+            stamp_checkout_with_env(&tmp, Version::parse("0.0.7").unwrap(), true, &env).unwrap();
             let _ = fs::remove_dir_all(&tmp);
-            fs::create_dir_all(&tmp).unwrap();
-            copy_workspace(&root, &tmp);
+        }
+
+        /// `set-version --check` (ci.yml's lint step) stamps and checks only its own temporary
+        /// copy: the checkout it reads keeps `Cargo.toml` and `Cargo.lock` byte for byte. The
+        /// checkout here is itself a temporary copy, so a regression cannot touch the repository.
+        #[test]
+        fn set_version_check_leaves_the_checkout_byte_identical() {
+            let checkout = temp_copy("set-version-check-source");
+            let read = |name: &str| fs::read(checkout.join(name)).unwrap();
+            let (manifest, lockfile) = (read("Cargo.toml"), read("Cargo.lock"));
+
+            let stamped = stamp_check_in_copy(&checkout, Version::parse("0.0.1").unwrap()).unwrap();
+            assert_eq!(stamped.to, Version::parse("0.0.1").unwrap());
+            assert!(stamped.rewritten() > 0);
+
+            assert!(read("Cargo.toml") == manifest, "Cargo.toml changed");
+            assert!(read("Cargo.lock") == lockfile, "Cargo.lock changed");
+            let _ = fs::remove_dir_all(&checkout);
+        }
+
+        /// A member with a literal `version = "0.0.0"` passes the occurrence count (its lock row
+        /// is rewritten) but must be named by the post-stamp member check.
+        #[test]
+        fn literal_member_version_is_named() {
+            let tmp = temp_copy("set-version-literal");
+            let member = tmp.join("crates/daromadar-types/Cargo.toml");
+            let text = fs::read_to_string(&member).unwrap();
+            assert!(text.contains("version.workspace = true"));
+            fs::write(
+                &member,
+                text.replace("version.workspace = true", "version = \"0.0.0\""),
+            )
+            .unwrap();
+            let err = stamp_checkout(&tmp, Version::parse("0.0.7").unwrap(), true)
+                .expect_err("a literal member version must be rejected");
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("daromadar-types (0.0.0)") || text.contains("daromadar-types"),
+                "{text}"
+            );
+            let _ = fs::remove_dir_all(&tmp);
+        }
+
+        /// A checkout whose `Cargo.lock` no longer matches the manifests passes the occurrence count
+        /// and the `--no-deps` post-stamp check, but `set-version --check`'s full lock check
+        /// rejects it. Here a member gains a dependency its lock entry does not list.
+        #[test]
+        fn full_lock_check_fails_when_the_lockfile_no_longer_matches() {
+            let tmp = temp_copy("set-version-stale");
             let member = tmp.join("crates/daromadar-types/Cargo.toml");
             let mut text = fs::read_to_string(&member).unwrap();
             text.push_str("\n[dependencies.regex]\nworkspace = true\n");
             fs::write(&member, text).unwrap();
-
-            let err = stamp_checkout(&tmp, Version::parse("0.0.7").unwrap(), true)
-                .expect_err("a stale lockfile must be rejected");
+            stamp_checkout(&tmp, Version::parse("0.0.7").unwrap(), true).unwrap();
+            let err = full_lock_check(&tmp).expect_err("a stale lockfile must be rejected");
             assert!(
                 err.to_string().contains("cargo metadata --locked"),
                 "{err:#}"
             );
+            let _ = fs::remove_dir_all(&tmp);
+        }
+
+        /// A member that shares its name with a registry crate: after stamping, the lockfile still
+        /// resolves offline (its `"semver 0.0.0"` dependency string moved with the version).
+        #[test]
+        fn a_member_named_like_a_registry_crate_resolves_after_stamping() {
+            let tmp = temp("set-version-shared-name");
+            let write = |rel: &str, text: &str| {
+                let path = tmp.join(rel);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            };
+            write(
+                "Cargo.toml",
+                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/semver\", \"crates/app\"]\n\n\
+                 [workspace.package]\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+                 [workspace.dependencies]\nsemver = { path = \"crates/semver\", version = \"0.0.0\" }\n",
+            );
+            write(
+                "crates/semver/Cargo.toml",
+                "[package]\nname = \"semver\"\nversion.workspace = true\nedition.workspace = true\n",
+            );
+            write("crates/semver/src/lib.rs", "");
+            write(
+                "crates/app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n\n\
+                 [dependencies]\nsemver = { workspace = true }\n\
+                 registry-semver = { package = \"semver\", version = \"=1.0.28\" }\n",
+            );
+            write("crates/app/src/lib.rs", "");
+            let status = Command::new(cargo_program())
+                .args(["generate-lockfile", "--offline"])
+                .current_dir(&tmp)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "generate-lockfile (semver 1.0.28 must be cached)"
+            );
+            let lock = fs::read_to_string(tmp.join("Cargo.lock")).unwrap();
+            assert!(lock.contains("\"semver 0.0.0\""), "{lock}");
+
+            let stamped = stamp_checkout(&tmp, Version::parse("0.0.1").unwrap(), true).unwrap();
+            assert_eq!(stamped.lock_dependency_entries, 1);
+            full_lock_check(&tmp).unwrap();
             let _ = fs::remove_dir_all(&tmp);
         }
     }

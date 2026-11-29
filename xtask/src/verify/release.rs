@@ -12,15 +12,21 @@
 //! 2. **Builds.** `cargo build --release --locked -p daromadar-cli`, then `cargo build --release
 //!    --locked -p tijori-cli`, as two invocations: one command naming both would unify features and
 //!    compile `tijori-core/reveal` into `daromadar`.
-//! 3. **Dev guard.** The built `daromadar serve --check`, given a config with `[dev] tools = true`,
-//!    must exit 78 (CONFIG, spec 09 §9.2).
+//! 3. **Dev guard.** A differential check of the built `daromadar serve --check` in a private scratch
+//!    tree (every directory 0700; `daromadar.toml`, a minimal `policy.toml` and `routing.toml`).
+//!    First the control run with [`BASELINE_CONFIG`] (no `[dev]` table) must exit 0: exit 78 has
+//!    many causes (spec 09 §9.2: unsafe permissions on `<data>`, a missing or invalid config file,
+//!    …), so 78 proves something only when the same layout without `[dev]` is accepted. Then the run
+//!    with [`DEV_CONFIG`] must exit 78 (CONFIG) and name the key, [`DEV_KEY_MARKER`], on standard
+//!    error (spec 00 §3.4). `DAROMADAR_CRASHPOINT`, the other trigger of the guard, is removed from
+//!    both children's environment so it cannot produce the 78 instead.
 //!
 //! The check is part of every milestone close from M2 on; before that the shipped binaries are
 //! skeletons, so `verify --release` prints "skipped until M2" ([`RELEASE_CHECK_ENABLED`]). The
 //! functions are complete and unit-tested on recorded `cargo tree` output now.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 
@@ -170,53 +176,127 @@ pub fn check_features(exec: &mut dyn Exec) -> anyhow::Result<()> {
     }
 }
 
+/// The control run's `daromadar.toml`: no `[dev]` table, so a release build must accept the layout.
+pub const BASELINE_CONFIG: &str = "# verify --release control run: no dev table\n";
+
 /// The `daromadar.toml` that must make a release build refuse to start (spec 00 §3.4).
-pub const DEV_CONFIG: &str = "[dev]\ntools = true\n";
+pub const DEV_CONFIG: &str = "# verify --release dev run\n[dev]\ntools = true\n";
+
+/// The minimal `policy.toml` of the scratch tree (spec 07 §6.1: `version` is the only required
+/// key; the default preset applies).
+pub const POLICY_CONFIG: &str = "version = 1\n";
+
+/// The minimal `routing.toml` of the scratch tree (spec 05 §11).
+pub const ROUTING_CONFIG: &str = "version = 1\n";
+
+/// What the refusal must name on standard error: the offending key (spec 00 §3.4).
+pub const DEV_KEY_MARKER: &str = "[dev]";
+
+/// The other trigger of the dev guard; removed from the children so only `[dev]` can cause the 78.
+pub const CRASHPOINT_VAR: &str = "DAROMADAR_CRASHPOINT";
 
 /// The exit status `serve --check` must return for [`DEV_CONFIG`] (78 CONFIG, spec 09 §9.2).
 pub const EXPECTED_EXIT: i32 = 78;
 
 /// Step 3's command, for a binary and a scratch directory holding `config/` and `data/`.
 pub fn serve_check_command(binary: &Path, scratch: &Path) -> Cmd {
-    Cmd::new(binary.display().to_string()).args([
-        "--config-dir".to_owned(),
-        scratch.join("config").display().to_string(),
-        "--data-dir".to_owned(),
-        scratch.join("data").display().to_string(),
-        "serve".to_owned(),
-        "--check".to_owned(),
-    ])
+    Cmd::new(binary.display().to_string())
+        .args([
+            "--config-dir".to_owned(),
+            scratch.join("config").display().to_string(),
+            "--data-dir".to_owned(),
+            scratch.join("data").display().to_string(),
+            "serve".to_owned(),
+            "--check".to_owned(),
+        ])
+        .env_remove(CRASHPOINT_VAR)
 }
 
-/// Step 3: `daromadar serve --check` with `[dev] tools = true` must exit 78.
+/// Creates `dir` (and missing parents) with mode 0700 on Unix, so `serve --check`'s permission check
+/// (spec 09 §10 step 2) cannot be the reason it exits 78.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Builds the scratch tree under `scratch`: `config/` with `daromadar.toml` = `daromadar_toml`,
+/// [`POLICY_CONFIG`] and [`ROUTING_CONFIG`], and an empty `data/`, every directory 0700.
+fn write_scratch(scratch: &Path, daromadar_toml: &str) -> std::io::Result<()> {
+    private_dir(scratch)?;
+    private_dir(&scratch.join("config"))?;
+    private_dir(&scratch.join("data"))?;
+    let config = scratch.join("config");
+    std::fs::write(config.join("daromadar.toml"), daromadar_toml)?;
+    std::fs::write(config.join("policy.toml"), POLICY_CONFIG)?;
+    std::fs::write(config.join("routing.toml"), ROUTING_CONFIG)
+}
+
+/// The scratch directory of one release check.
+fn scratch_path() -> PathBuf {
+    std::env::temp_dir().join(format!("daromadar-release-check-{}", std::process::id()))
+}
+
+/// Step 3: the control run without `[dev]` exits 0, then the run with `[dev] tools = true` exits 78
+/// and names `[dev]` (see the module documentation).
 ///
 /// # Errors
 ///
-/// When the binary cannot be run or exits with any other status.
+/// When the scratch tree cannot be written, the binary cannot be run, the control run fails, or the
+/// dev run exits otherwise or does not name the key.
 pub fn serve_check(exec: &mut dyn Exec, target_dir: &Path) -> anyhow::Result<()> {
+    let scratch = scratch_path();
+    let _ = std::fs::remove_dir_all(&scratch);
+    let result = serve_check_in(exec, target_dir, &scratch);
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+fn serve_check_in(exec: &mut dyn Exec, target_dir: &Path, scratch: &Path) -> anyhow::Result<()> {
     let binary = target_dir.join("release").join("daromadar");
-    let scratch =
-        std::env::temp_dir().join(format!("daromadar-release-check-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(scratch.join("config"))
-        .and_then(|()| std::fs::create_dir_all(scratch.join("data")))
-        .and_then(|()| std::fs::write(scratch.join("config/daromadar.toml"), DEV_CONFIG))
+    let cmd = serve_check_command(&binary, scratch);
+    write_scratch(scratch, BASELINE_CONFIG)
         .with_context(|| format!("preparing {}", scratch.display()))?;
-    let cmd = serve_check_command(&binary, &scratch);
-    let result = exec.output(&cmd);
-    let _ = std::fs::remove_dir_all(&scratch);
-    let out = result.with_context(|| format!("running `{cmd}`"))?;
-    if out.status.code == Some(EXPECTED_EXIT) {
-        output::notice("verify --release: `serve --check` refuses `[dev] tools = true` (exit 78)");
-        Ok(())
-    } else {
+    let control = exec
+        .output(&cmd)
+        .with_context(|| format!("running `{cmd}`"))?;
+    if !control.status.success() {
+        bail!(
+            "verify --release: control run failed: `{cmd}` without a [dev] table ended with {}; the \
+             scratch layout is not valid, so exit {EXPECTED_EXIT} would prove nothing: {}",
+            control.status,
+            control.stderr.trim()
+        );
+    }
+    std::fs::write(scratch.join("config/daromadar.toml"), DEV_CONFIG)
+        .with_context(|| format!("writing {}", scratch.display()))?;
+    let out = exec
+        .output(&cmd)
+        .with_context(|| format!("running `{cmd}`"))?;
+    if out.status.code != Some(EXPECTED_EXIT) {
         bail!(
             "verify --release: `{cmd}` with `[dev] tools = true` ended with {}, expected exit {EXPECTED_EXIT} \
              (the release build must refuse the dev table): {}",
             out.status,
             out.stderr.trim()
-        )
+        );
     }
+    if !out.stderr.contains(DEV_KEY_MARKER) {
+        bail!(
+            "verify --release: `{cmd}` with `[dev] tools = true` exited {EXPECTED_EXIT}, but its error \
+             does not name `{DEV_KEY_MARKER}`, so it refused for another reason: {}",
+            out.stderr.trim()
+        );
+    }
+    output::notice(
+        "verify --release: `serve --check` accepts the layout and refuses `[dev] tools = true` (exit 78)",
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -343,16 +423,160 @@ tokio v1.54.1|full,test-util
     #[test]
     fn serve_check_requires_exit_78() {
         let mut exec = FakeExec::new();
-        exec.reply(78, "", "configuration error: [dev] needs a dev-tools build");
+        exec.reply(0, "", "")
+            .reply(78, "", "configuration error: [dev] needs a dev-tools build");
         assert!(serve_check(&mut exec, Path::new("/t")).is_ok());
         let cmd = &exec.seen[0];
         assert_eq!(cmd.program, "/t/release/daromadar");
         assert_eq!(&cmd.args[cmd.args.len() - 2..], ["serve", "--check"]);
+        for cmd in &exec.seen {
+            assert!(cmd.env_remove.contains(&CRASHPOINT_VAR.to_owned()));
+            assert!(cmd.env.iter().all(|(k, _)| k != CRASHPOINT_VAR));
+        }
+        // The dev run exits 0: the guard is missing.
         let mut exec = FakeExec::new();
-        exec.reply(0, "", "");
+        exec.reply(0, "", "").reply(0, "", "");
         assert!(serve_check(&mut exec, Path::new("/t")).is_err());
         let mut exec = FakeExec::new();
         exec.not_found();
         assert!(serve_check(&mut exec, Path::new("/t")).is_err());
+    }
+
+    /// An [`Exec`] that answers from a script and, at each call, records what the scratch tree of
+    /// the command looks like (its `--config-dir` and `--data-dir`).
+    struct ScratchProbe {
+        replies: Vec<(i32, &'static str)>,
+        seen: Vec<Snapshot>,
+    }
+
+    #[derive(Debug)]
+    struct Snapshot {
+        dev_config: bool,
+        policy: bool,
+        routing: bool,
+        private: bool,
+    }
+
+    impl Exec for ScratchProbe {
+        fn status(
+            &mut self,
+            cmd: &Cmd,
+        ) -> Result<crate::verify::exec::Status, crate::verify::exec::SpawnError> {
+            self.output(cmd).map(|o| o.status)
+        }
+
+        fn output(
+            &mut self,
+            cmd: &Cmd,
+        ) -> Result<crate::verify::exec::Output, crate::verify::exec::SpawnError> {
+            let arg = |flag: &str| {
+                let at = cmd.args.iter().position(|a| a == flag).unwrap();
+                PathBuf::from(&cmd.args[at + 1])
+            };
+            let (config, data) = (arg("--config-dir"), arg("--data-dir"));
+            let private = |dir: &Path| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::metadata(dir).unwrap().permissions().mode() & 0o077 == 0
+                }
+                #[cfg(not(unix))]
+                {
+                    dir.is_dir()
+                }
+            };
+            self.seen.push(Snapshot {
+                dev_config: std::fs::read_to_string(config.join("daromadar.toml"))
+                    .unwrap()
+                    .contains("[dev]"),
+                policy: config.join("policy.toml").is_file(),
+                routing: config.join("routing.toml").is_file(),
+                private: private(&config) && private(&data) && private(config.parent().unwrap()),
+            });
+            let (code, stderr) = self.replies.remove(0);
+            Ok(crate::verify::exec::Output {
+                status: crate::verify::exec::Status::code(code),
+                stdout: String::new(),
+                stderr: stderr.to_owned(),
+            })
+        }
+    }
+
+    fn probe(
+        replies: Vec<(i32, &'static str)>,
+        scratch: &Path,
+    ) -> (anyhow::Result<()>, ScratchProbe) {
+        let mut exec = ScratchProbe {
+            replies,
+            seen: Vec::new(),
+        };
+        let _ = std::fs::remove_dir_all(scratch);
+        let result = serve_check_in(&mut exec, Path::new("/t"), scratch);
+        // `scratch` sits inside a per-test scratch_dir; remove that whole directory.
+        let _ = std::fs::remove_dir_all(scratch.parent().unwrap_or(scratch));
+        (result, exec)
+    }
+
+    #[test]
+    fn serve_check_scratch_is_private_and_complete() {
+        let scratch = crate::verify::exec::scratch_dir("release-private").join("tree");
+        let (result, exec) = probe(
+            vec![
+                (0, ""),
+                (78, "configuration error: [dev] requires a dev-tools build"),
+            ],
+            &scratch,
+        );
+        result.unwrap();
+        assert_eq!(exec.seen.len(), 2);
+        for snap in &exec.seen {
+            assert!(snap.policy && snap.routing && snap.private, "{snap:?}");
+        }
+        assert!(
+            !exec.seen[0].dev_config,
+            "the control run has no [dev] table"
+        );
+        assert!(exec.seen[1].dev_config);
+    }
+
+    #[test]
+    fn serve_check_rejects_78_for_another_reason() {
+        let scratch = crate::verify::exec::scratch_dir("release-other-78").join("tree");
+        let (result, _) = probe(
+            vec![
+                (0, ""),
+                (78, "configuration error: unsafe permissions on /x/data"),
+            ],
+            &scratch,
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("does not name `[dev]`"), "{err}");
+    }
+
+    #[test]
+    fn serve_check_rejects_a_failed_control_run() {
+        let scratch = crate::verify::exec::scratch_dir("release-control").join("tree");
+        let (result, exec) = probe(vec![(78, "unsafe permissions on <data>")], &scratch);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("control run failed"), "{err}");
+        assert_eq!(exec.seen.len(), 1);
+        assert!(
+            !exec.seen[0].dev_config,
+            "no command ran with the dev config"
+        );
+    }
+
+    #[test]
+    fn serve_check_accepts_a_guard_naming_dev() {
+        let scratch = crate::verify::exec::scratch_dir("release-accept").join("tree");
+        let (result, exec) = probe(
+            vec![
+                (0, ""),
+                (78, "configuration error: [dev] requires a dev-tools build"),
+            ],
+            &scratch,
+        );
+        assert!(result.is_ok());
+        assert_eq!(exec.seen.len(), 2);
     }
 }

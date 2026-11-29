@@ -44,6 +44,9 @@ pub struct Cmd {
     /// Names of environment variables whose values must never be printed (passwords). They are
     /// shown as `NAME=***` by [`Cmd::display`].
     pub secret_env: Vec<String>,
+    /// Environment variables removed from the child (after the [`EnvView`] overlay and before
+    /// [`Cmd::env`]), for example a crash-point switch the parent may carry.
+    pub env_remove: Vec<String>,
     /// Working directory; `None` runs in the workspace root.
     pub cwd: Option<PathBuf>,
 }
@@ -56,6 +59,7 @@ impl Cmd {
             args: Vec::new(),
             env: Vec::new(),
             secret_env: Vec::new(),
+            env_remove: Vec::new(),
             cwd: None,
         }
     }
@@ -101,6 +105,14 @@ impl Cmd {
         let key = key.into();
         self.secret_env.push(key.clone());
         self.env.push((key, value.into()));
+        self
+    }
+
+    /// Removes one environment variable from the child's environment, whatever the parent or the
+    /// [`EnvView`] overlay holds.
+    #[must_use]
+    pub fn env_remove(mut self, key: impl Into<String>) -> Self {
+        self.env_remove.push(key.into());
         self
     }
 
@@ -341,6 +353,9 @@ impl SystemExec {
         let mut command = Command::new(&cmd.program);
         command.args(&cmd.args);
         command.envs(&self.overlay);
+        for key in &cmd.env_remove {
+            command.env_remove(key);
+        }
         command.envs(cmd.env.iter().map(|(k, v)| (k, v)));
         let dir = cmd.cwd.clone().unwrap_or_else(workspace_root);
         command.current_dir(dir);
@@ -626,5 +641,14 @@ mod tests {
             .output(&Cmd::new("xtask-definitely-not-a-program"))
             .unwrap_err();
         assert!(matches!(err, SpawnError::NotFound { .. }));
+        // A removed variable reaches the child neither from the overlay nor from the parent.
+        let out = exec
+            .output(
+                &Cmd::new("sh")
+                    .args(["-c", "printf \"${XTASK_EXEC_TEST-unset}\""])
+                    .env_remove("XTASK_EXEC_TEST"),
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "unset");
     }
 }

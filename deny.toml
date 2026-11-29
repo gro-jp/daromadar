@@ -27,8 +27,9 @@ allow = [
 ]
 # OR-expressions pass when one side is allowed: "Unlicense OR MIT" (jiff, memchr, aho-corasick), "Apache-2.0 OR BSL-1.0"
 # (ryu), "MIT OR Apache-2.0 OR LGPL-2.1-or-later" (r-efi), "Apache-2.0 OR GPL-2.0-only" (self_cell)
-# [research: deps Q2-license-sweep]. GPL/LGPL/AGPL-only, BUSL-1.1, SSPL-1.0 and MPL-2.0 are denied by omission; R11
-# forbids exceptions for them (MPL-2.0 only as a named, reasoned exception).
+# [research: deps Q2-license-sweep]. GPL/LGPL/AGPL-only, BUSL-1.1, SSPL-1.0, MPL-2.0 and 0BSD are denied by omission;
+# R11 forbids exceptions for them (MPL-2.0 only as a named, reasoned exception; 0BSD never, because owner decision
+# D9 accepts it for vendored front-end assets only, checked by `cargo xtask asset-licences`).
 
 # Per-crate exceptions: add ONLY if the crate appears in the resolved graph, each with a reason.
 # reason: CA bundle data; licence moved from MPL-2.0 to CDLA-Permissive-2.0 [research: deps Q2-webpki].

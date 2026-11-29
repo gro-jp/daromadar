@@ -189,7 +189,7 @@ cargo_metadata = { version = "0.23" }
 proptest       = { version = "1" }
 insta          = { version = "1", features = ["json"] }
 tempfile       = { version = "3" }   # dev-only; Probe: line
-# xtask-only tooling crates (not in spec 00 §12 yet; latest lines on crates.io at scaffold, 2026-11-29)
+# xtask-only tooling crates (spec 00 §12 rows marked "xtask only"; no library crate depends on them)
 anyhow    = { version = "1" }
 regex     = { version = "1" }
 semver    = { version = "1" }

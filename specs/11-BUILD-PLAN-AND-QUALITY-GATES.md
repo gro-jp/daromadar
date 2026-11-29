@@ -89,7 +89,8 @@ Deliverables:
 - `daromadar-types` fully implemented (spec 00 row 17 and §15: ids, `TraceContext`, `Clock`/`IdGen`/`Entropy`,
   `TrustLevel`, `TaintSet`, `ToolClass`, `TriggerOrigin`, `ProviderId`, `canon`, `ErrorKind`, `paths`, and the
   `dispatch`, `usage` and `netblocks` modules), Fast95 gate active.
-- `.config/nextest.toml` (text in §5.2), `xtask/coverage-ratchet.toml` (empty `[floors]`), `xtask/probes.toml`
+- `.config/nextest.toml` (text in §5.2), `xtask/coverage-ratchet.toml` (`[floors]` empty on the scaffold; at M0
+  close `cargo xtask coverage ratchet` writes its one entry `"daromadar-types/system"`, §6.1, §6.3, §7.3), `xtask/probes.toml`
   (probe registry, §3.2, with a `[[marker]]` mapping for every `**Probe:**` marker in `specs/*.md` at that time, so
   `probes list --check` passes from M0 on), `xtask/redteam.toml` (red-team placement, §10.2; `closed = ["M0"]` after M0),
   `.gitignore` (`target/`, `.config/it.env`, `target/probes/raw/`).
@@ -114,7 +115,8 @@ xtask subcommands:
 | `probes {list [--check]\|server\|run [--milestone <id>] [--max-turns <n>]}` | §3.2 | M0 (list), P (server, run) | `verify --full` (`list --check`) |
 | `it-setup`, `it-clean` | integration databases and roles (§5.3, §5.4); with `DAROMADAR_IT_MODELS_DIR` set, `it-setup` also downloads the missing files of nuqta-embed's pinned manifests into that directory and verifies every file's size and SHA-256 (exit 1 on any mismatch, nothing left as `.partial`; spec 00 row 33's `models` module); `it-clean` never deletes the models directory | M0 (roles), M1 (databases), M3 (`m3-nuqta-core`: models) | `verify --full`, CI |
 | `next-version` | the next release tag from the existing `v<x>.<y>.<z>` tags (spec 00 §4.1; §8.2 step 1) | M0 | release workflow |
-| `set-version <x.y.z>` | stamps the version into the checkout: `[workspace.package] version`, internal `[workspace.dependencies]` versions and the workspace members' `Cargo.lock` entries (spec 00 §4.1) | M0 | release workflow only |
+| `tag-version <tag>` | prints the version of a canonical release tag; exit 1 and no output for any other tag (spec 00 §4.1; §8.2 step 1) | M0 | release workflow |
+| `set-version [--check] <x.y.z>` | stamps the version into the checkout: `[workspace.package] version`, internal `[workspace.dependencies]` versions, the workspace members' `Cargo.lock` entries and version-qualified member references (spec 00 §4.1); `--check` stamps a temporary copy and runs a full `cargo metadata --locked --offline` there | M0 | release workflow (stamp); `ci.yml` `lint` (`--check 0.0.1`) |
 | `install-tools` | installs cargo-deny, cargo-llvm-cov, cargo-nextest at spec 00's versions, and the 1.94 toolchain (`rustup toolchain install 1.94 --profile minimal`) for the MSRV check of §7.2 (spec 00 §7) | M0 | owner (once), CI |
 | `ci-images --check` | §8; no-op until `deploy/compose.yaml` exists | M0 | `verify --full` |
 | `invariants` | §10.3: SEC/INV catalogue of spec 14 vs tests in the tree | M2 | `verify` |
@@ -139,13 +141,20 @@ Exit:
   `aws-lc-fips-sys`, GPL/LGPL/AGPL family, `BUSL-1.1`, `SSPL-1.0`, `MPL-2.0` without named exception) and that the
   allowlist equals brief §11.
 - slow-tier xtask test: `cargo clippy` on `xtask/testdata/disallowed/` (a crate outside the workspace calling
-  `SystemTime::now`, `Uuid::new_v4`, `std::process::Command::new`) fails with `disallowed_methods`.
+  `SystemTime::now`, `SystemTime::UNIX_EPOCH.elapsed()`, `Instant::elapsed`, `Uuid::new_v4`,
+  `std::process::Command::new`) fails with `disallowed_methods`, one error per call.
 - Toolchain checks, each recorded in `xtask/probes.toml` group `T`:
   **Probe:** (T-1) the installed nextest accepts every key in §5.2 (`cargo nextest list --profile <p>` for each
   profile prints no warning); **Probe:** (T-2) `cargo llvm-cov nextest --no-report` runs accumulate and
   `cargo llvm-cov report --lcov` merges them; **Probe:** (T-3) a binary spawned by an integration test through
   `CARGO_BIN_EXE_<name>` contributes coverage to the merged report; **Probe:** (T-4) `NEXTEST_PROFILE` selects the
   nextest profile under `cargo llvm-cov nextest`. If a check fails, §5–§6 are amended before M1.
+- The T-2/T-3 checks re-run as a slow-tier xtask test (`coverage::tests::slow`, `--profile slow`, nightly `slow`)
+  against the checked-in two-crate fixture workspace `xtask/testdata/toolchain/` (§Tests). It is written before M1
+  starts, as part of M0's close, because T-2 and T-3 block M1 and their recorded results describe a scratch crate that
+  was never checked in. It is not an integration test: an `xtask/tests/integration` target would make xtask an
+  integration package, so `coverage merged` and `coverage-merged-ci` would run llvm-cov over a test that itself runs
+  llvm-cov.
 
 Parallelism: none; M0 is one branch and one pull request (`M0: scaffold and gates`), merged before any other
 milestone branch starts.
@@ -1017,14 +1026,24 @@ pub fn live_provider(provider: &str) -> bool;
 #[macro_export]
 macro_rules! it_require { ($svc:expr) => { /* let Some(u) = service_url(..) else { return; }; u */ } }
 
-/// A fresh database `it_<crate>_<pid>_<n>` created with the owner role, migrated with this crate's migrations
-/// (and only those), dropped by `teardown` unless DAROMADAR_IT_KEEP=1. `cargo xtask it-clean` drops leftovers.
+/// A fresh database `it_<crate>_<pid>_<n>` created with OWNER daromadar_owner, migrated with this crate's
+/// migrations (and only those), dropped by `teardown` unless DAROMADAR_IT_KEEP=1. `cargo xtask it-clean` drops
+/// leftovers (see the grammar below).
 pub struct TestDb { pub url: String, pub app_url: String, pub name: String }
 impl TestDb {
     pub async fn create(admin_url: &str) -> TestDb;
     pub async fn teardown(self);
 }
 ```
+
+Test database names have exactly one shape, shared by every harness and by `it-clean` so the two cannot drift apart:
+`it_<crate>_<pid>_<n>`, where `<crate>` is the package name with `-` replaced by `_` (`zaamin_pg`,
+`daromadar_store_pg`; lowercase ASCII letters, digits and `_`, starting with a letter), and `<pid>` and `<n>` are
+decimal numbers without sign or leading zeroes (the process id and the per-process counter); the database is created
+with `OWNER daromadar_owner`, which is the ownership marker. `cargo xtask it-clean` drops only databases whose name
+has exactly that shape, that `daromadar_owner` owns and that have no connected session (`pg_stat_activity`); it never
+uses `DROP DATABASE … WITH (FORCE)`, and it lists what it leaves (foreign `it_*` names such as `it_reporting`,
+databases of another owner, databases in use) without touching them.
 
 Each harness has a test that the `daromadar_app` role cannot run DDL in the crate's schema. Name uniqueness uses a
 `system` module (process id + counter + `Uuid::new_v4` under `#[allow(clippy::disallowed_methods)]`).
@@ -1186,7 +1205,15 @@ Checks that the shipped binaries contain no test or dev code (spec 00 §3.4 defi
    step 3 runs the binary from the `daromadar-cli`-only invocation. The step-1 check also fails if `tijori-core` has
    `reveal` enabled in the closure of `daromadar-cli` or `daromadar-daemon` (spec 00 §3.4, R8(d)).
 3. `daromadar serve --check` of the built binary, with a config containing `[dev] tools = true`, exits 78 CONFIG
-   (spec 09 §9.2), the dev build guard's configuration error (§3.4).
+   (spec 09 §9.2), the dev build guard's configuration error (spec 00 §3.4). Exit 78 alone proves nothing, because
+   spec 09 §9.2 gives it to every configuration and permission error. So the check runs against a scratch
+   config/data layout that is otherwise valid: both directories created `0700`, a minimal valid `policy.toml` and
+   `routing.toml`, and `DAROMADAR_CRASHPOINT` unset for both runs. A control run of `serve --check` without the
+   `[dev]` table must exit 0. Then the run with `[dev] tools = true` must exit 78 with a configuration error whose
+   text names `[dev]` (spec 00 §3.4: "a configuration error naming the key"; the environment case, an error naming
+   `DAROMADAR_CRASHPOINT`, is spec 00's integration test of the guard). xtask's unit tests assert against these
+   named values (the control exit 0, the expected exit 78, the `[dev]` text in the error), so M2's daemon guard has
+   a stable message to meet.
 
 ## 8. CI and release (GitHub Actions)
 
@@ -1196,8 +1223,23 @@ The repository is public at `gro-jp/daromadar` (G1, owner decisions D10 and D11)
 `cargo xtask verify --full` (§7.2) on the dev machine stays the local gate before a code pull request is merged, because GitHub provides no free
 macOS x86_64 runners for public repositories [research: vector Q3e]: the Intel-Mac dev machine is verified locally
 and CI covers Linux x86_64 and macOS arm64. Every third-party action is pinned by full commit SHA, resolved when the
-workflow is written. Service images use the same tags/digests as spec 10's compose file; `cargo xtask ci-images
---check` fails when the two differ. The toolchain comes from `rust-toolchain.toml` (`rustup show`); every job caches
+workflow is written. Service images use the same tags/digests as spec 10's compose file, and `cargo xtask ci-images
+--check` enforces this rule:
+- The shared service repositories are `postgres`, `valkey/valkey`, `qdrant/qdrant` and `clickhouse/clickhouse-server`.
+  Each must appear in `ci.yml`, in `nightly.yml` and, once it exists, in `deploy/compose.yaml`. A shared repository
+  missing from any of them fails, also before the compose file exists (then `ci.yml` and `nightly.yml` must each
+  reference all four, with identical references).
+- Every compose reference to a shared repository must appear in `ci.yml` and `nightly.yml` with the same tag, and with
+  the same digest when either side carries one: a differing digest, or a digest on one side only, fails. CI may test
+  further tags of a repository (PostgreSQL 16 next to the compose file's 18).
+- `otel/opentelemetry-collector-contrib` is compose-only (`cargo xtask it-setup` starts the collector with
+  `docker run`), so it is exempt. Any other compose repository that is neither shared nor compose-only fails until it
+  is classified here.
+- `cargo xtask images pin` (`m7-ops`, spec 10 §4) writes the resolved digests into the `image:` and `pg_image:`
+  entries of `ci.yml` and `nightly.yml` as well as into the compose file, so `ci-images --check` stays green after
+  step P and every upgrade.
+
+The toolchain comes from `rust-toolchain.toml` (`rustup show`); every job caches
 `~/.cargo/registry`, `~/.cargo/git` and `target/` keyed by OS, job and `hashFiles('Cargo.lock')`. Runner labels are
 the explicit ones the three workflows use, never a `-latest` label: `ubuntu-24.04` (Linux x86_64) for every Linux job,
 `macos-26` (macOS arm64) for the macOS legs of `test`, `slow` and `build`, and `ubuntu-24.04-arm` (Linux arm64) for
@@ -1228,6 +1270,11 @@ jobs:
       - run: test "$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[].version' | sort -u)" = 0.0.0
                                                 # the repository holds 0.0.0 (spec 00 §4.1); not in verify --ci,
                                                 # which also runs on release.yml's stamped checkout
+      - run: cargo fetch --locked && cargo xtask set-version --check 0.0.1
+                                                # the release stamp applies (spec 00 §4.1): a temporary copy is
+                                                # stamped and its lockfile checked; nothing is built
+      - run: bash .github/workflows/scripts/test.sh   # release.yml's scripts (version tags, notes range, publish
+                                                # state, "Latest" flag) with a fake gh; no network
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo deny check
@@ -1292,11 +1339,15 @@ jobs:
 ```
 
 `cargo xtask verify --ci` runs the same commands as `lint`, `test` and `coverage` in one process, for reproducing CI
-locally. PostgreSQL 16 is the supported minimum and 18 the recommended major (brief §3; postgres 16.x and 18.x tags
-exist [research: clickstack Q6b]). **Probe:** (CI-2) the runner's Docker Engine supports `gateway_mode` isolated
-(same question as PS-6). Before a crate's milestone exists its integration tests do not exist, so `REQUIRED=1` costs
-nothing; `coverage-merged-ci` skips the integration run while no workspace package has an `integration` test target
-(M0), so the job is green from M0 and does real work from M1 on.
+locally, except three `lint` steps that concern the repository rather than a checkout's build: the `0.0.0` check
+(verify --ci also runs on release.yml's stamped checkout), the release-stamp check `cargo xtask set-version --check
+0.0.1` (a member that does not inherit the version, or a lockfile reference the stamp misses, fails the pull request
+instead of the release after the merge; spec 00 §4.1, R10) and the release-script tests
+(`.github/workflows/scripts/test.sh`, §8.2). PostgreSQL 16 is the supported minimum and 18 the recommended major
+(brief §3; postgres 16.x and 18.x tags exist [research: clickstack Q6b]). **Probe:** (CI-2) the runner's Docker Engine
+supports `gateway_mode` isolated (same question as PS-6). Before a crate's milestone exists its integration tests do
+not exist, so `REQUIRED=1` costs nothing; `coverage-merged-ci` skips the integration run while no workspace package
+has an `integration` test target (M0), so the job is green from M0 and does real work from M1 on.
 
 With `REQUIRED=1` and the models dir set, `nuqta-embed`'s real-model tests and spec 15's real-model eval must run in
 this job. `coverage-merged-ci` fails if the JUnit report of the integration run has no passed test under
@@ -1315,22 +1366,32 @@ probes.
 
 ### 8.2 `.github/workflows/release.yml`
 
-On `push` to `main`, with `concurrency: { group: release, cancel-in-progress: false }` and workflow-level
+On `push` to `main`, with `concurrency: { group: release, cancel-in-progress: false, queue: max }` and workflow-level
 `permissions: { contents: read }`; only job `publish-release` gets `permissions: { contents: write, pull-requests:
 read }`, because `version`, `gates` and `build` run dependency code (build scripts, proc macros, tests) and must not
 hold a token that can push. The concurrency group means a running release is never
-cancelled and two releases never run at once. GitHub keeps at most one running and one pending run per group, though,
-and a newer pending run replaces an older one. So when several pull requests merge in quick succession, some pushes
-get no run of their own. That is accepted: a release covers every merge since the previous version tag. Each release
-lists all of those pull requests in its notes (step 6), so every merge appears in exactly one release, and version
-numbers count up one step per release, not one per merge. Releases are normal GitHub releases, not pre-releases (the
-README states that the project is pre-alpha). Steps:
+cancelled and two releases never run at once. `queue: max` makes the group a first-in, first-out queue (up to 100
+pending runs) instead of the default `queue: single`, under which a newer pending run cancels an older one. So every
+push gets its own run, in merge order, and a re-run of an older run queues behind the newer pushes and can never
+cancel one; rules 2(a)–(c) below then skip or resume it. Versions therefore normally advance one step per merge
+(D11). A release still covers every merge since the previous version tag, because an earlier run may have failed
+before tagging (step 6): its notes list all of those pull requests, so every merge appears in exactly one release.
+Releases are normal GitHub releases, not pre-releases (the README states that the project is pre-alpha). The
+release logic that needs tests lives in `.github/workflows/scripts/` (version-tag filtering, the notes range, the
+publish state, the "Latest" flag); `scripts/test.sh` tests it with a fake `gh` in `ci.yml`'s `lint` job (§8.1).
+Text from the GitHub API (pull-request titles and bodies, commit messages) is untrusted and never printed to a
+step's stdout or stderr, where the runner reads workflow commands; it goes only into files, the step summary and
+`--notes-file`. Steps:
 
 1. Version (job `version`, `actions/checkout@<sha>` with `fetch-depth: 0` for all tags): `cargo xtask next-version`
-   (spec 00 §4.1) lists the tags matching `^v[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,2}$`, takes the highest by version
-   order, and prints the next one: none → `v0.0.1`; else the last part plus one; a part above 99 becomes 0 and carries
+   (spec 00 §4.1) lists the canonical version tags, those matching
+   `^v(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$` other than `v0.0.0` (no leading zeroes; any other tag,
+   such as `v0.01.0`, is ignored by every step and named in a warning), takes the highest by version order, and
+   prints the next one: none → `v0.0.1`; else the last part plus one; a part above 99 becomes 0 and carries
    into the part before it; a carry out of the first part fails the job (sequence exhausted). Examples:
-   `v0.0.1 → v0.0.2`, `v0.0.99 → v0.1.0`, `v0.99.99 → v1.0.0`.
+   `v0.0.1 → v0.0.2`, `v0.0.99 → v0.1.0`, `v0.99.99 → v1.0.0`. The version the later jobs stamp is read from the
+   tag by `cargo xtask tag-version <tag>`, which the job checks against the tag's own spelling, so the stamped
+   version, the archive names and `--version` always equal the tag without its `v`.
 2. Idempotence and resume (job `version`), checked in this order:
    (a) The pushed commit is an ancestor of the commit of the highest version tag, or is that commit, and it carries no
    tag of its own: a later release already covers it (for example, a re-run of an old run). The workflow ends
@@ -1341,7 +1402,8 @@ README states that the project is pre-alpha). Steps:
    (c) The pushed commit carries a version tag but no published Release exists for it, because an earlier run pushed
    the tag and then failed in `gh release create`: the run resumes with that tag's version instead of step 1's
    result, runs steps 3–5 again and finishes step 6 without pushing the tag again. Re-running the failed workflow
-   therefore repairs a tag that has no Release.
+   therefore repairs a tag that has no Release. When a higher version has been released in the meantime, the
+   resumed Release is created with `--latest=false`, so "Latest" stays on the higher version.
    Otherwise the run releases step 1's version.
 3. Stamp (in every later job's own checkout, nothing committed): `cargo xtask set-version <x.y.z>` (no `v`; spec 00
    §4.1) rewrites `workspace.package.version`, the internal dependency versions and the workspace members' `Cargo.lock`
@@ -1358,25 +1420,38 @@ README states that the project is pre-alpha). Steps:
    both would compile `tijori-core/reveal` into `daromadar`). Each target is packaged as
    `daromadar-<version>-<target>.tar.gz` holding the binaries that exist at that milestone (`target/<t>/release/
    daromadar` and `target/<t>/release/tijori`, the `[[bin]]` targets of §3.1), `LICENSE-MIT`, `LICENSE-APACHE` and
-   `README.md`, uploaded as a workflow artifact. **Probe:** (CI-3) the
+   `README.md`, uploaded as a workflow artifact kept for 30 days (step 6). **Probe:** (CI-3) the
    `ubuntu-24.04-arm` runner is available to the repository and the `x86_64-apple-darwin` build on `macos-26`
    succeeds (ring compiles C for that target).
-6. Publish (job `publish-release`, after `build`): download the four archives, write `SHA256SUMS` over them, create
+6. Publish (job `publish-release`, after `build`). Its first step checks whether the tag on the pushed commit
+   already has a published (not draft) Release with the complete asset set (the four archives and `SHA256SUMS`); if
+   so, the job ends successfully and does nothing else, before any download. This is what a re-run of a run that
+   already published finds, even after its build artifacts have expired. A tag on another commit fails this step.
+   Otherwise: download the four archives, write `SHA256SUMS` over them, create
    the annotated tag `v<version>` on the pushed commit (`git tag -a v<version> -m v<version> <sha>`, pushed as
    `refs/tags/v<version>`; the `main` ruleset does not cover tags). The step reads the tag from the remote first: a
    tag that already points at the pushed commit (case 2(c), or a "Re-run failed jobs" after an earlier attempt of
    this job pushed it) is kept, and a tag on another commit fails the job without moving it. Then
    delete any draft Release for that tag left by an earlier failed run (`gh release delete v<version> --yes`, which
-   keeps the tag), then `gh release create v<version> --verify-tag --title v<version> --notes-file <notes>` with the
-   archives and `SHA256SUMS`. The notes cover every merge since the previous version tag (the highest tag below
+   keeps the tag), then `gh release create v<version> --verify-tag --latest=<flag> --title v<version> --notes-file
+   <notes>` with the archives and `SHA256SUMS` (`--latest=false` when a higher version is already the latest
+   Release, step 2(c)). The notes cover every merge since the previous version tag (the highest version tag below
    `v<version>`): for each commit of `git log --first-parent --reverse <prev-tag>..<sha>` (squash merges keep `main`
    linear), in merge order, the title and body of its associated pull request
-   (`gh api repos/gro-jp/daromadar/commits/<commit>/pulls`); a commit without one is listed by its subject. For
-   `v0.0.1` there is no previous tag, and the notes hold only the pushed commit's pull request (M0's), because the
-   specs-only commits before it are not released. The artifact list and their checksums follow. A failure in any job
-   before the tag push leaves no tag, so the next push computes the same version again and its notes include the
-   failed run's merges. A failure after the tag push is repaired by re-running the workflow, either all jobs
-   (step 2(c)) or only the failed ones (the idempotent tag step).
+   (`gh api repos/gro-jp/daromadar/commits/<commit>/pulls`); a commit without one is listed by its subject. When
+   there is no previous version tag, the lower bound is the last specs-only commit `4db4531`
+   (`FIRST_RELEASE_BASE` in `release.yml`, exclusive), and the notes cover
+   `git log --first-parent --reverse 4db4531..<sha>`: normally that is only M0's pull request, and after a failed
+   first release it also holds the follow-up merges, so the next sentence holds for the first release too. The
+   specs-only commits up to `4db4531` are never released. The artifact list and their checksums follow. A failure
+   in any job before the tag push leaves no tag, so the next push computes the same version again and its notes
+   include the failed run's merges. `scripts/test.sh` (§8.1) tests this range rule, the first-release case included.
+   A failure after the tag push is repaired by re-running the run within GitHub's 30-day re-run window; the build
+   archives are kept as workflow artifacts for those 30 days (`retention-days: 30`). "Re-run all jobs" rebuilds the
+   archives and always repairs it (step 2(b) ends an already published run, step 2(c) resumes a tag without a
+   Release). "Re-run failed jobs" reruns only `publish-release` with the first attempt's archives, and repairs it
+   too: the first step ends it when the Release is out, and the idempotent tag step keeps the existing tag. Both
+   kinds of re-run queue behind newer pushes (`queue: max`) and never cancel them.
 7. crates.io publishing is not part of this workflow until crates are functional and the owner provides a token
    (D10). It is a later, separate `publish` job gated on a `CARGO_REGISTRY_TOKEN` secret and an explicit per-crate
    allowlist, using the same computed version (spec 00 §4.1).
@@ -1578,10 +1653,20 @@ Fast tier:
 - `fixtures scrub` MCP bearer rule: a `dmcp_` bearer value becomes the fixed placeholder, any other bearer value
   becomes `REDACTED-TOKEN-<n>`.
 - `next-version`: no tag → `v0.0.1`; `v0.0.1 → v0.0.2`; `v0.0.99 → v0.1.0`; `v0.99.99 → v1.0.0`; `v99.99.99` →
-  `SequenceExhausted` (exit 1); tags not matching `^v[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,2}$` (`v1.2`, `v1.2.3-rc1`,
-  `v100.0.0`) are ignored; the highest is chosen by numeric order (`v0.0.10` above `v0.0.9`).
-- `set-version`: on a fixture workspace, rewrites `[workspace.package] version`, every internal dependency version
-  and the members' `Cargo.lock` entries and nothing else; a part above 99 or an occurrence-count mismatch fails.
+  `SequenceExhausted` (exit 1); tags not matching `^v(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$` (`v1.2`,
+  `v1.2.3-rc1`, `v100.0.0`, `v0.01.0`, `v00.1.0`) and `v0.0.0` are ignored; the highest is chosen by numeric order
+  (`v0.0.10` above `v0.0.9`). `tag-version`: `v0.1.9 → 0.1.9`; a non-canonical tag or `v0.0.0` exits 1 with no
+  output.
+- `set-version`: on a fixture workspace, rewrites `[workspace.package] version`, every internal dependency version,
+  the members' `Cargo.lock` entries and version-qualified member references in `dependencies` arrays, and nothing
+  else (registry packages and references untouched); a part above 99, a leading zero, `0.0.0` or an
+  occurrence-count mismatch fails; a member with its own `version` fails the post-stamp check; `--check` leaves the
+  checkout unchanged.
+- Release scripts (`.github/workflows/scripts/test.sh`, run by `ci.yml`'s `lint` job, §8.1): non-canonical tags and
+  `v0.0.0` are filtered out; the notes range is `<prev-tag>..<sha>`, and `4db4531..<sha>` when no version tag
+  exists, including after a failed first release; the publish state ends a re-run green when the Release is
+  published with all five assets and fails on a tag on another commit; a resumed older version gets
+  `--latest=false`; pull-request text never reaches stdout or stderr.
 - `probes list --check`: marker without mapping fails; mapping to unknown probe id fails; `pending` probe blocks
   the milestone named in `consumers`; an id used in a spec that is neither an entry nor an alias fails; an alias
   claimed by two entries fails; a letter-suffixed sub-item id resolves to its base entry.
@@ -1593,7 +1678,10 @@ Fast tier:
   no `integration` test target skips the integration run.
 - `probes run` quota cap: with a fake spawner, a run whose `turns` would push the milestone's count past
   `--max-turns` is refused with exit 1 and spawns nothing; the default cap is 40; counts are kept per `--milestone`.
-- `ci-images --check`: differing tag between `ci.yml` and the compose file detected; absent compose file passes.
+- `ci-images --check`: differing tag between `ci.yml` and the compose file detected; a compose digest missing from
+  or different in CI, and a CI digest the compose file lacks, detected; a shared repository missing from `ci.yml`,
+  `nightly.yml` or the compose file detected (also before the compose file exists); the compose-only collector
+  image is exempt; an unclassified compose repository fails; absent compose file otherwise passes.
 - `invariants`: on a fixture copy of spec 14 and a fixture tree — an uncited `INV-NN` fails; a SEC id missing from
   `redteam.toml` fails; a placement differing from §10.2 fails; a required row without a matching test fails, with
   one passes; a row of an open milestone without a test is reported pending and passes, and fails with
@@ -1609,16 +1697,19 @@ Fast tier:
   more than one shipped package.
 
 Slow tier:
-- clippy `disallowed_methods` fixture crate fails (§3.1).
+- clippy `disallowed_methods` fixture crate fails (§3.1), with one error per disallowed call, including
+  `SystemTime::UNIX_EPOCH.elapsed()` and `Instant::elapsed`.
 - `probes server` conformance: initialize (legacy and 2026-07-28), `tools/list`, `tools/call` for each probe tool,
   401 on bad bearer, 403 on foreign Origin — over a real loopback socket.
 
 Integration tier:
 - `it-setup` is idempotent against `DAROMADAR_IT_PG_URL`; `TestDb::create`/`teardown` leave no database behind;
-  `it-clean` drops leftovers.
+  `it-clean` drops leftovers (names of the §5.4 shape owned by `daromadar_owner`) and leaves foreign `it_*`
+  databases, databases of another owner and in-use databases.
 - `schema-snapshot --check` fails after a migration changes a column without regenerating the snapshot (fixture
   migration).
-- T-2/T-3 toolchain checks re-run as tests against a two-crate fixture workspace.
+- T-2/T-3 toolchain checks re-run as slow-tier tests against the two-crate fixture workspace
+  `xtask/testdata/toolchain/` (M0, before M1 starts; §3.1).
 
 ## Out of scope for v1
 
@@ -1794,16 +1885,19 @@ Integration tier:
     before `VENDORED.toml` exists) runs in every `verify` right after `cargo deny check` and checks each vendored
     file's licence and its `THIRD-PARTY` entry; deny.toml and the M0 allowlist test are unchanged.
 35. Releases (owner decision D11): `.github/workflows/release.yml`, written in M0, runs on push to `main` under
-    `concurrency: { group: release, cancel-in-progress: false }`. GitHub keeps only one pending run per group and a
-    newer push replaces it, so a push can get no run of its own; each release therefore covers every merge since the
-    previous version tag, and versions count up one step per release, not per merge. `cargo xtask next-version`
-    computes the next `v{0-99}.{0-99}.{0-99}` tag (first `v0.0.1`, carry at 99, failure past `v99.99.99`). A commit
+    `concurrency: { group: release, cancel-in-progress: false, queue: max }`: runs queue first in, first out, so
+    pushes and re-runs are never cancelled and a re-run of an older SHA can never cancel a newer push. Versions
+    normally advance one step per merge; each release still covers every merge since the previous version tag (since
+    `4db4531` for the first), in case an earlier run failed before tagging. `cargo xtask next-version`
+    computes the next canonical `v{0-99}.{0-99}.{0-99}` tag (no leading zeroes, never `v0.0.0`; first `v0.0.1`, carry
+    at 99, failure past `v99.99.99`). A commit
     already covered by a later tag, or one with a tag and a published Release, is not released again; a commit with a
     tag but no published Release resumes with that tag, so re-running a failed run repairs it. `cargo xtask
     set-version` stamps the checkout (including the members' `Cargo.lock` entries, so `--locked` still works; nothing
     is pushed back), the gates run (`verify --ci`; from M2 on `verify --release`), each shipped package is built in a
     separate invocation for four targets, and the annotated tag plus a normal (not pre-release) GitHub Release are
-    created with `SHA256SUMS` and notes listing the pull request of every commit in `<prev-tag>..<sha>`. The first release is the merge of M0's pull request. crates.io publishing is a later separate
+    created with `SHA256SUMS` and notes listing the pull request of every commit in `<prev-tag>..<sha>`
+    (`4db4531..<sha>` when no version tag exists yet). The first release is the merge of M0's pull request. crates.io publishing is a later separate
     job (`CARGO_REGISTRY_TOKEN`, per-crate allowlist).
 36. Codex certification (round-2 review): PX-1 runs `codex --strict-config features list` in a `CODEX_HOME` without
     `config.toml` (`--ignore-user-config` exists only on `codex exec`), and the new entry PX-9 (alias P-CX-14) probes
@@ -1843,8 +1937,12 @@ Integration tier:
     replaces each skeleton exits 2 on bad arguments, and 64 (BSD `EX_USAGE`) is in no exit-code table of these
     specs. §3.1, decision 2 and decision 41 now say 2.
 44. `release.yml` holds a write-scoped token in `publish-release` only (workflow level `contents: read`), and its
-    tag step is idempotent against the remote tag instead of trusting `version`'s view, so "Re-run failed jobs"
-    repairs a run that failed after the tag push (found in the M0 review; §8.2 updated).
+    tag step is idempotent against the remote tag instead of trusting `version`'s view. `publish-release` first
+    checks whether the tag on the pushed commit already has a published Release with the complete asset set and, if
+    so, ends successfully; the build archives are kept for GitHub's 30-day re-run window (`retention-days: 30`).
+    So "Re-run failed jobs" and "Re-run all jobs" both repair a run that failed after the tag push within that
+    window, and "Re-run all jobs" rebuilds the archives (found in the M0 review; §8.2 updated; the release scripts'
+    tests in `scripts/test.sh` enforce it).
 45. Unit tests do not assume the workspace version is `0.0.0`: `release.yml`'s `gates` job runs the fast tier on
     the stamped checkout. The `0.0.0` invariant of spec 00 §4.1 is checked by a step of `ci.yml`'s `lint` job
     (§8.1) instead.
@@ -1862,6 +1960,24 @@ Integration tier:
     `-latest` label, and each matrix leg of `test`, `slow` and `build` checks `uname -m` first. GitHub rejects the
     `runner` context in a job-level `env`, so `DAROMADAR_IT_MODELS_DIR` (`$RUNNER_TEMP/it-models`) is exported to
     `$GITHUB_ENV` by a step of `integration` and `integration-full`, not set in the job's `env` (§8.1).
+50. M0 review, build-machinery changes (2026-11-30):
+    - `release.yml` queues its runs (`queue: max`, decision 35). The default `queue: single` cancels an older
+      pending run. A re-run of an old SHA could then displace a newer push, and rule 2(a) would skip the re-run,
+      so the displaced merge got no release.
+    - The first release's notes start after `4db4531` instead of holding only the pushed commit. Otherwise a failed
+      first release would drop its merge from every release, which contradicts step 6's recovery rule.
+    - Version tags are canonical (spec 00 §4.1). `ci.yml`'s `lint` job runs `cargo xtask set-version --check 0.0.1`
+      and the release-script tests, so a change that breaks the release fails its pull request.
+    - `ci-images --check` names the shared service repositories and requires them in `ci.yml`, `nightly.yml` and
+      the compose file with equal digests. Before, a compose digest passed against an unpinned CI reference, and a
+      service dropped from CI went unnoticed. `images pin` writes the CI files too.
+    - §5.4 fixes the test-database grammar and the `daromadar_owner` ownership marker. `it-clean` drops only
+      databases of that shape that `daromadar_owner` owns and that no session uses, and never uses `FORCE`. A
+      prefix match had dropped foreign `it_*` databases and ended other sessions.
+    - §7.4 step 3 needs a valid scratch layout, a control run that exits 0 and an error naming `[dev]`. Exit 78
+      alone also covers unrelated configuration and permission errors.
+    - The T-2/T-3 regression test has a milestone (M0, before M1). The clippy fixture also covers the `elapsed`
+      reads that spec 00 §5 now disallows.
 
 ## Changes from the Gemini draft
 

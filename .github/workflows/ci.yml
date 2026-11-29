@@ -1,8 +1,9 @@
 # CI: the pull-request gate (spec 11 §8.1, owner decision D11).
 #
 # Runs on every pull request and on every push to `main`. Four jobs:
-#   lint         the 0.0.0 version check, fmt, clippy, cargo-deny and the static xtask checks of spec 11 §7.1,
-#                plus the MSRV check
+#   lint         the 0.0.0 version check, the release-stamp check (`cargo xtask set-version --check 0.0.1`),
+#                the release workflow's script tests (scripts/test.sh), fmt, clippy, cargo-deny and the
+#                static xtask checks of spec 11 §7.1, plus the MSRV check
 #   test         the fast tier (nextest), the per-test time budget, the doctests and the release check,
 #                on Linux x86_64 and macOS arm64
 #   coverage     the per-crate Fast95 line-coverage gate (spec 11 §6)
@@ -10,7 +11,9 @@
 #                containers, merged coverage and the ratchet check (real work from M1 on; green and cheap in M0)
 #
 # Reproduce locally: `cargo xtask verify --ci` runs the same commands as lint, test and coverage in one
-# process, except the 0.0.0 version check (verify --ci also runs on the release's stamped checkout). `cargo xtask verify --full` (spec 11 §7.2) is the full local gate and also covers what CI cannot:
+# process, except the 0.0.0 version check (verify --ci also runs on the release's stamped checkout) and the
+# release script tests (`bash .github/workflows/scripts/test.sh`). `cargo xtask verify --full` (spec 11 §7.2)
+# is the full local gate and also covers what CI cannot:
 # the Intel Mac build, the slow tier and the integration tier with your own services. Live vendor-CLI tests
 # never run in CI.
 #
@@ -97,6 +100,18 @@ jobs:
             echo "::error::workspace members carry version(s) $(echo $versions), expected only 0.0.0; never commit a stamped version"
             exit 1
           fi
+
+      - name: Release stamp applies cleanly (spec 00 §4.1; a temporary copy, nothing is built)
+        # The same rewrite the release's gates and build jobs do, in a throwaway copy of the workspace, so a
+        # manifest that would break `set-version` fails here and not after the merge. The fetch fills the
+        # crate cache that the offline `cargo metadata --locked` of the copy reads.
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo xtask set-version --check 0.0.1
+
+      - name: Release workflow scripts (.github/workflows/scripts/test.sh)
+        run: bash .github/workflows/scripts/test.sh
 
       - name: Formatting
         run: cargo fmt --all -- --check

@@ -9,7 +9,10 @@
 //!
 //! A key is a crate name (the merged coverage of the whole crate, for `Ratchet` crates) or
 //! `<crate>/system` (the merged coverage of that crate's `system` module files, which spec 11 §6.1
-//! puts under the ratchet for every crate). Floors are percentages with one decimal.
+//! puts under the ratchet for every crate). Floors are percentages with one decimal. The file is
+//! rejected when a key is neither (a misspelled `"zaamin-pgg"` would otherwise never be evaluated,
+//! and the real `zaamin-pg` would silently have no floor), when a `reason` is blank, or when a floor
+//! below 80.0 has no `reason` (only `--lower --reason` can write one).
 //!
 //! Rules:
 //! - `cargo xtask coverage ratchet` raises a floor to `round_down(measured − 0.3, 0.1)` when that is
@@ -89,8 +92,9 @@ pub fn earned_floor(lines: Lines) -> Option<u64> {
 ///
 /// # Errors
 ///
-/// Invalid TOML, a missing `[floors]` table, or an entry without a valid `lines`, `commit` or
-/// `date`.
+/// Invalid TOML, a missing `[floors]` table, a key that [`is_valid_key`] rejects, an entry without a
+/// valid `lines`, `commit` or `date`, a blank `reason`, or a floor below
+/// [`FIRST_FLOOR_MIN_TENTHS`] without a `reason`.
 pub fn parse_floors(text: &str) -> anyhow::Result<Floors> {
     let doc: DocumentMut = text
         .parse()
@@ -101,6 +105,13 @@ pub fn parse_floors(text: &str) -> anyhow::Result<Floors> {
         .context("coverage-ratchet.toml has no [floors] table")?;
     let mut floors = Floors::new();
     for (key, item) in table.iter() {
+        if !is_valid_key(key) {
+            bail!(
+                "floor `{key}` is not a ratchet entry: a key is a Ratchet crate (for example \
+                 `zaamin-pg`) or `<crate>/system` for a measured crate (for example \
+                 `daromadar-types/system`)"
+            );
+        }
         let entry = item
             .as_table_like()
             .with_context(|| format!("floor `{key}` must be a table"))?;
@@ -122,6 +133,18 @@ pub fn parse_floors(text: &str) -> anyhow::Result<Floors> {
                     .with_context(|| format!("floor `{key}`: `{name}` must be a string")),
             }
         };
+        let reason = text_field("reason")?;
+        if reason.as_deref().is_some_and(|r| r.trim().is_empty()) {
+            bail!("floor `{key}`: `reason` is blank; say why the floor was lowered");
+        }
+        if tenths < FIRST_FLOOR_MIN_TENTHS && reason.is_none() {
+            bail!(
+                "floor `{key}` is {} without a `reason`: a floor below {} is written only by \
+                 `cargo xtask coverage ratchet --lower {key}=<value> --reason \"…\"`",
+                format_tenths(tenths),
+                format_tenths(FIRST_FLOOR_MIN_TENTHS)
+            );
+        }
         floors.insert(
             key.to_owned(),
             Floor {
@@ -130,7 +153,7 @@ pub fn parse_floors(text: &str) -> anyhow::Result<Floors> {
                     .with_context(|| format!("floor `{key}` has no `commit`"))?,
                 date: text_field("date")?
                     .with_context(|| format!("floor `{key}` has no `date`"))?,
-                reason: text_field("reason")?,
+                reason,
             },
         );
     }
@@ -425,12 +448,40 @@ mod tests {
         }
     }
 
+    /// Spec 11 §6.1/§6.3/§7.3: every active `Ratchet` crate has a floor, and so has the `system`
+    /// module of every active measured crate that has one (`src/system.rs` or `src/system/`). At M0
+    /// that is exactly `daromadar-types/system`, written at the milestone close.
     #[test]
-    fn the_committed_ratchet_file_has_an_empty_floors_table() {
+    fn the_committed_ratchet_file_covers_every_active_entry() {
         let root = crate::verify::exec::workspace_root();
         let (text, floors) = load(&root).unwrap();
-        assert!(floors.is_empty());
         assert!(text.contains("[floors]"));
+        let mut missing = Vec::new();
+        for gate in gates::CRATES
+            .iter()
+            .filter(|g| g.active && g.gate != Gate::None)
+        {
+            if gate.gate == Gate::Ratchet && !floors.contains_key(gate.name) {
+                missing.push(gate.name.to_owned());
+            }
+            let dir = root.join("crates").join(gate.name).join("src");
+            let has_system = dir.join("system.rs").is_file() || dir.join("system").is_dir();
+            let key = format!("{}{SYSTEM_SUFFIX}", gate.name);
+            if has_system && !floors.contains_key(&key) {
+                missing.push(key);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "active entries without a floor: {missing:?}"
+        );
+        assert!(floors.contains_key("daromadar-types/system"));
+        for (key, floor) in &floors {
+            assert!(
+                floor.tenths >= FIRST_FLOOR_MIN_TENTHS || floor.reason.is_some(),
+                "{key}"
+            );
+        }
     }
 
     #[test]
@@ -480,9 +531,11 @@ mod tests {
 
     #[test]
     fn integer_floors_are_accepted() {
-        let floors =
-            parse_floors("[floors]\nx = { lines = 85, commit = \"c\", date = \"d\" }\n").unwrap();
-        assert_eq!(floors["x"].tenths, 850);
+        let floors = parse_floors(
+            "[floors]\n\"zaamin-pg\" = { lines = 85, commit = \"c\", date = \"d\" }\n",
+        )
+        .unwrap();
+        assert_eq!(floors["zaamin-pg"].tenths, 850);
     }
 
     #[test]
@@ -490,17 +543,49 @@ mod tests {
         for bad in [
             "not toml = = =",
             "[other]\n",
-            "[floors]\nx = 3\n",
-            "[floors]\nx = { commit = \"c\", date = \"d\" }\n",
-            "[floors]\nx = { lines = \"91\", commit = \"c\", date = \"d\" }\n",
-            "[floors]\nx = { lines = 91.25, commit = \"c\", date = \"d\" }\n",
-            "[floors]\nx = { lines = 91.2, date = \"d\" }\n",
-            "[floors]\nx = { lines = 91.2, commit = \"c\" }\n",
-            "[floors]\nx = { lines = 91.2, commit = 1, date = \"d\" }\n",
+            "[floors]\nzaamin-pg = 3\n",
+            "[floors]\nzaamin-pg = { commit = \"c\", date = \"d\" }\n",
+            "[floors]\nzaamin-pg = { lines = \"91\", commit = \"c\", date = \"d\" }\n",
+            "[floors]\nzaamin-pg = { lines = 91.25, commit = \"c\", date = \"d\" }\n",
+            "[floors]\nzaamin-pg = { lines = 91.2, date = \"d\" }\n",
+            "[floors]\nzaamin-pg = { lines = 91.2, commit = \"c\" }\n",
+            "[floors]\nzaamin-pg = { lines = 91.2, commit = 1, date = \"d\" }\n",
+            // Keys that are not ratchet entries.
+            "[floors]\nx = { lines = 91.0, commit = \"c\", date = \"d\" }\n",
+            "[floors]\n\"zaamin-pgg\" = { lines = 90.0, commit = \"c\", date = \"d\" }\n",
+            "[floors]\nzaamin_pg = { lines = 91.0, commit = \"c\", date = \"d\" }\n",
+            "[floors]\n\"xtask/system\" = { lines = 91.0, commit = \"c\", date = \"d\" }\n",
+            "[floors]\ndaromadar-types = { lines = 91.0, commit = \"c\", date = \"d\" }\n",
+            // A floor below 80.0 needs a reason; a reason is never blank.
+            "[floors]\nzaamin-pg = { lines = 5.0, commit = \"c\", date = \"d\" }\n",
+            "[floors]\nzaamin-pg = { lines = 91.0, commit = \"c\", date = \"d\", reason = \"  \" }\n",
         ] {
             assert!(parse_floors(bad).is_err(), "{bad:?}");
         }
+        let err = parse_floors(
+            "[floors]\n\"zaamin-pgg\" = { lines = 90.0, commit = \"c\", date = \"d\" }\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("zaamin-pgg") && err.contains("not a ratchet entry"),
+            "{err}"
+        );
         assert!(render_floors("= =", &Floors::new()).is_err());
+    }
+
+    #[test]
+    fn a_low_floor_with_a_reason_is_accepted_and_survives_a_round_trip() {
+        let floors = parse_floors(
+            "[floors]\nzaamin-pg = { lines = 5.0, commit = \"c\", date = \"d\", reason = \"flaky\" }\n",
+        )
+        .unwrap();
+        assert_eq!(floors["zaamin-pg"].tenths, 50);
+        let mut start = Floors::new();
+        start.insert("zaamin-pg".to_owned(), floor(913));
+        let (lowered, _, _) = lower(&start, "zaamin-pg=50.0", "flaky service", "c", "d").unwrap();
+        let text = render_floors(EMPTY, &lowered).unwrap();
+        assert_eq!(parse_floors(&text).unwrap(), lowered);
     }
 
     #[test]

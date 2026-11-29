@@ -21,6 +21,8 @@ None of them runs live vendor-CLI tests, spends quota, or uses any secret other 
 | doctests | `cargo test --workspace --doc --exclude tijori-cli --locked && cargo test -p tijori-cli --doc --locked` |
 | `coverage` | `cargo xtask coverage fast` |
 | `integration` | set the `DAROMADAR_IT_*` variables of spec 11 §5.3 (for example in `.config/it.env`), then `cargo xtask it-setup` and `cargo xtask coverage-merged-ci` |
+| `lint`: release-stamp check | `cargo fetch --locked && cargo xtask set-version --check 0.0.1` (a temporary copy; the checkout keeps `0.0.0`) |
+| `lint`: release workflow scripts | `bash .github/workflows/scripts/test.sh` (needs `git`, `jq`; a fake `gh`, no network) |
 | `slow` (nightly) | `cargo nextest run --workspace --lib --profile slow --locked` |
 | everything, the full local gate | `cargo xtask verify --full` |
 
@@ -35,7 +37,9 @@ GitHub has no free Intel macOS runners, and CI never runs the live tests.
 Every merged pull request is a push to `main`, and every push to `main` starts `release.yml`:
 
 1. **version**: `cargo xtask next-version` reads the existing tags `vA.B.C` (each part 0–99) and prints the next
-   one: `v0.0.1` first, then `v0.0.2`, … `v0.0.99`, `v0.1.0`, … Before that, three checks run in order:
+   one: `v0.0.1` first, then `v0.0.2`, … `v0.0.99`, `v0.1.0`, … Version tags are canonical: no leading zeroes,
+   and never `v0.0.0` (the repository's own version). Any other tag, such as a hand-made `v0.01.0`, is ignored
+   by every step, and the version job names it in a warning. Before that, three checks run in order:
    - (a) The commit is already covered by a later release (it is the commit of the highest tag or an
      ancestor of it, and has no tag of its own). The run stops, green.
    - (b) The commit already has a version tag and a published GitHub Release. The run stops, green.
@@ -50,24 +54,41 @@ Every merged pull request is a push to `main`, and every push to `main` starts `
    `daromadar --version` and `tijori --version` print the release version. Each target becomes
    `daromadar-<version>-<target>.tar.gz`, with a top-level directory of the same name holding `daromadar`,
    `tijori`, `LICENSE-MIT`, `LICENSE-APACHE` and `README.md`.
-4. **publish-release**: writes `SHA256SUMS` over the four archives, creates the annotated tag `v<version>` on
-   the merged commit (kept as it is when it already points there, as in case (c)), deletes any draft Release left by an earlier failed run, and runs
-   `gh release create`. The notes hold the title and body of the pull request behind every commit since the
-   previous version tag, in merge order, followed by the checksums. A commit without a pull request is listed by
-   its subject. **Write your pull-request title and description for release readers.**
+4. **publish-release**: first checks whether the Release is already published on the merged commit with all
+   five assets. If it is, the job ends green and does nothing; this is the case for a re-run. Otherwise it writes
+   `SHA256SUMS` over the four archives, creates the annotated tag `v<version>` on the merged commit (kept as it
+   is when it already points there, as in case (c)), deletes any draft Release left by an earlier failed run, and
+   runs `gh release create`. The notes hold the title and body of the pull request behind every commit since the
+   previous version tag, in merge order, followed by the checksums. The first release has no previous tag. It
+   covers every merge after the last specs-only commit `4db4531` (`FIRST_RELEASE_BASE` in `release.yml`),
+   which is normally only M0's pull request. A commit without a pull request is listed by its subject. The new
+   Release is marked "Latest" unless a higher version is already out. **Write your pull-request title and
+   description for release readers.**
 
-Only one release runs at a time (`concurrency: release`, never cancelled). If several pull requests merge quickly,
-GitHub may skip some runs. The next release then covers all of those merges, and its notes list every one of them.
+Only one release runs at a time (`concurrency: release`, never cancelled). Runs wait in a first-in, first-out
+queue (`queue: max`, up to 100 pending), so every push gets its own run and its own release, in merge order. A
+re-run of an older run queues behind the newer pushes. It is then skipped by rule (a) or resumed by rule (c),
+and it never displaces a newer push.
 
 ### When a release run fails
 
 - **Before the tag was pushed** (version, gates, build, or the start of publish-release): no tag exists. Fix the
   cause in a pull request. Its merge releases the same version number, and the notes include the earlier merges.
+  For the first release, that means every merge after `4db4531`.
 - **After the tag was pushed** (for example `gh release create` failed): open the failed run in the Actions tab
-  and choose **Re-run failed jobs** (quickest: only publish-release runs again) or **Re-run all jobs** (rebuilds
-  everything; rule (c) picks up the existing tag). Either way the tag step sees that `v<version>` already points
-  at the merged commit, keeps it, and the missing Release is created. If the tag points at a different commit the
-  step fails with an error instead of moving it. Never delete or move a version tag by hand.
+  and re-run it within GitHub's 30-day re-run window. A re-run waits in the queue behind any release runs
+  already pending.
+  - **Re-run all jobs** always works within that window. It rebuilds everything: rule (b) ends a run whose
+    Release is already published green, and rule (c) picks up the existing tag and publishes.
+  - **Re-run failed jobs** is quicker, because only publish-release runs again, but it works only while the
+    first attempt's build artifacts exist. They are kept for 30 days (`retention-days: 30`), as long as the
+    re-run window. If they are gone, the job fails with "artifacts expired or missing: use Re-run all jobs". If
+    the Release is already published with all five assets, the job's first step ends it green.
+
+  Either way the tag step sees that `v<version>` already points at the merged commit, keeps it, and the missing
+  Release is created. If the tag points at a different commit, the run fails with an error instead of moving it.
+  Re-running an older failed run after a newer release creates the older Release without taking "Latest".
+  Never delete or move a version tag by hand.
 
 To check a downloaded archive, run `sha256sum --check --ignore-missing SHA256SUMS` (Linux) or
 `shasum -a 256 --check --ignore-missing SHA256SUMS` (macOS) in the download directory.
@@ -100,7 +121,13 @@ To check a downloaded archive, run `sha256sum --check --ignore-missing SHA256SUM
   The cargo-deny advisory database is never cached.
 - **Shell steps** run under `bash` with `-e -o pipefail` (GitHub's default for `shell: bash`). Multi-line
   scripts start with `set -euo pipefail`. Values from `${{ … }}` expressions reach scripts through `env:`,
-  never by pasting them into the script text.
+  never by pasting them into the script text. Release logic that needs tests lives in [`scripts/`](scripts)
+  (GitHub does not read workflows from subdirectories), and `scripts/test.sh` tests it in `ci.yml`'s lint job.
+- **Untrusted text never reaches the log.** The runner reads every stdout and stderr line of a step for
+  workflow commands (`::set-env …`, `::add-mask::…`, and others). Text from the GitHub API (pull-request
+  titles and bodies, commit messages) must therefore never be printed by a step. It goes only into files,
+  `$GITHUB_STEP_SUMMARY` (Markdown, not parsed for commands) or `--notes-file`. `scripts/release-notes.sh`
+  follows this rule, and `scripts/test.sh` checks it with a pull-request body full of such commands.
 - **Permissions**: `ci.yml` and `nightly.yml` are read-only (`contents: read`). `release.yml` is read-only at
   the workflow level too; only its `publish-release` job gets `contents: write` (push the tag, create the
   Release) and `pull-requests: read` (the notes). The `version`, `gates` and `build` jobs run code from every

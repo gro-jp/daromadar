@@ -5,8 +5,10 @@
 //! (`ya29.…`, `AIza…`, `1//0…`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_…`, `github_pat_…`; the scrubber's
 //! [`VENDOR_TOKEN_PATTERN`]), `Bearer ` followed by 16 or more token characters other than the MCP
 //! placeholder (`dmcp_` + 43 `A`) or a scrubber placeholder (`REDACTED-TOKEN-<n>`), any other `dmcp_`
-//! token, a JSON value of a secret key ([`SECRET_KEYS`], plain or inside escaped JSON) that is not a
-//! placeholder, a UUID that is not a scrubber placeholder, or (local runs only) the local `$USER` value.
+//! token, a value of a secret key ([`SECRET_KEYS`]) that is not a placeholder (in JSON, also when the
+//! key and its value sit on different lines of a pretty-printed document, inside escaped JSON, and on
+//! header lines `X-Api-Key: …`, with the scrubber's own patterns so the two cannot drift), a UUID that
+//! is not a scrubber placeholder, or (local runs only) the local `$USER` value.
 //! A fixture's `meta.toml` fails when a key of spec 11 §9 is missing or has the wrong type. Hidden files
 //! and files that are neither UTF-8 nor a PNG/JPEG image are reported by the caller
 //! (`super::check_tree`).
@@ -22,6 +24,7 @@ use regex::Regex;
 use super::scrub::{
     MCP_PLACEHOLDER, SCRUB_VERSION, SECRET_KEYS, UUID_PATTERN, UUID_PLACEHOLDER_PATTERN,
     VENDOR_TOKEN_PATTERN, escaped_json_pair, is_example_invalid, is_token_placeholder, json_pair,
+    secret_header_pattern,
 };
 
 /// The keys every `meta.toml` holds besides `probe` or `golden` (spec 11 §9), with their TOML types.
@@ -88,6 +91,31 @@ static DMCP: LazyLock<Regex> = LazyLock::new(|| re(r"\bdmcp_[A-Za-z0-9_-]+"));
 static VENDOR_TOKEN: LazyLock<Regex> = LazyLock::new(|| re(VENDOR_TOKEN_PATTERN));
 static SECRET_JSON: LazyLock<Regex> = LazyLock::new(|| re(&json_pair(SECRET_KEYS)));
 static SECRET_JSON_ESCAPED: LazyLock<Regex> = LazyLock::new(|| re(&escaped_json_pair(SECRET_KEYS)));
+static SECRET_HEADER: LazyLock<Regex> = LazyLock::new(|| re(&secret_header_pattern()));
+
+/// The byte offset at which each line of a text starts, for turning a whole-text match offset into
+/// a 1-based line and column (in characters).
+struct LineIndex<'a> {
+    text: &'a str,
+    starts: Vec<usize>,
+}
+
+impl<'a> LineIndex<'a> {
+    fn new(text: &'a str) -> Self {
+        let starts = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        Self { text, starts }
+    }
+
+    /// 1-based line and column of byte offset `at`.
+    fn position(&self, at: usize) -> (usize, usize) {
+        let line = self.starts.partition_point(|start| *start <= at);
+        let start = self.starts[line.saturating_sub(1)];
+        let column = self.text.get(start..at).map_or(0, |s| s.chars().count()) + 1;
+        (line, column)
+    }
+}
 
 /// Whether a secret key's value is something the scrubber leaves or writes: empty, `REDACTED`,
 /// `REDACTED-TOKEN-<n>`, the MCP placeholder, or `Bearer ` followed by one of the last two.
@@ -145,17 +173,6 @@ pub fn check_text(file: &str, text: &str, local_user: Option<&str>) -> Vec<Findi
                 "Google or GitHub credential (`ya29.`, `AIza`, `1//0`, `gh?_`, `github_pat_`)",
             );
         }
-        for c in SECRET_JSON
-            .captures_iter(line)
-            .chain(SECRET_JSON_ESCAPED.captures_iter(line))
-        {
-            if !is_scrubbed_secret(&c[2]) {
-                hit(
-                    c.get(2).map_or(0, |m| m.start()),
-                    "value of a secret key that is not a scrub placeholder",
-                );
-            }
-        }
         for c in BEARER.captures_iter(line) {
             let token = &c[1];
             if token != MCP_PLACEHOLDER && !is_token_placeholder(token) {
@@ -181,6 +198,26 @@ pub fn check_text(file: &str, text: &str, local_user: Option<&str>) -> Vec<Findi
             }
         }
     }
+    // Secret-key values over the whole text: a pretty-printed `"password":\n  "…"` spans lines.
+    let index = LineIndex::new(text);
+    for c in SECRET_JSON
+        .captures_iter(text)
+        .chain(SECRET_JSON_ESCAPED.captures_iter(text))
+        .chain(SECRET_HEADER.captures_iter(text))
+    {
+        if let Some(value) = c.get(2)
+            && !is_scrubbed_secret(value.as_str())
+        {
+            let (line, column) = index.position(value.start());
+            findings.push(Finding {
+                file: file.to_string(),
+                line,
+                column,
+                rule: "value of a secret key that is not a scrub placeholder".to_string(),
+            });
+        }
+    }
+    findings.sort_by_key(|f| (f.line, f.column));
     findings
 }
 
@@ -325,6 +362,65 @@ mod tests {
         assert!(found.iter().any(|r| r.contains("Bearer")), "{found:?}");
         assert!(found.iter().any(|r| r.contains("dmcp_")), "{found:?}");
         assert!(!rules(&format!("x {MCP_PLACEHOLDER}A")).is_empty());
+    }
+
+    #[test]
+    fn secret_header_lines_are_checked() {
+        let found = check_text("f", "X-Api-Key: opaqueValue1234567890abcdef\n", None);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].line, 1);
+        assert_eq!(found[0].column, 12);
+        assert_eq!(
+            found[0].rule,
+            "value of a secret key that is not a scrub placeholder"
+        );
+        for clean in [
+            "Authorization: Bearer REDACTED-TOKEN-1\n",
+            "X-Api-Key: REDACTED-TOKEN-2\n",
+            "Cookie: REDACTED\n",
+        ] {
+            assert!(check_text("f", clean, None).is_empty(), "{clean}");
+        }
+    }
+
+    #[test]
+    fn a_secret_value_on_the_line_after_its_key_is_found() {
+        let text = "{\n  \"password\":\n    \"hunter2-real-pass\"\n}\n";
+        let found = check_text("f", text, None);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].line, found[0].column), (3, 6));
+        assert!(!found[0].to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn scrubbed_header_and_multi_line_inputs_pass() {
+        use crate::fixtures::scrub::{ScrubContext, scrub_fixture};
+        for raw in [
+            "X-Api-Key: opaqueValue1234567890abcdef\n",
+            "{\n  \"password\":\n    \"hunter2-real-pass\"\n}\n",
+        ] {
+            let files = vec![("f.jsonl".to_string(), raw.to_string())];
+            let scrubbed = scrub_fixture(&files, &ScrubContext::default()).remove(0).1;
+            let found = check_text("f", &scrubbed, None);
+            assert!(found.is_empty(), "{scrubbed:?}: {found:?}");
+            for finding in check_text("f", raw, None) {
+                let shown = finding.to_string();
+                assert!(
+                    !shown.contains("opaqueValue") && !shown.contains("hunter2"),
+                    "{shown}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn line_index_positions() {
+        let index = LineIndex::new("ab\ncdé\nf");
+        assert_eq!(index.position(0), (1, 1));
+        assert_eq!(index.position(1), (1, 2));
+        assert_eq!(index.position(3), (2, 1));
+        assert_eq!(index.position(8), (3, 1));
+        assert_eq!(index.position(5), (2, 3));
     }
 
     #[test]

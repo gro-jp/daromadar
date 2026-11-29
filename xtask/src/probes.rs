@@ -10,10 +10,13 @@
 //!   nor an alias (a letter-suffixed sub-item id resolves to its base entry unless it has its own);
 //! - an alias is claimed by two entries, an id is duplicated or malformed, a group is unknown, a
 //!   consumer is not a milestone label, or a `pending` entry has no consumer at all (it would block no
-//!   milestone, so nothing would make anyone settle it).
+//!   milestone, so nothing would make anyone settle it);
+//! - a root `[workspace.dependencies]` entry has no spec 00 §12 row, a member uses a crate whose §12
+//!   line is still `**Probe**`, or the workspace lists a crate §12 says is not used ([`deps`]).
 //!
 //! `list` is milestone M0; `server` and `run` belong to step P and are stubs until then.
 
+pub mod deps;
 pub mod markers;
 pub mod registry;
 
@@ -183,12 +186,22 @@ pub fn run(args: ProbesArgs) -> anyhow::Result<()> {
             for problem in &report.problems {
                 output::notice(&format!("probes: {problem}"));
             }
+            let dependency_problems = deps::check(&root)?;
+            for problem in &dependency_problems {
+                output::notice(&format!("probes: {problem}"));
+            }
             if !report.problems.is_empty() {
                 bail!(
                     "{} problem(s) in {REGISTRY_PATH} (checked {} markers and {} probe-id uses in {SPECS_DIR}/)",
                     report.problems.len(),
                     report.markers,
                     report.id_uses
+                );
+            }
+            if !dependency_problems.is_empty() {
+                bail!(
+                    "{} dependency problem(s) against spec 00 §12",
+                    dependency_problems.len()
                 );
             }
             output::notice(&format!(
@@ -204,6 +217,8 @@ pub fn run(args: ProbesArgs) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     fn real_registry() -> Registry {
@@ -248,6 +263,68 @@ mod tests {
         assert_eq!((cx13.group.as_str(), cx13.turns), ("X", 0));
         assert_eq!(r.resolve("PR-16-10").unwrap().group, "S");
         assert_eq!(r.resolve("PE-1").unwrap().consumers, ["m3-nuqta-core"]);
+    }
+
+    /// The milestone labels a marker text names (`M0` … `M8`, `mN-<branch>`); the bare `P` is
+    /// skipped, because it is also an ordinary word.
+    fn named_milestones(text: &str) -> BTreeSet<&str> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .map(|word| word.trim_end_matches('-'))
+            .filter(|word| *word != "P" && registry::is_milestone_label(word))
+            .collect()
+    }
+
+    /// A pending `Z` entry blocks only the milestones in its `consumers`, so a marker that says
+    /// which milestone settles it ("when `m3-nuqta-core` closes, …") must name one of them: a
+    /// consumer that drifted from its marker would let that milestone start with the probe open.
+    /// Markers also mention milestones in passing ("the M0 skeletons"), so one named label among
+    /// the consumers is enough.
+    #[test]
+    fn pending_z_entries_are_consumed_by_the_milestone_their_marker_names() {
+        let root = workspace_root().unwrap();
+        let registry = real_registry();
+        let resolver = registry.resolver();
+        let mut checked = 0;
+        let mut problems = Vec::new();
+        for spec in load_specs(&root.join(SPECS_DIR)).unwrap() {
+            for marker in scan(&spec).0 {
+                let answering: BTreeSet<&str> = registry
+                    .markers
+                    .iter()
+                    .filter(|m| m.spec == marker.spec && marker.text.contains(&m.contains))
+                    .filter_map(|m| resolver.get(&m.probe))
+                    .filter(|p| p.group == "Z" && p.status == Status::Pending)
+                    .map(|p| p.id.as_str())
+                    .collect();
+                let named = named_milestones(&marker.text);
+                if named.is_empty() {
+                    continue;
+                }
+                for id in answering {
+                    let probe = resolver.get(id).unwrap();
+                    checked += 1;
+                    if !probe.consumers.iter().any(|c| named.contains(c.as_str())) {
+                        problems.push(format!(
+                            "{id}: spec {} line {} names {named:?}, but consumers are {:?}",
+                            marker.spec, marker.line, probe.consumers
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+        // PZ-00-2's marker names `m3-nuqta-core`, so the check has at least that case to compare.
+        assert!(checked >= 1, "no pending Z marker names a milestone");
+    }
+
+    #[test]
+    fn named_milestones_finds_branch_and_milestone_labels_only() {
+        let text =
+            "when `m3-nuqta-core` closes (M0 skeletons; P is a word; M9, m-x and Mx are not)";
+        assert_eq!(
+            named_milestones(text).into_iter().collect::<Vec<_>>(),
+            ["M0", "m3-nuqta-core"]
+        );
     }
 
     #[test]
