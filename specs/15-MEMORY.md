@@ -13,8 +13,8 @@ vector engine (spec 00). It never grants authority: the policy engine never read
 |---|---|
 | crate | `daromadar-memory` (library, `#![forbid(unsafe_code)]`) |
 | normal dependencies | workspace: `daromadar-types`, `daromadar-audit` (the `AuditLog` trait and the typed `NewAuditEvent`, spec 08), `silsila-core` (`Graph`, `Space`, spec 03), `nuqta-core` (`VectorStore`, `CollectionSpec`, filter AST, `copy_collection`, and the `Embedder` trait, spec 02 §20.1). External: `async-trait`, `serde`, `serde_json`, `thiserror`, `tokio` (features `sync`, `time`, `macros`, `rt` only; `rt` for `spawn_blocking` around the synchronous `Embedder`), `sha2`, `uuid` (no `v4` feature), `jiff`, `tracing` — all `workspace = true` |
-| dev dependencies | `nuqta-embed` with `default-features = false` (only `HashEmbedder`, spec 02 §20.2), `silsila-core` and `nuqta-core` with feature `testkit`, `proptest`. The `nuqta-embed` dev edge is the exception spec 00 R1 must allow (it is a core-ish crate with no I/O, so R2 still holds). |
-| forbidden | `nuqta-embed` as a normal dependency (embedders are injected as `Arc<dyn nuqta_core::Embedder>`), `sqlx`, `reqwest`, `hyper`, `tokio` `net`/`process`/`fs`, any `*-pg`/`*-redb`/`nuqta-qdrant`/`nuqta-hnsw` crate, `daromadar-policy`, `daromadar-runtime`, `daromadar-tools` |
+| dev dependencies | `nuqta-embed` with `default-features = false` (only `HashEmbedder`, spec 02 §20.2), `silsila-core` and `nuqta-core` with feature `testkit`, `proptest`. The `nuqta-embed` dev edge is the exception spec 00 R1 must allow (it is a core-ish crate with no I/O, so R2 still holds). The same test items are exported under this crate's feature `test-util` (module `test_util`, §12.7) for `daromadar-tools` and `daromadar-runtime`, which enable it only from a dev edge. That feature turns on an optional normal edge to `nuqta-embed` (`default-features = false`) plus `silsila-core/testkit` and `nuqta-core/testkit`; spec 00 lists the edge in `TEST_FEATURE_EDGES` (R1) and keeps the feature off shipped builds (R8). |
+| forbidden | `nuqta-embed` as a non-optional normal dependency, or enabled by any feature other than `test-util` (embedders are injected as `Arc<dyn nuqta_core::Embedder>`), `sqlx`, `reqwest`, `hyper`, `tokio` `net`/`process`/`fs`, any `*-pg`/`*-redb`/`nuqta-qdrant`/`nuqta-hnsw` crate, `daromadar-policy`, `daromadar-runtime`, `daromadar-tools` |
 | implemented elsewhere | `NoteStore`, `LexicalIndex` and `IndexJobStore` for PostgreSQL live in `daromadar-store-pg` (spec 13 owns the DDL of the four tables in §12.6); the candle / model2vec embedders live in `nuqta-embed`; the daemon (`daromadar-daemon`) selects and wires the concrete backends from `[memory]` config (§8.6, §14): `silsila-pg` or `silsila-redb` behind `silsila_core::Graph`, and `nuqta-hnsw` over `nuqta-pg`/`nuqta-redb`, or `nuqta-qdrant`, behind `Arc<dyn VectorStore>` |
 | callers | `daromadar-tools` (the four memory tools, §11), `daromadar-runtime` (context assembly, spec 12), `daromadar-console` (review queue and memory pages, spec 09), `daromadar-cli` through the local API |
 | reverse rule | `daromadar-policy` must not depend on `daromadar-memory`, directly or through other crates. `cargo xtask dag` checks this (spec 00). This is how "memory never confers authority" is enforced in the code. |
@@ -351,7 +351,11 @@ Resolution for writes (`resolve_for_write`):
 |---|---|
 | 0 | create a node with `NodeRef::Ensure{kind: kind or "thing", key: digest key}` plus a `name` fact with the original spelling, in the same batch and with the same provenance |
 | 1 | use it |
-| > 1 | `MemoryError::AmbiguousEntity{candidates: Vec<MemId>}`; the model retries with `EntityRef::Id` |
+| > 1 | `MemoryError::AmbiguousEntity{candidates: Vec<MemId>}` (spec 16 renders it as `ERROR ambiguous` listing the candidate ids); the model looks the candidates up with `memory_recall ids=[…]` and retries with the id form of the argument (`EntityRef::Id`, spec 16 §5.4) |
+
+An `EntityRef::Id(MemId::Entity(n))` skips name matching: `n` must be a node of this workspace (otherwise
+`MemoryError::NotFound(NotFoundTarget::Item(id))`); for a write classified into `quarantine`, a `main` node `n` is
+handled like a name match in `main` below.
 
 For a write classified into `quarantine`, resolution runs against `quarantine` first and then `main` (read-only). A
 match in `main` is copied as a quarantine node with the same `(kind, key)`, so the quarantined fact points at a node
@@ -418,6 +422,10 @@ because each namespace has its own revisions:
 All reads of one recall use the `rev` of the first page from each namespace (`TxView::AsOfRev(page.rev)`) for the
 later calls, so one recall sees one consistent revision per namespace (spec 03 §5.3). A fact's `tx_from_ms` /
 `tx_to_ms` in `RecallItem` is `Space::revision(rev).committed_at_ms` of its `tx_from` / `tx_to` revision.
+Facts come from silsila's view-scoped reads, so their `tx_to` is `None` in every view (spec 03 SIL-6) and
+`RecallItem.tx_to_ms` is `None` for facts. For notes in `AsOf{tx_ms, ..}`, `tx_to_ms` is likewise reported as `None`
+even when the stored revision closed after `tx_ms`, so the same as-of recall is reproducible. Stored close times
+appear only in `memory_timeline` with `include_history` (§11.4, `Space::history`).
 
 ### 7.2 Algorithm
 
@@ -437,7 +445,7 @@ order they finish in.
 | 5 | **Graph expansion**: `Space::ppr(PprRequest{seeds, view, max_results: graph_top_nodes, ..})` on `main` (forward push, spec 03 §7), with the request's view mapped as above; `alpha`, `epsilon`, `work_cap` are spec 03 defaults unless overridden in `[memory.ppr]` [consult: codex Q7]. Graph list = the returned nodes' entity items (score `ppr(n)`) plus the visible facts incident to them, from `Space::neighbours` (node objects) and `Space::facts{subject}` (literals); score `ppr(src) + ppr(dst)`, with `dst = 0` for literals. Sorted by score descending, then `MemId`, cut to 100. Skipped if no seeds. | `graph_top_nodes = 30` |
 | 6 | **Fuse (RRF 2)**: `final(d) = 1/(k + rank_fused(d)) + 1/(k + rank_graph(d))` (a missing list contributes 0). Sort as in step 3. Keep the first `max_hydrate`. | `max_hydrate = 200` |
 | 7 | **Hydrate** each candidate from its canonical row **in the requested view**: fact version from silsila (the hit's version; in `Current`/`ValidAt`, a closed version is replaced by the version visible in the view for the same `(subject, predicate, object)` from `Space::facts`, if any, otherwise dropped); a version whose literal was redacted (§9.3) is dropped; note → the revision visible in the view (`tx_from ≤ tx < tx_to`), even if the index hit was an older revision; entity → node + current `name`/`alias` + active summary. Drop items that do not exist, belong to another workspace, are not visible in the view, or have status `forgotten`, `rejected`, `expired`, `replaced` or `purged` (owner timeline excepted, §11.4). Dedupe by `MemId` (first occurrence wins), and drop facts whose rendered text equals that of an earlier fact. [consult: codex Q8] | |
-| 8 | **Trust filter**: keep `trust ≥ min_trust`; `Quarantined` only if `include_quarantined`. **Subject filter** (if `subject` is set): resolve it with `EntityIndex::lookup` in the namespaces searched (no creation; every match of `canonical_key(name)`, filtered by `kind` if given, is kept, so an ambiguous name widens the filter instead of failing); keep facts whose subject is one of those nodes, those entities, and notes whose `entity_ids` contain one. No match → no items. | |
+| 8 | **Trust filter**: keep `trust ≥ min_trust`; `Quarantined` only if `include_quarantined`. **Subject filter** (if `subject` is set): resolve it with `EntityIndex::lookup` in the namespaces searched (no creation; every match of `canonical_key(name)`, filtered by `kind` if given, is kept, so an ambiguous name widens the filter instead of failing); keep facts whose subject is one of those nodes, those entities, and notes whose `entity_ids` contain one. No match → no items. `subject = EntityRef::Id` keeps exactly that node (an unknown or foreign id → no items). | |
 | 9 | **Pack** (§7.5) into `budget_tokens`, in final order, at most `max_items`. | |
 | 10 | **Taint**: if any `Quarantined` item was packed → `taint_added = UNTRUSTED_MEMORY`. `daromadar-tools` adds it to the run's taint before returning the result (brief §6.1 step 8). | |
 
@@ -446,7 +454,11 @@ and recall continues without it. If every leg that ran failed → `MemoryError::
 result is not an error.
 
 In fetch-by-id mode (`ids` non-empty), steps 1–6 are skipped. The ids are hydrated in the order given, and steps
-7–10 apply.
+7–10 apply; ids that are unknown, from another workspace or not visible are dropped in step 7 without an error. In
+fetch-by-id mode `budget_tokens` is raised to `max_budget_tokens`, `max_items = ids.len()`, and the §7.5 excerpt
+threshold is the budget remaining after the header instead of `max_item_tokens`. A note that still does not fit is
+excerpted to that remainder, and its marker is `… [excerpt; full text is longer than the recall limit]`, with no `ids`
+hint, so a fetch by id never returns a marker pointing back at itself.
 
 ### 7.3 Determinism notes
 
@@ -475,19 +487,22 @@ and may inject a better `TokenEstimator` through `MemoryService::with_estimator`
 
 ```
 used = estimate(header_block)
+item_cap = fetch_by_id ? budget - used : max_item_tokens      // §7.2 fetch-by-id mode
 for item in hydrated (final order):
     if packed == max_items: truncated |= remaining > 0; break
     block = render(item)                                      // §7.7
     cost  = estimate(block) + (untrusted(item) ? wrapper_overhead : 0)
-    if cost > max_item_tokens and item.kind == Note:          // excerpt long notes
-        block = render_excerpt(item, best_chunk, max_item_tokens); item.excerpt = true; cost = recompute
+    if cost > item_cap and item.kind == Note:                 // excerpt long notes
+        block = render_excerpt(item, best_chunk, item_cap); item.excerpt = true; cost = recompute
     if used + cost <= budget: push; used += cost
     else: truncated = true; omitted += 1                       // first-fit: keep scanning smaller items
 if packed == 0: header is still returned (est. cost counted) so the caller sees "no memories matched"
 ```
 
 - `max_item_tokens` defaults to 300. `best_chunk` is the note chunk whose index hit ranked highest, or chunk 0 if the
-  note came only from graph or entity legs. An excerpt ends with `… [excerpt; memory_recall ids=["n.<uuid>"] for full text]`.
+  note came only from graph or entity legs. Outside fetch-by-id mode an excerpt ends with
+  `… [excerpt; memory_recall ids=["n.<uuid>"] for full text]`; this `ids` marker is used only outside fetch-by-id
+  mode. In fetch-by-id mode the marker is `… [excerpt; full text is longer than the recall limit]` (§7.2).
 - `budget_tokens = 0` → no item blocks, `truncated = true` if there were any candidates.
 - Invariant (property-tested): `est_tokens = Σ cost ≤ budget_tokens`, counting the header (unless the header alone
   exceeds the budget, in which case the output is empty and `truncated = true`).
@@ -642,6 +657,14 @@ registered, and the reconciler is a timer task of the same supervisor. It is wok
 every enqueue, with `poll_interval` (`"1s"`) as the fallback. It claims `worker_batch` (32) jobs and processes them in
 `(created_at_ms, job_id)` order.
 
+**Index fence.** `MemoryService` holds a per-workspace `tokio::sync::RwLock<()>`, the index fence (one daemon process,
+brief §1, so an in-process lock covers every writer of derived documents). The indexer, including the read-your-writes
+drain of §7.2 step 0, takes the read guard per job, across reading canonical state, embedding and every upsert or
+delete of that job. `MemoryService::purge` (§9.3) takes the write guard at its start, before the canonical change and
+so before it deletes documents, and holds it until dependent regeneration ends. So no reconcile that read data from before the purge can write after the deletion,
+and any later reconcile reads the redacted state. Lock order: the index fence before the workspace write lock (§13);
+the indexer never takes the workspace write lock.
+
 ### 8.3 What is embedded
 
 | kind | embedded / lexical text |
@@ -687,7 +710,8 @@ and blink-8M's published number comes from a different benchmark version, so it 
 the CLI surface; it calls `MemoryService::reindex` through the local API):
 - default: create a new `building` generation with the configured (or `--model`) model and start the backfill.
   `--model` takes a spec 02 model id (e.g. `minishlab/potion-retrieval-32M`); the revision, and so the tag, comes from
-  the `nuqta-embed` manifest (§8.1). An id the manifest does not know → `InvalidArgument{field:"model"}`;
+  the `nuqta-embed` manifest (§8.1). `reindex` resolves it with `embedders.by_model(id)` (§12.1); `None` (an id the
+  manifest does not know) → `InvalidArgument{field:"model"}`;
 - `--status`: per generation, its state, pending/running/dead counts, the age of the oldest pending job, and the
   backfill cursor;
 - `--retry-dead`: move `dead` jobs back to `pending` with `attempts = 0`;
@@ -811,11 +835,23 @@ re-authentication. `MemoryService::purge(ticket, mem_id)`:
     "purge:<audit_event_id>:<actor_id>:<scan_id or ->:<mem id display>:<k>/<n>" }`, with the `PurgeTicket` fields
     (at most about 170 bytes, ids only, within spec 03's 256-byte limit), so the reconciler can rebuild the audit event.
     `redact_version` derives its idempotency key from the ticket id and the version, so a repeated purge dedupes;
-- then it deletes every index document of the item in every generation (vector points and lexical documents,
-  computed from point ids and `chunk_count`, without reading content), drops the item from `EntityIndex`, and
+- then, holding the write guard of the index fence (§8.2), it deletes every index document of the item in every
+  generation (vector points and lexical documents, computed from point ids and `chunk_count`, without reading
+  content), regenerates the dependent documents (below), drops the item from `EntityIndex`, and
   records the `memory.purged` audit event (§15): for a note in the `NoteStore::purge` transaction; for a fact or
   entity in the `record_graph_write` of call `k = n` (§13.1), with `revisions` = the sum of
   `RedactResult.redacted_versions` over the `n` calls. `purge` is idempotent per `(ticket, mem_id)`.
+- **Dependent documents.** Other items' documents embed a purged item's text (§8.3: a fact's text holds its subject
+  and object names; an entity's holds its aliases and summary). Under the fence, for every generation in `active`,
+  `building` or `retired`:
+  - an entity purge, or a fact purge whose predicate is `name` or `alias`: delete and then regenerate, from redacted
+    canonical state, the entity's document and the documents of every fact version (any tx state, both namespaces)
+    whose subject or object is that node. A node with no unredacted `name` version renders its name as the marker
+    `[purged]`;
+  - a note purge of kind `EntitySummary`: regenerate the entity document of each node in `entity_ids`.
+  Regeneration calls the item reconcile function (§8.2) directly, not through `memory_index_jobs`, because the job
+  unique key would dedupe it; it runs under the write guard `purge` already holds and does not take the read guard.
+  `purge` returns only after this completes.
 - A version counts as redacted when `FactVersion.body.redaction.is_some()` (spec 03 `RedactionMark`); no
   daromadar attribute such as `dm.v` is compared with the marker. Its `source_id` and provenance attribute values then
   hold the marker, so `prov::from_silsila` is never called on it: every reader checks the mark first and treats the
@@ -836,8 +872,8 @@ The matcher is the one-off scrubber pattern set that spec 08 builds; `daromadar-
 Spec 08's purge step calls `MemoryService::purge` for every id `leak_scan` returns and for every note its own
 `memory_notes` scan matched. Memory rows are purged whole: substring redaction through `ControlStore::redact_matches`
 does not apply to `memory_notes`, because the guard allows only the purge transition (§12.6).
-Lexical documents and vector payloads are not scanned: they are derived from the canonical rows and are deleted when
-the item is purged.
+Lexical documents and vector payloads are not scanned. They are derived, and purge deletes or regenerates every
+document derived from a purged item, including dependent documents, under the index fence.
 
 ## 10. Quarantine and the console review queue
 
@@ -892,8 +928,10 @@ catalog. Hints only help the owner; they are not a security control and they nev
 - `review_queue(ws, filter, page)`: oldest first; filters by run, kind, hint, and "inferred from your message" (main
   `AgentInferred` items with `SourceKind::OwnerMessage`, for Confirm).
 - Batch actions: approve / reject all items of one run.
-- Every quarantine creates one `daromadar.notifications` row per run ("N memory items from run R are waiting for
-  review"), updated rather than duplicated. This makes writes visible to the owner, as recommended in
+- The first quarantine of a run creates one `daromadar.notifications` row (kind `memory_review`, fixed title "Memory
+  items from this run are waiting for review", fixed body; spec 13 `notifications_one_memory_review`,
+  insert-if-absent). A later quarantine in the same run marks that row unread again and does not change its text. The
+  console shows the live count from `review_queue`. This makes writes visible to the owner, as recommended in
   [research: priorart C5].
 - The console shows a memory activity feed (from `memory.*` audit events) listing every write, forget, review and
   expiry, with links to Restore and Forget.
@@ -918,11 +956,12 @@ crate sees `i64` ms.
 
 | spec 16 §5.4.1 argument | `RecallRequest` field |
 |---|---|
-| `query` (required, ≤ 2,000 chars) | `query` |
-| `limit` (1..=50, default 8) | `max_items` |
-| `subject` | `subject = Some(EntityRef::Name{name, kind: None})` (§7.2 step 8) |
+| `query` (≤ 2,000 chars; exactly one of `query`/`ids`, spec 16 §5.4.1) | `query` |
+| `ids` (1..=50, `MemId::parse`) | `ids` (fetch-by-id mode, §7.2) |
+| `limit` (1..=50, default 8) | `max_items` (in fetch-by-id mode `max_items = ids.len()`, §7.2) |
+| `subject` | `subject = Some(EntityRef::Id(e))` for the entity id form, else `Some(EntityRef::Name{name, kind: None})` (spec 16 entity-argument rule; §7.2 step 8) |
 | `include_quarantined` (default false) | `include_quarantined` |
-| not exposed | `ids = []`, `view = Current`, `kinds = all`, `budget_tokens = default_budget_tokens` (1,500), `channel = Data`, `min_trust = AgentInferred` |
+| not exposed | `view = Current`, `kinds = all`, `budget_tokens` = `default_budget_tokens` (1,500), or `max_budget_tokens` in fetch-by-id mode, `channel = Data`, `min_trust = AgentInferred` |
 
 Output, one `items[]` element per packed `RecallItem` in output order: `id` = `MemId` display form; `kind` =
 `"fact"` | `"note"` | `"entity"` (spec 16 §5.4.1 lists only the first two); `text` = the item's block (§7.7);
@@ -942,7 +981,7 @@ The result stays far below the 50,000-character tool result limit because of the
 
 | spec 16 §5.4.2 argument | `RememberRequest` |
 |---|---|
-| `subject`, `predicate`, `object` (all three) | `Fact{subject: EntityRef::Name{name: subject, kind: None}, predicate, object}`. `object` is `EntityRef::Name` when the predicate is registered in the target namespace with a `Node` value type, otherwise `Literal`. An unregistered predicate is auto-registered as `Text` (§5). |
+| `subject`, `predicate`, `object` (all three) | `Fact{subject: <entity argument>, predicate, object}`, where the subject, and the object for a `Node` predicate, map via the spec 16 entity-argument rule (`EntityRef::Id` for `e.<uuid>`, else `EntityRef::Name{name, kind: None}`). `object` is an entity argument when the predicate is registered in the target namespace with a `Node` value type, otherwise `Literal`. An unregistered predicate is auto-registered as `Text` (§5). `AmbiguousEntity` is returned to the model (spec 16 §9.1); nothing is written. |
 | none of the three | `Note{body: content, title: None, tags}` |
 | `content` with a fact | length-checked only, not stored: the fact is the stored form and silsila versions hold no free text |
 | `valid_from` | `valid_from_ms` (default now); `valid_to_ms` is not exposed (open-ended) |
@@ -982,12 +1021,16 @@ id or an id of another workspace → `MemoryError::NotFound` (spec 16: `ERROR no
 
 ### 11.4 `memory_timeline`
 `TimelineRequest{entity?: EntityRef, predicate?, id?: MemId, view: TimelineView, from_ms?, to_ms?,
-include_history, include_quarantined, limit (1..=200)}`. From spec 16 §5.4.4: `subject` → `entity =
-EntityRef::Name{name, kind: None}`; `predicate` 1:1; `valid_at` / `as_of` → `TimelineView{tx: AsOfTime(as_of) or
+include_history, include_quarantined, limit (1..=200)}`. From spec 16 §5.4.4: `subject` → `entity` =
+`EntityRef::Id` for the id form, else `EntityRef::Name{name, kind: None}`. A name matching more than one entity in
+the searched namespaces gives `MemoryError::AmbiguousEntity{candidates}`, and no match gives `NotFound`
+(`NotFoundTarget::EntityName`; an unknown or foreign id gives `NotFoundTarget::Item(id)`); `predicate` 1:1; `valid_at` / `as_of` → `TimelineView{tx: AsOfTime(as_of) or
 Current, valid: At(valid_at) or All}` (silsila views, spec 03 §5.1); `include_history` (default true; false → only versions visible in the view);
 `include_quarantined` (default false); `limit` (default 50). `id`, `from_ms` and `to_ms` are owner-surface only.
 Returns the versions involved (for an entity: its facts, its name and alias history, its summary revisions), sorted by
-`tx_from_ms` and then `MemId`. Each line has the valid interval, the tx interval, the closing cause (`superseded by
+`tx_from_ms` and then `MemId`. Each line has the valid interval, the tx interval (with `include_history`, the stored
+close time from `Space::history`; this is the only memory output that reports a close recorded after the view's
+`as_of`, §7.1), the closing cause (`superseded by
 [mem:…]` | `ended` | `forgotten` | `approved → [mem:…]` | `rejected` | `expired`), the trust label and a source
 summary. Spec 16's `entries[]` carry `closed_at` (time of `tx_to`) and `superseded_by` (the id in the two
 `[mem:…]` causes); spec 16 has no field for the other causes. For model callers, the content of `forgotten`,
@@ -1006,12 +1049,12 @@ Command names and flags are spec 09 §9's; this table only maps them to `MemoryS
 
 | command (spec 09) | calls |
 |---|---|
-| `daromadar memory recall` / `remember` / `forget [--ended-at <time>]` / `timeline` | `recall` (`channel: Data`) / `remember` (owner author, W1) / `forget` (`Ended` with `--ended-at`) / `timeline` |
-| `daromadar memory review` (interactive) or `--approve` / `--reject` / `--confirm <item-id>` | `review_queue`, `review` (`e` in the interactive queue → `EditAndApprove`) |
+| `daromadar memory recall` / `remember` / `forget [--ended-at <time>]` / `timeline` | `recall` (`channel: Data`) / `remember` (owner author, W1) / `forget` (`Ended` with `--ended-at`; spec 09 carries `--ended-at` as `ended_at_ms` in `POST /api/v1/memory/forget`) / `timeline` |
+| `daromadar memory review` (interactive) / `review list` / `review approve` / `review reject` / `review confirm <item-id>` | `review_queue`, `review` (`e` in the interactive queue → `EditAndApprove`) |
 | `daromadar memory restore <item-id>` | `restore` |
 | `daromadar memory reindex [--workspace <id>] [--model <model_id>] [--cancel] [--retry-dead] [--status]` | `reindex`, `index_status` (§8.5) |
-| `daromadar memory import <file.ndjson>` / `daromadar memory export [-o <file>] [--include-history] [--force]` | `import` / `export` |
-| `daromadar memory predicates list` / `predicates add <name> --functional\|--multi-valued --object node\|literal` | predicate listing / `register_predicate` (`--object literal` → value type `Text`, empty description) |
+| `daromadar memory import <file.jsonl>` / `daromadar memory export [-o, --out <file>] [--include-history] [--force]` | `import` / `export` |
+| `daromadar memory predicates list` / `predicates add <name> --cardinality functional\|multi --object node\|text [--description <text>]` | predicate listing / `register_predicate` (`--object text` → value type `Text`; the description is empty unless `--description` is given) |
 
 Batch review by run (§10.3) is a console action (`review_queue` filtered by run, then `review` per item).
 
@@ -1039,7 +1082,14 @@ pub trait EmbedderRegistry: Send + Sync {
     /// Keyed by `EmbedderInfo::tag()` ("<model_id>@<revision>").
     fn get(&self, embedder_tag: &str) -> Option<Arc<dyn nuqta_core::Embedder>>;
     fn configured(&self) -> Arc<dyn nuqta_core::Embedder>;   // the embedder named by memory.embedder.model_id
+    /// Resolves a spec 02 model id through the daemon's nuqta-embed manifest; None if unknown.
+    fn by_model(&self, model_id: &str) -> Option<Arc<dyn nuqta_core::Embedder>>;
 }
+
+/// `daromadar memory reindex` (§8.5). `workspace: None` = `cx.workspace`; `model_id: None` = the configured model.
+/// `--status` is not an action: it maps to `MemoryService::index_status`.
+pub struct ReindexOptions { pub workspace: Option<WorkspaceId>, pub model_id: Option<String>, pub action: ReindexAction }
+pub enum ReindexAction { Start, Cancel, RetryDead }
 
 pub struct WriteContext {
     pub workspace: WorkspaceId, pub actor: ActorId, pub author: Author,
@@ -1084,7 +1134,7 @@ pub enum MemoryError {
     #[error("predicate {name} expects {expected}")] PredicateTypeMismatch { name: String, expected: &'static str },
     #[error("predicate {name} registration conflict")] PredicateConflict { name: String },
     #[error("ambiguous entity")] AmbiguousEntity { candidates: Vec<MemId> },
-    #[error("not found: {0:?}")] NotFound(MemId),
+    #[error("not found: {0:?}")] NotFound(NotFoundTarget),   // Item(MemId) | EntityName (the name is not carried)
     #[error("forbidden: {0:?}")] Forbidden(ForbiddenReason),   // NotOwner | WrongWorkspace | ChannelRestriction
     #[error("too large: {field} > {max}")] TooLarge { field: &'static str, max: usize },
     #[error("rate limited: {limit}")] RateLimited { limit: &'static str },
@@ -1096,6 +1146,9 @@ pub enum MemoryError {
     #[error("index error {code}")] Index { code: String },
 }
 ```
+
+`pub enum NotFoundTarget { Item(MemId), EntityName }`: `EntityName` is a timeline subject name with no match (§11.4);
+both map to spec 16's `ERROR not_found`.
 
 Error messages contain ids, field names and codes. They never contain memory text, queries, or tool output (brief §3).
 `UnknownPredicate` is returned only to owner callers. Model callers get auto-registration (§5).
@@ -1301,6 +1354,27 @@ The app role needs INSERT, UPDATE and DELETE on this table.
 revision, model_id)`, enqueued with `INSERT … ON CONFLICT DO NOTHING`. `done` and `superseded` rows are garbage-collected
 after 7 days (spec 13 retention).
 
+### 12.7 Test utility (feature `test-util`)
+
+Module `daromadar_memory::test_util`, compiled under `cfg(any(test, feature = "test-util"))`. `daromadar-tools` and
+`daromadar-runtime` use it through a dev edge `daromadar-memory = { workspace = true, features = ["test-util"] }`
+(spec 00 R1 `TEST_FEATURE_EDGES`, R8).
+
+```rust
+impl MemoryService {
+    /// A complete service over the fast-tier stores (§Tests): `silsila_core::Graph` over `MemGraphStore`,
+    /// `nuqta_core::ExactStore`, `HashEmbedder` (`nuqta/hash-v1`, the only `EmbedderRegistry` entry), `MemNoteStore`,
+    /// `Bm25Lite`, `MemIndexJobStore` and `MemAuditLog` sharing one lock as in §12.2, `previous_vectors = None`,
+    /// `backend_id = "hnsw+pg"`, `graph_store_id = "pg"`, and `MemoryConfig::default()` with
+    /// `memory.embedder.model_id = "nuqta/hash-v1"` and `vector_min_similarity = 0.0`.
+    pub async fn in_memory_for_tests(clock: Arc<dyn Clock>, ids: Arc<dyn IdGen>) -> MemoryService;
+}
+```
+
+`open` over these stores has no failure path other than a bug, so the function returns `MemoryService` directly; its
+one `expect` carries `#[allow(clippy::expect_used)]` with a comment. The `backend_id` and `graph_store_id` values are
+only the labels recorded on the generation; no PostgreSQL is touched.
+
 ## 13. Concurrency
 
 - There is one `daromadar serve` process per user (brief §1). `MemoryService` serialises writes per workspace with a
@@ -1312,7 +1386,9 @@ after 7 days (spec 13 retention).
   cloned on each write.
 - CLI commands (`daromadar memory …`) go through the daemon's local API, never straight to the database, so the
   single-writer rule holds.
-- The indexer runs outside the write lock. Its writes go only to derived indexes.
+- The indexer runs outside the workspace write lock; its writes go only to derived indexes. It is ordered against
+  purge by the per-workspace index fence (§8.2): the indexer holds the fence's read guard for each job, and purge holds
+  its write guard while it deletes and regenerates documents, taken before the workspace write lock.
 
 ### 13.1 Write transactions and audit records
 
@@ -1485,7 +1561,7 @@ This spec uses the engines' own traits and types and does not redefine them. Nam
 | nuqta (§5.5) | `nuqta_core::copy_collection(src, dst, name, batch) -> CopyReport{parity, ..}` | §8.6 |
 | nuqta (§14.3), daemon only | `HnswStore::{maintenance_status, prepare_compaction, finish_compaction, snapshot}` and `CompactionJob::build` are called by `daromadar-daemon`'s host maintenance loop, never by `daromadar-memory` | §8.6 |
 | nuqta (§7) | `Filter{must, should, min_should, must_not}` with `Condition::Eq` / `Condition::In` on `Keyword` payload keys | §7.2 step 2b |
-| nuqta (§20.1, in `nuqta-core`) | `Embedder::{info, embed_passages, embed_query}`, `EmbedderInfo{model_id, revision, dims, ..}::tag()`; `HashEmbedder` from `nuqta-embed` (dev dependency only) | §8.3, §12.1, tests |
+| nuqta (§20.1, in `nuqta-core`) | `Embedder::{info, embed_passages, embed_query}`, `EmbedderInfo{model_id, revision, dims, ..}::tag()`; `HashEmbedder` from `nuqta-embed` (dev dependency, or the optional `test-util` edge, §1, §12.7) | §8.3, §12.1, tests |
 
 Fact lookup by version id. Spec 03's `Space` has no "get version by id" read. Hydration (§7.2 step 7) therefore uses a
 derived in-memory `VersionLocator: HashMap<FactVersionId, (NodeId /*subject*/, PredicateName)>` per namespace. It is
@@ -1526,7 +1602,9 @@ sequential `IdGen`. Backend-migration tests use two `ExactStore`s as "previous" 
 - Review: `approve_promotes` (the quarantined fact is asserted in `main` as `Trusted`, the quarantine version closed
   `approved`, an `Instruction` recall includes it, audit event present); `approve_maps_entities_by_key`;
   `reject_hides`; `edit_and_approve_owner_content`; `confirm_inferred_owner_message`; `expiry_after_30_days`
-  (simulated clock); `review_requires_owner` (Model caller → `Forbidden(NotOwner)`); `notification_one_per_run`.
+  (simulated clock); `review_requires_owner` (Model caller → `Forbidden(NotOwner)`); `notification_one_per_run`
+  (three quarantines in one run → one `memory_review` row with the fixed title and body, marked unread again by the
+  later two, text unchanged).
 - Recall determinism: `recall_bytes_identical_twice`; `recall_independent_of_leg_completion_order` (fake legs with
   scripted delays under paused tokio time); `recall_independent_of_insertion_order` (same corpus inserted in 3
   permutations → identical output).
@@ -1536,7 +1614,9 @@ sequential `IdGen`. Backend-migration tests use two `ExactStore`s as "previous" 
   `pack_first_fit_skips_large`; `pack_excerpt_long_note`; `pack_counts_wrapper_overhead`; `pack_zero_budget`;
   `estimator_monotonic` and `estimator_lower_bound` (`estimate(s) ≥ ceil(len_utf8(s)/3)` for ASCII).
 - Temporal: `asof_returns_superseded_version`; `current_hides_closed`; `validat_past_after_ended`;
-  `note_revision_asof`; `stale_index_hit_hydrates_current_revision`.
+  `note_revision_asof`; `stale_index_hit_hydrates_current_revision`; `as_of_recall_hides_later_close` (a fact and a
+  note recalled `AsOf` t, both closed after t, give identical `RecallItem`s before and after the close, with
+  `tx_to_ms = None`).
 - Forget: `retract_fact_hidden_all_views_for_model`; `timeline_redacts_forgotten_for_model`;
   `timeline_shows_forgotten_for_owner`; `restore_reasserts`; `forget_entity_retracts_incident_facts`;
   `closing_cause_derivation` (each of the four rules in §9.1, on hand-built revisions);
@@ -1547,7 +1627,12 @@ sequential `IdGen`. Backend-migration tests use two `ExactStore`s as "previous" 
   `RedactionMark`; recall shows none of them, the timeline shows `(content purged <date>)`);
   `purge_reason_layout` (`RedactTicket.reason` is `purge:<audit_event_id>:<actor_id>:<scan_id or ->:<mem>:<k>/<n>`,
   ≤ 256 bytes; `memory.purged` is recorded once, with call `n`); `purge_entity_redacts_names_and_aliases`; `purge_requires_ticket`; `leak_scan_finds_literal_and_attribute`
-  (the matcher sees literals and provenance values of both namespaces; the result contains ids only).
+  (the matcher sees literals and provenance values of both namespaces; the result contains ids only);
+  `purge_fences_inflight_reconcile` (a job blocked inside the embedder across a note purge writes no document
+  afterwards); `purge_entity_regenerates_dependent_fact_docs` (after purging an entity name, no lexical document in
+  the active or retired generation contains it, and the facts about the node are still indexed with the marker
+  name); `purge_summary_regenerates_entity_doc` (purging an `EntitySummary` note regenerates the entity documents of
+  its `entity_ids`).
 - silsila mapping: `namespace_names_valid` (both names pass spec 03's `NamespaceName` regex for a sample of UUIDs,
   length ≤ 128); `create_namespace_idempotent_ids_reused` (a second `open()` gets the same `NamespaceId`s);
   `namespace_conflict_is_startup_error`; `node_key_is_digest` (no node key contains the name; same canonical name →
@@ -1576,7 +1661,12 @@ sequential `IdGen`. Backend-migration tests use two `ExactStore`s as "previous" 
   name keeps every match; an unknown name returns no items); `remember_object_kind_from_predicate` (a registered
   `Node` predicate resolves the object as an entity, otherwise a literal; an unregistered predicate auto-registers as
   `Multi`/`Text`); `remember_outcome_to_spec16_fields` (`stored_as`, `superseded_ids`, `created` for each status);
-  `forget_from_model_is_retract`.
+  `forget_from_model_is_retract`; `recall_by_ids_returns_full_note` (a note longer than `max_item_tokens` is
+  returned unexcerpted in fetch-by-id mode); `fetch_by_id_marker_never_self_references` (a note excerpted in
+  fetch-by-id mode carries the `longer than the recall limit` marker, never an `ids=` hint);
+  `remember_with_entity_id_subject_resolves_ambiguity` (an ambiguous name → `AmbiguousEntity{candidates}`, nothing
+  written; the same call with `e.<uuid>` succeeds); `timeline_ambiguous_name_errors_with_candidates` (and an unknown
+  name → `NotFound(EntityName)`); `recall_ids_unknown_or_foreign_omitted`.
 - Taint: `recall_inferred_items_add_no_taint`; `instruction_recall_never_taints`; `timeline_quarantined_entry_taints`.
 - Entity resolution: `canonical_key_cases` (quotes, dashes, whitespace, case, punctuation); `alias_exact_match`;
   `ambiguous_entity_error_lists_candidates`; `kind_filter_disambiguates`; `ngram_hits_longest_first`.
@@ -1586,7 +1676,9 @@ sequential `IdGen`. Backend-migration tests use two `ExactStore`s as "previous" 
   `crash_between_graph_write_and_enqueue_reconciled` (enqueue failure injected → `reconcile` repairs);
   `read_your_writes_drain`; `dead_after_max_attempts_and_retry_dead`; `model_change_new_generation_cutover` (active
   is unchanged until parity, then activated, one retired generation kept, the older one dropped);
-  `parity_failure_marks_failed`; `point_id_stable_golden`; `chunker_golden`; `exact_keys_golden`.
+  `parity_failure_marks_failed`; `point_id_stable_golden`; `chunker_golden`; `exact_keys_golden`;
+  `reindex_unknown_model_invalid_argument` (`by_model` → `None` → `InvalidArgument{field:"model"}`);
+  `in_memory_for_tests_remember_recall` (the §12.7 service stores and recalls a fact and a note).
 - Lexical: `bm25_golden_ranking`; `exact_keys_rank_first`; `stopwords_dropped`; `unicode_terms`; contract macros
   against the mem impls (§12.5).
 - Isolation: `workspace_isolation` (two workspaces, identical content: no cross-workspace hits in any leg, any view,
@@ -1607,12 +1699,14 @@ sequential `IdGen`. Backend-migration tests use two `ExactStore`s as "previous" 
   restart → `EntityIndex` and `VersionLocator` rebuilt, reconciler finds no gaps; poisoning scenarios P1–P3 repeated
   against real adapters; `memory_notes_purge_guard` (a purge UPDATE without the ticket setting is rejected; with it,
   only the permitted columns change); `silsila_pg_redact_version_purge` (after purge, no `silsila.fact_versions` row
-  and no `memory_lexical_docs` row contains the literal).
+  and no `memory_lexical_docs` row contains the literal; for an entity purge, also no `memory_lexical_docs` row of a
+  dependent fact or entity document, in the active or retired generation, contains the purged name).
 - Backend matrix (same corpus and queries; lexical and entity legs must give identical results across rows, vector
   results are reported): `silsila-redb` + `nuqta-hnsw`/`nuqta-redb` with `int8` rescore; `silsila-pg` +
   `nuqta-hnsw`/`nuqta-pg` with `f16`; `nuqta-qdrant` (`DAROMADAR_IT_QDRANT_URL`) with `f32`; and a live backend
   migration `hnsw+pg → qdrant → hnsw+redb` through `copy_collection` with parity true at each step.
-- Real-model eval (`DAROMADAR_IT_MODELS_DIR` set; models already downloaded, never downloaded by the test): a fixture
+- Real-model eval (`DAROMADAR_IT_MODELS_DIR` set; models provisioned by `cargo xtask it-setup` (spec 11 §5.3), never
+  downloaded by the test; a missing or digest-mismatched pinned file fails the eval): a fixture
   of 300 personal-style items and 60 labelled queries (names, identifiers, negation, paraphrase). It reports recall@10
   for the lexical-only, vector-only and fused paths for `BAAI/bge-small-en-v1.5`, `minishlab/potion-retrieval-32M`
   and `minishlab/blink-8M`, calibrates
@@ -1716,8 +1810,9 @@ sequential `IdGen`. Backend-migration tests use two `ExactStore`s as "previous" 
   integers. `memory.embedder.model_id` takes spec 02's full model ids (`BAAI/bge-small-en-v1.5`,
   `minishlab/potion-retrieval-32M`, `minishlab/blink-8M`); generations and jobs store the tag
   `EmbedderInfo::tag()`. Spec 10 §9.2 shows an excerpt; this spec's §14 wins.
-- D26 The `Embedder` trait comes from `nuqta-core` (spec 02 §20.1). `nuqta-embed` is a dev dependency only (for
-  `HashEmbedder`), so the real embedders are injected by the daemon. Generations key on the embedder tag
+- D26 The `Embedder` trait comes from `nuqta-core` (spec 02 §20.1). `nuqta-embed` is a dev dependency (for
+  `HashEmbedder`) and an optional edge enabled only by the test-only feature `test-util` (D34), so the real embedders
+  are injected by the daemon. Generations key on the embedder tag
   `<model_id>@<revision>`.
 - D27 Fact lookup by id uses a derived in-memory `VersionLocator`, because spec 03's `Space` has no get-by-id read.
 - D29 The model-facing memory tools are spec 16's schemas, mapped field by field in §11: `limit` → `max_items`,
@@ -1725,7 +1820,10 @@ sequential `IdGen`. Backend-migration tests use two `ExactStore`s as "previous" 
   budget for `memory_recall`; `memory_remember` builds a fact only when subject, predicate and object are all given
   (its `content` is then length-checked but not stored) and otherwise a note; model auto-registered predicates are
   `Multi`/`Text`; `memory_forget` is always `Retract` for models; `memory_timeline` `limit` ≤ 200. Owner surfaces keep
-  the fuller `RememberRequest` forms.
+  the fuller `RememberRequest` forms. `ids` is exposed on `memory_recall` for fetch-by-id, and entity arguments accept
+  the `e.<uuid>` id form. Fetch-by-id raises the budget to `max_budget_tokens` and never emits an excerpt marker that
+  points back at itself (§7.2, §7.5). `NotFound` carries `NotFoundTarget::{Item, EntityName}`, so a timeline subject
+  name with no match is `not_found` without the name appearing in the error.
 - D30 The indexer and the reconciler are daemon-supervised tasks over the leased `memory_index_jobs` outbox, not a
   zaamin workflow; no `memory_index` workflow exists.
 - D31 §12.6 uses spec 13 §6.8's column names (`created_by_actor_id`, `taint`, `status_changed_*`, lexical
@@ -1733,6 +1831,20 @@ sequential `IdGen`. Backend-migration tests use two `ExactStore`s as "previous" 
   status change except purge is a new revision; purge also blanks `tags` and `provenance.source.url` and records
   `purge_audit_event_id`; generations keep one graph cursor per namespace plus `collection_spec`, `backend_id`,
   `graph_store_id` and `failed_code`.
+- D32 Recall reports no close recorded after the view: `RecallItem.tx_to_ms` is `None` for facts (silsila view-scoped
+  reads, spec 03 SIL-6) and for notes in `AsOf`, so an as-of recall is reproducible. Stored close times appear only in
+  `memory_timeline` with `include_history` (§7.1, §11.4).
+- D33 Index fence: a per-workspace `tokio::sync::RwLock<()>` orders the indexer (read guard per job) against purge
+  (write guard from start to end of dependent regeneration), taken before the workspace write lock. Purge also deletes
+  and regenerates dependent documents (fact and entity documents that embed a purged name or alias, entity documents
+  that embed a purged summary) in every `active`, `building` and `retired` generation, by calling the item reconcile
+  directly rather than through the deduping job outbox (§8.2, §9.3, §13).
+- D34 `MemoryService::in_memory_for_tests(clock, ids)` in module `test_util` behind feature `test-util` (spec 00 R1
+  `TEST_FEATURE_EDGES`, R8), for `daromadar-tools` and `daromadar-runtime` tests (§12.7). `EmbedderRegistry` gains
+  `by_model`; `ReindexOptions`/`ReindexAction` are defined (§12.1).
+- D35 The first quarantine of a run creates one `memory_review` notification with fixed text (insert-if-absent, spec 13
+  `notifications_one_memory_review`); later quarantines mark it unread; the count lives in the review queue, not in the
+  notification text (§10.3).
 
 ## Changes from the Gemini draft
 

@@ -200,6 +200,12 @@ daromadar infra render [--out <dir>] [--update]
 
 `infra render` (default `--out <config>/infra/`) writes the templates and a `secrets/` directory (mode 0700, files
 0600) of fresh random credentials (32 bytes from `OsEntropy`, base64url). It never overwrites existing secrets.
+`clickhouse/users.d/daromadar.xml`, `clickhouse/config.d/daromadar.xml` and `otelcol/*.yaml` are rendered 0644: they
+hold no secret (only SHA-256 hashes and `${file:}` references), and the container users must be able to read them.
+`valkey/valkey.conf` stays 0600 (it holds the password). `infra render` reads the owner's uid and gid with
+`std::os::unix::fs::MetadataExt::{uid,gid}` from the `<config>/infra/secrets` directory it has just created and writes
+them as literal numbers into the `user:` lines of the `otel-collector` and `valkey` services. It does not use
+`${UID}` interpolation, because shells do not export `UID`.
 `--update` rewrites the templates from the binary's embedded copies (keeping secrets and any `daromadar.toml` value).
 It is the only command that renders infrastructure config; specs 08 and 14 refer to it.
 
@@ -220,13 +226,28 @@ Secret files (all 0600, directories 0700; relative `*_file` keys in `daromadar.t
 The compose `secrets:` names (`clickhouse_writer_password`, …) are only the in-container mount names
 `/run/secrets/<name>`; on the host every secret has exactly one path, the one in the first column.
 
-Rules (enforced by `cargo xtask lint-deploy`, a text check that `cargo xtask verify` runs, spec 00 §9.1; GitHub CI is
-optional, resolution B15):
+Rules (enforced by `cargo xtask lint-deploy`, a text check, spec 00 §9.1; `lint-deploy` runs in `cargo xtask verify`
+and in CI's `lint` job, spec 11 §8.1):
 - every `ports:` entry starts with `127.0.0.1:`;
 - no `:latest`, no floating major tags; at release every `image:` carries `@sha256:<digest>` (digests resolved at build
   step P by `cargo xtask images pin`, which rewrites the file) [consult: codex Part 1 specs/10];
 - no literal password, no `${VAR:-default}` fallback for credentials; credentials only via `secrets:` or mounted files;
+- `otel-collector` and `valkey` carry a numeric `user:` (`"<uid>:<gid>"`, digits only);
 - no sandbox, browser, relay or daromadar service in this file.
+
+On Linux, bind-mounted secrets and files keep their host owner and mode 0600. The collector image runs as uid 10001
+and valkey drops to uid 999, so both run as the owner's uid (`user:`). Valkey writes nothing to `/data` (`save ""`,
+`appendonly no`). Postgres needs no `user:`: its entrypoint reads `POSTGRES_PASSWORD_FILE` as root before dropping
+privileges. The `user:` lines are rendered on every platform; on macOS their effect through Colima's mounts is part of
+the Colima mount **Probe** of §3.2.
+
+**Probe:** (Linux file permissions) on Linux Docker Engine with the rendered compose file (secrets 0600, owner uid
+1000), confirm three things:
+- without `user:`, otel-collector (uid 10001) and valkey (uid 999) fail with Permission denied, and with the rendered
+  `user: "<uid>:<gid>"` they start and their healthchecks pass;
+- whether Compose honours long-syntax `uid`/`gid`/`mode` for file-based secrets; if it does, that may replace `user:`
+  for the collector;
+- postgres starts with `POSTGRES_PASSWORD_FILE` at 0600 without `user:`.
 
 ```yaml
 name: daromadar-infra
@@ -292,6 +313,7 @@ services:
 
   otel-collector:
     image: otel/opentelemetry-collector-contrib:0.165.0   # Probe: image name/tag; version per [research: clickstack recommendations]
+    user: "<owner_uid>:<owner_gid>"                 # literal numbers written by infra render (§4); reads the 0600 secrets
     restart: unless-stopped
     command: ["--config=/etc/otelcol/config.yaml"]
     volumes: ["./otelcol/config.yaml:/etc/otelcol/config.yaml:ro"]
@@ -314,6 +336,7 @@ services:
   valkey:
     profiles: ["valkey"]
     image: valkey/valkey:9.2.1-alpine               # [research: clickstack Q6a]
+    user: "<owner_uid>:<owner_gid>"                 # literal numbers written by infra render (§4); reads 0600 valkey.conf
     restart: unless-stopped
     command: ["valkey-server", "/etc/valkey/valkey.conf"]
     secrets: [valkey_password]
@@ -379,18 +402,24 @@ the host.
 
 | user | used by | privileges |
 |---|---|---|
-| `daromadar_writer` | collector exporter; daemon outbox consumer; spec 08 startup migrator (`telemetry.clickhouse.manage_schema`) and leak purge | `CREATE TABLE, INSERT, SELECT ON default.*`; `ALTER DELETE ON default.otel_traces, default.otel_logs` (leak purge, spec 08 §9.2); `CREATE DATABASE ON daromadar_analytics.*` (that database only); `CREATE TABLE, INSERT, SELECT, ALTER MODIFY TTL, ALTER ADD COLUMN ON daromadar_analytics.*`. Nothing else: no `ALTER` (wide), `ALTER DELETE`, `ALTER UPDATE`, `TRUNCATE` or `DROP` on `daromadar_analytics.*` |
+| `daromadar_writer` | collector exporter; daemon outbox consumer; spec 08 startup migrator (`telemetry.clickhouse.manage_schema`) and leak purge | `CREATE TABLE, CREATE VIEW, INSERT, SELECT ON default.*` (`CREATE VIEW` for the exporter's materialized views, `create_schema: true`); `ALTER DELETE ON default.otel_traces, default.otel_logs` (leak purge, spec 08 §9.2); `CREATE DATABASE ON daromadar_analytics.*` (that database only); `CREATE TABLE, INSERT, SELECT, ALTER ADD COLUMN ON daromadar_analytics.*`; `ALTER MODIFY TTL ON daromadar_analytics.llm_turns, daromadar_analytics.tool_calls, daromadar_analytics.egress_events, daromadar_analytics.approvals` (the four TTL tables only). Nothing else: no `ALTER` (wide), `ALTER DELETE`, `ALTER UPDATE`, `ALTER MODIFY TTL` on any other table, `TRUNCATE` or `DROP` on `daromadar_analytics.*` |
 | `daromadar_reader` | `daromadar stats`, the console analytics page (through the daemon), `audit verify` comparisons (spec 08), the owner's ClickStack UI login | `SELECT ON daromadar_analytics.*, default.otel_traces, default.otel_logs` |
 
 The writer cannot remove rows from `daromadar_analytics`. The reason is `daromadar_analytics.audit_checkpoints`: that
 copy is one of the external anchors of the audit chain (spec 08), and the writer password is held by the collector
-and the outbox consumer. A stolen writer credential must not be able to truncate the copy. `daromadar stats rebuild`
-re-enqueues rows and never truncates (spec 08 §15.3).
+and the outbox consumer. A stolen writer credential must not be able to truncate the copy. `ALTER MODIFY TTL` is not
+granted on `audit_checkpoints`, because a TTL deletes rows. `daromadar stats rebuild` re-enqueues rows and never
+truncates (spec 08 §15.3).
 
 `clickhouse/config.d/daromadar.xml` sets `listen_host` to `0.0.0.0` inside the container (the host side is
 loopback-published) and, for a native install, `127.0.0.1`. **Probe:** the `<grants>` syntax in users.d, in
-particular whether `ALTER MODIFY TTL` and `ALTER ADD COLUMN` can be granted on the pinned ClickHouse without the wider
-`ALTER` (spec 08 §16.3), and which credentials the embedded UI asks for.
+particular whether `ALTER MODIFY TTL` (per table) and `ALTER ADD COLUMN` can be granted on the pinned ClickHouse
+without the wider `ALTER` (spec 08 §16.3), and which credentials the embedded UI asks for.
+
+**Probe:** (collector schema and grants) on the pinned otelcol-contrib 0.165.0 with ClickHouse 26.8, run with
+`create_schema: true` as a user holding only `CREATE TABLE, INSERT, SELECT ON default.*`. Record whether start fails on
+`CREATE MATERIALIZED VIEW default.otel_traces_trace_id_ts_mv` (privilege error, needs `CREATE VIEW`). List every object
+`create_schema` creates, and confirm it issues no `CREATE DATABASE` for `default`.
 
 `valkey/valkey.conf` (rendered 0600, it contains the password) — `requirepass <content of valkey.pass>`,
 `protected-mode yes`, `appendonly no`, `save ""` (wake hints need no persistence).
@@ -569,12 +598,12 @@ logged. Failure exit codes are spec 09 §9.2's; the failed step number and the r
 | 3 | `--infra compose`: run `infra render` (§4) and print the `docker compose up` command; wait until `db.url` answers (`--non-interactive`: up to 120 s) | `<config>/infra/compose.yaml` exists and `db.url` answers | not answering after the wait → exit 11 (NEEDS_HUMAN) with the command to run; container runtime not answering → exit 12 |
 | 4 | bootstrap (§5.1) using `--db-admin-url` (compose: `pgadmin` + `infra/secrets/pg-superuser.pass`); write `secrets/pg-owner.pass`, `secrets/pg-app.pass` (0600) first. Without an admin URL: print `daromadar db bootstrap-sql` usage and stop | owner and app can connect; `server_version_num ≥ 160000` | no admin URL → exit 11 (NEEDS_HUMAN); unreachable → exit 12; version < 16 → exit 12 with message (spec 09 §9.2) |
 | 5 | migration and grant pass (§5.2) | `migrate::plan` = `UpToDate` and the grant pass succeeded | exit 6 if the daemon holds the lock; `SchemaTooNew` → exit 78; otherwise exit 1 |
-| 6 | `ControlStore::bootstrap_workspace` (spec 13: workspace `default`, owner and daemon actors, console credential, audit chain genesis, active policy version); the console owner password is prompted twice (≥ 12 characters) and hashed as spec 09 §3.2 defines | owner actor + credential row exist | exit 1 |
+| 6 | first, if it is missing, create `<data>/auth-mac.key`: 32 bytes from `Entropy`, mode 0600, written atomically (`<file>.tmp` 0600, `fsync`, rename); its content is K_auth, the key that MACs the authentication rows (`auth_mac` of `api_tokens`, `console_sessions`, `console_credentials`; spec 13 owns the columns, spec 09 §3.1 the MAC input and verification). The key is outside the database so that a database writer without `<data>/` (spec 14 ADV-04a) cannot mint or edit a token, session or credential. Then `ControlStore::bootstrap_workspace` (spec 13: workspace `default`, owner and daemon actors, console credential MAC'd under K_auth, audit chain genesis); the console owner password is prompted twice (≥ 12 characters) and hashed as spec 09 §3.2 defines. init records no policy version: a non-built-in row needs the control MAC, which does not exist before step 7. The daemon's boot load records it (spec 07 §9.2, §9.5) | `auth-mac.key` exists (32 bytes, 0600); owner actor + credential row exist | exit 1 |
 | 7 | create the vault (spec 04): random master key, `passphrase` slot (Argon2id, production parameters); passphrase prompted twice, ≥ 12 characters, must differ from the console password; optional `age` slot (`--age-recipient`, cargo feature) and `keychain` slot (`--keychain-slot`, opt-in); write the first vault checkpoint to `<data>/checkpoints/` | `tijori.vaults` row for the workspace | exit 1 |
 | 8 | first signed audit checkpoint (spec 08; needs the unsealed vault from step 7) | a checkpoint for the chain exists | exit 1 |
 | 9 | seal the vault (drop the master key) | — | — |
-| 10 | write `<data>/local-api.token` (0600) if no active local token exists, or replace it with `--rotate-token` (spec 09 §3.7) | active token row + file | exit 1 |
-| 11 | providers (default: those whose binary is on PATH): create `<data>/providers/<name>/` (0700), write its minimal profile config (spec 05), run `daromadar providers login <name>` (the vendor's own flow inside that profile [brief §7]), then `daromadar providers self-test <name>` (spec 05 §4.10); the `daromadar.provider_profiles` row is written by spec 05's code | row exists and the provider is certified | warn and continue; the provider stays `uncertified` (spec 05) |
+| 10 | write `<data>/local-api.token` (0600) if no active local token exists, or replace it with `--rotate-token` (spec 09 §3.7); the `local_cli` `api_tokens` row is MAC'd under K_auth (step 6) | active token row (MAC verifies under K_auth) + file | exit 1 |
+| 11 | providers (default: those whose binary is on PATH): create the provider's profile root and vendor directory of spec 05 §4.1 (0700; daromadar writes no file inside them), run `daromadar providers login <name>` (the vendor's own flow inside that profile [brief §7]), then `daromadar providers self-test <name>` (spec 05 §4.10); the `daromadar.provider_profiles` row is written by spec 05's code | row exists and the provider is certified | warn and continue; the provider stays `uncertified` (spec 05) |
 | 12 | `--download-models`: fetch the configured embedder model into `<data>/models/` with SHA-256 pin (spec 02 `nuqta-embed`) | file present, hash matches | warn; memory indexing waits for the model |
 | 13 | `--install-service`: render and install the unit (§7); `--start` also starts it | unit file present and identical | warn |
 | 14 | run `daromadar doctor` and print its table | — | with `--non-interactive`, exit with doctor's code (0 / 14 / 9, §8) |
@@ -585,9 +614,14 @@ runs; 78 `SchemaTooNew`; with `--non-interactive` doctor's 9 / 14; 1 any other s
 
 Vendor login commands run by step 11 (spec 05 owns details): Claude through the official binary with
 `CLAUDE_CONFIG_DIR=<profile>` (or the `claude setup-token` mode, whose token becomes a vault secret [brief §7;
-research: claude Q7e]); Codex with `CODEX_HOME=<profile> codex login --device-auth` and
-`cli_auth_credentials_store="file"` [research: codex Q3c, Q8b]; agy through its own sign-in with the profile isolation
-that spec 05 settles (**Probe:** HOME override vs keychain [brief §7]).
+research: claude Q7e]); Codex with `CODEX_HOME=<data>/providers/codex/home codex login --device-auth -c
+cli_auth_credentials_store="file"` (spec 05 §14.2) [research: codex Q3c, Q8b]; agy through its own sign-in with the
+profile isolation that spec 05 settles (**Probe:** HOME override vs keychain [brief §7]).
+
+**Probe:** (P-CX-11, extended) confirm that `codex login status -c cli_auth_credentials_store="file"` and `codex
+app-server -c cli_auth_credentials_store="file"` both find the device-auth login stored in
+`<data>/providers/codex/home/auth.json`, and that no macOS Keychain item is created during login, status or the
+app-server probe.
 
 ## 7. Service units
 
@@ -728,7 +762,7 @@ WantedBy=default.target
 | condition | daemon action | exit code |
 |---|---|---|
 | config parse/validation error, unknown key, `config_version` too new | log, exit | 78 (EX_CONFIG; not restarted by systemd) |
-| `<data>`, `<data>/checkpoints`, `<config>/secrets`, `<config>/infra/secrets`, `local-api.token` or any secret file of §4 is group- or other-accessible, or not owned by the user (doctor `dirs.perms` fail; spec 14) | log the path and `daromadar doctor --fix`, exit | 78 |
+| `<data>`, `<data>/checkpoints`, `<config>/secrets`, `<config>/infra/secrets`, `local-api.token`, `auth-mac.key` or any secret file of §4 is missing (`auth-mac.key`), group- or other-accessible, or not owned by the user (doctor `dirs.perms` fail; spec 14) | log the path and `daromadar doctor --fix` (missing `auth-mac.key`: `daromadar init`), exit | 78 |
 | lowering `RLIMIT_CORE` to 0 fails (§7) | log, exit | 78 |
 | `SchemaTooNew` (database newer than binary) | log, exit | 78 |
 | PostgreSQL unreachable at start | retry with backoff for `db.startup_wait`, then exit | 75 (EX_TEMPFAIL; restarted) |
@@ -736,7 +770,7 @@ WantedBy=default.target
 | migrations pending, `"auto"` | load owner credentials (missing → `OwnerCredentialsMissing`, exit 78); run the §5.2 pass (pre-migration dump, outer lock, migrations, grants); continue | — (owner credentials missing or a failed migration or grant pass: 78, not restarted; `LockTimeout`, i.e. a `db migrate` holds the outer lock: 75, restarted by the units, and systemd's `StartLimitBurst` ends a loop; spec 09 §9.2, §10 step 7) |
 | schema up to date | run the grant pass only if `"auto"`; otherwise nothing (the app role cannot run it) | — |
 | optional service down | start degraded, report in `/api/v1` health (spec 09) | — |
-| vault sealed (default after start) | start; secret-needing runs park `waiting_unseal` [brief §1] | — |
+| vault sealed (default after start) | start; secret-needing runs park `waiting_unseal` [brief §1]; if `policy.toml` compiles to a different hash than built-in balanced, every run parks `waiting_unseal` until unseal (spec 07 §9.5 sealed hold) | — |
 | SIGTERM / SIGINT | spec 09 §10 owns the sequence; in order: stop accepting runs and claiming work; wait for in-flight turns up to `daemon.shutdown_grace`; terminate the remaining vendor subprocesses (SIGTERM, SIGKILL after 5 s; those turns re-run as new attempts after restart); release leases; write final audit checkpoints (spec 08 §7.3); flush the outbox consumer's in-flight batch; `TelemetryGuard::shutdown(5 s)` (`force_flush` then `shutdown_with_timeout` inside `spawn_blocking` [research: clickstack Q4d], spec 08 §11); the unit stop timeout covers the whole sequence (§7) | 0 |
 | SIGHUP, or `daromadar config reload` (spec 09) | reload `policy.toml` and `routing.toml` (new `policy_versions` row, spec 07; routing per spec 05); `daromadar.toml` changes need a restart | — |
 
@@ -773,7 +807,8 @@ Summaries never contain secrets, passwords, tokens or prompt text (brief §3).
 | id | what | pass | warn | fail | startup role |
 |---|---|---|---|---|---|
 | `platform` | OS, arch, macOS ≥ 14 / systemd present | supported | — | unsupported | Required |
-| `dirs.perms` | config, data, logs, `<config>/secrets`, `<config>/infra/secrets`, `<data>/checkpoints` exist, owned by the user, mode 0700; `local-api.token` and every secret file of §4 0600 | ok | — | missing, not owned by the user, or group/other-accessible (spec 14; `--fix` repairs the mode) | Required |
+| `dirs.perms` | config, data, logs, `<config>/secrets`, `<config>/infra/secrets`, `<data>/checkpoints` exist, owned by the user, mode 0700; `local-api.token`, `auth-mac.key` and every secret file of §4 0600 | ok | — | missing, not owned by the user, or group/other-accessible (spec 14; `--fix` repairs the mode) | Required |
+| `auth.rows` | every live `daromadar.api_tokens`, `daromadar.console_sessions` and `daromadar.console_credentials` row verifies its `auth_mac` under K_auth (`<data>/auth-mac.key`, §6 step 6); live = not revoked and not expired | all verify | — | any row fails (forged or edited by a database writer, or K_auth replaced, e.g. after a restore from another host: run `daromadar init --reset-password --rotate-token`); the summary gives counts per table, never token or hash values | Required |
 | `config` | parse + validate `daromadar.toml`, `policy.toml`, `routing.toml` | ok | `.new` template pending | invalid | Required |
 | `db.reachable` | connect as `daromadar_app` within `db.connect_timeout` | ok | — | error | Required |
 | `db.version` | `server_version_num` | ≥ 180000 | 160000–179999 | < 160000 | Required |
@@ -781,10 +816,11 @@ Summaries never contain secrets, passwords, tokens or prompt text (brief §3).
 | `db.encoding` | `pg_encoding_to_char(encoding)` of database `daromadar` | `UTF8` | — | other | Required |
 | `db.schema.<s>` | applied vs embedded migration version per schema | equal | behind (`daromadar db migrate` pending; `serve` exits 78 unless `db.migrate_on_start = "auto"`) | ahead (`SchemaTooNew`) | Required |
 | `db.notify` | LISTEN/NOTIFY round trip on a probe channel | < 1 s | — | none received | Degrades |
+| `db.restore_leftover` | leftovers of `daromadar restore` (§10.3): `daromadar_pre_restore_*` or `daromadar_restore_*` databases, `*.pre-restore-*` paths, an unfinished `<data>/restore-*.journal` | none | any exists (summary names them; an unfinished journal: re-run `daromadar restore` to complete or reverse the swap; retained previous installation: `DROP DATABASE` / delete once satisfied, they hold an older vault ciphertext and key slots) | — | DoctorOnly |
 | `clock.db_skew` | `(extract(epoch from clock_timestamp())*1000)::bigint` vs host clock | ≤ 2 s | ≤ 30 s | > 30 s (leases use the DB clock, TOTP uses the host clock) | Degrades |
 | `clock.ntp` | Linux: `timedatectl show -p NTPSynchronized`; macOS: skip | yes | no | — | DoctorOnly |
 | `clickhouse` | `GET /ping`, `SELECT version()` ≥ 26.2, `daromadar_writer` + `daromadar_reader` auth, `default` user rejected, spec 08 tables in `daromadar_analytics` present | ok | disabled in config (`telemetry.clickhouse.enabled = false`: skip) | unreachable / old / `default` user accepted | Degrades |
-| `clickhouse.grants` | `SHOW GRANTS` as `daromadar_writer` and as `daromadar_reader`, compared with the §4 users table. Doctor reads the grants and never runs `TRUNCATE` or `DELETE` to test them: if the grant were present, the test would destroy the checkpoint copy (the statement itself is tried only in the integration tier) | grants equal the §4 table | disabled in config (skip) | the writer holds `TRUNCATE`, `DROP`, `ALTER DELETE`, `ALTER UPDATE` or a wide `ALTER` on `daromadar_analytics.*`, or the reader holds anything beyond `SELECT` (**Probe:** `SHOW GRANTS` output format on the pinned ClickHouse) | Degrades |
+| `clickhouse.grants` | `SHOW GRANTS` as `daromadar_writer` and as `daromadar_reader`, compared with the §4 users table. Doctor reads the grants and never runs `TRUNCATE` or `DELETE` to test them: if the grant were present, the test would destroy the checkpoint copy (the statement itself is tried only in the integration tier) | grants equal the §4 table | disabled in config (skip) | the writer holds `TRUNCATE`, `DROP`, `ALTER DELETE`, `ALTER UPDATE` or a wide `ALTER` on `daromadar_analytics.*`, or holds `ALTER MODIFY TTL` on `daromadar_analytics.*` or on `audit_checkpoints`, or lacks `CREATE VIEW ON default.*`, or the reader holds anything beyond `SELECT` (**Probe:** `SHOW GRANTS` output format on the pinned ClickHouse) | Degrades |
 | `clickstack.url` | host of `telemetry.clickhouse.ui_url` | not `127.0.0.1` (default `localhost`) | host is `127.0.0.1`: the owner's browser would send the console cookie `daromadar_session` to ClickHouse, whose HTTP logs may store it (spec 09 §3.4) | — | DoctorOnly |
 | `otel.collector` | `GET :13133/` health; POST empty OTLP traces export with bearer → 2xx; without bearer → 401 | ok | disabled (skip) | unreachable, or accepts unauthenticated | Degrades |
 | `outbox.lag` | oldest undelivered `daromadar.telemetry_outbox` row age; count of dead rows (spec 08 §15) | < 5 min and no dead rows | < 24 h, or any dead row (`daromadar stats retry-dead`) | ≥ 24 h | DoctorOnly |
@@ -796,13 +832,13 @@ Summaries never contain secrets, passwords, tokens or prompt text (brief §3).
 | `exposure.bridge` | Linux: TCP connect from the host to `<bridge gateway IP>:<port>` for 5432, 8123, 4318, 13133, 6333, 6334, 6379, 3939 | all refused | — | any accepted | Degrades |
 | `egress.bind` | resolved proxy bind address | loopback / bridge IP | — | `0.0.0.0` or `::` | Required |
 | `providers.<id>.binary` | resolved binary, `--version`, SHA-256 (spec 05 §4.3) | found; version and SHA-256 equal `provider_profiles.certified_version` / `certified_binary_sha256` | changed: provider `uncertified`, self-test pending (§11.3) | missing while enabled | Degrades |
-| `providers.<id>.login` | Claude: `claude auth status` JSON `authMethod` [research: claude Q7e]; Codex: `codex login status` with `CODEX_HOME`; agy: **Probe** (non-quota status command; else `--live` only) | logged in | unknown | logged out | DoctorOnly |
+| `providers.<id>.login` | Claude: `claude auth status` JSON `authMethod` [research: claude Q7e]; Codex: `codex login status -c cli_auth_credentials_store="file"` with `CODEX_HOME=<data>/providers/codex/home`; agy: **Probe** (non-quota status command; else `--live` only) | logged in | unknown | logged out | DoctorOnly |
 | `providers.<id>.selftest` | `provider_status.state` and `provider_profiles.certified_at_ms` (spec 05 §4.10); `--live` re-runs `self_test(Canary)` | certified for the current binary | never certified | `uncertified` after a failed self-test or lockdown violation | DoctorOnly |
 | `providers.<id>.reserve` | spec 05 §10.4: routing.toml `allow_unattended` and `reserve_utilization` for a provider that reports no utilization: codex with `quota_probe = "none"`, or agy without a `/usage` observation newer than `usage_poll_max_age` | reserve enforceable, or `allow_unattended = false`, or `reserve_utilization = 1.0` | `allow_unattended = true` with `reserve_utilization < 1.0` on such a provider (exit 14) | — | DoctorOnly |
 | `providers.agy.global_config` | the owner's global `~/.gemini/config/mcp_config.json` and `~/.gemini/config/hooks.json` (spec 14 R-03; agy may load them [research: agy Q4a, Q5]) | absent or empty | either declares a server or hook | — | DoctorOnly |
 | `providers.claude.managed_settings` | presence of Claude managed (enterprise) settings, which apply whatever flags are passed (spec 14 R-16) (**Probe:** location per OS) | none | present (summary names the file) | — | DoctorOnly |
 | `providers.<id>.terms` | `provider_profiles.terms_ack_at_ms` and `terms_digest` against the release's quote set (spec 05 §14.4) | acknowledged, digest current | — | enabled but never acknowledged, or digest stale after a terms-text change: the provider is not routable until `providers login` repeats the terms step | DoctorOnly |
-| `vault.state` | vault exists; slots by kind; sealed or unsealed (from daemon if running) | exists, passphrase slot present | sealed with runs in `waiting_unseal` | missing | DoctorOnly |
+| `vault.state` | vault exists; slots by kind; sealed or unsealed (from daemon if running) | exists, passphrase slot present | sealed with runs in `waiting_unseal`, or the sealed policy hold is set (spec 07 §9.5) | missing | DoctorOnly |
 | `vault.checkpoint` | latest file in `<data>/checkpoints/` vs DB counter (spec 04) | equal | DB ahead (checkpoint stale) | DB behind (rollback suspected) | Degrades |
 | `audit.checkpoint` | latest audit checkpoint vs chain head (fast; full via `daromadar audit verify`, spec 08); the summary prints the unanchored tail (entries after the newest signed checkpoint) and its age (spec 14 R-08) | consistent, tail younger than 24 h | checkpoint deferred while sealed, or tail older than 24 h | mismatch / truncation | Degrades |
 | `audit.integrity` | unresolved `audit.head_mismatch` per chain (spec 08 §6.4): while one is open, new `Effect` tool calls are denied with reason `audit_integrity` (calls already `allowed` or `approved` end `failed(reeval_blocked)` with `blocked_by = audit_integrity`, spec 12 §17.6) and checkpoint signing is suspended (resolution B6) | none open | — | open: run `daromadar audit verify`, then `daromadar audit acknowledge --workspace <id> --seq <found_seq>` (re-auth) | DoctorOnly |
@@ -1110,7 +1146,8 @@ max_files = 10
 stderr = "auto"                         # auto = on under systemd/launchd stdout capture, off on a TTY
 
 [retention]                             # GC rules: run_scratch, artifacts here; the rest spec 13 §11
-run_scratch = "7d"                      # <data>/run/<run>/<turn>-<attempt>/ removed after the run ends + this, including
+run_scratch = "7d"                      # <data>/run/<run>/<turn_no>-<attempt>-<turn_id>/ (attempt = 0 for auxiliary calls,
+                                        # spec 05 §4.1) removed after the run ends + this, including
                                         # the kept stream.jsonl / stderr.log (spec 05 §4.1: no providers.raw_stream_retention key)
 artifacts = "90d"                       # spec 16 artifacts
 index_jobs = "7d"
@@ -1135,6 +1172,7 @@ age_recipient = ""                      # age X25519 recipient (age1…); empty 
 |---|---|---|---|---|
 | PostgreSQL (all five schemas) | database `daromadar` | yes: `pg.dump` | — | contains the vault ciphertext AND the key slots; the passphrase-wrapped master key is protected only by the passphrase + Argon2id against offline guessing |
 | vault + audit checkpoints | `<data>/checkpoints/` | yes (copy) | YES: copy the newest files elsewhere after each backup | rollback of the DB is detectable only up to the last checkpoint kept outside it [brief §9, §10] |
+| authentication MAC key K_auth | `<data>/auth-mac.key` | yes in an encrypted backup (`auth-mac.key.age`); in an `--unencrypted` backup only with `--include-secrets` | — | without it every `api_tokens`, `console_sessions` and `console_credentials` row of the restored database fails its MAC (doctor `auth.rows`), and the owner runs `daromadar init --reset-password --rotate-token` (§10.3) |
 | vault passphrase | the owner's memory / password manager | NO | YES | never stored next to the backup |
 | `age` identity (vault age slot and/or `backup.age_recipient`) | owner's choice | NO | YES | without it an encrypted backup cannot be restored |
 | config | `daromadar.toml`, `policy.toml`, `routing.toml`, `skills/` | yes: `config/` | — | |
@@ -1172,7 +1210,9 @@ payloads, so `create` encrypts by default:
 - `pg.dump[.age]` = `pg_dump --format=custom --no-password --schema=zaamin --schema=nuqta --schema=silsila
   --schema=tijori --schema=daromadar --dbname=<owner url>` (password via `PGPASSFILE` pointing at a temporary 0600
   file, never argv); online and consistent (pg_dump uses one snapshot).
-- `checkpoints/`, `config/`, optional `secrets/`, `artifacts/`, `stores/` (each file `.age` when encrypted).
+- `checkpoints/`, `config/`, `auth-mac.key` (always when encrypted; with `--unencrypted` only under
+  `--include-secrets`, because a plaintext copy would let whoever reads the backup and can write the database mint
+  tokens), optional `secrets/`, `artifacts/`, `stores/` (each file `.age` when encrypted).
 - `manifest.json`, always plaintext; it holds no secret (versions, counters, hashes, the public recipient):
 
 ```json
@@ -1197,34 +1237,64 @@ the dump is skipped with a warning that names the key and `daromadar backup crea
 ### 10.3 `daromadar restore`
 
 ```
-daromadar restore <backup-dir> [--db-admin-url <url>] [--age-identity <file>]
+daromadar restore <backup-dir> --db-admin-url <url> [--age-identity <file>] [--yes]
                   [--keep-current-checkpoints | --use-backup-checkpoints]
 ```
 
-1. Refuse while the daemon runs (exit 6). `backup verify` (with `--age-identity` when given; exit 9 on failure). An
-   encrypted backup (`manifest.encryption` not `null`) without `--age-identity` → exit 2.
-2. If the target database exists and is non-empty, require `--db-admin-url` and drop/recreate it (confirmation
-   prompt). Re-run the bootstrap of §5.1 (roles if missing, database).
-3. `pg_restore --no-owner --role=daromadar_owner --exit-on-error --single-transaction --dbname=<owner url>`, reading
-   `pg.dump` from the file, or the decrypted stream of `pg.dump.age` from stdin (**Probe:** `--single-transaction`
-   restore of a custom-format dump from stdin). ACLs in the dump are restored too (role names are fixed), but nothing
-   relies on them.
-4. Run the §5.2 pass (pre-migration dump skipped): it migrates a backup older than the binary and always re-applies
-   the grants of spec 13 §3.4 step 6, so the app role ends with exactly spec 13's grants (§4.3 generic engine rule
-   plus `grants.sql`), whatever the dump held.
-   A backup newer than the binary → `SchemaTooNew`, restore aborts before step 5.
-5. Checkpoints: default `--keep-current-checkpoints` keeps the newer files already in `<data>/checkpoints/`. Restoring
-   an older database against newer checkpoints is then reported as a suspected rollback (doctor `vault.checkpoint`,
-   `audit.checkpoint`). The vault stays quarantined until the owner accepts the restore with
-   `daromadar vault unseal --accept-rollback`, which needs a passphrase or age slot, never the keychain slot, and
-   re-baselines the vault counter (spec 04 §9.6). On the audit side, `daromadar audit verify` reports
-   `CHECKPOINT_EXTERNAL_AHEAD` against the ClickHouse copy or the mirror, which spec 08 §8.2 defines as the intended
-   rollback signal; the owner then runs `daromadar audit acknowledge --restore --all` after
+Restore stages everything, checks it, and only then switches. Nothing live (database `daromadar`, config, secrets,
+stores, artifacts, checkpoints, `auth-mac.key`) is changed before step 7; any failure before step 7 drops the staging
+database, deletes the staging directory and leaves the installation as it was ("cleanup" below).
+
+1. Preflight. Refuse while the daemon runs (exit 6). Run `backup verify` (with `--age-identity` when given; exit 9 on
+   failure). An encrypted backup (`manifest.encryption` not `null`) without `--age-identity` → exit 2.
+   `--db-admin-url` is always required (the owner role has no `CREATEDB`, §5.3); without it → exit 2, naming the flag.
+   Compatibility check from `manifest.schemas`: any schema version greater than the binary's embedded latest →
+   `SchemaTooNew`, exit 78, nothing changed. An unknown `manifest.format` → exit 9.
+2. Staging database. First drop any leftover `daromadar_restore_*` database from an interrupted restore (it was never
+   live; confirmation prompt). Then, over the admin connection, create the roles if missing and database
+   `daromadar_restore_<UTC ts>` OWNER `daromadar_owner`, applying spec 13 §4.2's per-database statements (`REVOKE ALL
+   ON DATABASE … FROM PUBLIC`, `GRANT CONNECT … TO daromadar_app`, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`, the
+   `ALTER ROLE daromadar_app IN DATABASE … SET` lines) to that name.
+3. `pg_restore --no-owner --role=daromadar_owner --exit-on-error --single-transaction` into the staging database (the
+   owner URL with that database name), reading `pg.dump` from the file, or the decrypted stream of `pg.dump.age` from
+   stdin (**Probe:** `--single-transaction` restore of a custom-format dump from stdin). Any error, including an
+   `age_decrypt_with` error, which aborts `pg_restore` (spec 04 §17.2) → cleanup, exit 1. ACLs in the dump are
+   restored too (role names are fixed), but nothing relies on them.
+4. Run the §5.2 pass against the staging database (pre-migration dump skipped): it migrates a backup older than the
+   binary and always re-applies the grants of spec 13 §3.4 step 6, so the app role ends with exactly spec 13's grants
+   (§4.3 generic engine rule plus `grants.sql`), whatever the dump held. Then check the result: `migrate::plan` =
+   `UpToDate`; doctor `db.roles`, `db.encoding` and `db.schema.<s>` evaluated against the staging database; applied
+   versions ≥ `manifest.schemas`. `SchemaTooNew` → exit 78; any other failure → exit 1; cleanup either way.
+5. Stage files. Decrypt or copy `config/`, `auth-mac.key` and `secrets/`, `stores/`, `artifacts/` when present, plus
+   the backup's `checkpoints/` under `--use-backup-checkpoints`, into `<data>/restore-staging-<ts>/` (0700, files
+   0600). Check every file against `plain_sha256` (`sha256` when unencrypted); a failure → cleanup, exit 9.
+6. Confirmation prompt (skipped with `--yes`). It names the database and the paths that will be kept as the previous
+   installation. Refuse with exit 6 if `pg_stat_activity` shows any session on database `daromadar` other than the
+   admin connection.
+7. Switch. First, in one admin transaction: `ALTER DATABASE daromadar RENAME TO daromadar_pre_restore_<ts>` (skipped
+   when absent), then `ALTER DATABASE daromadar_restore_<ts> RENAME TO daromadar`. Database ACLs and `ALTER ROLE … IN
+   DATABASE` settings follow the renamed database. Then, for each staged path, rename the live path to
+   `<path>.pre-restore-<ts>` and the staged one into place, recording each move in `<data>/restore-<ts>.journal`
+   (`fsync` before each rename). A failure in the file swap reverses the recorded moves and the database renames,
+   then exits 1. An interrupted swap is reported by doctor (`db.restore_leftover`) and completed or reversed by the
+   next `restore`.
+8. Checkpoints, applied to the checkpoint set now in place: default `--keep-current-checkpoints` kept the newer files
+   already in `<data>/checkpoints/`. Restoring an older database against newer checkpoints is then reported as a
+   suspected rollback (doctor `vault.checkpoint`, `audit.checkpoint`). The vault stays quarantined until the owner
+   accepts the restore with `daromadar vault unseal --accept-rollback`, which needs a passphrase or age slot, never the
+   keychain slot, and re-baselines the vault counter (spec 04 §9.6). On the audit side, `daromadar audit verify`
+   reports `CHECKPOINT_EXTERNAL_AHEAD` against the ClickHouse copy or the mirror, which spec 08 §8.2 defines as the
+   intended rollback signal; the owner then runs `daromadar audit acknowledge --restore --all` after
    `vault unseal --accept-rollback` (it needs an unsealed vault; spec 08 §8.6, spec 09 §9.3.7).
-   `--use-backup-checkpoints` (fresh machine) installs the backup's copies instead.
-6. Restore config (and secrets/stores/artifacts if present; decrypted with the identity, written 0600), then
-   `daromadar doctor`.
-7. Providers: log in again (`daromadar providers login <name>`).
+   `--use-backup-checkpoints` (fresh machine) installed the backup's copies instead. Then run `daromadar doctor`.
+   Authentication rows: when the backup carried no `auth-mac.key` (an `--unencrypted` backup without
+   `--include-secrets`) and the host's K_auth differs from the one the restored rows were MAC'd under, doctor
+   `auth.rows` fails for every row; restore detects this and tells the owner to run `daromadar init --reset-password
+   --rotate-token` (new console credential and local token MAC'd under the host's key; all sessions revoked). Then
+   providers: log in again (`daromadar providers login <name>`).
+9. Print the retained `daromadar_pre_restore_<ts>` database, the `*.pre-restore-<ts>` paths and the `DROP DATABASE`
+   statement that removes the database once the owner is satisfied. They hold an older vault ciphertext and key
+   slots.
 
 ## 11. Upgrades
 
@@ -1283,7 +1353,7 @@ way.
 |---|---|---|---|
 | daemon structured log (JSON lines, `tracing`) | `~/Library/Logs/daromadar/daromadar.log` | `<state>/logs/daromadar.log` (default `~/.local/state/daromadar/logs/daromadar.log`) | own size-based writer: at `log.max_file_size` rename to `.1` … keep `log.max_files` |
 | daemon stderr | `launchd.err.log` / `launchd.out.log` (pre-logger output and panics) | journald | the daemon renames `launchd.*.log` to `.1` at start if > 10 MiB; journald rotates itself |
-| per-turn provider stderr (scrubbed by the vault scrubber before writing, spec 05) | `<data>/run/<run>/<turn>-<attempt>/stderr.log` | same | removed with the turn dir after `retention.run_scratch` |
+| per-turn provider stderr (scrubbed by the vault scrubber before writing, spec 05) | `<data>/run/<run>/<turn_no>-<attempt>-<turn_id>/stderr.log` (`attempt = 0` for auxiliary calls, spec 05 §4.1) | same | removed with the turn dir after `retention.run_scratch` |
 | CLI | stderr only | stderr only | — |
 | compose services | `docker compose logs <svc>` | same | json-file `max-size 10m`, `max-file 3` (§4) |
 | vendor CLIs' own logs | inside `<data>/providers/<name>/` where the profile isolation puts them (spec 05) | same | vendor-managed |
@@ -1307,8 +1377,9 @@ Order (each step reported; `--keep-data` stops after step 3):
 4. `--purge`: log out each provider profile through its vendor command (**Probe:** `claude auth logout`; `codex
    logout`) so tokens are revoked server-side where the vendor supports it; then delete `<data>/providers/`. Remove the
    Keychain items the vendor CLIs created for those profiles and daromadar's own `keychain` vault-slot item.
-5. `--purge` with `--db-admin-url`: `DROP DATABASE daromadar; DROP ROLE daromadar_app; DROP ROLE daromadar_owner;`.
-   Without it, print that SQL.
+5. `--purge` with `--db-admin-url`: `DROP DATABASE daromadar;`, `DROP DATABASE` for every `daromadar_pre_restore_*`
+   and `daromadar_restore_*` database (§10.3), then `DROP ROLE daromadar_app; DROP ROLE daromadar_owner;`. Without it,
+   print that SQL.
 6. `--purge`: `docker compose -f <config>/infra/compose.yaml down -v` if the infra was rendered by daromadar.
 7. `--purge`: delete config, data and log directories, last `<data>/checkpoints/` (after a confirmation prompt that
    names it: deleting checkpoints removes rollback detection for any surviving backup).
@@ -1379,7 +1450,7 @@ Fast tier (`daromadar-daemon`, `daromadar-cli`, `xtask`; no network, no database
   on error; lock not acquired within 60 s → `LockTimeout`; pre-migration dump only when something is pending on a
   non-empty database, and skipped with a warning when `backup.age_recipient` is empty.
 - lifecycle table §7.3: each condition maps to the stated exit code (fake checks), including a 0644 `local-api.token`
-  → 78, pending migrations with `"check"` → 78, a failing fake `setrlimit` → 78, and under `"auto"` a failing fake
+  → 78, a missing or 0644 `auth-mac.key` → 78, a fake `auth.rows` failure → 78, pending migrations with `"check"` → 78, a failing fake `setrlimit` → 78, and under `"auto"` a failing fake
   migrator or missing `pg-owner.pass` → 78 and a fake `LockTimeout` → 75 (spec 09 §9.2).
 - shutdown order with recording fakes: stop accepting → wait for turns (bounded by `daemon.shutdown_grace`) →
   subprocess SIGTERM/SIGKILL → leases released → final checkpoints → outbox flush → `TelemetryGuard::shutdown`.
@@ -1391,14 +1462,32 @@ Fast tier (`daromadar-daemon`, `daromadar-cli`, `xtask`; no network, no database
   passes after a resolving event; `providers.<id>.reserve` warns for `allow_unattended = true` with
   `reserve_utilization = 0.8` on codex with `quota_probe = "none"`, passes for the same on codex with
   `quota_probe = "app_server"`, and warns for agy whose latest `/usage` observation is older than `usage_poll_max_age`; `providers.agy.global_config` warns on a fixture with one server and passes on
-  `{}`; `container.relay` fails a bring-your-own runtime when any of (a)–(c) fails; `StartupRole` handling (Required
+  `{}`; `container.relay` fails a bring-your-own runtime when any of (a)–(c) fails; `auth.rows` passes on rows MAC'd
+  under the fake K_auth and fails on an `api_tokens` row inserted without a valid MAC, on a `console_credentials` row
+  whose hash was edited, and on every row after K_auth is replaced (revoked or expired rows are ignored);
+  `db.restore_leftover` warns on a fake `daromadar_pre_restore_*` database, a `*.pre-restore-*` path and an unfinished
+  journal, and passes when none exists; `vault.state` warns when the sealed policy hold is set; `StartupRole` handling (Required
   fail → exit, Degrades → feature disabled); summaries contain no configured secret (scrubber assertion with planted
   values).
 - init step engine with in-memory stores: idempotent re-run skips completed steps; failure at step N leaves steps < N
   intact and exits with the code in §6 (11 for compose not answering and for a missing admin URL, 12 for PostgreSQL
   15, 78 for `SchemaTooNew`); passphrase equal to console password rejected; minimum lengths; `--age-recipient` sets
-  `backup.age_recipient`; `--checkpoint-mirror-dir` sets `audit.checkpoint_mirror_dir`.
-- backup manifest: build, hash verification, tamper detection; restore refuses while a fake daemon is running.
+  `backup.age_recipient`; `--checkpoint-mirror-dir` sets `audit.checkpoint_mirror_dir`; step 6 creates
+  `<data>/auth-mac.key` (32 bytes from the fake `Entropy`, 0600, via temp file + rename) before the credential row is
+  written, keeps an existing key on re-run, and the credential and `local_cli` token rows verify under it; init
+  writes no `policy_versions` row; step 11 creates the spec 05 §4.1 profile root and vendor directory (0700) and writes
+  no file inside them; the Codex login and status commands carry `-c cli_auth_credentials_store="file"` and
+  `CODEX_HOME=<data>/providers/codex/home` (fake spawner).
+- backup manifest: build, hash verification, tamper detection; restore refuses while a fake daemon is running;
+  `auth-mac.key` is in every encrypted backup and in an `--unencrypted` one only with `--include-secrets`.
+- restore step engine over fake PG and a recording fs: no drop, rename or overwrite of a live object (database
+  `daromadar`, config, secrets, stores, artifacts, checkpoints, `auth-mac.key`) happens before every check of steps
+  1–6 passes; missing `--db-admin-url` → exit 2 naming the flag; `manifest.schemas` above the embedded latest → 78
+  before any database is created; unknown `manifest.format` → 9; a failure at each of steps 2–6 drops the staging
+  database and directory; a leftover `daromadar_restore_*` database is dropped before a new one is created; a session
+  on `daromadar` other than the admin connection → exit 6; a fault in the file swap reverses the journal's moves and
+  the database renames; a backup without `auth-mac.key` restored onto a host with a different key prints the
+  `daromadar init --reset-password --rotate-token` instruction.
 - backup encryption (test identity, in-memory streams): `create` without `backup.age_recipient` and without
   `--unencrypted` → exit 2 and nothing written; with a recipient every stored file except `manifest.json` is `.age`,
   no plaintext file is created (recording fs), and `plain_sha256` matches the decrypted bytes; `verify` without
@@ -1408,7 +1497,11 @@ Fast tier (`daromadar-daemon`, `daromadar-cli`, `xtask`; no network, no database
   updated; fail or `on_version_change = "disable"` → stays `uncertified` + notification.
 - log writer: rotation at size, keeps `max_files`, never exceeds the limit by more than one record.
 - `cargo xtask lint-deploy`: fixtures with `0.0.0.0` port, `:latest`, missing digest (release mode), literal password,
-  `PINNED_AT_STEP_P` (release mode) each fail; the shipped `deploy/compose.yaml` passes in dev mode.
+  `PINNED_AT_STEP_P` (release mode), and an `otel-collector` or `valkey` service without a numeric `user:` each fail;
+  the shipped `deploy/compose.yaml` passes in dev mode.
+- `infra render` (temp dir, fake uid/gid source): the `user:` lines of `otel-collector` and `valkey` carry the uid and
+  gid of the created `secrets/` directory as literal numbers (no `${UID}`); `users.d`, `config.d` and `otelcol/*.yaml`
+  are 0644, `valkey.conf` and every secret file 0600.
 
 Slow tier:
 - init end-to-end with real Argon2id parameters against in-memory stores.
@@ -1422,18 +1515,32 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
   lock and neither deadlocks on the per-schema locks.
 - backup → restore round trip into a fresh database, once encrypted to a test recipient and once `--unencrypted`:
   row counts and schema versions equal; after restore the app role's privileges equal those after a fresh pass (no
-  `DELETE` on audit tables); restoring an older dump with newer checkpoints → `vault.checkpoint` fail, a plain
+  `DELETE` on audit tables); after the encrypted round trip doctor `auth.rows` passes (the backup's `auth-mac.key` was
+  restored); restoring an older dump with newer checkpoints → `vault.checkpoint` fail, a plain
   unseal is refused, and `vault unseal --accept-rollback` with the passphrase re-baselines the vault; `audit verify`
   then exits 9 (`CHECKPOINT_EXTERNAL_AHEAD`) until `audit acknowledge --restore --all`, after which it exits 0.
+- restore against a populated destination: (a) a backup whose manifest and `_migrations` are at N+1 → exit 78, live
+  row counts, files and checkpoints byte-identical, no staging database left; (b) a dump containing a failing
+  statement → exit 1, and a truncated `pg.dump.age` → exit 1 (or 9 when `backup verify` catches it first), live
+  database and files unchanged, staging dropped; (c) a fault injected during the file swap → database renames and
+  files reverted; (d) success → the previous database is retained as `daromadar_pre_restore_<ts>` and doctor
+  `db.restore_leftover` warns.
+- auth rows (`DAROMADAR_IT_PG_ADMIN_URL`): an `api_tokens` row inserted by SQL with a token hash the attacker chose and
+  no valid `auth_mac` is rejected by the local API (401) and makes doctor `auth.rows` fail.
 - upgrade: database at N-1 with `"check"` → `serve` exits 78, `db migrate` migrates to N with a pre-migration dump,
   `serve` then starts; with `"auto"` `serve` migrates itself; database at N+1 → exit 78.
-- `DAROMADAR_IT_COMPOSE=1`: `infra render` + `docker compose up -d` → all healthchecks pass; every published port is
+- `DAROMADAR_IT_COMPOSE=1` (run on Linux Docker Engine, with `--profile valkey`): `infra render` + `docker compose
+  --profile valkey up -d` → all healthchecks pass, including the collector's and valkey's with the rendered 0600
+  secret files and `valkey.conf`; every published port is
   bound to 127.0.0.1 only; unauthenticated access fails for PostgreSQL, ClickHouse (`default` user gone), OTLP (401),
   Valkey and Qdrant; `daromadar_reader` cannot `INSERT`; `daromadar_writer` can `ALTER TABLE default.otel_logs DELETE
-  WHERE …`; `daromadar_writer` gets a privilege error for `TRUNCATE TABLE daromadar_analytics.audit_checkpoints`,
-  `ALTER TABLE daromadar_analytics.audit_checkpoints DELETE WHERE 1` and `DROP TABLE
-  daromadar_analytics.audit_checkpoints`, and the row count is unchanged afterwards; doctor `clickhouse.grants` passes
-  on the rendered users file and fails on a fixture users file that grants the writer `TRUNCATE`; spans sent by `daromadar-otel` with `telemetry.otlp_token_file` arrive in `default.otel_traces`;
+  WHERE …` and `ALTER TABLE daromadar_analytics.llm_turns MODIFY TTL …`; `daromadar_writer` gets a privilege error for
+  `TRUNCATE TABLE daromadar_analytics.audit_checkpoints`, `ALTER TABLE daromadar_analytics.audit_checkpoints DELETE
+  WHERE 1`, `DROP TABLE daromadar_analytics.audit_checkpoints`, `ALTER TABLE daromadar_analytics.audit_checkpoints
+  MODIFY TTL toDateTime(created_at) + INTERVAL 0 SECOND` and `CREATE OR REPLACE TABLE
+  daromadar_analytics.audit_checkpoints …`, and the row count is unchanged afterwards; doctor `clickhouse.grants` passes
+  on the rendered users file and fails on a fixture users file that grants the writer `TRUNCATE`, and on one that grants
+  `ALTER MODIFY TTL ON daromadar_analytics.*`; spans sent by `daromadar-otel` with `telemetry.otlp_token_file` arrive in `default.otel_traces`;
   `daromadar doctor` reports no `fail` apart from provider checks.
 - Linux Docker: `exposure.bridge` detects a deliberately `0.0.0.0`-bound test listener.
 - `DAROMADAR_IT_DOCKER_HOST`: `container.relay` (a)–(c) pass on the supported runtime; a test listener on a host
@@ -1463,12 +1570,18 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
   `daromadar_analytics` (spec 08). ClickHouse users are exactly `daromadar_writer` (collector, outbox, schema,
   `ALTER DELETE` on `otel_*` for leak purge) and `daromadar_reader` (stats, console analytics, UI login); the
   `default` user is removed. Their privileges are spec 08 §16.3's. On `daromadar_analytics.*` the writer has only
-  `CREATE TABLE, INSERT, SELECT, ALTER MODIFY TTL, ALTER ADD COLUMN`, plus `CREATE DATABASE` for that database. It
-  has no wide `ALTER`, `ALTER DELETE/UPDATE`, `TRUNCATE` or `DROP`, so a leaked writer credential cannot remove rows
-  from the `audit_checkpoints` copy. The reader has `SELECT` on `daromadar_analytics.*` and the two `otel_*` tables
+  `CREATE TABLE, INSERT, SELECT, ALTER ADD COLUMN`, plus `ALTER MODIFY TTL` on the four TTL tables only (`llm_turns`,
+  `tool_calls`, `egress_events`, `approvals`), plus `CREATE DATABASE` for that database; on `default.*` it also has
+  `CREATE VIEW` (the exporter's materialized views). It has no wide `ALTER`, `ALTER DELETE/UPDATE`, `TRUNCATE`, `DROP`,
+  or `MODIFY TTL` on `audit_checkpoints` (a TTL deletes rows), so a leaked writer credential cannot remove rows from
+  the `audit_checkpoints` copy. The reader has `SELECT` on `daromadar_analytics.*` and the two `otel_*` tables
   only. Doctor `clickhouse.grants` checks this by reading `SHOW GRANTS`, never by trying a destructive statement. The
-  integration tier tries `TRUNCATE`, `ALTER … DELETE` and `DROP` on `audit_checkpoints` as the writer and expects a
-  privilege error.
+  integration tier tries `TRUNCATE`, `ALTER … DELETE`, `DROP`, `MODIFY TTL` and `CREATE OR REPLACE TABLE` on
+  `audit_checkpoints` as the writer and expects a privilege error.
+- Compose `otel-collector` and `valkey` run as the owner's numeric uid:gid (`user:`, literal numbers rendered by
+  `infra render` from the `secrets/` directory's owner), so on Linux they can read the 0600 bind-mounted secrets;
+  `cargo xtask lint-deploy` requires the line. Non-secret rendered files (`users.d`, `config.d`, `otelcol/*.yaml`) are
+  0644; `valkey.conf` stays 0600.
 - Secret files: one host path per secret (§4 table): `<config>/secrets/pg-{owner,app}.pass`,
   `<config>/infra/secrets/{pg-superuser,clickhouse-writer,clickhouse-reader,valkey}.pass`, `otlp-bearer.token`,
   `qdrant.key` (+ derived `qdrant.env`). Compose secret names are in-container mount names only.
@@ -1495,8 +1608,33 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
   permissions, core limit not lowered, and under `"auto"` a failed migration pass or missing owner credentials; not
   restarted by systemd) and 75 (DB unreachable, or an `"auto"` `LockTimeout`; restarted). Both are in spec 09 §9.2
   (its 78 row and §10 step 2 list the `RLIMIT_CORE` failure); this spec defines no other codes.
-- `dirs.perms` treats a group- or other-accessible `<data>`, checkpoint dir, secret dir, `local-api.token` or secret
-  file as `fail`, so `serve` refuses to start (spec 14); `doctor --fix` and `init` repair modes offline.
+- `dirs.perms` treats a group- or other-accessible `<data>`, checkpoint dir, secret dir, `local-api.token`,
+  `auth-mac.key` or secret file as `fail`, so `serve` refuses to start (spec 14); `doctor --fix` and `init` repair
+  modes offline.
+- Authentication rows are bound to a key outside the database (CX-6): `init` step 6 creates `<data>/auth-mac.key`
+  (K_auth, 32 bytes from `Entropy`, 0600, atomic write) if missing, before the owner credential and the `local_cli`
+  token row are written, and both carry an `auth_mac` under it (spec 09 §3.1, spec 13). Doctor `auth.rows`
+  (Required) checks every live `api_tokens`, `console_sessions` and `console_credentials` row, so a database writer
+  without `<data>/` (spec 14 ADV-04a) cannot mint a token, session or credential. The key is in every encrypted
+  backup (in an `--unencrypted` one only with `--include-secrets`); a restore that leaves the rows under a different
+  key tells the owner to run `daromadar init --reset-password --rotate-token`.
+- `init` records no policy version (AG-B-04): a non-built-in `policy_versions` row needs the control MAC, which does
+  not exist before the vault is created in step 7; the daemon's boot load records it (spec 07 §9.2, §9.5). While the
+  vault is sealed and `policy.toml` compiles to a different hash than built-in balanced, every run parks
+  `waiting_unseal` until unseal (spec 07 §9.5 sealed hold), so a sealed boot never runs with a looser policy than the
+  file; §7.3 and doctor `vault.state` (warn) state it.
+- Restore is stage-then-switch (CX-20): the dump is restored into `daromadar_restore_<ts>`, migrated, granted and
+  checked there, files are staged under `<data>/restore-staging-<ts>/` and hash-checked, and only then are the
+  database renamed and the files swapped under a fsync'd journal. Any failure before the switch leaves the
+  installation unchanged. `--db-admin-url` is always required (the owner role has no `CREATEDB`); `--yes` skips the
+  confirmation. The previous database (`daromadar_pre_restore_<ts>`) and paths (`*.pre-restore-<ts>`) are retained
+  until the owner drops them; doctor `db.restore_leftover` warns while they exist, and `uninstall --purge` drops the
+  databases.
+- Per-turn scratch directories are `<data>/run/<run>/<turn_no>-<attempt>-<turn_id>/` (`attempt = 0` for auxiliary
+  calls such as tribunal reviewers, spec 05 §4.1), so parallel auxiliary calls of one turn never collide (AG-B-08).
+- Provider profiles (AG-M-06): `init` creates spec 05 §4.1's profile root and vendor directory and writes no file
+  inside them. Every Codex login and status command is pinned to the file credential store with `-c
+  cli_auth_credentials_store="file"` and `CODEX_HOME=<data>/providers/codex/home` (spec 05 §14.2).
 - SIGHUP and `daromadar config reload` reload `policy.toml` and `routing.toml` only.
 - Health checks, socket discovery, the migration pass, service rendering and the size-based log writer live in
   `daromadar-daemon` (modules `health`, `runtime`, `migrate`, `service`, `system`); `daromadar-cli` uses them.
@@ -1546,7 +1684,8 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
   without a recipient it refuses (exit 2) unless `--unencrypted`. `verify` checks ciphertext hashes, and plaintext
   hashes plus `pg_restore --list` when given `--age-identity`; `restore` takes `--age-identity` for encrypted backups.
   The pre-migration dump follows the same rule and is skipped with a warning when no recipient is set.
-  `init --age-recipient` sets both the vault age slot and `backup.age_recipient`. Restore keeps newer local
+  `init --age-recipient` sets both the vault age slot and `backup.age_recipient`. `auth-mac.key` is part of every
+  encrypted backup. Restore keeps newer local
   checkpoints by default so an older database is flagged as a rollback; the vault side is accepted with
   `vault unseal --accept-rollback` (spec 04 §9.6), then the audit side with `audit acknowledge --restore --all`
   (spec 08 §8.6).
@@ -1555,7 +1694,8 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
   `init` exit codes are spec 09 §9.2's mapping (11 something printed for the owner to run, including the compose
   command when PostgreSQL does not answer yet; 12 not answering or PostgreSQL < 16; 6; 78; 9/14; 1) and the failed
   step is printed.
-- Doctor checks added for other specs' requirements: `audit.mirror` and `audit.integrity` (resolution B6; this spec's
+- Doctor checks added for other specs' requirements: `auth.rows` (spec 14 ADV-04a; CX-6), `db.restore_leftover`
+  (§10.3), `audit.mirror` and `audit.integrity` (resolution B6; this spec's
   §8.1 owns the check id `audit.integrity`, and spec 08 §6.4's hold table and spec 14 INV-14 use it; the earlier name
   `audit.head` is retired), `container.relay` as the
   bring-your-own acceptance test for Docker Desktop and OrbStack, which also need explicit `sandbox.relay_target` and
@@ -1580,7 +1720,8 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
 - `db migrate` has one flag, `--status` (spec 09's); `--dry-run` and `--no-pre-migration-dump` are dropped
   (`backup.pre_migration = false` skips the dump). `db rotate-passwords [--role owner|app|both]` needs no admin URL:
   each role changes its own password.
-- `lint-deploy` runs inside `cargo xtask verify`; GitHub CI is optional (resolution B15).
+- `lint-deploy` runs in `cargo xtask verify` and in CI's `lint` job (spec 11 §8.1; owner decisions D10, D11 replace
+  resolution B15's "CI optional" part).
 - CLI subcommands specified here (`init`, `doctor`, `infra render`, `db bootstrap-sql`, `db migrate`,
   `db rotate-passwords`, `service install|uninstall|start|stop|status [--component]`, `backup create|verify|list|prune`,
   `restore`, `uninstall`, `config upgrade`) must appear in spec 09's command list with these flags; `cargo xtask
@@ -1617,7 +1758,9 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
   services.
 - Added: Intel-Mac non-Homebrew install routes [brief §4c], PostgreSQL bootstrap, `daromadar init`, launchd/systemd
   units (core dumps off), `daromadar doctor`, backup/restore (age-encrypted by default because the dump carries the
-  passphrase-wrapped master key, resolution B10), upgrades, logs, uninstall.
+  passphrase-wrapped master key, resolution B10; restore stages and checks everything before it touches the live
+  database or files), an authentication MAC key outside the database (`<data>/auth-mac.key`), upgrades, logs,
+  uninstall.
 
 ## Open questions
 

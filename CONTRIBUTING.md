@@ -193,6 +193,10 @@ daromadar/
 ├── clippy.toml, deny.toml      lint and licence/dependency rules
 ├── .config/nextest.toml        test tiers (text owned by spec 11 §5.2)
 ├── LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY
+├── .github/                    pull-request template and three workflows, all from M0 (spec 11 §8):
+│                               workflows/ci.yml (checks on every pull request and push to `main`),
+│                               workflows/nightly.yml (slow tier and full integration run, daily and on demand),
+│                               workflows/release.yml (one release at a time, started by each push to `main`)
 ├── specs/                      00–16, the specification suite
 ├── docs/review/                review record, research and consultant answers
 ├── config/                     example configs copied by `daromadar init`
@@ -222,8 +226,15 @@ crates/<crate>/
 ├── src/system/ | system.rs    the only place allowed to touch the clock, OS randomness, env or processes
 ├── migrations/NNNN_<name>.sql PostgreSQL adapters only; each adapter owns its own schema
 ├── testdata/                  fixtures; testdata/probes/ holds scrubbed probe captures
-└── tests/integration.rs       the crate's single integration test target
+└── tests/
+    ├── integration/main.rs    the crate's single integration test target (cargo names it `integration`);
+    │                          its submodules are files beside it (`mod pg;` → tests/integration/pg.rs)
+    └── support/mod.rs         the shared harness, declared in main.rs with
+                               `#[cfg(test)] #[path = "../support/mod.rs"] mod support;`
 ```
+
+There is no `tests/integration.rs`: a root file of that name cannot hold `mod pg;` submodules under
+`tests/integration/` (rustc error E0583). [Spec 11 §5.1](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md) has the full rules.
 
 ## Building and testing
 
@@ -234,8 +245,8 @@ All commands in this section are available from M0 unless marked otherwise.
 | Tier | Command | What runs | Not allowed | Budget |
 |---|---|---|---|---|
 | Fast | `cargo nextest run --workspace --lib` | unit tests, in-memory contract tests, bounded property tests, golden-transcript parsers, fast red-team rows | network, database servers or files, containers, model downloads, real sleeps, reading `$HOME` | 5 s warm in total on the reference dev machine; 100 ms per test |
-| Slow | `cargo nextest run --workspace --lib --profile slow` | recall matrices, large property tests, real Argon2id parameters, crash fuzzing | network, databases, containers | none per test; run nightly and before a milestone closes |
-| Integration | `cargo nextest run --workspace --all-features --profile integration --test integration` | each crate's `tests/integration.rs` against real PostgreSQL, redb files, Qdrant, Valkey, ClickHouse, the collector, the container runtime and model files | — | 60 s per test |
+| Slow | `cargo nextest run --workspace --lib --profile slow` | recall matrices, large property tests, real Argon2id parameters, crash fuzzing | network, databases, containers | none per test; run nightly (`nightly.yml`) and by `cargo xtask verify --full` |
+| Integration | `cargo nextest run --workspace --all-features --profile integration --test integration` | each crate's `tests/integration/main.rs` (target `integration`, submodules beside it, harness in `tests/support/mod.rs`) against real PostgreSQL, redb files, Qdrant, Valkey, ClickHouse, the collector, the container runtime and model files | — | 60 s per test |
 
 Placement rules ([spec 11 §5.1](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)):
 
@@ -269,7 +280,9 @@ cargo xtask coverage fast      # per-crate 95 % line gate (Fast95)
 
 `cargo xtask verify --full` adds doctests, the slow tier, the MSRV check (`cargo +1.94 check …`), a planted-violation
 check of the DAG tooling, the integration tier with merged coverage, and the fixture, probe and schema checks
-([spec 11 §7.2](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)). It is required before a milestone closes. From M2 on,
+([spec 11 §7.2](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)). It is required on the dev machine before every pull
+request that changes code is merged, including after CI exists, because CI cannot run the Intel Mac build or the live
+tests (spec 11 G1). From M2 on,
 `cargo xtask verify --release` also checks that shipped binaries contain no test or dev features.
 
 ### Coverage
@@ -323,13 +336,18 @@ The engines are published standalone, so their tests first look for `<ENGINE>_IT
 **Live tests** drive the real `claude`, `codex` or `agy` CLIs, or a paid API. They run only for the providers listed
 in `DAROMADAR_IT_LIVE_PROVIDERS` (for example `claude` or `api:ollama`), never in CI, and they spend your own
 subscription quota or API credit. A CLI provider also needs its profile logged in under `DAROMADAR_IT_DATA_DIR`
-(default: the platform data directory). Select them explicitly:
+(default: the platform data directory). Select them explicitly with the live gate from
+[spec 11 §5.2](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md):
 
 ```bash
 DAROMADAR_IT_LIVE_PROVIDERS=claude \
   cargo nextest run --workspace --all-features --profile integration --test integration \
-  -E 'test(/(^|::)live::/)'
+  --ignore-default-filter -E 'test(/(^|::)live::/)' --no-tests=fail
 ```
+
+Both extra flags are needed. The `integration` profile's `default-filter` excludes `::live::` tests, and nextest
+intersects it with `-E`, so without `--ignore-default-filter` the command selects nothing; without `--no-tests=fail`
+it then exits 0 and looks like a pass.
 
 ### Probes
 
@@ -356,7 +374,7 @@ The specs are the full rules. These are the ones that most often trip up a chang
 | No unsafe | `#![forbid(unsafe_code)]` in every crate root. | spec 00 §3 (R10) |
 | Determinism | No direct calls to the system clock, `Uuid::new_v4`, OS randomness, environment variables, process spawning or blocking sleeps. Inject `Clock`, `IdGen`, `Entropy` or the process spawner instead. Only `system` modules may call the real thing, with `#[allow(clippy::disallowed_methods)]` and a `// SYSTEM:` comment. | [spec 00 §5, §11](specs/00-WORKSPACE-AND-CRATE-DAG.md) |
 | Errors | One `thiserror` enum per crate, `#[non_exhaustive]`. Messages never contain secret material, prompt text or tool output. Secrets are named only by their `vault://` handle. No `unwrap` or `expect` outside tests. | [spec 00 §11.3](specs/00-WORKSPACE-AND-CRATE-DAG.md) |
-| Versions | Dependency and tool versions appear only in the verified-lines table of spec 00 §12 and in the workspace manifest that follows it. Crates use `workspace = true` dependencies. | [spec 00 §12](specs/00-WORKSPACE-AND-CRATE-DAG.md) |
+| Versions | Dependency and tool versions appear only in the verified-lines table of spec 00 §12 and in the workspace manifest that follows it. Crates use `workspace = true` dependencies. The project's own version is `0.0.0` in the repository (`[workspace.package] version`; crates take `version.workspace = true`; internal path dependencies carry `version = "0.0.0"`). Never edit it by hand: the release job rewrites it at build time with `cargo xtask set-version <v>` (see [Releases](#releases)). | [spec 00 §12](specs/00-WORKSPACE-AND-CRATE-DAG.md), [spec 11 §8](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md) |
 | No invented facts | Do not state vendor behaviour, version numbers, limits or performance figures without a source. Timing numbers are budgets or benchmark targets on a named machine, never guarantees. | [spec 11 §1](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md) (G6) |
 | Probe items | A fact you cannot verify from documentation is marked `**Probe:**` and gets an entry in `xtask/probes.toml`. Code must not depend on a probe that is still `pending`. A refuted or changed result updates the owning spec first. | [spec 11 §3.2](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md) |
 | Specs win | If your change departs from a spec, change the spec in the same pull request and add an entry under its "Decisions taken" heading. If two specs disagree, do not pick one silently: open an issue. | [spec 11 §11](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md) |
@@ -377,7 +395,11 @@ Commands for features that do not exist yet are labelled "planned (available fro
 
 ## Pull-request process
 
-After `main` is published, every change goes through a pull request that is reviewed before it is merged.
+The canonical repository is <https://github.com/gro-jp/daromadar>, default branch `main` (owner decision D10,
+[spec 11 G1 and §4](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)). Every change, from maintainers too, goes through a
+pull request that is reviewed before it is merged. A repository ruleset ("main: pull requests only") blocks direct
+pushes, force pushes and deletion of `main`, and the repository allows squash merges only. Never force-push any
+shared branch either.
 
 0. **Fork and clone** (once). Fork <https://github.com/gro-jp/daromadar> on GitHub, then:
 
@@ -387,7 +409,7 @@ After `main` is published, every change goes through a pull request that is revi
    git remote add upstream https://github.com/gro-jp/daromadar.git
    ```
 
-   Maintainers may push branches to the main repository directly and skip the fork.
+   Maintainers may push branches (never `main`) to the main repository directly and skip the fork.
 1. **Open or find an issue** for anything larger than a small fix, so the approach can be agreed first.
 2. **Create a branch** from an up-to-date `main`. With a fork:
 
@@ -397,40 +419,85 @@ After `main` is published, every change goes through a pull request that is revi
    ```
 
    Branch names:
-   - milestone work uses the branch name from spec 11 §3, for example `m1-zaamin` or `m4-policy`;
+   - milestone work uses the branch name from spec 11 §3, for example `m1-zaamin` or `m4-policy`. Parallel milestone
+     work may use one git worktree per branch (spec 11 §4), but each worktree branch still lands through its own pull
+     request;
    - other work uses `<kind>/<short-topic>`, with kind one of `fix`, `docs`, `spec` or `tooling` and a kebab-case
      topic, for example `docs/linux-setup`.
 3. **Keep it small.** One deliverable per pull request, small enough to review in one sitting. A branch edits only
    its own crates, their `testdata/` and their tests. Shared files (the root `Cargo.toml`, `deny.toml`,
    `.config/nextest.toml`, the files in `xtask/` that list crates, probes or red-team rows) take additive,
    one-line-per-entry, alphabetically sorted changes only.
-4. **Run the verification loop** (`cargo xtask verify`) and fix every failure. Never skip or weaken an exit test.
-   Changing one requires a spec change recorded under "Decisions taken".
+4. **Run the verification loop** (`cargo xtask verify`) and fix every failure, then push the branch. Never skip or
+   weaken an exit test. Changing one requires a spec change recorded under "Decisions taken".
 5. **Open the pull request.** The template has a checklist; fill in every line, or say why it does not apply. Link
    the spec sections the change implements.
-6. **Review.** At least one review is required before merge. Answer every comment, either with a change or with a
-   reason.
-7. **Rebase on `main`** (`git fetch upstream && git rebase upstream/main` with a fork) before merging, so `main` stays green. Merge order matters in some places (for example an
-   engine core before its adapters); spec 11 §4 (W4) lists them.
-8. **Squash merge.** The pull request title becomes the commit subject on `main`.
-9. **Delete the branch** after the merge.
+6. **Review.** Every pull request is reviewed before merge: a maintainer reviews a contributor's pull request, and a
+   maintainer's own pull request is self-reviewed (read the full diff, for example `git diff main...HEAD`; for code,
+   also run an AI code review at a normal effort level). The ruleset itself requires no approvals, so this step is a
+   rule of the project, not a button. Answer every comment, either with a change or with a reason, and fix what the
+   review finds.
+7. **Wait for CI to be green** (from M0, when CI exists). Before a pull request that changes code is merged, a
+   maintainer also runs `cargo xtask verify --full` locally, because CI cannot run the Intel Mac build or the live
+   tests (spec 11 G1).
+8. **Rebase on `main`** (`git fetch upstream && git rebase upstream/main` with a fork) if `main` moved, so `main`
+   stays green. Merge order is the pull-request order. Where a particular order is required (for example an engine
+   core before its adapters), spec 11 §4 (W4) lists it.
+9. **Squash merge.** The pull request title becomes the commit subject on `main` and the pull request body becomes
+   the commit message.
+10. **Delete the branch.** GitHub deletes the head branch automatically on merge; delete your local branch too
+    (`git switch main && git branch -D <branch>`; `-D` because a squash merge leaves the branch's own commits
+    unmerged).
 
-From milestone M0 on, CI ([spec 11 §8](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)) runs the same checks on every pull
-request, on Linux x86_64 and macOS arm64. GitHub offers no free Intel macOS runners, so the Intel Mac is verified
-locally with `cargo xtask verify --full`.
+From milestone M0 on, CI ([spec 11 §8](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md), `.github/workflows/ci.yml`) runs on
+every pull request and every push to `main`: lint (`fmt`, `clippy`, `cargo deny check`, `cargo xtask dag`,
+`cargo xtask asset-licences`), the fast tier on Linux x86_64 and macOS arm64, and the per-crate coverage gate on
+Linux; from M1/M2 on also the integration tier on Linux against a PostgreSQL 16+ service container. A separate
+workflow, `.github/workflows/nightly.yml`, runs daily and on manual dispatch: the slow tier on Linux and macOS, and a
+full integration run with a fresh advisory database. `ci.yml` has no schedule. GitHub offers no free Intel macOS
+runners, so the Intel Mac is verified locally with `cargo xtask verify --full`. Live tests never run in CI.
 
 ### Releases
 
-Every merge to `main` is built and released automatically as a GitHub Release with binaries and SHA-256 checksums.
-Versions count up one step per merge, starting at v0.0.1: v0.0.1, v0.0.2, … v0.0.99, then v0.1.0, and so on up to
-v99.99.99 (each part rolls over at 99). Nobody edits version numbers by hand: the release job stamps the version into
-the build, so there are no "bump version" commits. Releases are made one at a time, in merge order. The first
-release, v0.0.1, is the first buildable workspace (milestone M0).
+Every push to `main` (that is, every merged pull request) starts `.github/workflows/release.yml`, which builds and
+releases automatically ([spec 11 §8.2](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md); owner decision D11):
+
+- **Version sequence.** Versions count up one step per release, starting at v0.0.1: v0.0.1, v0.0.2, … v0.0.99, then
+  v0.1.0, and so on; v0.99.99 is followed by v1.0.0. Each part rolls over at 99. The release job finds the highest
+  existing tag of the form `vA.B.C` (each part 0 to 99) and adds one to the last part; with no such tag it starts at
+  v0.0.1. After v99.99.99 the sequence is exhausted and the job fails. The rule is `cargo xtask next-version`, which
+  has unit tests for these cases.
+- **One at a time.** Release runs share one concurrency group, so they never overlap and two releases never get the
+  same number. GitHub keeps at most one running and one waiting run per group, and a newer waiting run replaces the
+  older one. So when several pull requests merge in quick succession, a release can cover more than one merge: each
+  release covers every merge since the previous version tag.
+- **Re-runs.** The job checks for a GitHub Release, not only for a tag. A commit that already has a version tag and
+  its GitHub Release is not released again. A commit whose tag was pushed but whose Release was never created (the
+  last step failed) gets that missing Release on a re-run, under the same tag. Re-running the job is therefore safe.
+- **No bump commits.** The repository version stays `0.0.0`. The job rewrites the version in its own checkout with
+  `cargo xtask set-version <v>` before building, so `daromadar --version` and `tijori --version` report the release
+  number (`CARGO_PKG_VERSION`). This holds from v0.0.1 on: even the M0 skeleton `main` of each CLI answers
+  `--version` by printing that number and exiting 0. Nothing is pushed back to `main`.
+- **Gates.** The job runs `cargo xtask verify` before building (from M2 on, `cargo xtask verify --release` too).
+- **Artifacts.** For each target (Linux and macOS, x86_64 and aarch64) a `daromadar-<version>-<target>.tar.gz` holds
+  the binaries that exist at that milestone, `LICENSE-MIT`, `LICENSE-APACHE` and `README.md`. The binaries are
+  `daromadar`, built from `daromadar-cli`, and `tijori`, built from `tijori-cli`. Each crate declares its binary
+  name explicitly (`[[bin]] name = "daromadar"` or `name = "tijori"`, `path = "src/main.rs"`; spec 00 rows 32 and
+  16), so the files are not named after the package. A `SHA256SUMS` file lists their checksums.
+- **Tag and notes.** The job creates the annotated tag `v<version>` on the merged commit and a GitHub Release of the
+  same name. The release notes are the title and body of every pull request merged since the previous version tag
+  (the pull requests associated with the commits in `git log <previous-tag>..<commit>`), plus the list of artifacts
+  and checksums, so write the pull request description for readers of the release.
+- **Normal releases.** Releases are not marked as pre-releases. The README states that the project is pre-alpha.
+- **First release.** v0.0.1 is the merge of the M0 scaffold pull request, the first buildable workspace. The
+  specs-only commits before it are not released.
+- **crates.io.** Publishing crates is not part of this workflow yet. It comes later as a separate job, gated on a
+  `CARGO_REGISTRY_TOKEN` secret the owner provides and an explicit per-crate allowlist, once crates work.
 
 ## Commit messages
 
-Because pull requests are squash-merged, the pull request title and description become the commit on `main`. Write
-them with that in mind.
+Because pull requests are squash-merged, the pull request title and description become the commit on `main`, and
+also part of the notes of the release that includes the merge. Write them with that in mind.
 
 ```text
 <area>: <imperative summary, at most 72 characters>
@@ -441,7 +508,8 @@ Fixes #<issue>
 ```
 
 - `<area>` is a crate name (`zaamin-core`), or `specs`, `docs`, `xtask` or `ci`.
-- A commit that closes a milestone uses `M<n>: <summary>` (spec 11 §7.3).
+- A milestone closes with the pull request that completes its exit criteria; that pull request's title (and so its
+  commit subject) uses `M<n>: <summary>` (spec 11 §4, §7.3).
 - Use the imperative mood: "add lease fencing", not "added lease fencing". No trailing period.
 - No secrets, tokens, personal data or local machine paths in messages.
 

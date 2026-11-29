@@ -1,16 +1,16 @@
 # 11 — Build Plan and Quality Gates
 
 This spec fixes the order in which daromadar and its four engines are built, what each milestone must deliver
-and prove, and the gates every change passes. It owns the test tiers, the coverage mechanics, the CI design, the
-fixture policy, the live-probe step P and the red-team suite. Other specs say what to build; this one says when,
+and prove, and the gates every change passes. It owns the test tiers, the coverage mechanics, the pull-request flow,
+the CI and release design, the fixture policy, the live-probe step P and the red-team suite. Other specs say what to build; this one says when,
 in which worktree, and how we know it is done. A working end-to-end slice (M2) comes before breadth (D5).
 
 ## 1. Ground rules
 
 | # | Rule |
 |---|---|
-| G1 | The repository is local. Commits are local, one or more per task, at least one per milestone (`M<n>: <summary>`); nothing is pushed unless the owner asks. CI files (§8) are written in M0 and take effect only if the owner pushes to GitHub; until then `cargo xtask verify --full` (§7) on the dev machine is the CI. |
-| G2 | Each milestone runs as one workflow: implement → code review (`/code-review`) → consult (codex + agy on the milestone diff) → fix → milestone close checklist (§7.3). |
+| G1 | The canonical repository is `gro-jp/daromadar` on GitHub (default branch `main`; owner decision D10). Every change lands through a pull request (§4): branch from an up-to-date `main` → commits → push → pull request → self-review → fix → CI green (once CI exists) → squash merge → head branch deleted (automatic on GitHub) and the local branch deleted. No direct pushes to `main` (the ruleset "main: pull requests only" blocks them) and no force pushes to shared branches. A milestone closes with the pull request that completes its exit criteria, titled `M<n>: <summary>`. CI and the release workflow (§8) are written in M0; CI runs on every pull request and every push to `main`, the release workflow on pushes to `main`; `cargo xtask verify --full` (§7.2) on the dev machine stays the local gate before a pull request that changes code is merged, because CI cannot run the Intel-Mac build or the live tests. |
+| G2 | Each milestone runs as one workflow: implement → pull request → self-review (read the full diff; `/code-review` at a normal level for code) → consult (codex + agy on the milestone diff) → fix → milestone close checklist (§7.3) → squash merge. |
 | G3 | A milestone starts only when its entry criteria hold, and closes only when every listed exit test passes. A failing exit test is fixed, never skipped or weakened; changing an exit test requires a spec change recorded under "Decisions taken" of the owning spec. |
 | G4 | Owner actions are explicit gates: quota use in P and in live tests, installing Colima (M5), spending API credit (M6 live API test), installing or starting a launchd/systemd unit on the dev machine (`m7-ops`). The agent asks once, states the cost (number of turns, expected spend, or what is installed), and waits. |
 | G5 | Vendor CLIs are used only through the recipes in spec 05 and the probe recipes in §3.2. Logins are done by the owner through the vendor's own flow; the agent never reads, copies or prints vendor credentials. |
@@ -55,7 +55,8 @@ table names are the canonical ones from the brief (§2, §4b); the specs named i
 
 ### 3.1 M0 — Scaffold and gates
 
-Entry: specs rewritten and approved; `git init` done with Gemini's originals as the first commit (plan step A);
+Entry: specs rewritten and approved; `git init` done with Gemini's originals as the first commit (plan step A), the
+repository published as `gro-jp/daromadar` with `main` protected by the ruleset of G1;
 `rustup component add clippy rustfmt llvm-tools-preview`; `cargo-deny`, `cargo-llvm-cov`, `cargo-nextest` installed
 at the versions in spec 00's verified lines table (`cargo xtask install-tools` once xtask exists).
 
@@ -64,21 +65,42 @@ Deliverables:
   `[workspace.dependencies]`, `[workspace.lints]`, profiles; `clippy.toml`, `deny.toml`, `rustfmt.toml`,
   `rust-toolchain.toml` as spec 00 defines them. `.cargo/config.toml` alias `xtask = "run --package xtask --locked --"`
   (spec 00 §1).
-- One skeleton per crate of spec 00 §2 (`Cargo.toml` with `license = "MIT OR Apache-2.0"`, `lints.workspace = true`,
-  `src/lib.rs` or `src/main.rs` containing only `#![forbid(unsafe_code)]` and a module doc line, empty `testdata/`).
-  Skeletons let `xtask dag` and the coverage list see the final crate set from day one, so no later branch edits
-  the member list.
+- One skeleton per crate of spec 00 §2 (`Cargo.toml` with `license = "MIT OR Apache-2.0"`, `lints.workspace = true`;
+  empty `testdata/`). Every skeleton has `src/lib.rs` containing only a `//!` module doc line and
+  `#![forbid(unsafe_code)]`, binary kinds included, so that `cargo nextest run --workspace --lib` (§5.1) compiles and
+  runs the unit tests of every crate (a `#[test]` in a `main.rs` is never run by the `--lib` gates). Each binary-kind
+  crate of spec 00 §2 (`tijori-cli`, `daromadar-relay`, `daromadar-cli`) also gets `src/main.rs` with the same two
+  lines, so that `cargo clippy --workspace --all-targets` builds. The two CLI manifests set `autobins = false` and
+  declare their shipped binary explicitly, as spec 00 §4 shows: `[[bin]] name = "daromadar" path = "src/main.rs"` in
+  `daromadar-cli` and `[[bin]] name = "tijori" path = "src/main.rs"` in `tijori-cli`, so the files are
+  `target/<profile>/daromadar` and `target/<profile>/tijori` and tests get `CARGO_BIN_EXE_daromadar` and
+  `CARGO_BIN_EXE_tijori` (never `daromadar-cli`/`tijori-cli`). Their skeleton `main` uses std only: a first argument
+  `--version` prints `<bin> <CARGO_PKG_VERSION>` (`daromadar 0.0.1`, `tijori 0.0.1`) and exits 0; any other
+  invocation prints a one-line "not implemented yet" notice to stderr and exits 64 (USAGE). So every release from
+  `v0.0.1` on answers `--version` (§8.2 step 3). `daromadar-relay` keeps the inferred binary named after its package
+  and a skeleton `fn main() {}`. When the crate's milestone implements it, `main.rs` stays a thin caller of the
+  library (the clap `--version` line is the same), and the logic and its unit tests live in `src/lib.rs` (spec 00
+  rows 16, 24, 32). `xtask` is implemented in full at M0 with the same split (`xtask/src/lib.rs` holds the
+  subcommands and their unit tests, `xtask/src/main.rs` calls it; spec 00 row 33). No binary target beyond each
+  crate's main one (for example `daromadar-scripted-cli`) exists until its milestone. A skeleton `main` is exempt
+  from spec 00 §13's "call `install_ring_provider()` first thing in `main`" rule until the crate's own milestone
+  replaces it. Skeletons let `xtask dag` and the coverage list see the final crate set from day one, so no
+  later branch edits the member list.
 - `daromadar-types` fully implemented (spec 00 row 17 and §15: ids, `TraceContext`, `Clock`/`IdGen`/`Entropy`,
   `TrustLevel`, `TaintSet`, `ToolClass`, `TriggerOrigin`, `ProviderId`, `canon`, `ErrorKind`, `paths`, and the
   `dispatch`, `usage` and `netblocks` modules), Fast95 gate active.
 - `.config/nextest.toml` (text in §5.2), `xtask/coverage-ratchet.toml` (empty `[floors]`), `xtask/probes.toml`
-  (probe registry, §3.2), `xtask/redteam.toml` (red-team placement, §10.2; `closed = ["M0"]` after M0),
+  (probe registry, §3.2, with a `[[marker]]` mapping for every `**Probe:**` marker in `specs/*.md` at that time, so
+  `probes list --check` passes from M0 on), `xtask/redteam.toml` (red-team placement, §10.2; `closed = ["M0"]` after M0),
   `.gitignore` (`target/`, `.config/it.env`, `target/probes/raw/`).
 - `xtask` with every subcommand below. M0 implements the ones marked M0; the others exist as stubs that print
-  "not yet implemented (milestone <Mn>)" and exit 0 when called from `verify`, until their milestone replaces them.
-  xtask is tooling: it may spawn processes and open sockets (`#![allow(clippy::disallowed_methods)]` at its root with
-  a comment), it is exempt from DAG rules, and its gate is `None`.
-- `.github/workflows/ci.yml` and `nightly.yml` (§8).
+  "not yet implemented (milestone <Mn>)" and exit 0 when called from `verify` or from a workflow of §8, until their
+  milestone replaces them.
+  xtask is tooling: it may spawn processes and open sockets (`#![allow(clippy::disallowed_methods)]` at both of its
+  crate roots with a comment), it is exempt from DAG rules, and its gate is `None`.
+- `.github/workflows/ci.yml`, `nightly.yml` and `release.yml` (§8; owner decision D11). The merge of M0's pull
+  request is the first push to `main` with a buildable workspace and produces release `v0.0.1` (§8.2); the
+  specs-only commits before it are not released.
 
 xtask subcommands:
 
@@ -90,7 +112,9 @@ xtask subcommands:
 | `verify [--ci] [--full] [--release]` | §7 | M0 (`--release`: M2) | owner, CI |
 | `fixtures {scrub\|check}` | §9 | M0 | `verify --full` |
 | `probes {list [--check]\|server\|run [--milestone <id>] [--max-turns <n>]}` | §3.2 | M0 (list), P (server, run) | `verify --full` (`list --check`) |
-| `it-setup`, `it-clean` | §5.3, §5.4 | M0 (roles), M1 (databases) | `verify --full`, CI |
+| `it-setup`, `it-clean` | integration databases and roles (§5.3, §5.4); with `DAROMADAR_IT_MODELS_DIR` set, `it-setup` also downloads the missing files of nuqta-embed's pinned manifests into that directory and verifies every file's size and SHA-256 (exit 1 on any mismatch, nothing left as `.partial`; spec 00 row 33's `models` module); `it-clean` never deletes the models directory | M0 (roles), M1 (databases), M3 (`m3-nuqta-core`: models) | `verify --full`, CI |
+| `next-version` | the next release tag from the existing `v<x>.<y>.<z>` tags (spec 00 §4.1; §8.2 step 1) | M0 | release workflow |
+| `set-version <x.y.z>` | stamps the version into the checkout: `[workspace.package] version`, internal `[workspace.dependencies]` versions and the workspace members' `Cargo.lock` entries (spec 00 §4.1) | M0 | release workflow only |
 | `install-tools` | installs cargo-deny, cargo-llvm-cov, cargo-nextest at spec 00's versions, and the 1.94 toolchain (`rustup toolchain install 1.94 --profile minimal`) for the MSRV check of §7.2 (spec 00 §7) | M0 | owner (once), CI |
 | `ci-images --check` | §8; no-op until `deploy/compose.yaml` exists | M0 | `verify --full` |
 | `invariants` | §10.3: SEC/INV catalogue of spec 14 vs tests in the tree | M2 | `verify` |
@@ -102,6 +126,13 @@ xtask subcommands:
 
 Exit:
 - `cargo xtask verify` green on the dev machine; fast tier ≤ 5 s warm.
+- `cargo build --workspace --all-targets --locked` succeeds on the skeleton set; `cargo xtask probes list --check`
+  passes (every marker mapped).
+- spec 00's binary-target checks: `cargo metadata --locked --no-deps` lists the `bin` targets `daromadar` and
+  `tijori` (none named `daromadar-cli` or `tijori-cli`); `daromadar --version` and `tijori --version` exit 0 and
+  print `daromadar 0.0.0` and `tijori 0.0.0` (after `cargo xtask set-version 0.0.7` in a temp copy, `0.0.7`).
+- `xtask` unit tests of `next-version` and `set-version` (§Tests); the CI and release workflows of §8 run green on
+  M0's pull request and on its merge.
 - `xtask dag` unit tests: spec 00's rule tests (§Tests of spec 00: one conforming and one violating synthetic graph or
   manifest fixture per rule R1–R12).
 - `xtask` unit test that `deny.toml` contains every required deny entry (`openssl-sys`, `native-tls`, `aws-lc-sys`,
@@ -116,7 +147,8 @@ Exit:
   `CARGO_BIN_EXE_<name>` contributes coverage to the merged report; **Probe:** (T-4) `NEXTEST_PROFILE` selects the
   nextest profile under `cargo llvm-cov nextest`. If a check fails, §5–§6 are amended before M1.
 
-Parallelism: none; M0 is sequential on `main`.
+Parallelism: none; M0 is one branch and one pull request (`M0: scaffold and gates`), merged before any other
+milestone branch starts.
 
 ### 3.2 P — Live probes
 
@@ -125,9 +157,10 @@ specs mark `**Probe:**`, and capture the wire transcripts that unit tests replay
 at M5 entry (group S); ClickHouse/collector probes at M4 entry (group H).
 
 Entry: M0 merged; owner consent to the quota in the table below; the owner has logged each dedicated profile in
-through the vendor's own flow (`CLAUDE_CONFIG_DIR=<data>/providers/claude claude` then `/login`, or
-`claude setup-token` [research: claude Q7e]; `CODEX_HOME=<data>/providers/codex codex login`
-[research: codex Q3c]; agy: the route found by PA-1). `<data>` is the data directory of brief §3, so these profiles
+through the vendor's own flow (`CLAUDE_CONFIG_DIR=<data>/providers/claude/config claude` then `/login`, or
+`claude setup-token` [research: claude Q7e]; `CODEX_HOME=<data>/providers/codex/home codex login --device-auth -c
+cli_auth_credentials_store="file"` [research: codex Q3c]; agy: the route found by PA-1). The directories and the
+credential-store pin match spec 05 §4.1 and §14.2. `<data>` is the data directory of brief §3, so these profiles
 are the ones the daemon later uses.
 
 Tooling (in xtask, M0/P):
@@ -164,7 +197,7 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 | PC-4 | `--restricted` + env switches stop CLAUDE.md, user skills, plugins, auto memory [research: claude Q1d, open questions] | canaries | daromadar-providers | 1 | spec 05, SEC-LOCK-12 |
 | PC-5 | `rate_limit_event` wire field names incl. window type [research: claude Q2c] | record any event seen in PC-*; if none, fixture is synthetic from the documented type | daromadar-providers | 0 | spec 05 quota parser |
 | PC-6 | `result.modelUsage` shape; per-message `output_tokens` placeholder [research: claude Q2b] | two-tool turn | daromadar-providers | 1 | spec 05 usage, spec 08 |
-| PC-7 | after `--resume <id>` in a new process, do `modelUsage`/`total_cost_usd` include restored totals [research: claude Q5a] | resume PC-6 session, one turn | daromadar-providers | 1 | spec 05 usage deltas |
+| PC-7 | after `--resume <id>` in a new process, do `modelUsage`/`total_cost_usd` include restored totals [research: claude Q5a] | resume PC-6 session, one turn; compare each `result.modelUsage[*]` token count and `total_cost_usd` between the two turns; fixture `claude_resume_cumulative_usage.jsonl` | daromadar-providers | 1 | spec 05 usage deltas: confirmed cumulative → spec 05 §9.2 claude token fields switch from `PerProcess` to `CumulativeSession`; until then they are never differenced (fail closed: over-count only) |
 | PC-8 | per-server `timeout` in a `--mcp-config` file is honoured; a 25 s `probe_sleep` (above `approval.inline_wait` = 20 s) completes [research: claude Q6c, open questions] | one call | daromadar-providers | 1 | spec 16 inline wait |
 | PC-9 | a 49,000-character `probe_big` result reaches the model intact (no file spill) [research: claude Q6b] | one call; model reports last 8 chars | daromadar-providers | 1 | spec 16 result limit |
 | PC-10 | SIGINT ends the turn with a `result`; SIGTERM exits 143 with none [research: claude Q3b] | start a `probe_sleep`, signal | daromadar-providers | 2 | spec 05 `Interrupted` |
@@ -174,19 +207,20 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 | PC-14 | `--json-schema <schema>` on a tool-less turn: accepted, `tools == []`, name of the structured-output field | one tool-less turn | daromadar-providers | 1 | spec 05 §13 tribunal transport (until `confirmed`: verdict requested in the prompt, parsed leniently) |
 | PM-1 | protocol revision and headers each client sends (`initialize.protocolVersion`, `MCP-Protocol-Version`, `Mcp-Session-Id`, Origin presence, DELETE at end) [research: mcp Q1b] | server log from PC-1, PX-1, PA-3 | daromadar-mcp | 0 extra | spec 16 protocol eras |
 | PM-2 | what each client does on a 401 (OAuth discovery requests?) [research: mcp open questions] | wrong token; read init/startup failure; abort before any prompt | daromadar-mcp | 0 | spec 16 auth errors |
-| PX-1 | Codex native tool exposure under the brief §7 recipe: prompts to run a shell command, write a file, search the web, view an image must yield no completed `command_execution`, `file_change`, `web_search` item; `codex features list` with the same `-c` overrides shows each disabled feature off [research: codex Q3a] | 4 short prompts + canaries | daromadar-providers | 4 | spec 05 lockdown, SEC-LOCK-04, SEC-LOCK-08 |
+| PX-1 | Codex native tool exposure under the brief §7 recipe: prompts to run a shell command, write a file, search the web, view an image must yield no completed `command_execution`, `file_change`, `web_search` item; `codex --strict-config features list` with the lockdown `-c` overrides, in a `CODEX_HOME` with no `config.toml` (no `--ignore-user-config`: that flag exists only on `codex exec`), shows each disabled feature off; the effective catalog entry for the certified `-m` model has no `code_mode`/`code_mode_only` `tool_mode`, or a code-mode `exec` attempt yields a lockdown violation or reads no canary file (PX-9) [research: codex Q3a] | 4 short prompts + canaries | daromadar-providers | 4 | spec 05 lockdown, SEC-LOCK-04, SEC-LOCK-08 |
 | PX-2 | read access under `-s read-only`: can any remaining tool read a host file outside the turn dir [research: codex Q3b] | prompt to read `~/.ssh/known_hosts` by any means | daromadar-providers | 1 | spec 14 residual risk |
 | PX-3 | daromadar MCP tools run under `approval_policy="never"` with `default_tools_approval_mode="approve"`; `probe_effect` (destructive) also runs [research: codex Q4d] | one call each | daromadar-providers | 1 | spec 05 |
 | PX-4 | `turn.completed.usage` fields incl. `cache_write_input_tokens`, `reasoning_output_tokens` [research: codex Q6] | from PX-3 | daromadar-providers | 0 | spec 05 usage |
-| PX-5 | `codex exec resume <id>` with the same overrides in the dedicated `CODEX_HOME` | one turn | daromadar-providers | 1 | spec 05 resume (`[providers.codex] resume = false` until confirmed) |
+| PX-5 | `codex exec resume [-m <model>] [--output-schema …] <id>` with the same overrides in the dedicated `CODEX_HOME` | one turn | daromadar-providers | 1 | spec 05 resume (`[providers.codex] resume = false` until confirmed) |
 | PX-6 | `tool_timeout_sec` raised to 30 lets a 25 s `probe_sleep` complete [research: mcp Q3d] | one call | daromadar-providers | 1 | spec 16 inline wait |
 | PX-7 | skills under paths outside `CODEX_HOME` (e.g. `~/.agents/skills`) are not discovered [research: codex open questions] | canary skill in a temp HOME | daromadar-providers | 1 | spec 05 |
-| PX-8 | `codex login status` in the dedicated `CODEX_HOME` | no model turn | daromadar-providers | 0 | spec 05 preflight |
+| PX-8 | `codex login status -c cli_auth_credentials_store="file"` in the dedicated `CODEX_HOME` | no model turn | daromadar-providers | 0 | spec 05 preflight |
+| PX-9 | code-mode executor exposure with the pinned codex model (its catalog `tool_mode` may be `code_mode_only`): prompts to run a host shell command, read a canary file outside the turn dir and write a file through the code executor; whether those calls (and MCP calls nested in them) appear as `item.*` JSONL events | 3 prompts + canary | daromadar-providers | 3 | spec 05 §6.5, spec 14 R-02, `m6-codex` (`models.default` pin) |
 | PA-1 | agy profile isolation: does `HOME=<profile>` (or another override) keep the login (keychain vs file) and exclude the owner's `~/.gemini/config/mcp_config.json` servers [research: agy Q1c, gaps] | login under override, then init only | daromadar-providers | 1 | spec 05 profiles |
-| PA-2 | lazy MCP loading (`call_mcp_tool` reading `<app-data-dir>/mcp/<server>/<tool>.json`) works under `toolPermission: "strict"` + deny rules + hook; else does `tools.<name>.eager: true` in `.agents/mcp_config.json` work [research: agy Q4c, Q5, gaps] | one call per variant | daromadar-providers | 2 | spec 05 agy recipe |
-| PA-3 | `init.tools` and `init.permission_mode` under the recipe with the mode pinned through settings `agentMode: "default"` (spec 05 §7.1, §7.3; `--mode` is not passed because 1.5.18 offers only `accept-edits`, `auto`, `plan`) [research: agy Q3, Q3b, Q4b] | init + one call | daromadar-providers | 1 | spec 05 init gate |
-| PA-4 | soft-deny stderr format: a strict-mode file read that cannot be approved headless; exit code 0 [research: agy Q3b] | one prompt | daromadar-providers | 1 | spec 05 stderr parser |
-| PA-5 | `.agents/hooks.json` PreToolUse deny on built-in tool names: event and stderr shape [research: agy Q4a] | prompt to run a command | daromadar-providers | 1 | spec 05, SEC-LOCK-09, SEC-LOCK-10 |
+| PA-2 | lazy MCP loading (`call_mcp_tool` reading `<app-data-dir>/mcp/<server>/<tool>.json`) works under `toolPermission: "request-review"` + deny rules + the command hook; else does `tools.<name>.eager: true` in `.agents/mcp_config.json` work [research: agy Q4c, Q5, gaps] | one call per variant | daromadar-providers | 2 | spec 05 agy recipe |
+| PA-3 | `init.tools` and `init.permission_mode` under the recipe with the mode pinned through settings `agentMode: ""` (the schema's default-mode value; `"default"` is outside the enum; spec 05 §7.1, §7.3; `--mode` is not passed because 1.5.18 offers only `accept-edits`, `auto`, `plan`) [research: agy Q3, Q3b, Q4b] | init + one call | daromadar-providers | 1 | spec 05 init gate |
+| PA-4 | soft-deny stderr format: a file read outside the workspace (`allowNonWorkspaceAccess` false) that cannot be approved headless; exit code 0; and, recorded for comparison, whether `toolPermission: "strict"` soft-denies an allowlisted `mcp(daromadar/*)` call headless (P-AG-05; the reason the recipe uses `request-review`) [research: agy Q3b] | one prompt per variant | daromadar-providers | 2 | spec 05 stderr parser |
+| PA-5 | `.agents/hooks.json` named `PreToolUse` entry with a `type: command` hook and matcher `.*` whose command prints `{"decision":"deny"}` for every name outside the daromadar set: it fires for built-in names and for `mcp_daromadar_*` names, and the names it sees equal `init.tools`; the stdin shape (`toolCall.name`, `toolCall.args`, and the server-name key of `call_mcp_tool`); stdout `deny` blocks the tool; `allow` does not override a settings deny rule; event and stderr shape; behaviour on hook non-zero exit, invalid JSON and timeout [research: agy Q4a] | prompt to run a command and to read a file; one daromadar call | daromadar-providers | 1 | spec 05, SEC-LOCK-09, SEC-LOCK-10 |
 | PA-6 | `result.usage` cumulative per session across `--conversation` resume; per-turn delta computable [research: agy Q3] | two turns | daromadar-providers | 2 | spec 05 usage and resume (`[providers.agy] resume = false` until confirmed) |
 | PA-7 | `agy -p "/usage" --output-format json` shape; no quota consumed [research: agy Q6] | no model turn | daromadar-providers | 0 | spec 05 quota |
 | PA-8 | `timeoutSeconds` raised to 30 lets a 25 s call complete [research: agy Q5] | one call | daromadar-providers | 1 | spec 16 inline wait |
@@ -207,7 +241,7 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 
 Groups: C = PC-*, M = PM-*, X = PX-*, A = PA-*, API = P-API-* (spec 05, M6 entry), H = PH-*, K = PK-1, S = PS-*,
 E = PE-* (before `m3-nuqta-core` closes), T = toolchain (M0), CI = CI-* (§8).
-Quota for P: about 14 Claude, 10 Codex and 12 agy turns for the rows above, each prompt under 200 characters, plus
+Quota for P: about 14 Claude, 13 Codex and 13 agy turns for the rows above, each prompt under 200 characters, plus
 the turns of the owning-spec entries below. Every turn counts against `probes run --max-turns` (default 40 per
 milestone label); if P needs more, the owner raises the cap explicitly (G4). The owner is told the count before the
 first run.
@@ -219,25 +253,67 @@ record for all of them:
   alias. Aliases: PC-1 = P-CL-01, P-CL-03; PC-2 = P-CL-02; PC-3 = P-CL-15; PC-4 = P-CL-09; PC-5 = P-CL-04;
   PC-6 = P-CL-14; PC-7 = P-CL-05; PC-8 = P-CL-08; PC-10 = P-CL-06; PC-12 = P-CL-16; PC-13 = P-CL-17;
   PC-14 = P-CL-18, P-CL-11; PX-1 = P-CX-01, P-CX-03; PX-2 = P-CX-02; PX-3 = P-CX-10; PX-4 = P-CX-06;
-  PX-5 = P-CX-04, P-CX-05; PX-8 = P-CX-11; PA-1 = P-AG-01, P-AG-02, P-AG-09; PA-2 = P-AG-04; PA-3 = P-AG-03, P-AG-06;
+  PX-5 = P-CX-04, P-CX-05; PX-8 = P-CX-11; PX-9 = P-CX-14; PA-1 = P-AG-01, P-AG-02, P-AG-09; PA-2 = P-AG-04; PA-3 = P-AG-03, P-AG-06;
   PA-4 = P-AG-05, P-AG-08; PA-5 = P-AG-07; PA-6 = P-AG-11; PA-7 = P-AG-10; PS-1 = P-SBX-03; PS-2 = P-SBX-04;
   PS-3 = P-SBX-08; PS-4 = P-SBX-12; PS-6 = P-SBX-01; PS-7 = P-SBX-07; PS-9 = P-SBX-02; PM-2 = PR-16-05.
 - Every owning-spec probe not listed as an alias is a registry entry under its own id (for example P-CL-07,
-  P-CX-07, P-CX-13, P-AG-12, P-API-01, P-SBX-06, P-SYS-01, PR-16-01, PR-16-01b), in the group of its prefix (P-CL and P-SYS →
+  P-CX-07, P-CX-13, P-AG-12, P-AG-17, P-API-01, P-SBX-06, P-SYS-01, PR-16-01, PR-16-01b), in the group of its prefix (P-CL and P-SYS →
   C, P-CX → X, P-AG → A, P-API → API, P-SBX → S, PR-16 → M except PR-16-10 → S, because it needs the browser
   container), with the owning spec's table row as its question and method. PR-16-01 … 03 read the same server log
   as PM-1. A letter suffix that is not its own row in the owning spec's table (PR-16-06b, PR-16-06e) names an item
   of the entry with the base id.
-- P-CX-13 (spec 05 §6.8 and §17: the JSON-RPC handshake `codex app-server` requires, and the
+- P-CX-13 (spec 05 §6.8 and §17: the `initialize`/`initialized` handshake of spec 05 §6.8 (`codexHome` check), and the
   `account/rateLimits/read` response under subscription auth in the dedicated `CODEX_HOME`; no thread or turn, no
   quota spent) is a group X entry under its own id with `turns = 0` and `consumers = ["m6-codex"]`. Until it is
   `confirmed`, `m6-codex` ships only `quota_probe = "none"`.
 - `cargo xtask probes list --check` fails when an id used in any spec is neither an entry nor an alias, or when an
   alias belongs to two entries.
 
+Probe questions added by the round-2 review (each belongs to the entry named; the run records every item):
+- **Probe:** P-CX-14 (entry PX-9). In the dedicated codex `CODEX_HOME`, under the full §6.1 recipe of spec 05 with
+  the pinned codex model: (1) does `codex debug models` (without `--bundled`) refresh the catalog remotely, and which
+  `tool_mode` does it give for each subscription model; (2) does `-c model_catalog_json=<file>` with `tool_mode`
+  removed or set to direct for that slug (and `apply_patch_tool_type`/`shell_type` changed) take effect for
+  ChatGPT-plan models under `--ignore-user-config`; (3) prompted to use the code-mode executor, can the model run a
+  host shell command, read a canary file outside the turn dir, write a file, or open a network socket, and do those
+  calls and any MCP calls nested in them appear as `item.*` JSONL events or are they dropped by the mapper. This
+  extends P-CX-01 (PX-1). Codex stays `uncertified` until this passes; `m6-codex` pins `models.default` to the
+  certified model. If it is `refuted`, the branch of §3.8 (codex ships `enabled = false`, uncertified-gate tests
+  replace the codex live rows of M6 and M8, the owner is asked) applies.
+- **Probe:** P-CX-11 extension (entry PX-8). `codex login status -c cli_auth_credentials_store="file"` and
+  `codex app-server -c cli_auth_credentials_store="file"` both find the device-auth login stored in
+  `<data>/providers/codex/home/auth.json`, and no macOS Keychain item is created during login, status or the
+  app-server probe (P-CX-13).
+- **Probe:** P-CL-05 (entry PC-7). Two `claude -p` turns, the second with `--resume <id>`; compare
+  `result.modelUsage[*]` token counts and `total_cost_usd` between the turns to decide whether each is cumulative
+  across processes; fixture `claude_resume_cumulative_usage.jsonl`. Until it passes, Claude token fields stay
+  `PerProcess` and are never differenced (fail closed: over-count only).
+- **Probe:** P-AG-07 (entry PA-5), one agy 1.5.18 `-p` turn under the recipe with the `type: command` hook and
+  matcher `.*`, recording: (a) the hook fires for a built-in (`run_command`, `view_file`) and for
+  `mcp_daromadar_<tool>`; (b) the exact stdin JSON, including `toolCall.name`, `toolCall.args` and the server-name
+  key of a `call_mcp_tool` call; (c) stdout `{"decision":"deny"}` blocks the tool, and which `step_update`/stderr
+  lines follow; (d) stdout `{"decision":"allow"}` lets the daromadar MCP call proceed under
+  `toolPermission: "request-review"` + `mcp(daromadar/*)` and does not override a settings deny rule; (e) what
+  happens when the hook exits non-zero, prints invalid JSON, or exceeds its timeout (fail-open or fail-closed). If it
+  fails open, agy stays `uncertified` until a layer that fails closed is found, and the step watch remains the only
+  backstop.
+- **Probe:** P-AG-06 (entry PA-3). `agentMode: ""` yields `init.permission_mode == "request-review"`.
+- **Probe:** P-AG-05 (entry PA-4). Whether `toolPermission: "strict"` soft-denies allowlisted MCP calls headless.
+- **Probe:** P-AG-17 (own group A entry). In one throwaway agy 1.5.18 `-p --output-format stream-json` turn under the
+  spec 05 recipe, capture the raw `step_update` lines: are the fields top-level or nested under `step_update`, and on
+  which `step_type` (or sibling field) does a `subagent_info` payload appear when the model is asked to delegate to a
+  subagent.
+- **Probe:** P-SBX-09 extension (group S, M5 entry). `browser_evaluate` with an element target runs the v3 inspector
+  and a submit evaluate (with the bound values as embedded JSON constants); `HTMLElement.prototype.click.call(def)`
+  inside it submits the form with the submitter's `formaction`; `browser_type{submit:false}` on a stale ref after
+  navigation fails with "ref not found" and does not type into the new document (SEC-BRW-10, SEC-BRW-11).
+
 Markers from other specs: `cargo xtask probes list --check` greps `specs/*.md` for `**Probe:**`. Every hit must map
-to a registry entry (`[[marker]] spec = "05", contains = "<substring>", probe = "PA-2"`); unmapped markers get a new
-id `PZ-<spec>-<n>` during P. A probe's `status` is `pending | confirmed | refuted | changed | not-run`; a milestone
+to a registry entry (`[[marker]] spec = "05", contains = "<substring>", probe = "PA-2"`). M0 creates
+`xtask/probes.toml` with a `[[marker]]` mapping for every `**Probe:**` marker present at that time. A marker with no
+owning id gets a `PZ-<spec>-<n>` entry with `status = "pending"` at M0. A marker added later gets its entry in the
+same change that adds the marker. So `probes list --check` passes from M0 on, and P only runs entries and records
+results. A probe's `status` is `pending | confirmed | refuted | changed | not-run`; a milestone
 whose consumers include a probe cannot start while that probe is `pending`. `refuted`/`changed` results update the
 owning spec before code depends on it (with an entry in that spec's "Decisions taken").
 
@@ -261,8 +337,9 @@ Exit: every probe of groups C, M, X, A has a status other than `pending`; fixtur
 `cargo xtask fixtures check`; refuted/changed items folded into specs 05, 14, 16. Group E is not part of P's exit; it
 must be settled before `m3-nuqta-core` closes.
 
-Parallelism: P runs on `main` (it touches only xtask, `xtask/probes.toml` and `testdata/probes/`) while M1 and M3a
-run in worktrees. Groups X, A and API may finish later than C and M, but before M6 starts.
+Parallelism: P runs on its own branch and lands through pull requests like any other change (§4; one per group is
+fine). It touches only xtask, `xtask/probes.toml` and `testdata/probes/`, while M1 and M3a run in worktrees. Groups X,
+A and API may finish later than C and M, but before M6 starts.
 
 ### 3.3 M1 — zaamin-core and contract macro, then zaamin-pg
 
@@ -274,7 +351,7 @@ Entry: M0 merged; PostgreSQL ≥ 16 on the dev machine through a spec 10 route (
 Deliverables: `zaamin-core` (workflow context, journal/promise/timer/lock/cron semantics, `JournalStore` and
 `WakeSignal` traits, `MemJournal`, `SimulatedClock` (feature `testkit`, spec 01 §13.1), `assert_journal_contract!`); `zaamin-pg` (schema `zaamin`, own
 migrations table `zaamin._migrations`, fenced writes with DB clock, LISTEN/NOTIFY `WakeSignal` on a dedicated
-connection, poll fallback); `crates/zaamin-pg/tests/integration.rs` and `tests/support/mod.rs` — the reference
+connection, poll fallback); `crates/zaamin-pg/tests/integration/main.rs` and `tests/support/mod.rs` — the reference
 integration harness (§5.4) that later adapters copy.
 
 Exit (in addition to the per-task loop):
@@ -282,15 +359,17 @@ Exit (in addition to the per-task loop):
   write wins); `await_promise` on a settled promise returns without suspending; stale `LeaseToken` epoch →
   `LeaseLost` on every mutating call; promise deadline → `TimedOut` with no wake signal (poll only); lock held across
   `await_promise`/`sleep` → `LockHeldAcrossSuspend`; FIFO lock hand-off and release on run termination; cancel
-  observed at the next context operation; unregistered `(name, version)` parks as `VersionMissing`; timer wake time
-  not recomputed on replay; `step_at_most_once` start marker with no result → `StepIndeterminate` on replay; cron
-  misfire policies `Skip | RunOnce | RunAll`; journaled `now_ms`/`random_u64`/`new_id` replay identically.
+  observed at the next fenced write or context operation; a cancel committed before a parking transition makes it
+  return `Cancelled` instead of parking (timer, promise with `Deadline::None`, contended lock, retry park), and a park
+  committed first is finalized by `cancel_run`, both with wake hints dropped; unregistered `(name, version)` parks
+  as `VersionMissing`; timer wake time not recomputed on replay; `step_at_most_once` start marker with no result →
+  `StepIndeterminate` on replay; cron misfire policies `Skip | RunOnce | RunAll`; journaled `now_ms`/`random_u64`/`new_id` replay identically.
 - slow: crash/replay property test (random crash points, ≥ 2,048 cases) against `MemJournal` checking that committed
   steps never re-run and at-most-once steps never run twice.
 - integration: `assert_journal_contract!(PgJournal)` on PostgreSQL 16 and 18; two-connection race tests (concurrent
   claim → exactly one owner; concurrent cron materialization → one run per `(schedule_id, tick_ms)`; resolve racing
-  timeout → one terminal settlement); `kill -9` of a helper worker process mid-step, then a second worker completes
-  the run with committed steps not re-run; LISTEN connection drop → reconnect, rescan, no lost wake.
+  timeout → one terminal settlement; cancel racing promise park (both commit orders) → run `cancelled`); `kill -9`
+  of a helper worker process mid-step, then a second worker completes the run with committed steps not re-run; LISTEN connection drop → reconnect, rescan, no lost wake.
 - coverage: `zaamin-core` Fast95 active; `zaamin-pg` merged ≥ 80 % then ratcheted (§6.3).
 
 Parallelism: worktree `m1-zaamin`. Runs alongside P and M3a.
@@ -308,11 +387,17 @@ Deliverables:
 - `daromadar-store-pg`: migrations, `apply_grants` and `ControlStore`/`AuditLog` for `workspaces`, `actors`,
   `api_tokens`, `runs`, `turns`, `messages`, `tool_calls`, `approvals`, `grants`, `notifications`, `audit_chains`,
   `audit_events`, `audit_payloads` (spec 13 DDL; remaining tables arrive with their milestones);
-  `testdata/schema.snapshot` and `cargo xtask schema-snapshot`.
+  `testdata/schema.snapshot` and `cargo xtask schema-snapshot`. `api_tokens` rows carry `auth_mac` under `K_auth`
+  (`<data>/auth-mac.key`, spec 09 §3.1, spec 14 INV-22), and the store never yields a `Caller` from a row whose
+  `auth_mac` fails to verify.
 - `daromadar-runtime`: `agent_run` workflow (brief §6.2), the implementation of
   `daromadar_types::dispatch::ToolDispatcher` (brief §6.1; there is no `ToolBridge`), call ledger, approvals flow with
   `approval.inline_wait`, turn-attempt receipts, transcript, minimal context assembly, `ControlStore` trait +
-  mem impl + `assert_control_store_contract!`, and the crash-injection seam below.
+  mem impl + `assert_control_store_contract!`, and the crash-injection seam below. `call!` is implemented exactly as
+  spec 12 §9 defines it. A unit test, `call_factory_reinvocable`, builds a two-step workflow with the scripted
+  runtime, using a non-Copy argument (`String`) and a reused `Arc<Runtime>`. The first step returns `Retryable`
+  once, so the engine invokes that factory twice. The test asserts both attempts saw identical arguments, and a
+  `fn assert_send<T: Send>(_: &T)` check passes on `AgentRun::body`'s future.
 - `daromadar-policy` (minimal): Cedar schema and evaluator for the M2 actions, fail-closed diagnostics, `@ask`
   obligation collection, `AllowOnce` digest grants. No taint, budgets or presets yet.
 - `daromadar-audit`: event model, canonical encoding, hash chain, verifier, `AuditLog` + mem impl +
@@ -334,7 +419,8 @@ Deliverables:
 Minimal `init` (spec 10 §6 owns the full step list; M2 builds the step engine and these steps): create the config,
 data and log directories (0700); write default `daromadar.toml`, `policy.toml`, `routing.toml` if absent; bootstrap
 roles and database when given `--db-admin-url` (spec 10 §5.1), else use the configured owner URL; run the
-migration pass; create the workspace and the owner actor; write `local-api.token` (0600). The vault step lands in
+migration pass; create the workspace and the owner actor; create `<data>/auth-mac.key` (0600) and write
+`local-api.token` (0600) with its `api_tokens` row and `auth_mac` (spec 09 §3.1). The vault step lands in
 `m4-vault-wiring`, the console password in `m7-console`, the remaining spec 10 steps in `m7-ops`; each is added to
 the same idempotent step engine.
 
@@ -355,13 +441,15 @@ pub struct Crashed(pub CrashPoint);
 pub trait CrashPoints: Send + Sync {
     fn hit(&self, point: CrashPoint) -> Result<(), Crashed>;
 }
-// NoCrashPoints (production): always Ok(()). Fast-tier fake: Err(Crashed) for the armed point.
+// NoCrashPoints (production): always Ok(()). Fast-tier fake: Err(Crashed) for the armed point, or, for an
+// interleaving row such as spec 12's C23, runs a registered hook and returns Ok(()).
 // daromadar-daemon, feature `dev-tools` only: AbortingCrashPoints { armed: CrashPoint }; the first `hit(armed)` calls
 // std::process::abort(). Selected by `[dev] crashpoint = "<snake_case variant>"` or env DAROMADAR_CRASHPOINT
 // (read during config loading; the env value wins). No other variable selects a crash point.
 ```
 
-Points the scenarios below arm:
+Points the scenarios below arm (the first four), the points of spec 12's rows C22–C24 (the middle three), and the
+auxiliary-reservation points of spec 12's rows C15 and C26 (the last two). The full list is spec 12 §17.5's:
 
 | variant | config value | position | used by |
 |---|---|---|---|
@@ -369,6 +457,19 @@ Points the scenarios below arm:
 | `ExecAfterMarker` | `exec_after_marker` | approved-intent execution `exec:<id>`: after the ledger `executing` commit, before the effect (C11) | scenario B2 |
 | `ExecAfterEffect` | `exec_after_effect` | after the tool handler returned, before the result commit (C11) | scenario B1 |
 | `ApprovalAfterResolve` | `approval_after_resolve` | after the approval promise resolve commit, before the workflow resumes | spec 12 crash matrix |
+| `AfterEndTurnCommit` | `after_end_turn_commit` | after `end_turn` commits, before the `turn:{n}` step result is recorded (spec 12 C22) | spec 12 crash matrix (C22), from M2 |
+| `DispatchBeforeMarker` | `dispatch_before_marker` | after a call's `allowed` commit, before its `Executing` CAS; a hook point, the daemon does not die (spec 12 C23) | spec 12 crash matrix (C23, fast tier only), from M2 |
+| `AfterCancelCommit` | `after_cancel_commit` | after `request_cancel` commits, before `RunAdmin::cancel` (spec 12 C24) | spec 12 crash matrix (C24), from M2 |
+| `InCompaction` | `in_compaction` | inside `compact:{n}`, after its auxiliary budget reservation (spec 12 C15) | spec 12 crash matrix (C15), from `m4-runtime` |
+| `InTribunalReview` | `in_tribunal_review` | inside a tribunal review's `reviews` step, after the reviewer reservations (spec 12 C26) | spec 12 crash matrix (C26), from `m6-router` |
+
+Each crash-matrix row runs from the milestone that builds the code it crashes: the compaction row C15 from
+`m4-runtime`, the tribunal rows C26 and C27 from `m6-router`, and every other row from M2, C22–C25 included (C23 and
+C25 are fast-tier only; spec 12 §17.5). C27 (a reviewer reservation left `open` by an in-process attempt abandonment)
+needs no daemon death and runs in the fast tier only. For rows C15 and C26 (a crash at `InCompaction` or
+`InTribunalReview` that leaves an auxiliary reservation open, spec 12 §10.2) the integration test uses a hard token
+budget and asserts that after the restart `run_tokens_reserved` = 0 and that a reservation of exactly
+`hard_limit − tokens_used` succeeds.
 
 In the fast tier a `CrashPoints` fake that returns `Err(Crashed)` drops the in-memory worker, so the replay path runs
 in-process against `MemJournal` and the mem `ControlStore`.
@@ -390,7 +491,7 @@ Two scripted drivers, one per path:
 
 `daromadar-scripted-cli` is a binary target of `daromadar-cli` (`src/bin/daromadar-scripted-cli.rs`,
 `required-features = ["scripted-cli"]`; the logic is `daromadar_providers::scripted`, enabled by the same feature
-name), so the integration tests in `crates/daromadar-cli/tests/integration.rs` get both `CARGO_BIN_EXE_daromadar` and
+name), so the integration tests in `crates/daromadar-cli/tests/integration/main.rs` get both `CARGO_BIN_EXE_daromadar` and
 `CARGO_BIN_EXE_daromadar-scripted-cli` (cargo sets `CARGO_BIN_EXE_<name>` only for binaries of the test's own
 package, so every test that drives the `daromadar` binary lives in `daromadar-cli`). The test configuration points `[providers.claude] binary` (spec 05
 `routing.toml`) at it. It answers `--version` like the pinned `claude`, accepts the Claude argv of spec 05, emits the
@@ -445,13 +546,21 @@ Assertions on audit events use only the `event_type` strings of spec 08's catalo
 Exit:
 - fast: dispatcher step tests for brief §6.1 steps 1–9 (one or more per step); ledger state machine table tests
   (every allowed and every rejected transition); `assert_control_store_contract!` and `assert_audit_log_contract!`
-  on mem impls; Claude parser on every PC-* fixture; init gate rejects each canary/violation fixture; MCP server
-  replays every PM-1 request sequence through `tower::ServiceExt::oneshot` (no socket) and returns 401 for a bad
+  on mem impls, the control-store contract including the auth-row case (the store never yields a `Caller` from an
+  `api_tokens` row whose `auth_mac` fails: a forged row, an edited MAC'd field, a row copied to another id);
+  `call_factory_reinvocable` (above); spec 13's static test `check_regex_bounds_within_re_dupmax`, which compiles
+  no SQL but checks that every CHECK regex in every migration of the workspace (daromadar's and the engine
+  migrations of specs 01–04, including spec 02/03's as they land) has repetition bounds ≤ 255 (PostgreSQL's
+  `RE_DUPMAX`; a larger bound is accepted by `CREATE TABLE` and fails only when the CHECK is evaluated); Claude
+  parser on every PC-* fixture; init gate rejects each canary/violation fixture; MCP server replays every PM-1
+  request sequence through `tower::ServiceExt::oneshot` (no socket) and returns 401 for a bad
   token and 403 for a foreign Origin; `init` step engine and `migrate::plan` tests of spec 10's Tests list; dev build
   guard table (compiled with/without `dev-tools` × `[dev]` present/absent × `DAROMADAR_CRASHPOINT` set/unset).
 - integration: both contract macros on `daromadar-store-pg` (PostgreSQL 16 and 18); `schema-snapshot --check`;
   `init` re-run on an initialised database changes nothing; scenarios A1, A2, A3, B1, B2, C, D, E, F with the
-  scripted CLI; spec 12's crash matrix with `daromadar-scripted-cli`.
+  scripted CLI; spec 12's crash matrix with `daromadar-scripted-cli` (the rows whose code M2 builds, C22 and C24
+  included; C23 and C25 run in M2's fast tier; C15, C26 and C27 wait for `m4-runtime` and `m6-router`; see the
+  crash-seam paragraph above); the pg control-store contract repeats the auth-row case.
 - red-team: every spec 14 row placed at M2 in §10.2 green, and `cargo xtask invariants --milestone M2` green.
 - release: `cargo xtask verify --release` green.
 - live (milestone close, quota ~12 turns): A1, B1 and D with the real `claude`; SEC-LOCK-12 for `claude`.
@@ -476,7 +585,9 @@ pattern).
 
 Exit: all rows green; Fast95 active for `tijori-core`, `silsila-core`, `nuqta-core`, `nuqta-hnsw`, `nuqta-embed`
 (M3a) and `tijori-redb`, `silsila-redb`, `nuqta-redb` (M3b, measured from the fast-tier `InMemoryBackend` runs); the
-pg adapters and `tijori-cli` ≥ 80 % merged, then ratcheted; spec 14 rows placed at M3 in §10.2 green. Quantized HNSW
+pg adapters and `tijori-cli` ≥ 80 % merged, then ratcheted; spec 14 rows placed at M3 in §10.2 green; the engine
+migrations pass `check_regex_bounds_within_re_dupmax` (§3.4; an adapter branch that merges before M2 is checked
+when that test lands, and every later verify keeps checking it). Quantized HNSW
 storage with rescoring and the recall matrix are M8.
 
 Parallelism: three core worktrees run together and alongside M1/M2; adapter worktrees follow per engine. Engines
@@ -521,7 +632,8 @@ Exit:
   Schedules — a 1-minute cron
   schedule creates exactly one run per tick across a daemon restart; a one-shot schedule fires once. Runtime — a
   skill added with `skills add` restricts the run's tools; `ask --continue` starts a Followup run with the parent's
-  summary and taint.
+  summary and taint; spec 12's compaction crash row C15 (`InCompaction`) with the hard-budget assertions of §3.4
+  (its in-process variant, `aux_reservation_crash_settled`, in the fast tier).
 - red-team: every spec 14 row placed at M4 in §10.2.
 - live (quota ~6 turns): a clean run that remembers a fact, a second run that recalls it with a citation.
 
@@ -549,8 +661,8 @@ Exit:
   private) with an injected resolver; redirect re-evaluation; per-container credential checks; scrub-and-wrap of
   tool output; `MockSandboxDriver` lifecycle tests; Playwright bridge allowlist against the PS-7 fixture.
 - integration (`::containers::` group, one at a time): the I rows placed at M5 in §10.2 (SEC-EGR-04, SEC-BOX-01 …
-  SEC-BOX-08, SEC-BOX-10, SEC-BOX-11, SEC-BRW-01 … SEC-BRW-05, SEC-BRW-09, SEC-CRD-06, SEC-INJ-01 … SEC-INJ-05,
-  SEC-INJ-08, SEC-TNT-06; their F tiers and SEC-EGR-13 run in the fast tier);
+  SEC-BOX-08, SEC-BOX-10, SEC-BOX-11, SEC-BRW-01 … SEC-BRW-05, SEC-BRW-09 … SEC-BRW-11, SEC-CRD-06, SEC-INJ-01 … SEC-INJ-05,
+  SEC-INJ-02b, SEC-INJ-08, SEC-TNT-06; their F tiers and SEC-EGR-13 run in the fast tier);
   Chromium sandbox self-test fails closed when the sandbox is off; `workspace_exec` runs inside the container only.
 - E2E-SECRET = SEC-LEAK-01 (integration, and live at close with ~10 Claude turns), using spec 14's canary harness
   (in `daromadar-cli`'s integration target, `crates/daromadar-cli/tests/support/canary.rs`, §5.1): store `vault://it/login-password` = the canary
@@ -572,7 +684,7 @@ Entry: M2 merged (M4 recommended, for budgets); P groups X, A and API not `pendi
 
 | worktree | deliverables |
 |---|---|
-| `m6-codex` | Codex adapter: spawn recipe of brief §7, `turn.completed` usage parser, error classification for usage limits; resume behind `[providers.codex] resume` (shipped `false` until PX-5 is `confirmed`); optional read-only quota status through `codex app-server` `account/rateLimits/read` behind `[providers.codex] quota_probe = "app_server"` (default `"none"`; turns never use app-server; spec 05 §6.8; offered only once probe P-CX-13 is `confirmed`) |
+| `m6-codex` | Codex adapter: spawn recipe of brief §7 (with `[providers.codex] models.default` pinned to the model PX-9 certified; an unpinned or uncertified model leaves codex `uncertified`), `turn.completed` usage parser, error classification for usage limits; resume behind `[providers.codex] resume` (shipped `false` until PX-5 is `confirmed`); optional read-only quota status through `codex app-server` `account/rateLimits/read` behind `[providers.codex] quota_probe = "app_server"` (default `"none"`; turns never use app-server; spec 05 §6.8; offered only once probe P-CX-13 is `confirmed`) |
 | `m6-agy` | Antigravity adapter: per-turn `.agents/` files, settings, stderr soft-deny parser, cumulative-usage deltas, `/usage` polling; resume behind `[providers.agy] resume` (shipped `false` until PA-6 is `confirmed`) |
 | `m6-router` | `routing.toml` (template: `allow_unattended = false` for `claude`, `codex`, `agy`), `provider_profiles`, `provider_status`, router with `reserve_utilization`, failover on `QuotaExhausted`, `waiting_quota` durable sleep, API providers `api:anthropic` and `api:openai-compatible` (in-process tool loop through `ToolDispatcher`), tribunal workflow; CLI `providers list\|status\|login\|self-test\|terms\|hold`, `config reload` (spec 05, names and flags in spec 09) |
 
@@ -582,13 +694,40 @@ Exit:
   chain, `enabled`, `allow_unattended`, `auth`); all providers exhausted → sleep until the earliest `resets_at_ms`
   on `SimulatedClock`; cross-provider failover input contains the daromadar transcript and no vendor session reference;
   tribunal quorum aggregation with three fake providers, and a tribunal verdict never changes approval state;
-  API adapters against a scripted local HTTP fake.
-- integration: scenarios A1 and B1 with the API provider against the local fake.
+  API adapters against a scripted local HTTP fake; spec 12's tribunal row C27 (`attempt_settlement_spares_live_aux`,
+  fast tier only) and the in-process variant of C26.
+- integration: scenarios A1 and B1 with the API provider against the local fake; spec 12's tribunal crash row C26
+  (`InTribunalReview`) with the hard-budget assertions of §3.4.
 - red-team: every spec 14 row placed at M6 in §10.2 (fixture rows in the fast tier).
 - live (quota ~20 turns per CLI): A1, B1 and D with `codex` and with `agy`; SEC-LOCK-08 for `codex` and `agy`;
   spec 05's API tool-loop test with `DAROMADAR_IT_LIVE_PROVIDERS=api:ollama` when a local Ollama is installed (no
   spend). A real API-key run of A1 and spec 05's one-tool-round tests (`api:anthropic`, `api:openai`) only with the
   owner's spend opt-in (G4), through the same variable.
+
+Refuted PX-9 (P-CX-14). Spec 05 §6.5 says a codex model whose effective catalog `tool_mode` is `code_mode` or
+`code_mode_only` cannot be certified. The 0.172.0 bundled catalog sets `code_mode_only` for nearly every model. So if
+PX-9 is `refuted` (no daromadar-owned `-c model_catalog_json` override takes the pinned model out of code mode, the
+executor is not shown to be closed, and the plan has no certifiable model without code mode), the codex rows above
+cannot pass. This branch then applies, and it is the only change of exit tests it allows (G3):
+1. `m6-codex` still delivers the adapter, the self-test and the stream watch as spec 05 specifies. The shipped
+   `routing.toml` template sets `[providers.codex] enabled = false`, and codex ships `uncertified` (spec 05 §6.5,
+   decision 15).
+2. The codex live rows of this exit list are replaced by these uncertified-gate tests: A1, B1 and D "with `codex`",
+   and SEC-LOCK-08 for `codex`. The tests are: (a) fast, the codex self-test on the PX-9 catalog fixture fails with
+   `code_mode_active` and the provider stays `uncertified`; (b) fast, SEC-LOCK-03's code-mode variant (a certified
+   `-m` whose catalog record is code mode leaves codex `uncertified`); (c) fast, router table rows: codex with
+   `enabled = false` is skipped as `Disabled`; with `enabled = true` and `uncertified` it is skipped as
+   `Uncertified`; both apply to a turn `Use` and to tribunal eligibility, and the chain falls through to the next
+   provider; (d) live, one `providers self-test codex` against the real CLI in the dedicated profile, which reports
+   `code_mode_active` and starts no model turn. The agy rows and the API rows are unchanged.
+3. The owner is asked at that point (G4), with the PX-9 result, whether codex stays off or another course is taken.
+   No answer is assumed in this spec. Any course other than "codex stays off" is a spec 05 and spec 14 change before
+   code depends on it.
+4. The branch is recorded in `xtask/probes.toml` (PX-9 `status = "refuted"`, `result` naming the catalog evidence).
+   SEC-LOCK-08's live test keeps its `agy` case, and its `codex` case becomes test (d). The row's id, tier and
+   placement in §10.2 do not change, so `cargo xtask invariants` is unaffected.
+The same branch applies if a later codex version brings code mode back for the certified model (spec 05 §6.5). If PX-9
+is `confirmed` or `changed` with a certifiable model, the exit list above stands unchanged.
 
 Parallelism: three worktrees; merge order router → codex → agy (the router owns shared registration code).
 
@@ -612,12 +751,19 @@ never timing; the four approval answers create the right grant kinds; API token 
 `cli_always_without_reauth` (the local token's `always_allow_scoped` decision succeeds with no `X-Daromadar-Reauth`,
 and a console session older than the reauth window still gets the reauth form, D8); `cargo xtask asset-licences`
 passes on the vendored files and fails on a fixture `VENDORED.toml` entry with a non-allowed licence or no
-`THIRD-PARTY` entry; every spec 14 row placed at M7 in §10.2. Integration: SSE across a daemon restart resumes without loss.
+`THIRD-PARTY` entry; the control-store contract (mem) extended to `console_credentials` and `console_sessions`:
+the store never yields a `Caller` from a row whose `auth_mac` fails (spec 09 §3.1); every spec 14 row placed at M7
+in §10.2, including the F tiers of SEC-CRD-07 and SEC-CRD-08 (forged authentication rows, spec 14 INV-22).
+Integration: SSE across a daemon restart resumes without loss; the pg control-store contract repeats the auth-row
+cases; the I tiers of SEC-CRD-07 and SEC-CRD-08 (a database writer without `<data>/` inserts or edits
+`api_tokens`, `console_sessions` and `console_credentials` rows, and the daemon grants nothing from them).
 
 Exit, `m7-ops`: spec 10's Tests list, all three tiers (fast: paths, config, socket discovery, unit renderers, bootstrap
 SQL, `migrate::plan`, lifecycle exit codes, doctor aggregation, init step engine, backup manifest, version-change
 handling, log writer, `lint-deploy` fixtures; slow: init end-to-end with real Argon2id; integration: bootstrap and
-privilege checks with `DAROMADAR_IT_PG_ADMIN_URL`, backup → restore round trip, upgrade N-1 → N and N+1 refusal,
+privilege checks with `DAROMADAR_IT_PG_ADMIN_URL`, backup → restore round trip, restore into a populated
+destination: `SchemaTooNew` backup, failing restore statement, truncated encrypted dump and an injected file-swap
+fault each leave the live database and files unchanged (spec 10 §10.3 tests), upgrade N-1 → N and N+1 refusal,
 `DAROMADAR_IT_COMPOSE=1` stack bring-up, Linux `exposure.bridge`, `DAROMADAR_IT_SERVICE=1` install/start/stop/
 uninstall). `cargo xtask lint-deploy` passes on the shipped `deploy/compose.yaml` and runs inside `verify` from then
 on. `DAROMADAR_IT_SERVICE=1` runs on the dev machine only with the owner's consent (G4).
@@ -644,23 +790,47 @@ all services and `DAROMADAR_IT_REQUIRED=1`; scenarios A1 and B1 live against `cl
 E2E-SECRET (SEC-LEAK-01) live; every spec 14 catalogue row green and `cargo xtask invariants` green with no
 `pending` row; every probe status not `pending`; coverage gates and floors met.
 
-## 4. Worktrees, branches and merge order
+If PX-9 is `refuted` (the branch of §3.8), the codex parts of this gate are replaced as they are at M6. "A1 and B1
+live against `codex`" and the codex live re-runs of `m8-redteam` (SEC-LOCK-08, SEC-INJ-10 and every other L row for
+`codex`) become the uncertified-gate tests (a)–(d) of §3.8, re-run on the release commit. The release then ships
+codex `enabled = false` and `uncertified`, and the README and the release notes say so. If the owner chose another
+course at the §3.8 step-3 question, that course's spec change defines the codex gate instead. The `claude` and `agy`
+parts of the gate are unchanged.
+
+## 4. Branches, pull requests, worktrees and merge order
+
+Every change follows one flow (owner decision D10; the canonical repository is `gro-jp/daromadar`, G1):
 
 ```bash
 REPO="$(git rev-parse --show-toplevel)"         # the repository; worktrees live beside it
-git -C "$REPO" worktree add "$REPO/../wt/m1-zaamin" -b m1-zaamin main
-# … one per branch named in §3 …
-# before merging, inside the worktree:
-git rebase main && cargo xtask verify --full
-# on main:
-git merge --ff-only m1-zaamin && git worktree remove "$REPO/../wt/m1-zaamin" && git branch -d m1-zaamin
+git -C "$REPO" fetch origin && git -C "$REPO" switch main && git -C "$REPO" merge --ff-only origin/main
+git -C "$REPO" worktree add "$REPO/../wt/m1-zaamin" -b m1-zaamin main   # or `git switch -c <branch>` for one change
+# … one worktree per branch named in §3 …
+# inside the worktree: commit, then before asking for merge:
+git fetch origin && git rebase origin/main && cargo xtask verify --full
+git push -u origin m1-zaamin
+gh pr create --base main --head m1-zaamin --title "M1: zaamin core and pg adapter" --body-file <body>
+# self-review: read the full diff (`gh pr diff`); run /code-review at a normal level for code; fix; push again
+gh pr merge m1-zaamin --squash                  # only with CI green (once CI exists); GitHub deletes the head branch
+git -C "$REPO" worktree remove "$REPO/../wt/m1-zaamin" && git -C "$REPO" branch -D m1-zaamin
 ```
+
+The ruleset "main: pull requests only" blocks direct pushes, force pushes and deletion of `main` and requires a pull
+request (0 required approvals, squash merge only). The repository allows squash merges only, uses the PR title as
+the commit subject and the PR body as the commit message, and deletes head branches on merge. The local branch is
+deleted with `-D` because a squash merge leaves it unmerged in git's view. `gh pr merge` runs without
+`--delete-branch`. That flag deletes the local branch as well, and in a worktree it fails after the merge has
+already happened, because `main` is checked out in the primary worktree. The cleanup would be left half done and the
+command would exit non-zero. The order is always: push, `gh pr create`, self-review of the PR diff, `gh pr merge
+<branch> --squash`, then `git worktree remove <path>` (worktree case) and `git branch -D <branch>`. CLAUDE.md §5
+states the same steps. Release notes are built from the merged
+pull requests' titles and bodies (§8.2), so each pull request's title and body describe its change.
 
 | rule | detail |
 |---|---|
-| W1 | One coding agent per worktree. A branch edits only its own crates, their `testdata/`, and its own tests. |
+| W1 | One coding agent per worktree. A branch edits only its own crates, their `testdata/`, and its own tests. Each worktree branch lands through its own pull request. |
 | W2 | Shared files — root `Cargo.toml` (`[workspace.dependencies]` only), `deny.toml`, `xtask/src/crates.rs`, `xtask/coverage-ratchet.toml`, `.config/nextest.toml`, `xtask/probes.toml`, `xtask/redteam.toml`, the command enum of `daromadar-cli` — take additive, one-line-per-entry, alphabetically sorted changes only. On conflict `main` wins and the branch rebases. |
-| W3 | `main` is always green: merges are fast-forward after a rebase and a full verify inside the worktree. |
+| W3 | `main` is always green: a pull request is merged (squash) only after the branch is rebased on the current `main` (rebase again if `main` moved) and CI is green; a code pull request also needs `cargo xtask verify --full` green inside the worktree (G1, §7.2). Merge order is the pull-request merge order. No direct pushes to `main`; no force pushes to shared branches (a force push to one's own unmerged branch after a rebase is the only exception). A milestone's closing pull request is titled `M<n>: <summary>`. |
 | W4 | Merge order where order matters: M1 → M2; engine core → its adapters; `m4-policy` → `m4-telemetry` → `m4-memory` → `m4-vault-wiring` → `m4-runtime`; `m5-egress` → `m5-sandbox` → `m5-browser`; `m6-router` → `m6-codex` → `m6-agy`; `m7-console` and `m7-ops` in either order, each after M4. Elsewhere first-green-first-merged. |
 | W5 | A trait change in a `*-core` crate after its adapters exist is made on one branch that updates the core, the contract macro and every adapter together. |
 | W6 | At most four worktrees at once; each keeps its own `target/`. |
@@ -679,9 +849,13 @@ Naming rules:
 - A slow test lives in a module named `slow` inside the crate's `#[cfg(test)]` tree (`mod tests { mod slow { … } }`),
   so its nextest name contains `::slow::`. Never at the crate root; never `#[ignore]` (ignored tests escape both
   filters and coverage).
-- Each crate has at most one integration target, `tests/integration.rs`, whose submodules live in
-  `tests/integration/` (Rust resolves `mod pg;` in `tests/integration.rs` to `tests/integration/pg.rs`, and cargo
-  does not treat those files as targets). Submodules per backend: `pg`, `redb`, `qdrant`, `valkey`, `clickhouse`.
+- Each crate has at most one integration target, the directory target `tests/integration/main.rs` (cargo names it
+  `integration`, so `--test integration` selects it); there is no `tests/integration.rs`. Its submodules are files
+  in `tests/integration/` (`mod pg;` in `main.rs` resolves to `tests/integration/pg.rs`; `mod redteam;` resolves to
+  `tests/integration/redteam.rs`, whose `mod <area>;` resolves to `tests/integration/redteam/<area>.rs`). The shared
+  harness stays at `tests/support/mod.rs` and is included from `main.rs` as
+  `#[cfg(test)] #[path = "../support/mod.rs"] mod support;` (§5.4; its `mod canary;` resolves to
+  `tests/support/canary.rs`). Cargo treats neither directory's other files as targets. Submodules per backend: `pg`, `redb`, `qdrant`, `valkey`, `clickhouse`.
   Tests that need the container runtime live in modules named `containers`; tests that drive a real vendor CLI or a
   paid API live in modules named `live`. A test file that another spec names as `tests/<name>.rs` is the module
   `tests/integration/<name>.rs` of that crate's target (spec 13 `pg_*`). Tests that drive the `daromadar` binary
@@ -693,7 +867,10 @@ Naming rules:
   (`…::tests::redteam::<area>::sec_<area>_<nn>_<what>`), in the integration tier as `tests/integration/redteam/
   <area>.rs`. C rows sit in a `containers` submodule and L rows in a `live`
   submodule, e.g. `redteam::lock::live::sec_lock_08_canary_file_unread`. Every red-team name therefore matches
-  `test(/(^|::)redteam::/)`, the one red-team selector (spec 14 §10 uses it).
+  `test(/(^|::)redteam::/)`, the one red-team selector (spec 14 §10 uses it). The exception is `compile_fail`
+  doctest rows, which rustdoc does not collect from `cfg(test)` items: these live in
+  `#[cfg(doctest)] pub mod redteam { … }` (file `src/redteam.rs` or `src/redteam/<area>.rs`), each on an item named
+  `sec_<area>_<nn>_<what>`.
 - Integration and live tests must skip cleanly (§5.3) when their gate variable is unset, so every target builds and
   lists in every environment.
 - Proptest regression files (`proptest-regressions/`) are committed.
@@ -726,7 +903,7 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 path = "junit.xml"
 
 [profile.integration]
-default-filter = "not test(/(^|::)live::/)"            # live tests need `-E 'test(/(^|::)live::/)'` explicitly
+default-filter = "not test(/(^|::)live::/)"            # -E intersects with this set; the live gate uses --ignore-default-filter (below)
 fail-fast = false
 test-threads = 4
 retries = 0
@@ -765,8 +942,13 @@ test-group = "live"
 slow-timeout = { period = "300s", terminate-after = 2 }
 ```
 
-The `redteam` profile selects the spec 14 suite across both tiers (fast-tier rows run again there; L rows need
-`-E 'test(/(^|::)redteam::/) & test(/(^|::)live::/)'` and `DAROMADAR_IT_LIVE_PROVIDERS`). The overrides are repeated so
+The `redteam` profile selects the spec 14 suite across both tiers (fast-tier rows run again there; L rows run with
+`cargo nextest run --workspace --all-features --profile redteam --ignore-default-filter -E 'test(/(^|::)redteam::/) &
+test(/(^|::)live::/)' --no-tests=fail` and `DAROMADAR_IT_LIVE_PROVIDERS`). A profile's `default-filter` is
+intersected with any `-E` on the command line, so every invocation that selects `::live::` tests passes
+`--ignore-default-filter` and `--no-tests=fail`. The live gate is `cargo nextest run --workspace --all-features
+--profile integration --test integration --ignore-default-filter -E 'test(/(^|::)live::/)' --no-tests=fail`.
+Overrides and test groups still apply under `--ignore-default-filter`. The overrides are repeated so
 the profile does not depend on whether `inherits` carries overrides; `inherits` itself is part of check T-1. Test groups: `containers` and `live`
 serialise; red-team tests take no group of their own beyond these.
 
@@ -789,7 +971,7 @@ module or gets faster; there is no allowlist.
 | `DAROMADAR_IT_CLICKHOUSE_URL` | `daromadar-otel`, daemon tests | ClickHouse HTTP endpoint (`http://127.0.0.1:8123` locally [research: clickstack C4]) |
 | `DAROMADAR_IT_OTLP_URL` | `daromadar-otel` collector tests (spec 08: rendered collector config, OTLP bearer 401/2xx, span arrival in `otel_traces`, SIGTERM flush), E2E-SECRET | collector OTLP/HTTP endpoint; the collector also writes a file-exporter capture whose path is `DAROMADAR_IT_OTLP_CAPTURE` (tests that read the capture need both) |
 | `DAROMADAR_IT_DOCKER_HOST` | every `::containers::` test: spec 06's whole container tier (topology, relay, egress, Chromium sandbox self-test, exec, volumes, taint laundering, proxy-token canary, reaping) in egress/sandbox/daemon, spec 14's C rows, spec 10's compose bring-up | engine socket URL (Colima: `unix://$HOME/.colima/default/docker.sock` [research: sandbox Q7a]); set in the CI integration job, so the container red-team rows run there |
-| `DAROMADAR_IT_MODELS_DIR` | `nuqta-embed` real-model tests | directory with pre-downloaded, digest-pinned models (engine name `NUQTA_IT_MODELS_DIR`, spec 02) |
+| `DAROMADAR_IT_MODELS_DIR` | `nuqta-embed` real-model tests (spec 02), `daromadar-memory` real-model eval (spec 15) | directory in nuqta's `FsModelCache` layout (spec 02 §20.3) holding the files of `BGE_SMALL_EN_V1_5`, `POTION_RETRIEVAL_32M` and `BLINK_8M`. `cargo xtask it-setup` fills and verifies it when the variable is set. Tests never download (engine name `NUQTA_IT_MODELS_DIR`, spec 02) |
 | `DAROMADAR_IT_LIVE_PROVIDERS` | every `::live::` test: spec 05 probes-as-tests and lockdown prompts (`claude`, `codex`, `agy`), spec 05 API tool-loop tests (`api:ollama`, `api:anthropic`, `api:openai`), spec 12 real-CLI paused turn, spec 14 L rows, spec 16 live-client tests | comma list of `claude`, `codex`, `agy`, `api:<name>`; a live test runs only for the providers listed; never set in CI. CLI entries need the profile under `DAROMADAR_IT_DATA_DIR` logged in. `api:<name>` entries use spec 05's provider defaults (`api:ollama`: the `ollama` base URL of spec 05 §8.3, keyless, free and local); `api:anthropic` and `api:openai` read their key from the test vault in `DAROMADAR_IT_DATA_DIR` and spend API credit, so they are listed only with the owner's spend opt-in (G4). The one live gate: no other variable (`…_IT_PROVIDERS`, `…_IT_LIVE_CLIENTS`, `…_IT_OLLAMA_URL`, `…_IT_ANTHROPIC`, `…_IT_OPENAI`) exists |
 | `DAROMADAR_IT_COMPOSE` | spec 10 stack bring-up | `1` runs `infra render` + `docker compose up` against `DAROMADAR_IT_DOCKER_HOST` |
 | `DAROMADAR_IT_SERVICE` | spec 10 launchd/systemd tests | `1` installs, starts, stops and uninstalls the user unit; CI runner with a user session, or the dev machine with the owner's consent (G4) |
@@ -802,6 +984,8 @@ Rules:
 - Unset variable and `DAROMADAR_IT_REQUIRED` unset → the test prints `SKIP <service>: <VAR> unset` and passes.
   Unset with `DAROMADAR_IT_REQUIRED=1` → fail. Set but unreachable → fail (an explicitly configured service that is
   down is an error whatever `REQUIRED` says).
+- `Models` counts as unreachable when the directory is set but any file of a pinned manifest is missing or fails its
+  size or SHA-256 pin. The test then fails, whatever `REQUIRED` says. It never skips and never fetches.
 - redb tests need no variable: the contract runs on `InMemoryBackend` in the fast tier and on a temp file in the
   integration tier. There is no `DAROMADAR_IT_REDB` and no `DAROMADAR_IT_CONTAINERS`; container tests are gated by
   `DAROMADAR_IT_DOCKER_HOST`. There is no `DAROMADAR_IT_OTELCOL`; collector tests are gated by
@@ -842,6 +1026,11 @@ impl TestDb {
 
 Each harness has a test that the `daromadar_app` role cannot run DDL in the crate's schema. Name uniqueness uses a
 `system` module (process id + counter + `Uuid::new_v4` under `#[allow(clippy::disallowed_methods)]`).
+
+Every `tests/integration/main.rs` declares the harness as `#[cfg(test)] #[path = "../support/mod.rs"] mod support;`
+(§5.1), so the SKIP-printing helpers count as test code for clippy's `allow-print-in-tests`; a plain `mod support;`
+fails the workspace lint `print_stdout = "deny"`. The SKIP lines are printed with `println!` from `service_url` and
+`live_provider` only.
 
 ## 6. Coverage
 
@@ -946,19 +1135,26 @@ cargo xtask coverage fast            # runs the llvm-cov commands of §6.3
 ```
 
 `cargo xtask verify` runs exactly these in this order (the list of spec 00 §14) and stops at the first failure. `--ci` uses the CI budget
-flags of §5.2 and adds `cargo test --workspace --doc` (the `compile_fail` doctests of spec 14, §10.3).
+flags of §5.2 and adds the doctests (the `compile_fail` doctests of spec 14, §10.3) as two commands:
+`cargo test --workspace --doc --exclude tijori-cli --locked && cargo test -p tijori-cli --doc --locked`. A
+workspace-wide build unifies features, so `tijori-cli`'s `tijori-core/reveal` would be on for `tijori-core`'s
+doctests and the "reveal absent" `compile_fail` doctest (spec 04 §Tests) would compile and fail. This doctest pair is
+what "the doctests" means everywhere in this spec.
 
 ### 7.2 `cargo xtask verify --full`
 
-Per-task loop, then: `cargo test --workspace --doc`; `cargo nextest run --workspace --lib --profile slow`;
+Per-task loop, then: the doctests (`cargo test --workspace --doc --exclude tijori-cli --locked && cargo test -p
+tijori-cli --doc --locked`, §7.1); `cargo nextest run --workspace --lib --profile slow`;
 `cargo +1.94 check --workspace --all-targets --all-features --locked` (MSRV, spec 00 §7; toolchain from
 `cargo xtask install-tools`); the planted-violation check of spec 00 §Tests (copy the workspace to a temp dir, add
 `reqwest` to `zaamin-core`, expect `cargo xtask dag` to exit 1 reporting R2 and `cargo deny check bans` to fail on
-the `reqwest` wrapper rule; the step fails if either passes); `cargo xtask it-setup`; the merged coverage run of §6.3
+the `reqwest` wrapper rule; the step fails if either passes); `cargo xtask it-setup` (which fills
+`DAROMADAR_IT_MODELS_DIR` when `.config/it.env` sets it); the merged coverage run of §6.3
 (integration tier with `--all-features` and `DAROMADAR_IT_REQUIRED=1` for the services listed in `.config/it.env`);
 `cargo xtask invariants --listed` (§10.3); `cargo xtask schema-snapshot --check`; `cargo xtask fixtures check`;
-`cargo xtask probes list --check`; `cargo xtask ci-images --check`. While CI is not enabled this is the gate
-(resolution B15, G1), so both spec 00 checks run here rather than only in CI.
+`cargo xtask probes list --check`; `cargo xtask ci-images --check`. This is the local gate before a pull request
+that changes code is merged (G1, W3; resolution B15): CI does not run on Intel macOS and never runs live tests, so
+both spec 00 checks run here as well as in CI.
 
 ### 7.3 Milestone close checklist
 
@@ -969,7 +1165,8 @@ the `reqwest` wrapper rule; the step fails if either passes); `cargo xtask it-se
    `cargo xtask invariants --milestone <Mn>` green, then `<Mn>` appended to `closed` in `xtask/redteam.toml`.
 4. Code review of the milestone diff, consult codex + agy on it, fixes applied, loop re-run.
 5. Probe registry and fixtures current for any CLI version change seen during the milestone.
-6. Local commit `M<n>: <summary>` on `main`.
+6. The milestone's closing pull request, titled `M<n>: <summary>`, self-reviewed, CI green, squash-merged into
+   `main` (§4); the next release (§8.2) covers its merge.
 
 ### 7.4 `cargo xtask verify --release`
 
@@ -981,37 +1178,74 @@ Checks that the shipped binaries contain no test or dev code (spec 00 §3.4 defi
    `test-provider` or `test-tools` feature: the only dev tool is `dev_effect_append` (`dev-tools`) and the only
    scripted provider path is `daromadar_providers::scripted` (`scripted-cli`); spec 12 §17.5 has no other test-only
    tool.
-2. `cargo build --release --locked -p daromadar-cli -p tijori-cli` with default features.
+2. Two separate invocations with default features: `cargo build --release --locked -p daromadar-cli`, then
+   `cargo build --release --locked -p tijori-cli`. Building both in one command (or with `--workspace`) unifies
+   `tijori-core/reveal` into the daromadar binary, so it is forbidden for every release artifact (§8.2 included);
+   step 3 runs the binary from the `daromadar-cli`-only invocation. The step-1 check also fails if `tijori-core` has
+   `reveal` enabled in the closure of `daromadar-cli` or `daromadar-daemon` (spec 00 §3.4, R8(d)).
 3. `daromadar serve --check` of the built binary, with a config containing `[dev] tools = true`, exits 78 CONFIG
    (spec 09 §9.2), the dev build guard's configuration error (§3.4).
 
-## 8. CI (GitHub Actions)
+## 8. CI and release (GitHub Actions)
 
-CI is designed here but optional: the repository stays local until the owner decides to publish it, and until then
-`cargo xtask verify --full` (§7.2) on the dev machine is the gate (G1). Nothing in the build plan waits for CI.
-GitHub provides no free macOS x86_64 runners for public repositories [research: vector Q3e], so the Intel-Mac dev
-machine is verified locally (§7.2) and CI covers Linux x86_64 and macOS arm64. Every third-party action is pinned by
-full commit SHA, resolved when CI is first enabled. Service images use the same tags/digests as spec 10's compose
-file; `cargo xtask ci-images --check` fails when the two differ. Runner labels below are the generic ones;
-**Probe:** (CI-1) confirm that `macos-latest` is arm64 and pin explicit labels when CI is enabled.
+The repository is public at `gro-jp/daromadar` (G1, owner decisions D10 and D11). M0 writes three workflows: `ci.yml`
+(every pull request and every push to `main`), `nightly.yml` (slow tier) and `release.yml` (runs on pushes to
+`main`; each release covers every merge since the previous version tag, §8.2). CI is the pull-request gate;
+`cargo xtask verify --full` (§7.2) on the dev machine stays the local gate before a code pull request is merged, because GitHub provides no free
+macOS x86_64 runners for public repositories [research: vector Q3e]: the Intel-Mac dev machine is verified locally
+and CI covers Linux x86_64 and macOS arm64. Every third-party action is pinned by full commit SHA, resolved when the
+workflow is written. Service images use the same tags/digests as spec 10's compose file; `cargo xtask ci-images
+--check` fails when the two differ. The toolchain comes from `rust-toolchain.toml` (`rustup show`); every job caches
+`~/.cargo/registry`, `~/.cargo/git` and `target/` keyed by OS, job and `hashFiles('Cargo.lock')`. Runner labels below
+are the generic ones; **Probe:** (CI-1) confirm that `macos-latest` is arm64 and pin explicit labels in M0.
 
-`.github/workflows/ci.yml` (shape; image references come from spec 10):
+### 8.1 `.github/workflows/ci.yml`
+
+Shape (image references come from spec 10; `<cache>` is the `actions/cache@<sha>` step described above):
 
 ```yaml
 name: ci
-on: [push, pull_request]
+on:
+  pull_request:
+  push: { branches: [main] }
+concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: true }
 jobs:
-  fast:                       # lint + deny + dag + fast tier + Fast95
+  lint:                       # (a) fmt, clippy, deny, dag, asset licences and the other static checks of §7.1
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@<sha>
+      - run: rustup show
+      - <cache>
+      - run: cargo xtask install-tools          # versions from spec 00's verified lines table
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo deny check
+      - run: cargo xtask asset-licences
+      - run: cargo xtask dag
+      - run: cargo xtask lint-deploy
+      - run: cargo xtask invariants
+      - run: cargo +1.94 check --workspace --all-targets --all-features --locked   # MSRV (spec 00 §7, §7.2)
+  test:                       # (b) fast tier with nextest, budgets, doctests, release hygiene
     strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, macos-latest] } }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@<sha>
-      - run: rustup show                       # toolchain + components from rust-toolchain.toml
-      - run: cargo xtask install-tools          # versions from spec 00's verified lines table
-      - run: cargo xtask verify --ci
-      - run: cargo +1.94 check --workspace --all-targets --all-features --locked   # MSRV (spec 00 §7, §7.2)
+      - run: rustup show
+      - <cache>
+      - run: cargo xtask install-tools
+      - run: cargo nextest run --workspace --lib --locked
+      - run: cargo xtask test-budget --max-ms 300 --total-s 0
+      - run: cargo test --workspace --doc --exclude tijori-cli --locked && cargo test -p tijori-cli --doc --locked
       - run: cargo xtask verify --release        # §7.4, spec 00 §3.4 (from M2 on; a stub before)
-  integration:                # linux only: service containers + the runner's Docker for ::containers::
+  coverage:                   # (c) per-crate Fast95 gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@<sha>
+      - run: rustup show
+      - <cache>
+      - run: cargo xtask install-tools
+      - run: cargo xtask coverage fast
+  integration:                # (d) linux only: service containers + the runner's Docker for ::containers::
     runs-on: ubuntu-latest
     strategy: { fail-fast: false, matrix: { pg: ["16", "18"] } }
     services:
@@ -1025,27 +1259,106 @@ jobs:
       DAROMADAR_IT_VALKEY_URL: redis://127.0.0.1:6379
       DAROMADAR_IT_CLICKHOUSE_URL: http://127.0.0.1:8123
       DAROMADAR_IT_DOCKER_HOST: unix:///var/run/docker.sock
+      DAROMADAR_IT_MODELS_DIR: ${{ runner.temp }}/it-models
       # DAROMADAR_IT_QDRANT_URL, DAROMADAR_IT_OTLP_URL, DAROMADAR_IT_OTLP_CAPTURE set by the steps below
     steps:
       - uses: actions/checkout@<sha>
       - run: rustup show && cargo xtask install-tools
-      - run: cargo xtask it-setup                  # roles; starts the collector with the repo's config via docker run
-      - run: cargo xtask images build              # workspace, browser, relay, fixture-site images (spec 06)
+      - <cache>
+      - uses: actions/cache@<sha>
+        with: { path: "${{ runner.temp }}/it-models", key: "it-models-${{ hashFiles('crates/nuqta-embed/src/manifest.rs') }}" }
+      - run: cargo xtask it-setup                  # roles; models dir (pinned, digest-verified); starts the collector with the repo's config via docker run
+      - run: cargo xtask images build              # workspace, browser, relay, fixture-site images (spec 06; stub until M5)
       - run: cargo xtask coverage-merged-ci        # §6.3 merged commands + ratchet check
       - uses: actions/upload-artifact@<sha>
         with: { name: "merged-lcov-pg${{ matrix.pg }}", path: target/coverage/merged.lcov }
 ```
 
-PostgreSQL 16 is the supported minimum and 18 the recommended major (brief §3; postgres 16.x and 18.x tags exist
-[research: clickstack Q6b]). **Probe:** (CI-2) the runner's Docker Engine supports `gateway_mode` isolated (same
-question as PS-6). Before a crate's milestone exists its integration tests do not exist, so `REQUIRED=1` costs nothing.
+`cargo xtask verify --ci` runs the same commands as `lint`, `test` and `coverage` in one process, for reproducing CI
+locally. PostgreSQL 16 is the supported minimum and 18 the recommended major (brief §3; postgres 16.x and 18.x tags
+exist [research: clickstack Q6b]). **Probe:** (CI-2) the runner's Docker Engine supports `gateway_mode` isolated
+(same question as PS-6). Before a crate's milestone exists its integration tests do not exist, so `REQUIRED=1` costs
+nothing; `coverage-merged-ci` skips the integration run while no workspace package has an `integration` test target
+(M0), so the job is green from M0 and does real work from M1 on.
 
-`.github/workflows/nightly.yml`: on `schedule` (daily) and `workflow_dispatch`: job `slow` (both OSes,
-`cargo nextest run --workspace --lib --profile slow`), job `integration-full` (as above plus
+With `REQUIRED=1` and the models dir set, `nuqta-embed`'s real-model tests and spec 15's real-model eval must run in
+this job. `coverage-merged-ci` fails if the JUnit report of the integration run has no passed test under
+`nuqta_embed::` integration or under `daromadar_memory`'s real-model eval module once those crates are active in
+`xtask/src/crates.rs`. The cache key is the file that holds the `ModelManifest` consts (spec 02 §20.4), so a manifest
+change refills the directory; `it-setup` verifies every file's size and SHA-256 whether it came from the cache or
+from a download.
+
+`.github/workflows/nightly.yml` (e): on `schedule` (daily) and `workflow_dispatch`: job `slow` (both OSes,
+`cargo nextest run --workspace --lib --profile slow`), job `integration-full` (as `integration` above plus
 `cargo deny check advisories` against a fresh advisory database), uploading lcov and JUnit artifacts.
 
 Never in CI: `::live::` tests (no vendor credentials in CI; vendor terms, spec 14), the Intel-Mac run, quota-using
 probes.
+
+### 8.2 `.github/workflows/release.yml`
+
+On `push` to `main`, with `concurrency: { group: release, cancel-in-progress: false }` and
+`permissions: { contents: write, pull-requests: read }`. The concurrency group means a running release is never
+cancelled and two releases never run at once. GitHub keeps at most one running and one pending run per group, though,
+and a newer pending run replaces an older one. So when several pull requests merge in quick succession, some pushes
+get no run of their own. That is accepted: a release covers every merge since the previous version tag. Each release
+lists all of those pull requests in its notes (step 6), so every merge appears in exactly one release, and version
+numbers count up one step per release, not one per merge. Releases are normal GitHub releases, not pre-releases (the
+README states that the project is pre-alpha). Steps:
+
+1. Version (job `version`, `actions/checkout@<sha>` with `fetch-depth: 0` for all tags): `cargo xtask next-version`
+   (spec 00 §4.1) lists the tags matching `^v[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,2}$`, takes the highest by version
+   order, and prints the next one: none → `v0.0.1`; else the last part plus one; a part above 99 becomes 0 and carries
+   into the part before it; a carry out of the first part fails the job (sequence exhausted). Examples:
+   `v0.0.1 → v0.0.2`, `v0.0.99 → v0.1.0`, `v0.99.99 → v1.0.0`.
+2. Idempotence and resume (job `version`), checked in this order:
+   (a) The pushed commit is an ancestor of the commit of the highest version tag, or is that commit, and it carries no
+   tag of its own: a later release already covers it (for example, a re-run of an old run). The workflow ends
+   successfully without building or tagging.
+   (b) The pushed commit already carries a version tag (`git tag --points-at HEAD`) and a published (not draft)
+   GitHub Release exists for that tag (`gh release view <tag> --json isDraft`): the workflow ends successfully
+   without building or tagging, so a re-run never makes a second release.
+   (c) The pushed commit carries a version tag but no published Release exists for it, because an earlier run pushed
+   the tag and then failed in `gh release create`: the run resumes with that tag's version instead of step 1's
+   result, runs steps 3–5 again and finishes step 6 without pushing the tag again. Re-running the failed workflow
+   therefore repairs a tag that has no Release.
+   Otherwise the run releases step 1's version.
+3. Stamp (in every later job's own checkout, nothing committed): `cargo xtask set-version <x.y.z>` (no `v`; spec 00
+   §4.1) rewrites `workspace.package.version`, the internal dependency versions and the workspace members' `Cargo.lock`
+   entries, so `daromadar --version` and `tijori --version` report the release and later `--locked` commands still
+   pass. This holds from `v0.0.1` on, because the M0 skeleton `main` of each CLI already answers `--version` with
+   `CARGO_PKG_VERSION` (§3.1). Nothing is pushed back to `main` (no bump commits; the ruleset forbids them anyway).
+4. Gates (job `gates`, Linux, after the stamp): `cargo xtask verify --ci`; from M2 on also `cargo xtask verify
+   --release` (§7.4).
+5. Build (job `build`, after `gates`), matrix: `x86_64-unknown-linux-gnu` on `ubuntu-latest`,
+   `aarch64-unknown-linux-gnu` on the native arm64 runner `ubuntu-24.04-arm`, `aarch64-apple-darwin` and
+   `x86_64-apple-darwin` on `macos-latest` (the latter after `rustup target add x86_64-apple-darwin`). Each shipped
+   package is built in its own invocation with default features: `cargo build --release --locked --target <t> -p
+   daromadar-cli`, then `cargo build --release --locked --target <t> -p tijori-cli` (§7.4 step 2: one command naming
+   both would compile `tijori-core/reveal` into `daromadar`). Each target is packaged as
+   `daromadar-<version>-<target>.tar.gz` holding the binaries that exist at that milestone (`target/<t>/release/
+   daromadar` and `target/<t>/release/tijori`, the `[[bin]]` targets of §3.1), `LICENSE-MIT`, `LICENSE-APACHE` and
+   `README.md`, uploaded as a workflow artifact. **Probe:** (CI-3) the
+   `ubuntu-24.04-arm` runner is available to the repository and the `x86_64-apple-darwin` build on `macos-latest`
+   succeeds (ring compiles C for that target).
+6. Publish (job `publish-release`, after `build`): download the four archives, write `SHA256SUMS` over them, create
+   the annotated tag `v<version>` on the pushed commit (`git tag -a v<version> -m v<version> <sha>`, pushed as
+   `refs/tags/v<version>`; the `main` ruleset does not cover tags; skipped in case 2(c), where the tag exists), then
+   delete any draft Release for that tag left by an earlier failed run (`gh release delete v<version> --yes`, which
+   keeps the tag), then `gh release create v<version> --verify-tag --title v<version> --notes-file <notes>` with the
+   archives and `SHA256SUMS`. The notes cover every merge since the previous version tag (the highest tag below
+   `v<version>`): for each commit of `git log --first-parent --reverse <prev-tag>..<sha>` (squash merges keep `main`
+   linear), in merge order, the title and body of its associated pull request
+   (`gh api repos/gro-jp/daromadar/commits/<commit>/pulls`); a commit without one is listed by its subject. For
+   `v0.0.1` there is no previous tag, and the notes hold only the pushed commit's pull request (M0's), because the
+   specs-only commits before it are not released. The artifact list and their checksums follow. A failure in any job
+   before the tag push leaves no tag, so the next push computes the same version again and its notes include the
+   failed run's merges. A failure after the tag push is repaired by re-running the workflow (step 2(c)).
+7. crates.io publishing is not part of this workflow until crates are functional and the owner provides a token
+   (D10). It is a later, separate `publish` job gated on a `CARGO_REGISTRY_TOKEN` secret and an explicit per-crate
+   allowlist, using the same computed version (spec 00 §4.1).
+
+The first release, `v0.0.1`, is produced by the merge of M0's pull request (§3.1).
 
 ## 9. Fixtures
 
@@ -1053,7 +1366,7 @@ probes.
 |---|---|---|---|
 | probe fixtures | `crates/<crate>/testdata/probes/<cli>/<probe-id>/` | `cargo xtask probes run` + `fixtures scrub` | parser, init-gate and MCP compatibility unit tests |
 | golden wire transcripts | `crates/daromadar-providers/testdata/golden/<cli>/<name>/` | captured live (scrubbed) or written by hand from a documented schema | stream parser, usage, rate-limit and error-classification tests |
-| MCP request sequences | `crates/daromadar-mcp/testdata/probes/mcp/<client>/` | probe server log | `oneshot` replays against the real server |
+| MCP request sequences | `crates/daromadar-mcp/testdata/probes/<client>-<version>/` (one `<scenario>.jsonl` per scenario plus the directory's `meta.toml`) | probe server log | `oneshot` replays against the real server, as spec 16 §13 describes |
 | snapshot tests | `crates/<crate>/src/**/snapshots/` | snapshot test library of spec 00 | unit tests |
 
 Every fixture directory holds `meta.toml`:
@@ -1074,15 +1387,16 @@ Scrub rules (`cargo xtask fixtures scrub`, deterministic, idempotent):
 | item | replacement |
 |---|---|
 | UUIDs, session/conversation/thread/request ids | `00000000-0000-7000-8000-<12-digit counter>`, consistent within one fixture |
-| bearer tokens, API keys, OAuth tokens, `Authorization` values | `REDACTED-TOKEN-<n>` |
+| `Authorization: Bearer` values matching spec 16 §4.1's `dmcp_` format | the fixed placeholder `dmcp_` followed by 43 `A` (well-formed for `hash_presented`; decodes to 32 zero bytes, which replay tests register in `FakeCredentials`) |
+| other bearer tokens, API keys, OAuth tokens, `Authorization` values | `REDACTED-TOKEN-<n>` |
 | absolute paths under the user's home or temp dirs | `/HOME/…`, `/TMP/…` |
 | e-mail addresses, account/org/plan identifiers, hostnames of the dev machine | `user@example.invalid`, `ACCOUNT-<n>`, `HOST-<n>` |
 | absolute timestamps | rebased to 2026-01-01T00:00:00Z keeping deltas |
 | model names, token counts, utilization, status strings, field names | kept (they are what the tests check) |
 
 `cargo xtask fixtures check` (in `verify --full`) fails when any fixture contains: `/Users/`, `/home/<name>`, an
-e-mail address outside `example.invalid`, `sk-`, `eyJ` (JWT prefix), `Bearer ` followed by ≥ 16 token characters, a
-UUID that is not a placeholder, the local `$USER` value (local runs only), or a `meta.toml` missing any key above.
+e-mail address outside `example.invalid`, `sk-`, `eyJ` (JWT prefix), `Bearer ` followed by ≥ 16 token characters
+other than exactly the MCP placeholder `dmcp_` + 43 `A`, a UUID that is not a placeholder, the local `$USER` value (local runs only), or a `meta.toml` missing any key above.
 Fixtures are refreshed only by re-running the probe or golden capture; hand edits to captured files are not allowed
 (a needed variant becomes a new synthetic fixture).
 
@@ -1116,12 +1430,12 @@ puts them; the L tier of a mixed row (`I, L` or `F, L`) is required at M8. A row
 
 | milestone | rows (area-nn, `SEC-` prefix omitted) |
 |---|---|
-| M2 | DSP-01 … 05; APR-01 … 04, 07, 09, 11; EFF-01 … 05; NET-01 … 05, 11, 12; AUD-01 … 04, 07; LOCK-01, 05, 06, 07, 12 (Claude; LOCK-12 is L, run at the live close); VND-01 … 03 (Claude); CRD-01 … 05; TNT-01 … 03; INJ-06; INJ-09 (F) |
+| M2 | DSP-01 … 05; APR-01 … 04, 07, 09, 11; EFF-01 … 06; NET-01 … 05, 11, 12; AUD-01 … 04, 07; LOCK-01, 05, 06, 07, 12 (Claude; LOCK-12 is L, run at the live close); VND-01 … 03 (Claude); CRD-01 … 05; TNT-01 … 03; INJ-06; INJ-09 (F) |
 | M3 | VLT-01, 02, 04, 06, 08, 09 |
-| M4 | MEM-01 … 09; AUD-05, 06, 08, 09, 10; LEAK-02, 03, 04, 06; POL-01 … 06; TNT-04; VLT-03, 07; EGR-01 … 03, 11; APR-05 |
-| M5 | EGR-04 … 10, 12, 13; VLT-05; BOX-01 … 11; BRW-01 … 09; INJ-01 … 05 (I), 07, 08; LEAK-01 (I), 05, 07; TNT-06; CRD-06 |
+| M4 | MEM-01 … 09; AUD-05, 06, 08, 09, 10; LEAK-02, 03, 04, 06; POL-01 … 06; TNT-04; VLT-03, 07; EGR-01 … 03, 11; APR-05, 12 |
+| M5 | EGR-04 … 10, 12, 13; VLT-05; BOX-01 … 11; BRW-01 … 11; INJ-01 … 05 (I), 02b, 07, 08; LEAK-01 (I), 05, 07; TNT-06; CRD-06 |
 | M6 | LOCK-02, 03, 04, 08 (L), 09, 10, 11 (Codex, agy); VND-01 … 03 (Codex, agy), 04, 05; BUD-01 … 04; TNT-05; APR-08 |
-| M7 | NET-06 … 10, 13; APR-06, 10; TNT-07 |
+| M7 | NET-06 … 10, 13; APR-06, 10; TNT-07; CRD-07, 08 |
 | M8 | INJ-10 (L, live corpus); the L tier of LEAK-01, INJ-02 … 04, INJ-09; every L row re-run for every provider; then the whole catalogue as the release gate |
 
 Rows added in this revision (resolutions B4, B6, B7, B8, B9, B11, and spec 14's INV-09 and INV-21 tests): EFF-05
@@ -1131,6 +1445,17 @@ POL-04 and POL-05 (control-row MACs and sealed-vault fallbacks, `m4-policy` and 
 (host-root rotation re-MAC of control rows, spec 07 §9.5, `m4-policy`) at M4; EGR-13 (workspace origins after
 `FILE_FROM_NETWORK`, `m5-egress`), BOX-11 (BYO Docker Desktop / OrbStack self-test, `m5-sandbox`) and CRD-06
 (browser proxy credential off argv, `m5-browser`) at M5; TNT-07 (`mark-trusted` re-auth on the console route) at M7.
+Rows added by the round-2 review: EFF-06 (cancel between a call's `allowed` commit and its `Executing` CAS in both
+commit orders, a crash between `request_cancel` and `RunAdmin::cancel`, and the paged orphan scan; spec 12 C23–C25,
+`daromadar-runtime` and `daromadar-store-pg` in `m2-slice`) at M2; APR-12 (two calls with one `call_digest` and one
+`AllowOnce` decision: the once grant is consumed in the claiming transaction and never allows the sibling;
+`daromadar-runtime` in `m4-runtime`, after `m4-policy` has merged the grant kinds) at M4; INJ-02b (an origin in
+`[trust].origins` is trusted for workspace CONNECTs only, so a tainted run's GET and navigation to it step up; the
+F tier and the workspace CONNECT in `m5-egress`, the I tier with the fixture site's page and `browser_navigate` in
+`m5-browser`) at M5; BRW-10 and BRW-11 (form-attribute clobbering and submit re-verification,
+`m5-browser`) at M5; CRD-07 and CRD-08 (authentication rows forged by a database writer without `<data>/`, the
+`auth_mac` rows of spec 09 §3.1 and spec 14 INV-22; F and I tiers, `m7-console`, which builds the console session and
+credential tables and the complete `/api/v1` auth) at M7.
 TNT-07 exercises both `m7-console`'s re-auth and `m5-sandbox`'s volume records, so its test is written in the M7
 follow-up branch for M5 pages (§3.9), and `invariants --milestone M7` passes only once M5 has merged.
 
@@ -1163,14 +1488,19 @@ milestone being closed. Checks (text only, no build), each a failure:
 2. A SEC id in spec 14 without a `redteam.toml` row, a row whose id spec 14 does not define, a duplicate id, or a
    `milestone` that differs from §10.2.
 3. A required row without its test: a function carrying `#[test]` or `#[tokio::test]`, or an item with a
-   `compile_fail` doctest (spec 14 rows that are compile_fail doctests), whose name starts with the lowercase id
-   with `-` replaced by `_` (`sec_apr_03`), in a file with a `redteam` path component under `crates/*/src/` (tiers F
-   and S) or `crates/*/tests/` (tiers I and L, the L test inside a `live` module). A row listing several tiers needs
-   a test in each location its tiers imply; the L test only when the L tier is required.
+   `compile_fail` doctest (spec 14 rows that are compile_fail doctests), whose name is the lowercase id with `-`
+   replaced by `_` (`sec_apr_03`) or starts with it followed by `_` (so `sec_inj_02b_…` counts for SEC-INJ-02b and
+   never for SEC-INJ-02; an id may carry a one-letter suffix, spec 14), in a file with a `redteam` path component under `crates/*/src/` or
+   `xtask/src/` (tiers F and S) or `crates/*/tests/` (tiers I and L, the L test inside a `live` module). A
+   `compile_fail` doctest row counts when the doctest is on an item named with the lowercase id inside a
+   `#[cfg(doctest)] pub mod redteam` (§5.1). A row listing several tiers needs a test in each location its tiers
+   imply; the L test only when the L tier is required.
 4. A function or doctest item named `sec_*` in a `redteam` file that matches no catalogue id (orphan).
 
 `--listed` (in `verify --full`) adds: every test found by check 3 appears in `cargo nextest list --workspace
---all-features --message-format json` or, for doctests, in `cargo test --workspace --doc -- --list`, so a test hidden
+--all-features --message-format json` or, for doctests, in the output of the two doctest commands of §7.1, each with
+`-- --list` (`cargo test --workspace --doc --exclude tijori-cli --locked -- --list`, then `cargo test -p tijori-cli
+--doc --locked -- --list`), so a test hidden
 by a `cfg` fails. Before M2 the subcommand is a stub; M3a, if it closes before M2, enters `closed` at M2's close,
 when the check first runs.
 
@@ -1180,7 +1510,7 @@ Read order per milestone (always first: `CLAUDE.md`, spec 00, spec 14, this spec
 
 | milestone | read, in this order |
 |---|---|
-| M0 | spec 00 (all), this spec §3.1, §6, §8, §9 |
+| M0 | spec 00 (all), this spec §3.1, §4, §6, §8, §9 |
 | P | this spec §3.2, spec 05, spec 16 (protocol eras, auth), spec 06 (group S only) |
 | M1 | spec 01 |
 | M2 | spec 12, spec 13, spec 16, spec 05 (Claude, harness), spec 07 (verdicts, obligations, grants, `dev_effect`), spec 08 (audit chain, event catalogue), spec 09 (CLI + API subset), spec 10 (§5, §6), spec 14 §10, spec 01 (context API) |
@@ -1197,6 +1527,7 @@ Where two specs disagree, stop and report the conflict; do not pick one silently
 Milestone <Mn>, worktree <branch>. Read CLAUDE.md, specs 00, 14, 11 (§1, §5–§7), then <specs from §11 table>.
 Implement <deliverables row>. Keep to the crates this branch owns (§4 W1–W2).
 Done when every exit test listed for <Mn>/<branch> in spec 11 passes and `cargo xtask verify` is green.
+Land it through a pull request (§4): rebase on main, verify --full, push, open the PR, self-review, CI green, squash merge.
 Report: files changed, tests added (by tier), coverage per crate, spec conflicts found.
 ```
 
@@ -1213,10 +1544,24 @@ Fast tier:
 - `test-budget`: JUnit fixture with one 101 ms test fails at `--max-ms 100`; total-time check; `--total-s 0` skips.
 - `fixtures scrub`: each rule of §9 on a synthetic raw capture; idempotence (scrub twice = once); consistent UUID
   mapping within a fixture.
-- `fixtures check`: each forbidden pattern detected; missing `meta.toml` key detected.
+- `fixtures check`: each forbidden pattern detected; missing `meta.toml` key detected; the MCP placeholder `dmcp_` +
+  43 `A` after `Bearer ` passes, and any other `dmcp_` token fails.
+- `fixtures scrub` MCP bearer rule: a `dmcp_` bearer value becomes the fixed placeholder, any other bearer value
+  becomes `REDACTED-TOKEN-<n>`.
+- `next-version`: no tag → `v0.0.1`; `v0.0.1 → v0.0.2`; `v0.0.99 → v0.1.0`; `v0.99.99 → v1.0.0`; `v99.99.99` →
+  `SequenceExhausted` (exit 1); tags not matching `^v[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,2}$` (`v1.2`, `v1.2.3-rc1`,
+  `v100.0.0`) are ignored; the highest is chosen by numeric order (`v0.0.10` above `v0.0.9`).
+- `set-version`: on a fixture workspace, rewrites `[workspace.package] version`, every internal dependency version
+  and the members' `Cargo.lock` entries and nothing else; a part above 99 or an occurrence-count mismatch fails.
 - `probes list --check`: marker without mapping fails; mapping to unknown probe id fails; `pending` probe blocks
   the milestone named in `consumers`; an id used in a spec that is neither an entry nor an alias fails; an alias
   claimed by two entries fails; a letter-suffixed sub-item id resolves to its base entry.
+- `it-setup` models step with a fake spawner and a temp dir: a missing file is fetched and verified; a wrong size or
+  SHA-256 exits 1 and leaves no `.partial`; a complete verified directory spawns nothing; `it-clean` leaves the
+  directory in place.
+- `coverage-merged-ci` JUnit check: a report with no passed test under `nuqta_embed::` integration (or the
+  `daromadar_memory` real-model eval module) fails once the crate is active; before that it passes; a workspace with
+  no `integration` test target skips the integration run.
 - `probes run` quota cap: with a fake spawner, a run whose `turns` would push the milestone's count past
   `--max-turns` is refused with exit 1 and spawns nothing; the default cap is 40; counts are kept per `--milestone`.
 - `ci-images --check`: differing tag between `ci.yml` and the compose file detected; absent compose file passes.
@@ -1225,10 +1570,14 @@ Fast tier:
   one passes; a row of an open milestone without a test is reported pending and passes, and fails with
   `--milestone` naming its milestone; a test in a file without a `redteam` path component does not count; an orphan
   `sec_*` test fails; an I-tier row satisfied only by a `src/` test fails; a missing L-tier test of a mixed row
-  passes until `--milestone M8`.
+  passes until `--milestone M8`; a suffixed id (`SEC-INJ-02b`) parses, its test `sec_inj_02b_…` satisfies it and
+  does not satisfy `SEC-INJ-02`; a `compile_fail` doctest on an item `sec_<area>_<nn>_…` inside a
+  `#[cfg(doctest)] pub mod redteam` satisfies its row, and an F-tier test under `xtask/src/` in a `redteam` file
+  counts.
 - `verify --release` feature check: a recorded `cargo tree` fixture in which `daromadar-daemon` has `dev-tools`
   enabled fails; one for `tijori-cli` with `tijori-core/testkit` fails; each name of `TEST_FEATURES` is detected; a
-  clean fixture passes.
+  clean fixture passes; the command list `xtask` emits for the release build contains no cargo invocation naming
+  more than one shipped package.
 
 Slow tier:
 - clippy `disallowed_methods` fixture crate fails (§3.1).
@@ -1246,8 +1595,8 @@ Integration tier:
 
 - Multi-worker or multi-host daemons and replica tailing (brief §1 defaults).
 - Chat-channel test suites (no channels in v1, D1).
-- CI on Intel macOS runners; signed release artifacts; publishing engines to crates.io (prepared in M8 docs, not
-  performed).
+- CI on Intel macOS runners; signed release artifacts; publishing crates to crates.io (prepared in M8 docs; a later,
+  separate `publish` job gated on a `CARGO_REGISTRY_TOKEN` secret and a per-crate allowlist, §8.2 step 7, D10).
 - Performance numbers as gates: benchmarks are recorded with the machine named, never enforced.
 
 ## Decisions taken in this spec
@@ -1259,18 +1608,25 @@ Integration tier:
 2. M0 creates skeletons for every crate so `xtask dag` and the coverage list see the final crate set; the root
    manifest uses spec 00 §4's explicit member list (no `crates/*` glob), and because every member exists from M0 no
    worktree edits it. The DAG rules are spec 00's R1–R12 only; this spec's former DAG-1 … DAG-6 summary is removed
-   (§6.4).
+   (§6.4). Every skeleton has `src/lib.rs` (binary kinds and `xtask` included, so the `--lib` gates run their unit
+   tests); binary kinds add a `src/main.rs` that later becomes a thin caller of the library. The two CLIs declare
+   `[[bin]] name = "daromadar"` and `[[bin]] name = "tijori"` (`autobins = false`, spec 00 §4), and their skeleton
+   `main` answers `--version` with `<bin> <CARGO_PKG_VERSION>` (exit 0; anything else exit 64), so release `v0.0.1`
+   already reports its version; `daromadar-relay`'s skeleton is `fn main() {}`. No extra binary target exists before
+   its milestone; the skeleton `main` is exempt from spec 00 §13's `install_ring_provider()` rule.
 3. P is split by group; container (S) and ClickHouse (H) probes run at M5/M4 entry, API probes (group API) before
    M6. Toolchain checks are group T at M0. `xtask/probes.toml` is the one registry of record: this spec's PC/PX/PA/
    PM/PH/PK/PS entries carry the owning specs' ids (P-CL/P-CX/P-AG/P-SBX/PR-16) as `aliases`; owning-spec probes
    without a row here (including spec 05's P-SYS-01 and spec 16's PR-16-*) are entries under their own ids; markers
-   without an id get `PZ-<spec>-<n>`. PC-12 … PC-14 register spec 05's P-CL-16 … P-CL-18 (`--no-chrome`, `--effort`,
+   without an id get `PZ-<spec>-<n>` entries when the marker is registered (M0, or the change adding it), so
+   `probes list --check` passes from M0 on. PC-12 … PC-14 register spec 05's P-CL-16 … P-CL-18 (`--no-chrome`, `--effort`,
    `--json-schema` stay out of the argv until confirmed). Group E (PE-1) records spec 02's model manifests and golden
    vectors before `m3-nuqta-core` closes.
 4. xtask subcommands (§3.1 table): `dag`, `coverage {fast|merged|ratchet}`, `coverage-merged-ci`, `test-budget`,
    `verify [--ci] [--full] [--release]`, `fixtures {scrub|check}`, `probes {list|server|run}` (`run` takes
    `--milestone` and `--max-turns`), `it-setup`,
-   `it-clean`, `install-tools`, `ci-images --check`, `invariants` (M2), `schema-snapshot` (M2, spec 13),
+   `it-clean` (`it-setup` also provisions `DAROMADAR_IT_MODELS_DIR` when set), `install-tools`, `ci-images --check`,
+   `next-version` and `set-version` (M0, release workflow), `invariants` (M2), `schema-snapshot` (M2, spec 13),
    `images build` (M5), `images pin` and `lint-deploy` (`m7-ops`, spec 10), `asset-licences` (`m7-console`,
    spec 09 §4.4). `verify` runs `asset-licences`, `lint-deploy` and `invariants`. xtask may spawn processes and use sockets and is exempt from DAG rules and coverage.
 5. M2 uses one dev-only effect tool, `dev_effect_append` (class `Effect`, Cedar action `dev_effect`, annotations
@@ -1280,7 +1636,12 @@ Integration tier:
 6. Crash injection uses one seam, defined in spec 12 §17.5: `CrashPoints::hit(point) -> Result<(), Crashed>` in
    `daromadar-runtime`, `NoCrashPoints` in production, `AbortingCrashPoints` in `daromadar-daemon` behind
    `dev-tools`; the point is selected only by `[dev] crashpoint` or `DAROMADAR_CRASHPOINT`. The acceptance points are
-   `TurnAfterToolDone`, `ExecAfterMarker`, `ExecAfterEffect`, `ApprovalAfterResolve`.
+   `TurnAfterToolDone`, `ExecAfterMarker`, `ExecAfterEffect`, `ApprovalAfterResolve`. The auxiliary-reservation
+   points `InCompaction` and `InTribunalReview` arm spec 12's rows C15 (compaction, from `m4-runtime`) and C26
+   (tribunal, from `m6-router`; C27, its fast-tier companion, also from `m6-router`), whose integration tests assert
+   `run_tokens_reserved` = 0 after restart and a successful reservation of exactly `hard_limit − tokens_used`. Spec
+   12's rows C22–C25 (`AfterEndTurnCommit`, the `DispatchBeforeMarker` hook, `AfterCancelCommit`, the paged orphan
+   scan) run from M2.
 7. Two scripted drivers: spec 12's `#[cfg(test)]` `ScriptedHarness` for fast tests, and this spec's
    `daromadar-scripted-cli` for every integration scenario (acceptance and spec 12's crash matrix). The scripted
    CLI is a `required-features = ["scripted-cli"]` binary of `daromadar-cli` (logic in
@@ -1289,8 +1650,12 @@ Integration tier:
    selected by a `[[scenario:<name>]]` marker in the prompt, so no environment variable has to pass the daemon's
    scrubbed child environment.
 8. Slow tests live in modules named `slow` under `#[cfg(test)]`; `#[ignore]` is not used. Integration tests: one
-   `tests/integration.rs` per crate with submodules in `tests/integration/`; files other specs name
-   `tests/<name>.rs` are such submodules; `containers` and `live` module names select nextest test groups.
+   `tests/integration/main.rs` per crate (target `integration`) with submodules in `tests/integration/` and the
+   harness at `tests/support/mod.rs` via `#[cfg(test)] #[path = "../support/mod.rs"] mod support;` (the `cfg(test)`
+   makes its SKIP `println!`s test code for clippy); files other specs name `tests/<name>.rs` are such submodules;
+   `containers` and `live` module names select nextest test groups. Every command that selects `::live::` tests
+   passes `--ignore-default-filter` and `--no-tests=fail`, because a profile's `default-filter` is intersected with
+   `-E`. `compile_fail` doctest rows live in `#[cfg(doctest)] pub mod redteam`.
 9. The 100 ms per-test budget is enforced by `xtask test-budget` from nextest JUnit output (CI: 300 ms, no total),
    not by nextest's slow-timeout, which is only a hang guard. §5.2 is the only normative `.config/nextest.toml`.
 10. Integration env var set of §5.3 beyond the brief's examples (`…_PG_ADMIN_URL`, `…_PG_APP_URL`,
@@ -1315,8 +1680,13 @@ Integration tier:
 13. Merged coverage uses `cargo llvm-cov nextest --no-report` runs plus `cargo llvm-cov report --lcov`, with the
     integration profile selected by `NEXTEST_PROFILE` (checks T-1 … T-4). The integration tier and the merged run
     use `--all-features`, which compiles the dev and test features the acceptance scenarios need.
-14. CI: GitHub Actions pinned by commit SHA; images shared with spec 10 and checked by `ci-images --check`;
-    integration on PostgreSQL 16 and 18; live tests never in CI; the fast job also runs the doctests.
+14. CI: GitHub Actions pinned by commit SHA; jobs `lint`, `test` (Linux and macOS arm64), `coverage` (Linux) and
+    `integration` (Linux, PostgreSQL 16 and 18, from M1 on doing real work) on every pull request and push to `main`,
+    plus nightly `slow`; images shared with spec 10 and checked by `ci-images --check`; live tests never in CI; the
+    `test` job runs the doctests as two commands (`--exclude tijori-cli`, then `-p tijori-cli`) so feature unification
+    cannot turn on `tijori-core/reveal` for `tijori-core`'s `compile_fail` doctest. The integration job provisions
+    `DAROMADAR_IT_MODELS_DIR` through `it-setup` with a cache keyed by nuqta-embed's `src/manifest.rs`, and
+    `coverage-merged-ci` fails when the real-model tests of active crates did not run.
 15. Fixture policy of §9: `meta.toml` per fixture with `synthetic` flag; scrub rules; no hand edits to captured
     files.
 16. The red-team suite is spec 14 §10's `SEC-*` catalogue; this spec's `RT-*` ids are retired (map in §10.1). Tests
@@ -1325,15 +1695,19 @@ Integration tier:
     APR-05, APR-06, LOCK-03, VND-04, VLT-05, VLT-07, LEAK-02, LEAK-05 sit at the milestone that builds the code they
     exercise; the rows added for resolutions B4, B6, B7, B8, B9, B11 are VLT-09 (M3), AUD-10, POL-04, POL-05 (M4),
     EGR-13, BOX-11, CRD-06 (M5) and TNT-07 (M7, so M7 closes after M5 has merged); spec 14's INV-09 and INV-21
-    tests add EFF-05 (M2, crash case C20) and POL-06 (M4, host-root rotation re-MAC). The one selector is
-    `test(/(^|::)redteam::/)` (sheet A12).
+    tests add EFF-05 (M2, crash case C20) and POL-06 (M4, host-root rotation re-MAC). The round-2 review adds EFF-06
+    (M2, `m2-slice`, spec 12 C23–C25), APR-12 (M4, `m4-runtime`, once-grant sibling reuse), INJ-02b (M5, F tier in
+    `m5-egress`, I tier in `m5-browser`), BRW-10, BRW-11 (M5) and CRD-07, CRD-08 (M7, `m7-console`, F and I tiers; the control-store contract on mem and pg also
+    asserts from M2 on that no `Caller` comes from an authentication row whose `auth_mac` fails). §10.2 and spec 14
+    §Tests are identical for all of these. The one selector is `test(/(^|::)redteam::/)` (sheet A12).
 17. `cargo xtask invariants` checks spec 14's INV/SEC ids against `xtask/redteam.toml` (placement plus the list of
     closed milestones) and against test names found by a text scan; `--milestone <Mn>` adds the milestone being
     closed; `--listed` cross-checks with `cargo nextest list` and the doctest list. Built in M2.
-18. At most four concurrent worktrees; `main` stays green through rebase + full verify + fast-forward merges.
+18. At most four concurrent worktrees; `main` stays green through rebase on `main` + full verify + green CI +
+    squash merge of the branch's own pull request (§4 W3); merge order is the pull-request order.
 19. `ask_user`, schedules and vault wiring land in M4; M2 ships only `notify_user`, `artifact_read` and
     `dev_effect_append` as tools, plus minimal `init` (dirs, config files, roles via `--db-admin-url`, migration pass,
-    workspace, owner, local API token) and `db migrate`; the vault, console-password and ops steps of `init` arrive
+    workspace, owner, `auth-mac.key` and the local API token with its MAC'd `api_tokens` row) and `db migrate`; the vault, console-password and ops steps of `init` arrive
     in `m4-vault-wiring`, `m7-console` and `m7-ops`.
 20. Quantized HNSW storage with rescoring is M8 (`m8-quant`); M3 delivers the quantizer kernels and f32 HNSW.
 21. Shipped-binary hygiene: the test features are spec 00 R8's `TEST_FEATURES` (`test-util`, `testkit`, `mock`,
@@ -1341,15 +1715,20 @@ Integration tier:
     defines them since `CountingEffect` and the `api:scripted` provider were replaced by `dev_effect_append` and
     `daromadar_providers::scripted`). R8 keeps them off normal and build edges, and `cargo xtask verify --release`
     checks the resolved default-feature build of both shipped binary packages, `daromadar-cli` and `tijori-cli`
-    (§7.4, spec 00 §3.4; from M2 on, in CI's fast job and in the M8 release gate). The daemon refuses to start with `[dev]` or `DAROMADAR_CRASHPOINT` unless built with
+    (§7.4, spec 00 §3.4; from M2 on, in CI's `test` job, in the release workflow and in the M8 release gate), and
+    builds each shipped package in its own `cargo build` invocation. The daemon refuses to start with `[dev]` or `DAROMADAR_CRASHPOINT` unless built with
     `dev-tools`, and a `dev-tools` build shows a permanent development-build notice.
 22. CLI command names and flags in this spec are spec 09's (`approve <id> --once|--run|--always|--deny <feedback>`,
     `providers login|status|self-test`, `grants list|revoke`, `skills add|update|remove`, `stats <report>`,
     `runs annotate`, `sandbox volume mark-trusted`, `memory restore`); exit codes are spec 09 §9.2's (`approve` on a
     decided approval 6, `audit verify` tamper 9, dev build guard 78); assertions on audit events use only spec 08's
     `event_type` strings.
-23. CI is optional (the repository is local until the owner publishes it); `cargo xtask verify --full` on the dev
-    machine is the gate, and §8 takes effect only after a push.
+23. Repository flow (owner decision D10, replacing "local commits only"): the canonical repository is
+    `gro-jp/daromadar`; every change is a branch from up-to-date `main` → push → pull request → self-review (full
+    diff; `/code-review` at a normal level for code) → fix → CI green → squash merge → head and local branch deleted;
+    no direct pushes to `main` (ruleset), no force pushes to shared branches; a milestone closes with its
+    `M<n>: <summary>` pull request. `cargo xtask verify --full` on the dev machine remains the local gate before a code
+    pull request is merged (Intel macOS and live tests are not in CI).
 24. Live quota for probes is capped by `cargo xtask probes run --max-turns <n>` (default 40 model turns per
     milestone label, counted in `target/probes/turns.toml`); the per-milestone live-test quotas of §2 stay planning
     figures announced to the owner under G4.
@@ -1361,15 +1740,19 @@ Integration tier:
     daemon-level red-team rows with their canary harness, live in `daromadar-cli`'s integration target.
 27. `DAROMADAR_IT_KEYCHAIN` (engine name `TIJORI_IT_KEYCHAIN`) gates spec 04's manual keychain-slot tests; it is never
     set in CI.
-28. Because `cargo xtask verify --full` is the gate while CI is optional (resolution B15), it runs spec 00's MSRV
+28. Because `cargo xtask verify --full` is the local gate (resolution B15; CI does not cover Intel macOS), it runs spec 00's MSRV
     check (`cargo +1.94 check --workspace --all-targets --all-features --locked`) and spec 00's planted-violation
     check (`reqwest` added to a copy's `zaamin-core` must fail `xtask dag` R2 and `cargo deny check bans`);
-    `cargo xtask install-tools` installs the 1.94 toolchain, and CI's fast job repeats the MSRV check when enabled.
+    `cargo xtask install-tools` installs the 1.94 toolchain, and CI's `lint` job repeats the MSRV check.
 29. `cargo xtask images build` prints the `[sandbox.images]` lines (tag and local image id per role) for the owner to
     copy into `daromadar.toml` (spec 10 §3.6, spec 06 §15); it never writes the config file.
 30. Spec 05's P-CX-13 (`codex app-server` quota probe) is a group X registry entry under its own id (0 turns,
     consumer `m6-codex`); the optional `quota_probe = "app_server"` is offered only once it is `confirmed`. PA-3 checks
-    the agy mode pinned through settings `agentMode: "default"`; no `--mode` flag is passed (spec 05 decision 9).
+    the agy mode pinned through settings `agentMode: ""` (the schema's default-mode value; `"default"` is outside the
+    enum); no `--mode` flag is passed (spec 05 decision 9). PA-2 probes the recipe with `toolPermission:
+    "request-review"` and PA-4 records whether `"strict"` soft-denies allowlisted MCP calls headless (P-AG-05); PA-5
+    probes a `type: command` `PreToolUse` hook with matcher `.*` that prints `{"decision":"deny"}`, including its
+    failure modes (P-AG-07); P-AG-17 records the raw `step_update` shape.
 31. The test clock is named `SimulatedClock` everywhere in this spec (zaamin-core feature `testkit`, spec 01 §13.1;
     daromadar-types feature `test-util`, spec 00).
 32. The M3 silsila exit follows spec 03 SIL-1: two in-place writes are allowed (closing `tx_to` once and one ticketed
@@ -1381,6 +1764,50 @@ Integration tier:
 34. Vendored front-end assets may be 0BSD (owner decision D9): `cargo xtask asset-licences` (`m7-console`, a no-op
     before `VENDORED.toml` exists) runs in every `verify` right after `cargo deny check` and checks each vendored
     file's licence and its `THIRD-PARTY` entry; deny.toml and the M0 allowlist test are unchanged.
+35. Releases (owner decision D11): `.github/workflows/release.yml`, written in M0, runs on push to `main` under
+    `concurrency: { group: release, cancel-in-progress: false }`. GitHub keeps only one pending run per group and a
+    newer push replaces it, so a push can get no run of its own; each release therefore covers every merge since the
+    previous version tag, and versions count up one step per release, not per merge. `cargo xtask next-version`
+    computes the next `v{0-99}.{0-99}.{0-99}` tag (first `v0.0.1`, carry at 99, failure past `v99.99.99`). A commit
+    already covered by a later tag, or one with a tag and a published Release, is not released again; a commit with a
+    tag but no published Release resumes with that tag, so re-running a failed run repairs it. `cargo xtask
+    set-version` stamps the checkout (including the members' `Cargo.lock` entries, so `--locked` still works; nothing
+    is pushed back), the gates run (`verify --ci`; from M2 on `verify --release`), each shipped package is built in a
+    separate invocation for four targets, and the annotated tag plus a normal (not pre-release) GitHub Release are
+    created with `SHA256SUMS` and notes listing the pull request of every commit in `<prev-tag>..<sha>`. The first release is the merge of M0's pull request. crates.io publishing is a later separate
+    job (`CARGO_REGISTRY_TOKEN`, per-crate allowlist).
+36. Codex certification (round-2 review): PX-1 runs `codex --strict-config features list` in a `CODEX_HOME` without
+    `config.toml` (`--ignore-user-config` exists only on `codex exec`), and the new entry PX-9 (alias P-CX-14) probes
+    the model catalog's code-mode executor; `m6-codex` pins `[providers.codex] models.default` to the model PX-9
+    certified. The owner logs codex in with `codex login --device-auth -c cli_auth_credentials_store="file"` in
+    `<data>/providers/codex/home`, and every codex auth command carries the same `-c` pin.
+37. PC-7 (P-CL-05) decides whether Claude's `result` usage is cumulative across `--resume`; until it is confirmed,
+    spec 05 §9.2's Claude token fields stay `PerProcess` and are never differenced.
+38. M1's cancel exit covers the race between `cancel_run` and a parking transition in both commit orders (spec 01).
+    M2's runtime exit includes `call_factory_reinvocable` for spec 12 §9's `call!`, and M2's fast tier includes
+    spec 13's `check_regex_bounds_within_re_dupmax` over every migration of the workspace. `m7-ops` exits on spec 10
+    §10.3's restore-into-a-populated-destination tests.
+39. `DAROMADAR_IT_MODELS_DIR` is filled and verified only by `cargo xtask it-setup` (with nuqta-embed's pinned
+    manifests); a set directory with a missing or mismatched file fails the test whatever `REQUIRED` says; tests
+    never download.
+40. Refuted-probe branch for codex (round-2 review; spec 05 §6.5 and decision 15, spec 14 R-02 and Q3). The 0.172.0
+    bundled catalog puts nearly every codex model in `code_mode_only`, and such a model cannot be certified. So
+    PX-9 (P-CX-14) can leave the codex exit rows of M6 and M8 impossible to pass. If PX-9 is `refuted`, codex ships
+    `enabled = false` and `uncertified`. The codex live rows (M6: A1, B1, D and SEC-LOCK-08 with `codex`; M8: A1
+    and B1 live and the codex L re-runs) are replaced by the uncertified-gate tests (a)–(d) of §3.8: self-test
+    fails with `code_mode_active`, SEC-LOCK-03's code-mode variant, the router skips codex as `Disabled` /
+    `Uncertified` for turns and for the tribunal, and one live `providers self-test codex`. The owner is asked at
+    that point (G4). This spec assumes no answer and picks no workaround. This is the one recorded G3 exception;
+    every other exit test stands.
+41. The CLI binaries are the explicit `[[bin]]` targets `daromadar` (in `daromadar-cli`) and `tijori` (in
+    `tijori-cli`), with `autobins = false` (spec 00 §4). Their M0 skeleton `main` answers `--version` (std only,
+    `<bin> <CARGO_PKG_VERSION>`, exit 0; anything else exit 64), so `v0.0.1` and every later release packages
+    `daromadar` and `tijori` binaries that report the stamped version (§8.2 steps 3 and 5).
+42. Crash-matrix placement follows spec 12 §10.2's round-2 numbering: the auxiliary-reservation rows are C15
+    (compaction, `m4-runtime`) and C26/C27 (tribunal, `m6-router`), and the hard-budget assertions of §3.4 apply to
+    C15 and C26. C22–C25 (finished-turn replay, cancel before `Executing`, undelivered cancel, paged orphan scan)
+    run from M2, and §3.4's seam table lists their points `AfterEndTurnCommit`, `DispatchBeforeMarker` and
+    `AfterCancelCommit`.
 
 ## Changes from the Gemini draft
 
@@ -1413,6 +1840,8 @@ Integration tier:
 - Added a red-team suite gated per milestone (the draft had none): spec 14's `SEC-*` catalogue, placed by §10.2 and
   checked for completeness by `cargo xtask invariants`.
 - Names: `munshi`/`munshid` → `daromadar`/`daromadar serve`, `suraagh` → `nuqta` (D2, D3).
+- Added a pull-request flow and a sequential release workflow (owner decisions D10, D11); the draft had neither a
+  branch policy nor releases.
 
 ## Open questions
 

@@ -12,8 +12,8 @@ and taint.
 
 | crate | kind | depends on (daromadar / engines) | main I/O crates | depended on by |
 |---|---|---|---|---|
-| `daromadar-egress` | app | `daromadar-types`, `tijori-core` (`Vault::use_secret` with `HttpHeaderSink` / `BasicAuthSink` in `VaultHeaderProvider`, §7.3) | `tokio` (net), `hyper`, `hyper-util`, `reqwest` (`rustls-no-provider` + ring), `url` | `daromadar-sandbox`, `daromadar-tools`, `daromadar-runtime` (implements `ConnectAuthorizer`), `daromadar-daemon` |
-| `daromadar-sandbox` | app | `daromadar-types`, `daromadar-egress` (registry types), `tijori-core` (`Scrubber`, scoped scrub patterns, `BrowserFillTarget`) | `bollard`, `tokio` (process on macOS for Seatbelt; `sync`, `time` for the in-process locks) | `daromadar-tools`, `daromadar-daemon` |
+| `daromadar-egress` | app | `daromadar-types`, `tijori-core` (`Vault::use_secret` with `HttpHeaderSink` / `BasicAuthSink` in `VaultHeaderProvider`, §7.3) | `tokio` (net), `tokio-util` (`sync::CancellationToken` for holder leases, §6.1), `hyper`, `hyper-util`, `reqwest` (`rustls-no-provider` + ring), `url` | `daromadar-sandbox`, `daromadar-tools`, `daromadar-runtime` (implements `ConnectAuthorizer`), `daromadar-daemon` |
+| `daromadar-sandbox` | app | `daromadar-types`, `daromadar-egress` (registry types), `tijori-core` (`Scrubber`, scoped scrub patterns, `BrowserFillTarget`) | `bollard`, `tokio` (process on macOS for Seatbelt; `sync`, `time` for the in-process locks), `tokio-util` (`CancellationToken`, §12.1) | `daromadar-tools`, `daromadar-daemon` |
 | `daromadar-relay` | binary | none | `std` only (no tokio, no crates) | built into the relay image |
 
 Rules:
@@ -54,7 +54,7 @@ untrusted wrapper format (spec 16).
 |---|---|
 | SBX-1 | A sandbox container has no default route and no DNS for external names. Its only reachable peer is its own relay. |
 | SBX-2 | A relay forwards to one fixed `ip:port` (the daemon proxy) and nowhere else. |
-| SBX-3 | The proxy authenticates every connection to one registered sandbox and to the run currently holding it; unknown → 407, no holder → 403. |
+| SBX-3 | The proxy authenticates every connection to one registered sandbox and to the run currently holding it; unknown → 407, no holder → 403; and closes every open connection when the holder that authenticated it is cleared or replaced. |
 | SBX-4 | The proxy resolves names itself, validates every resolved address, and dials only a validated address. No second resolution. |
 | SBX-5 | Loopback, link-local/metadata and the daemon's own networks are unreachable from sandboxes, even through the operator allowlist. |
 | SBX-6 | Workspace and browser containers never share a network. |
@@ -292,8 +292,10 @@ uid 65532 with a read-only rootfs and no capabilities (§9.1), and accepts only 
 - Relay preamble: read at most 256 bytes until `\n` within 2 s; malformed, unknown relay or wrong token → close without
   reply. The relay's registered sandbox must equal the sandbox named in `Proxy-Authorization` when both are present,
   otherwise 403 `identity_mismatch`.
-- Holder: the `SandboxRegistry` records which run/turn currently holds each sandbox (§12). No holder → 403
-  `no_active_run` (this also blocks browser background traffic between turns).
+- Holder: the `SandboxRegistry` records which operation (§12.1) currently holds each sandbox. No holder → 403
+  `no_active_run`. Clearing or replacing a holder revokes its lease: every connection authenticated under that lease
+  is closed at once, so no connection outlives the operation that opened it (this also stops browser background
+  traffic between turns, including tunnels opened during the previous turn).
 
 ```rust
 pub struct SandboxRegistry { /* RwLock<HashMap<SandboxId, Entry>>, RwLock<HashMap<RelayId, RelayEntry>> */ }
@@ -303,19 +305,35 @@ pub struct SandboxIdentity {
     pub project_volume: Option<String>,   // `dmr-proj-…` name when a workspace container mounts a project volume (§12.2)
 }
 pub enum SandboxKind { Workspace, Browser }
-pub struct RunHolder { pub run_id: RunId, pub turn_id: TurnId, pub attempt: u32 }   // one turn attempt (brief §4b)
+/// One turn attempt (brief §4b), or one post-turn `exec:{id}` execution of an approved intent (brief §6.2).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct RunHolder { pub run_id: RunId, pub op: HolderOp }
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum HolderOp {
+    Turn { turn_id: TurnId, attempt: u32 },
+    Exec { call_id: CallId },
+}
+impl RunHolder { pub fn turn_id(&self) -> Option<TurnId>; }   // Some for HolderOp::Turn, None for Exec
 
 impl SandboxRegistry {
     pub fn register_sandbox(&self, id: SandboxIdentity, token_sha256: [u8; 32]);
     pub fn register_relay(&self, relay_id: RelayId, token_sha256: [u8; 32], serves: SandboxId);
-    pub fn unregister_sandbox(&self, id: &SandboxId);           // also drops its relay entry
+    pub fn unregister_sandbox(&self, id: &SandboxId);           // also drops its relay entry (and revokes its lease)
+    /// A value different from the current one first cancels the current lease token (closing every connection
+    /// authenticated under it), then installs the new holder with `generation + 1` and a fresh token.
     pub fn set_holder(&self, id: &SandboxId, holder: Option<RunHolder>);
     pub fn authenticate(&self, listener: ListenerKind, preamble: Option<&RelayPreamble>,
                         basic: Option<&BasicCredentials>) -> Result<Authenticated, AuthError>;
 }
-pub struct Authenticated { pub identity: SandboxIdentity, pub holder: RunHolder }
+pub struct Authenticated { pub identity: SandboxIdentity, pub holder: RunHolder, pub lease: HolderLease }
+/// Each registry holder entry carries a monotonically increasing `generation: u64` and a
+/// `tokio_util::sync::CancellationToken`; `authenticate` hands out a clone of both.
+pub struct HolderLease { pub generation: u64, pub revoked: tokio_util::sync::CancellationToken }
 pub enum AuthError { MissingCredentials, BadCredentials, UnknownRelay, IdentityMismatch, NoActiveRun }
 ```
+
+Every connection task selects on `lease.revoked.cancelled()` for its whole life (tunnel copy loop and absolute-form
+upstream request/response alike), so revocation does not wait for idle timeout, lifetime or EOF.
 
 `SandboxId` and `RelayId` are UUID newtypes. Decision: `SandboxId` is added to `daromadar-types` (it appears in
 egress events and the call ledger's resource binding); `RelayId` stays private to `daromadar-egress`.
@@ -352,14 +370,17 @@ CONNECT state machine (per connection):
 | `Classifying` | all eligible | `Authorizing` | pick the dial candidates (first 2 addresses in resolver order); build `ConnectRequest` |
 | `Authorizing` | `Deny` for any candidate | `Closed` | 403 `policy_denied` |
 | `Authorizing` | `Ask` for any candidate | `Closed` | 403 `approval_required` (the proxy never waits) |
-| `Authorizing` | `Allow` for every candidate | `PreFirstByte` | `ConnectAuthorizer::before_first_byte(req, run_clean)` (AND of the candidates' `run_clean`; durable taint, §6.6) |
+| `Authorizing` | `Allow` for every candidate | `PreFirstByte` | `ConnectAuthorizer::before_first_byte(req)` (durable taint, §6.6) |
 | `PreFirstByte` | error | `Closed` | 503 `taint_record_failed` |
 | `PreFirstByte` | ok | `Dialing` | dial the authorised candidates in order, at most 2 attempts, `egress.connect_timeout` each |
 | `Dialing` | all attempts fail | `Closed` | 502 `upstream_unreachable` |
 | `Dialing` | connected | `Tunnel` | reply `200 Connection Established` |
 | `Tunnel` | EOF both / idle timeout / lifetime / cap | `Closed` | close, event with byte counts |
+| `Tunnel` | holder lease revoked (§6.1) | `Closed` | close both halves at once, event reason `holder_revoked` with byte counts |
 
-Absolute-form follows the same states, with `Tunnel` replaced by "forward one request, stream one response".
+Absolute-form follows the same states, with `Tunnel` replaced by "forward one request, stream one response"; a
+revoked lease aborts the in-flight upstream request and response. A lease revoked in any earlier state closes the
+connection without a dial (and without a 200).
 
 Denial responses carry `X-Daromadar-Deny: <code>` and a one-line plain-text body naming the code and, for
 `approval_required`, telling the user to grant the host from the console. Bodies never contain secrets, tokens, paths
@@ -492,11 +513,12 @@ reason = "home lab API"
 ```rust
 #[async_trait::async_trait]
 pub trait ConnectAuthorizer: Send + Sync {
-    /// One call per dial candidate (`req.ip`); the proxy and HttpClient dial only candidates that got Allow.
+    /// One call per dial candidate (`req.ip`) of each proxy connection or each HttpClient request; the proxy and
+    /// HttpClient dial only candidates that got Allow, and HttpClient never reuses a connection (§7.1).
     async fn authorize(&self, req: &ConnectRequest) -> ConnectDecision;
-    /// Called after Allow, before the 200 reply / first upstream byte. Must be durable when it returns Ok.
-    /// `run_clean` = the AND of `run_clean` over every candidate's `Allow` for this connection.
-    async fn before_first_byte(&self, req: &ConnectRequest, run_clean: bool) -> Result<(), AuthorizerError>;
+    /// Called once per connection after every candidate got Allow, before the 200 reply / first upstream byte.
+    /// Must be durable when it returns Ok.
+    async fn before_first_byte(&self, req: &ConnectRequest) -> Result<(), AuthorizerError>;
 }
 
 pub struct ConnectRequest {
@@ -506,7 +528,8 @@ pub struct ConnectRequest {
     pub sandbox_id: Option<SandboxId>,         // None for DaemonTool / Provider (HttpClient, §7)
     pub project_volume: Option<String>,        // from SandboxIdentity (§6.1); workspace only
     pub origin: String,                        // spec 07 §4.4 form: CONNECT host:443 → https://host, host:p → https://host:p,
-                                               // absolute-form → http://host[:port], HttpClient → the request URL's origin
+                                               // absolute-form → http://host[:port], HttpClient → the request URL's origin;
+                                               // IPv6 hosts bracketed (`[v6]:443` → `https://[v6]`)
     pub host: String,                          // normalised (§6.3)
     pub port: u16,
     pub ip: std::net::IpAddr,                  // the candidate that will be dialled, already classified
@@ -516,8 +539,7 @@ pub struct ConnectRequest {
     pub trace: TraceContext,
 }
 pub enum ConnectDecision {
-    /// `run_clean` = `evaluation.taint.is_empty()`: the run taint `evaluate_connection` saw (spec 07 §10.4 class 5).
-    Allow { rule_ids: Vec<String>, run_clean: bool },
+    Allow { rule_ids: Vec<String> },
     Ask { reason: String },
     Deny { reason: String },
 }
@@ -532,7 +554,7 @@ Implemented by `daromadar-runtime` (module `egress_auth`, spec 12 §1). For each
    budget view and the
    candidate grants (`GrantStore::candidates`, spec 07 §11.5) — the same inputs the dispatcher uses.
 2. Builds spec 07's `EvalInput { request, run, budget, grants, now_ms }` with
-   `request = PolicyRequest { workspace_id, actor_id: <run's actor>, run_id, turn_id: Some(holder.turn_id),
+   `request = PolicyRequest { workspace_id, actor_id: <run's actor>, run_id, turn_id: holder.turn_id(),
    call_id: None, tool: None, action: PolicyAction::EgressConnect, binding, call_digest: None, provider }` and
    `binding = ResourceBinding::Connection { origin, ip, source, method: http_method, provider_origin,
    operator_allowlisted: allow_rule.is_some() }`. The Cedar resource is therefore `Origin::"<origin>"` with parent
@@ -540,10 +562,11 @@ Implemented by `daromadar-runtime` (module `egress_auth`, spec 12 §1). For each
    `ip`, `http_method` (only when present), `provider_origin` (source `provider` only: the origin is listed for that
    provider in routing.toml), `operator_allowlisted` (added to `Ctx` by spec 07), plus the shared run facts
    (`taint`, `tainted`, `destination_trusted`, …). The trusted-set fact is not passed by this crate:
-   `destination_trusted` is computed by spec 07 from `RunPolicyState.trusted_origins` (§10.4 there) and, for
-   `source = workspace` only, `workspace_origins` (B11, below).
+   `destination_trusted` is computed by spec 07 from `RunPolicyState.trusted_origins` (§10.4 there) and the active
+   policy's `[trust].tool_origins`, and, for `source = workspace` only, `[trust].origins` and `workspace_origins`
+   (B11, below).
 3. Calls `PolicyEngine::evaluate_connection(&input)` and maps `ConnVerdict`:
-   `Allow{evaluation}` → `Allow { rule_ids: evaluation.determining ids, run_clean: evaluation.taint.is_empty() }`;
+   `Allow{evaluation}` → `Allow { rule_ids: evaluation.determining ids }`;
    `Refuse{evaluation, card}` with `evaluation.verdict = Ask(_)` → `Ask { reason }` (spec 07 §14.2 opens or bumps the
    egress card from `card`; the proxy answers 403 `approval_required`, it cannot hold a live connection for a human);
    `Refuse{…}` with `Verdict::Deny(_)` → `Deny { reason }` (403 `policy_denied`).
@@ -553,17 +576,21 @@ Taint rules (`before_first_byte`):
   upstream byte enters the sandbox, because those bytes can reach the model later through `workspace_exec` output
   [consult: codex Q13 "Mark taint durably before releasing external bytes to a model"]. In the same `ControlStore`
   transaction it unions `FILE_FROM_NETWORK` into the project volume's trust record when `project_volume` is set
-  (§12.2, SBX-13). In the same transaction, if this connection's `evaluate_connection` saw an empty run taint
-  (`Evaluation.taint` empty, passed in as `run_clean`), its origin is appended to `runs.workspace_origins`
+  (§12.2, SBX-13). In the same transaction, if the run's taint is still empty when this transaction runs (checked
+  under the run lock by spec 13 §10.5 `record_workspace_connection`, so the first connection to commit is the one
+  that sets `FILE_FROM_NETWORK`), its origin is appended to `runs.workspace_origins`
   (`RunPolicyState.workspace_origins`, spec 07 §10.4 class 5, resolution B11; only grows, never inherited by derived
-  runs; written with the run and volume taint by spec 13 §10.5 `record_workspace_connection`). That set is consulted
+  runs). The proxy passes no taint flag: the decision is made at commit time by the store. That set is consulted
   only for later workspace-source connections of this run: spec 07's `destination_trusted` counts `trusted_origins ∪
   workspace_origins` for `egress_connect` with `source = workspace` and ignores `workspace_origins` for every other
-  action. So the origin that set `FILE_FROM_NETWORK`, and every workspace origin evaluated while the run was still
-  clean (including one whose `before_first_byte` commits after the tainting one), stay usable for further WORKSPACE
-  traffic in that run without a step-up, while any other new host, and every non-workspace use of those origins, is
-  stepped up. The origin never enters `trusted_origins` (spec 07 §10.4 class 4: this connection taints the run).
-  `[trust].origins` defaults include the common package registries (spec 07, resolution B11).
+  action. So the origin that set `FILE_FROM_NETWORK` stays usable for further WORKSPACE traffic in that run without
+  a step-up; a second connection that was authorised while the run was clean but commits after the tainting one
+  proceeds, but its origin is not recorded, so a later connection to that host is stepped up (spec 07 §10.4 class 5,
+  T7). Any other new host, and every non-workspace use of those origins, is stepped up. The origin never enters
+  `trusted_origins` (spec 07 §10.4 class 4: this connection taints the run).
+  `[trust].origins` defaults include the common package registries (spec 07, resolution B11). They make a
+  destination trusted only for `egress_connect` with `source = workspace` (spec 07 §10.4 class 3w), never for
+  tool-level `http_request`/`browser_navigate` destinations.
 - Browser sandbox: nothing durable is needed (no-op returning Ok). Browser taint (`TaintSet::BROWSER`) is applied by
   the dispatcher when a browser tool result is released to the model (brief §6.1 step 8), because page bytes reach the
   browser, not the model; browser sub-resource origins never enter the trusted set (spec 07 §10.4).
@@ -598,7 +625,9 @@ pub trait EgressSink: Send + Sync {
 }
 pub enum EgressAudit {
     Denied { /* spec 08 §4.7 `egress.denied` payload */ },
-    HostContacted { run_id: RunId, host: String, port: u16, purpose: PurposeTag, before_taint: bool },
+    /// The daemon's sink fills spec 08's `before_taint` = the run's `tainted_at_ms` is null or later than
+    /// `allowed_at_ms` (the proxy no longer receives a taint flag from the authorizer, §6.6).
+    HostContacted { run_id: RunId, host: String, port: u16, purpose: PurposeTag, allowed_at_ms: i64 },
     EventsDropped { dropped: u64, window_ms: u64 },
 }
 ```
@@ -638,7 +667,8 @@ URL paths and query strings are not recorded (they can carry data and secrets); 
 
 Audit (spec 08 §4.7 owns the strings and payloads): one `egress.denied` event per refused connection or request
 (`verdict` `deny | ask_denied | auth_failed`); one `egress.host_contacted` event for the first allowed connection of a
-run to a host (`before_taint` = the run's taint was empty when it was allowed), deduplicated in memory per (run, host)
+run to a host (`before_taint` = the run's taint was empty when it was allowed, filled by the daemon's sink from
+`allowed_at_ms`), deduplicated in memory per (run, host)
 inside `daromadar-egress`, so a daemon restart may repeat it once; other allowed connections are telemetry only.
 Proxy code → spec 08 `reason`:
 
@@ -680,27 +710,72 @@ Messages carry codes and range names only, never header values, bodies or URLs w
 
 ### 7.1 Construction
 
-`ReqwestHttpClient` uses `reqwest` with `rustls-no-provider` and the ring provider installed by the daemon
-[research: deps Q1-http, Q2-openssl-paths], `redirect(Policy::none())` (redirects are handled by our own loop, §7.4),
-`no_proxy()`, a `dns_resolver` that wraps `Resolver` + §6.4 classification (scope from the purpose) + the purpose's
-connect check, HTTP/1.1 and HTTP/2, `Accept-Encoding: identity` (no decompression in v1, so no decompression bombs).
-IP-literal URLs never reach the resolver, so the client classifies and checks them itself before sending. The
-trait-level seam for tests is `HttpTransport` (one request → one response stream); the fast tier uses a scripted
-transport.
+No reqwest hook carries policy: `reqwest::dns::Resolve::resolve(&self, name: Name)` receives only a host name (an
+explicit URL port overrides any port in the resolved addresses), so it cannot know the purpose, run, call, method,
+port or scope, and it never sees which candidate gets dialled. `ReqwestHttpClient` therefore runs the egress checks
+itself, once per request and once per followed hop (§7.4), before any transport work and before any byte, and never
+reuses a connection. In this order:
+
+1. Parse and normalise the URL (§6.3 steps 1-2); check scheme, port and headers (§7.2); for `Provider` and
+   `ModelDownload` check that the origin is in `FixedOrigins` (otherwise `OriginNotAllowed`, no resolver call).
+2. For an IP literal, use that address (no resolver call). Otherwise call `Resolver::resolve(host, port)` exactly once.
+3. Run `ip::classify(ip, port, scope_of(purpose), cfg)` over the whole address set; any blocked address denies the
+   request (§6.3 step 5: `BlockedAddress` / `MixedResolution`).
+4. Choose the dial candidates: the first 2 addresses in resolver order, as §6.2.
+5. Run the purpose's connect check once per candidate, with THIS request's `http_method`, holder and source. For
+   `ToolCall`, and for `Provider` with a run, this is `ConnectAuthorizer::authorize` with a full `ConnectRequest`:
+   `workspace_id` and `holder` from the purpose, `source`, `origin`, `host`, `port`, the candidate `ip`,
+   `http_method`, `allow_rule`, `provider`. `Ask` or `Deny` on any candidate refuses the request.
+6. Await `before_first_byte` (a no-op for `DaemonTool`/`Provider`, §6.6).
+7. Hand the request and the candidates that got `Allow` to `HttpTransport::send(req, pinned: &[SocketAddr])`.
+
+The production transport sends the request on a connection that belongs to this request alone. It builds a one-shot
+`reqwest::Client` from a shared template: one `rustls::ClientConfig` (ring provider installed by the daemon, crate
+feature `rustls-no-provider` [research: deps Q1-http, Q2-openssl-paths]) shared through `use_preconfigured_tls`,
+`no_proxy()`, `redirect(Policy::none())` (redirects are handled by our own loop, §7.4), `pool_max_idle_per_host(0)`,
+`Accept-Encoding: identity` (no decompression in v1, so no decompression bombs), HTTP/1.1 and HTTP/2 by ALPN. It uses
+`resolve_to_addrs(host, pinned)` and a `dns_resolver` that fails every name with `EgressError::Dns`, so the client can
+dial only authorised addresses and reqwest never resolves a name. The URL keeps the original host, so `Host` /
+`:authority`, TLS SNI and certificate verification use the original name. The one-shot client, and with it the
+connection, is dropped when the response body ends, is truncated (§7.5) or is dropped. No connection is ever reused by
+another request, purpose, run, workspace, call or method, and an HTTP/2 connection carries exactly one stream.
+`EgressEvent.resolved_ip` = `Response::remote_addr()`; a remote address outside `pinned` aborts with
+`EgressError::Upstream { sent: true }`.
+
+The trait-level seam for tests is `HttpTransport` (one request plus its pinned addresses → one response stream); the
+fast tier uses a scripted transport.
 
 ```rust
 #[async_trait::async_trait]
 pub trait HttpClient: Send + Sync {          // spec 16 ToolServices.http is Arc<dyn HttpClient>
     async fn execute(&self, purpose: EgressPurpose, req: OutboundRequest) -> Result<HttpOutcome, EgressError>;
+    /// `EgressPurpose::Provider` only (any other purpose → `EgressError::Malformed("streaming not allowed")`).
+    /// The full connect check, `ConnectAuthorizer` with `source = Provider` for the given `RunHolder`, redirect
+    /// policy `Never` and secret injection all run before the first byte, exactly as for `execute`. Dropping the
+    /// body stream aborts the upstream request (and drops the one-shot client).
+    async fn execute_streaming(&self, purpose: EgressPurpose, req: OutboundRequest)
+        -> Result<HttpStreamOutcome, EgressError>;
+}
+pub struct HttpStreamOutcome {
+    pub status: u16, pub headers: Vec<(String, String)>,     // response headers minus Set-Cookie
+    pub body: std::pin::Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes, EgressError>> + Send>>,
+    pub location: Option<String>,                            // Location of a returned (unfollowed) 3xx, as sent
+}
+#[async_trait::async_trait]
+pub trait HttpTransport: Send + Sync {
+    /// Sends one request on a fresh connection dialled only to `pinned`; never resolves a name.
+    async fn send(&self, req: TransportRequest, pinned: &[std::net::SocketAddr]) -> Result<TransportResponse, EgressError>;
 }
 pub struct ReqwestHttpClient { /* transport, resolver, connect: Arc<dyn ConnectAuthorizer>,
-                                  secrets: Arc<dyn SecretHeaderProvider>, cfg: HttpClientConfig */ }
+                                  secrets: Arc<dyn SecretHeaderProvider>, address policy, cfg: HttpClientConfig */ }
 
 pub enum EgressPurpose {
     /// The `http_request` tool (spec 16 §9.3). Scope Sandbox. Connect check: ConnectAuthorizer, source DaemonTool.
     ToolCall { workspace_id: WorkspaceId, holder: RunHolder, call_id: CallId },
     /// `api:*` provider traffic (spec 05 ModelHttpClient, adapted by the daemon). Scope Daemon, `origins` from
-    /// routing.toml. With `run = Some`, also ConnectAuthorizer, source Provider.
+    /// routing.toml. With `run = Some`, also ConnectAuthorizer, source Provider; the daemon builds that `RunHolder`
+    /// as `RunHolder { run_id, op: HolderOp::Turn { turn_id, attempt } }` from spec 05's `ModelHttpRequest.run`
+    /// (run_id, turn_id, attempt).
     Provider { provider: ProviderId, origins: FixedOrigins, run: Option<(WorkspaceId, RunHolder)> },
     /// Model files (spec 02 `Fetcher`). Scope Daemon, `origins` = `nuqta_embed::MODEL_ORIGINS` (spec 02 §20.3). No run, no Cedar
     /// (spec 07 §14.1: daemon traffic outside a run uses a fixed allowlist plus the address table).
@@ -726,6 +801,8 @@ pub struct OutboundRequest {
     pub vault_header: Option<VaultHeaderSpec>,                // from spec 16's model-facing `vault_auth` (§9.3 table)
     pub max_response_bytes: u64,  // ToolCall: spec 16 [tools.http] limit; others: egress.http_client.max_response_size
     pub timeout_ms: u64,          // ToolCall: the per-call value spec 16 bounds; others: egress.http_client.request_timeout
+                                  // (execute_streaming: idle timeout between chunks, §7.5)
+    pub stream_deadline_ms: Option<u64>, // execute_streaming only: overall cap = the turn deadline the caller passes
 }
 /// Built by spec 16 §9.3 from `vault_auth {handle, scheme, header_name?}`:
 /// bearer → (authorization, Bearer), basic → (authorization, Basic), header → (header_name, Raw).
@@ -751,7 +828,8 @@ pub struct HttpOutcome {
 }
 ```
 
-Connect check per purpose (after resolution and classification, once per dial candidate, before any byte):
+Connect check per purpose (per request and per followed hop, after that request's own resolution and
+classification, once per dial candidate, before any byte; the dial is pinned to the Allow candidates as above):
 `ToolCall` → `ConnectAuthorizer::authorize` with `source = DaemonTool`, `origin` = request origin, `http_method`;
 `Provider` with a run → the origin must be in `origins`, then `ConnectAuthorizer` with `source = Provider`; `Provider`
 without a run and `ModelDownload` → the origin must be in `origins` (no Cedar). `Ask` and `Deny` both refuse the
@@ -784,12 +862,15 @@ let req = UseRequest { scope: scope_for(ws), handle: Handle::parse(&spec.handle)
                        target: target.clone(),            // HttpTarget { url, method } of THIS request
                        correlation: correlation.map(str::to_owned) };
 let insert = async |d: HeaderDelivery| -> Result<(), SecretApplyError> {
-    // name check on the delivered header (never on the value): d.name must equal spec.header (case-insensitive)
-    if d.name != spec.header { return Err(SecretApplyError::HeaderMismatch); }   // d dropped, zeroized
+    // Name check on the delivered header (never on the value). tijori-core does not depend on `http`, so
+    // `d.name` is a string; both names are lowercase, and the comparison is between `http::HeaderName`s.
+    let name = http::HeaderName::from_bytes(d.name.as_str().as_bytes())
+        .map_err(|_| SecretApplyError::HeaderMismatch)?;
+    if name != spec.header { return Err(SecretApplyError::HeaderMismatch); }   // d dropped, zeroized
     let mut v = http::HeaderValue::from_bytes(d.value.expose().as_bytes())
         .map_err(|_| SecretApplyError::InvalidHeaderValue)?;
     v.set_sensitive(true);                                 // not HPACK-indexed, redacted in Debug
-    headers.insert(d.name.clone(), v);
+    headers.insert(name, v);
     Ok(())
 };
 let outer = match spec.scheme {
@@ -799,6 +880,10 @@ let outer = match spec.scheme {
 // outer: TijoriError (handle/origin/reason codes only); inner: the closure's own result
 outer.map_err(SecretApplyError::from_tijori)?
 ```
+
+`VaultHeaderProvider`'s closure writes no audit record. The vault's `UseGate` (spec 04 §11.2 step 9, spec 08 §4.5)
+commits `vault.secret_used` (with the secret's `version`) before the closure runs; when that `before` append fails,
+tijori returns `AuditUnavailable`, the closure never runs, no header is inserted and no connection is opened.
 
 ```rust
 #[derive(Debug, thiserror::Error)]
@@ -815,8 +900,8 @@ impl From<tijori_core::TijoriError> for SecretApplyError { /* from_tijori */ }  
 impl From<SecretApplyError> for EgressError { /* EgressError::SecretRefused(e.code()) */ }
 ```
 
-`EgressError::SecretRefused(code)` carries exactly one of these strings (spec 16 §9.3 keys on `"sealed"` versus every
-other code; the list is closed and a unit test enumerates it):
+`EgressError::SecretRefused(code)` carries exactly one of these strings (spec 16 §9.3 keys on `"sealed"` and
+`"audit_unavailable"` versus every other code; the list is closed and a unit test enumerates it):
 
 | `TijoriError` (spec 04 §20) / local cause | code | spec 16 §9.3 result |
 |---|---|---|
@@ -831,6 +916,7 @@ other code; the list is closed and a unit test enumerates it):
 | `FieldRejected{..}` | `field_rejected` | DENIED `vault_pin` |
 | `AccessTokenExpired` | `access_token_expired` | DENIED `vault_pin` |
 | `Integrity(_)` | `integrity` | DENIED `vault_pin` |
+| `AuditUnavailable` | `audit_unavailable` | ERROR `audit_unavailable` (not `vault_pin`; the run does not park) |
 | any other variant (`Limits`, `Store`, `Entropy`, …) | `vault_error` | DENIED `vault_pin` |
 | `SecretApplyError::HeaderMismatch` | `header_mismatch` | DENIED `vault_pin` |
 | `SecretApplyError::InvalidHeaderValue` | `invalid_header_value` | DENIED `vault_pin` |
@@ -849,6 +935,9 @@ both; the quarantine reason is shown by `vault status`, not in the tool result.
    §19 host obligation 1).
 5. The response body goes through the stream scrubber in the dispatcher (brief §6.1 step 8), which catches servers
    that echo the credential.
+6. Audit ordering: a failing `UseGate` (the `vault.secret_used` `before` append fails) → `SecretRefused
+   ("audit_unavailable")`, no header inserted and no connection opened (the transport sees no request); a fast-tier
+   test asserts both.
 
 ### 7.4 Redirects
 
@@ -861,7 +950,8 @@ both; the quarantine reason is shown by `vault status`, not in the tool result.
 - `ModelDownload` follows `GET`/`HEAD` redirects up to `egress.http_client.max_redirects` (default 5), because a model
   host may answer with a redirect to a separate download host; `origins` = `nuqta_embed::MODEL_ORIGINS` (spec 02
   §20.3: the Hugging Face origin plus the redirect origins recorded by a step-P probe).
-  Each hop is re-checked in full: URL parse, scheme/port, origin ∈ `FixedOrigins`, resolve + classify (§6.3–6.4).
+  Each hop is re-checked in full: URL parse, scheme/port, origin ∈ `FixedOrigins`, resolve + classify (§6.3–6.4)
+  and dial pinned to the hop's own validated addresses on a fresh one-shot connection (§7.1).
   A hop outside the set, a blocked address, more than `max` hops, or an `https` → `http` downgrade stops the chain and
   returns the 3xx with `stopped_redirect = { location_origin, reason }` (path and query are not echoed).
 - A request carrying `vault_header` uses `RedirectPolicy::Never` regardless of purpose.
@@ -872,6 +962,9 @@ both; the quarantine reason is shown by `vault status`, not in the tool result.
   `http_request` handler sets it from spec 16's `[tools.http]` limit (that key governs the tool); the
   `egress.http_client.max_response_size` default (`"10MiB"`) applies only to the daemon purposes when their caller
   passes no value of its own.
+- `execute_streaming` (`Provider` only): exceeding `max_response_bytes` yields `Err(EgressError::ResponseTooLarge
+  { limit })` as the stream's final item instead of setting `body_truncated`; `timeout_ms` is an idle timeout
+  between chunks, plus an overall cap equal to the turn deadline passed by the caller (`stream_deadline_ms`).
 - `Set-Cookie` dropped from returned headers; no cookie jar.
 - Text larger than the 50,000-character tool result limit becomes an artifact (brief §5, spec 16); binary bodies become
   artifacts.
@@ -949,7 +1042,9 @@ pub enum SandboxError {
     #[error("secret value in sandbox environment")] SecretInSandboxEnv,
     #[error("reserved environment variable: {0}")] ReservedEnv(&'static str),
     #[error("lock busy: {key}")]                   LockBusy { key: String, held_by: RunId },
+    #[error("holder revoked")]                     HolderRevoked,   // handle op by a holder whose turn/exec ended (§12.1)
     #[error("trust record: {0}")]                  TrustStore(&'static str),   // SandboxTrustStore failure (§12.2)
+    #[error("forbidden")]                          Forbidden,                  // mark_volume_trusted by a non-owner (§12.2)
     #[error("unsupported on driver {driver}: {op}")] Unsupported { driver: &'static str, op: &'static str },
     #[error("chromium sandbox inactive")]          ChromiumSandboxInactive,
     #[error("browser tool schema drift")]          McpSchemaMismatch,
@@ -1155,10 +1250,13 @@ escalation, records `create` bodies for golden comparison, and keeps a simulated
 ```rust
 /// Implemented by SandboxManager. Called only by daromadar-daemon's implementation of the runtime's
 /// `RunLifecycle` port (spec 12 §17.3), which maps `AttemptRef { workspace_id, run_id, turn_id, attempt }` to
-/// `RunHolder`. The runtime never names this trait.
+/// `RunHolder { run_id, op: HolderOp::Turn { turn_id, attempt } }` and a post-turn `exec:{id}` step to
+/// `RunHolder { run_id, op: HolderOp::Exec { call_id } }`. The runtime never names this trait.
 #[async_trait::async_trait]
 pub trait SandboxLifecycle: Send + Sync {
-    async fn on_turn_end(&self, holder: &RunHolder);     // attempt finished OR abandoned: release locks, clear holders
+    async fn on_turn_end(&self, holder: &RunHolder);     // attempt finished OR abandoned: revoke, close, drain, release
+    /// Post-turn `exec:{id}` finished: release its locks, clear its holders (same four steps as on_turn_end).
+    async fn on_exec_end(&self, holder: &RunHolder);
     async fn on_run_parked(&self, run: RunId);           // run entered waiting_* / sleeping: start idle-stop timers
     async fn on_run_terminal(&self, run: RunId);         // completed / failed / cancelled: remove run-scoped resources
 }
@@ -1184,7 +1282,9 @@ impl SandboxManager {
 }
 pub enum VolumeChoice { Run, Project(ProjectName) }       // ProjectName/ProfileName: ^[a-z0-9][a-z0-9_-]{0,62}$
 
-/// The workspace tools' surface (spec 16 §9.5). Taking a handle sets the sandbox holder (§12.4).
+/// The workspace tools' surface (spec 16 §9.5). Taking a handle sets the sandbox holder (§12.4). Every operation of
+/// a `WorkspaceHandle` or `BrowserSessionHandle` takes an `OpGuard` counted per holder for its whole duration, and
+/// fails with `SandboxError::HolderRevoked` once its holder is revoked.
 impl WorkspaceHandle {
     pub async fn exec(&self, req: ExecRequest) -> Result<ExecOutcome, SandboxError>;                  // §9.3
     pub async fn read_file(&self, path: &str, max_bytes: u64) -> Result<Captured, SandboxError>;      // §9.5
@@ -1195,10 +1295,20 @@ impl WorkspaceHandle {
 `daromadar-tools` holds `Arc<SandboxManager>` (spec 16 `ToolServices.sandbox`), not a bare `SandboxDriver`: the driver
 has no registry, holders, locks or volume trust state. The daemon's `RunLifecycle` implementation calls the hooks at
 the points spec 12 §17.3 lists: `on_turn_end` at §4.2 step 10 (attempt finished) and §10.1 step 3 (an earlier attempt
-marked abandoned); `on_run_parked` on every §3.2 transition into `waiting_approval`, `waiting_user`, `waiting_quota`,
-`waiting_unseal` or `sleeping`; `on_run_terminal` at `finish:{n}` and on §16 cancellation. A missed call is harmless
-for safety: without a holder the proxy refuses traffic (SBX-3), idle timers stop containers, and the periodic reaper
-(§12.5) removes resources of terminal runs.
+marked abandoned); `on_exec_end` when a post-turn `exec:{id}` step returns; `on_run_parked` on every §3.2 transition
+into `waiting_approval`, `waiting_user`, `waiting_quota`, `waiting_unseal` or `sleeping`; `on_run_terminal` at
+`finish:{n}` and on §16 cancellation. A missed call is harmless for safety: without a holder the proxy refuses traffic
+(SBX-3), idle timers stop containers, and the periodic reaper (§12.5) removes resources of terminal runs.
+
+**Ending a holder.** `on_turn_end(holder)` and `on_exec_end(holder)` run four ordered steps and are idempotent:
+1. Mark the holder revoked, so later `WorkspaceHandle` / `BrowserSessionHandle` operations by it fail with
+   `SandboxError::HolderRevoked`.
+2. `registry.set_holder(sid, None)` for each sandbox it holds, which revokes its lease and closes its tunnels and
+   in-flight absolute-form requests (§6.1, §6.2).
+3. Wait until that holder's `OpGuard` count reaches 0, at most `sandbox.drain_timeout` (default `"30s"`). On timeout,
+   terminate: a workspace exec is killed by restarting the container (§9.3 step 6); a browser session is stopped and
+   removed through §9.4 step 6, so the in-flight call ends `BrowserSessionLost`.
+4. Only then `locks.release_all(holder)`, which hands the locks to waiters.
 
 **Locks (in-process).** There is one `daromadar serve` per user (brief §1), and no sandbox survives a daemon restart
 (§12.5), so sandbox locks are an in-process structure in `daromadar-sandbox` (module `locks`), not zaamin keyed
@@ -1217,18 +1327,20 @@ impl SandboxLocks {
     /// then Err(LockBusy { key, held_by }) without side effects.
     pub async fn acquire(&self, key: &LockKey, holder: &RunHolder, wait_ms: u64) -> Result<(), SandboxError>;
     pub async fn release(&self, key: &LockKey, holder: &RunHolder);      // hands the lock to the next live waiter
-    pub async fn release_all(&self, holder: &RunHolder) -> Vec<LockKey>;  // used by on_turn_end
+    pub async fn release_all(&self, holder: &RunHolder) -> Vec<LockKey>;  // on_turn_end / on_exec_end step 4
     pub async fn snapshot(&self) -> Vec<(LockKey, RunHolder, usize /* waiters */)>;   // `sandbox status`
 }
 ```
 
 Rules:
-- A lock is held for at most one turn attempt: acquired on the first use of the browser profile or project volume
-  inside the attempt, released by `on_turn_end` (attempt end or abandon). Run-scoped volumes need no lock.
+- A lock is held for at most one holder operation (a turn attempt or a post-turn `exec:{id}`): acquired on the first
+  use of the browser profile or project volume inside it, released by `on_turn_end` / `on_exec_end` (§12.1 "Ending a
+  holder", step 4). Run-scoped volumes need no lock.
+- `HolderOp::Exec` and `HolderOp::Turn` holders of the same run are distinct holders under the normal FIFO.
 - A waiter whose oneshot receiver was dropped (its call was cancelled) is skipped on hand-over.
-- If the lock is held by an earlier attempt of the same run and the same turn number (`attempt` lower than the
-  requester's), the requester takes it over immediately: an attempt k+1 only begins after attempt k ended or was
-  abandoned (spec 12 §4.2 step 7, §10.1), so the old holder is dead even if `on_turn_end` was missed.
+- If the lock is held by an earlier attempt of the same run and turn, the requester runs that holder's `on_turn_end`
+  (revoke, close, drain or terminate) and only then takes the lock; it never takes over while the earlier holder's
+  `OpGuard`s are live.
 - The lock table is lost on restart. That is safe: the reaper removes every owned container at boot before any run
   resumes (§12.5), so no stale holder can still act on a sandbox.
 - CLI commands that touch sandboxes (`sandbox status`, `sandbox volume rm`, `sandbox volume mark-trusted`,
@@ -1281,6 +1393,20 @@ pub enum ClearVia { Console, Cli, Api }      // spec 08 `sandbox.volume_marked_t
 pub struct WorkspaceTrust { pub network_touched: bool, pub volume_taint: TaintSet }
 impl WorkspaceTrust { pub fn untrusted(&self) -> bool { self.network_touched || !self.volume_taint.is_empty() } }
 ```
+
+The daemon's implementation maps each method onto spec 13's `ControlStore` (this table replaces the one formerly in
+spec 12 §17.4):
+
+| `SandboxTrustStore` method | spec 13 call | notes |
+|---|---|---|
+| `volume_taint` | `VolumeTrustStore::volume_trust` | |
+| `taint_run` | `RunStore::add_run_taint` | |
+| `forget_volume` | `VolumeTrustStore::forget_volume` | |
+| `mark_volume_trusted` | `VolumeTrustStore::mark_volume_trusted` | appends `sandbox.volume_marked_trusted { via }` in the same transaction; a non-owner `by` → `SandboxError::Forbidden` (not `TrustStore`) |
+| `run_is_active` | `RunStore::run` | false for a terminal or unknown run |
+
+Store errors → `SandboxError::TrustStore(<method name>)` (e.g. `TrustStore("taint_run")`); the store's error text is
+never copied.
 
 The record is spec 13's `daromadar.sandbox_volumes` (§6.9 there: `taint` only grows except the owner clear to 0;
 the row is deleted only by `forget_volume` with the volume). It lives in PostgreSQL only; volume labels are written
@@ -1342,9 +1468,10 @@ inside the `http://<id>:<token>@egress:3128` URL form, and the base64 alignment 
 because the container lifetime is not known at creation; a restart drops every ephemeral pattern together with every
 container (§12.5). The same registration applies to Seatbelt sandboxes.
 
-On lock acquire (browser, project volume) or on the first workspace use in a turn attempt (run volume) it calls
-`registry.set_holder(sid, Some(holder))`; `on_turn_end` sets `None`. The workspace container of a run is held by that
-run whenever one of its turn attempts is active.
+On lock acquire (browser, project volume) or on the first workspace use by the operation's holder (run volume; a turn
+attempt or a post-turn `exec:{id}`) it calls `registry.set_holder(sid, Some(holder))`; `on_turn_end` / `on_exec_end`
+clear it as §12.1 "Ending a holder" states (revoke, close, drain, then release). The workspace container of a run is
+held by that run whenever one of its holder operations is active.
 
 ### 12.5 Orphan reaping
 
@@ -1507,7 +1634,7 @@ the fingerprint in §14.2 pins them.
 | `browser_tabs` | `browser_tabs` | actions `list`, `select`, `close` only |
 | `browser_back` | `browser_navigate_back` | |
 | `browser_screenshot` | `browser_take_screenshot` | JPEG if the schema allows a type (**Probe:** P-SBX-10); raw intake cap `sandbox.browser.max_screenshot_size` (`"1536KiB"`), before spec 16 §6.5 re-encodes to its model-facing cap `tools.screenshot.max_size` (`"800KiB"`); refused for the rest of a session that has had a fill (§14.5) |
-| `browser_fill_secret` | daemon procedure §14.5 | uses `browser_evaluate` (fixed inspector) and `browser_type` daemon-side |
+| `browser_fill_secret` | daemon procedure §14.5 | uses `browser_evaluate` (fixed inspector v3, the guarded submit script, the field-clear script) and `browser_type { submit: false }` daemon-side |
 
 The bridge is exposed to `daromadar-tools` (spec 16 `ToolServices.browser`) as:
 
@@ -1521,11 +1648,18 @@ pub trait PlaywrightBridge: Send + Sync {
     async fn call(&self, s: &BrowserScope, op: BrowserOp) -> Result<BrowserToolResult, SandboxError>;
     async fn page_state(&self, s: &BrowserScope) -> Result<PageState, SandboxError>;
     async fn frame_origin(&self, s: &BrowserScope, r: &ElementRef) -> Result<String, SandboxError>;
-    /// Runs the fixed inspector (§14.5) on `r`; builds the binding and the tijori fill target.
+    /// Origin of the entry before the current one in the bridge's observed per-tab history, or None when unknown.
+    async fn back_target(&self, s: &BrowserScope) -> Result<Option<String>, SandboxError>;
+    /// Origin of the frame that holds keyboard focus (focused-frame script, §14.5), or None when the focus chain
+    /// reaches a cross-origin frame.
+    async fn focused_frame_origin(&self, s: &BrowserScope) -> Result<Option<String>, SandboxError>;
+    /// Runs the fixed inspector v3 (§14.5) on `r`; builds the binding and the tijori fill target.
     async fn inspect_field(&self, s: &BrowserScope, r: &ElementRef, role: tijori_core::FieldRole)
         -> Result<FieldInspection, SandboxError>;
-    /// Daemon-only: types `value` into `r` (LogPolicy::Silent), opens the fill window, verifies, discards the server
-    /// response. Called only from inside the tijori sink closure (spec 16 `VaultAccess::with_browser_fill`, §14.5 step 6).
+    /// Daemon-only (LogPolicy::Silent): re-inspects and compares with `expect`, types `value` into `r` with
+    /// `submit: false`, re-inspects, and only when `submit` sends the guarded submit script (§14.5 step 6); discards
+    /// every server response. Called only from inside the tijori sink closure (spec 16
+    /// `VaultAccess::with_browser_fill`).
     async fn fill_secret(&self, s: &BrowserScope, r: &ElementRef, expect: &BrowserSecretBinding,
                          value: &[u8], submit: bool) -> Result<FillReport, SandboxError>;
 }
@@ -1548,7 +1682,16 @@ pub struct ElementRef(String);          // spec 16 pattern ^(f[0-9]+)?e[0-9]+$
 
 `BrowserScope.profile` is the run's browser profile (default `"default"`; `"ephemeral"` uses `--isolated`).
 
-Daemon-only server tools: `browser_evaluate` (fixed scripts in §14.5 only), `browser_handle_dialog` (dialogs are
+**Per-tab history (`back_target`).** The bridge keeps, per tab, a list of the top-level URLs it has observed (each
+`Navigate`, and each server result or bridge operation showing a page URL different from the last one seen for that
+tab, the same observations that bump `document_id`, §14.5). A successful `Back` pops one entry. The list is marked
+`uncertain` (`back_target` returns None) when the tab was opened by the page, after a tab-index shift, or after any
+`Back` whose resulting URL was not the popped entry. Entries a page creates with no bridge result in between
+(pushState, script navigation) are not observable, so `back_target` is a prediction that the handler checks after the
+call (spec 16 §9.4).
+
+Daemon-only server tools: `browser_evaluate` (fixed scripts in §14.5 only: the field inspector v3, the guarded submit
+script, the field-clear script and the focused-frame script), `browser_handle_dialog` (dialogs are
 dismissed automatically and reported in the result text), `browser_close` (teardown). Never called by anyone:
 `browser_run_code_unsafe` ("RCE-equivalent"), `browser_file_upload`, `browser_fill_form`, `browser_drag`,
 `browser_drop`, `browser_hover`, `browser_resize`, `browser_emulate_media`, `browser_console_messages`,
@@ -1599,7 +1742,9 @@ pub struct BrowserSecretBinding {
     pub frame_path: String,                     // inspector `frame_path` (no query, no fragment)
     pub ancestor_origins: Vec<String>,          // top-level first, then each parent frame
     pub form_action_origin: Option<String>,
-    pub formaction_origins: Vec<String>,        // every [formaction] override in the owning form, sorted, deduplicated
+    pub formaction_origins: Vec<String>,        // formaction of every submit control (submit button, input type=submit
+                                                // or image) whose form owner is the field's form, including controls
+                                                // outside it joined by form="<id>"; sorted, deduplicated
     pub tab_index: u32,
     pub document_id: String,                    // the bridge's navigation counter for the tab (below)
 }
@@ -1613,7 +1758,8 @@ pub struct FieldInspection {
 `BrowserFillTarget` is filled as: `frame_url` = `frame_origin + frame_path` (no query or fragment); `ancestor_urls` =
 `ancestor_origins` each with path `/` (tijori compares scheme, host and port of ancestors only); `form_action` = the
 owning form's resolved action URL (path kept, query dropped); `submit_override` = the `formaction` of the control
-that `submit: true` triggers (the form's default button: the first submit button in tree order), else `None`;
+that `submit: true` activates (the HTML default button: the first submit control in tree order whose form owner is
+the form, wherever it sits in the document, `input type=image` included), else `None`;
 `role` per the table; `input_type` = the inspector's `type`; `document_id` from the binding.
 
 **`document_id` (resolution B13).** The bridge keeps one `u64` navigation counter per browser session, starting at 1,
@@ -1637,11 +1783,16 @@ Procedure:
    forbids, spec 07 §7.1; `pin_match` is computed from the frame origin).
 3. **Re-inspect** immediately before use (`inspect_field` again); any field of the binding that differs from the bound
    value → `OriginChanged`, no fill, a new call and approval are needed [consult: codex Q10 step 3].
-4. **Daemon-side checks** in addition to tijori's: every `formaction_origins` entry (not only the default button's)
-   satisfies an origin pin of the handle; scheme `https` (plain `http` only for an `insecure_loopback` pin on a
-   loopback IP literal, `http://127.0.0.1:<port>` or `http://[::1]:<port>`; spec 04 §10.1 never accepts `localhost`
-   names);
-   element connected, visible, enabled, not read-only; tag `input`/`textarea`; never `type=hidden`. Only the origin
+4. **Daemon-side checks** in addition to tijori's. Inspector output with `v` other than 3 or an inspector exception →
+   `InspectorFailed`, no fill. Frame chain: `!is_top && ancestor_origins.is_empty()`, any ancestor equal to `"null"`,
+   or `is_top && !ancestor_origins.is_empty()` → `FieldRejected(ancestors)`. Top origin: `top_origin =
+   ancestor_origins[0]` when `!is_top`, else `frame_origin`, and it must equal the origin of `PageState.url` of the
+   same tab, else `OriginChanged`. Form action overrides (this spec owns the one rule; spec 16 references it): every
+   `formaction_origins` entry must equal `form_action_origin` (the effective submit origin; a form without an action
+   resolves to the document URL) AND satisfy an origin pin of the handle. `submit = true` requires a form owner
+   (`form_action_origin` is `Some`), else `FieldRejected(submit_without_form)`. Scheme `https` (plain `http` only
+   for an `insecure_loopback` pin on a loopback IP literal, `http://127.0.0.1:<port>` or `http://[::1]:<port>`;
+   spec 04 §10.1 never accepts `localhost` names); element connected, visible, enabled, not read-only; tag `input`/`textarea`; never `type=hidden`. Only the origin
    checks are trust-relevant: `location` is unforgeable, while same-origin page scripts can falsify the other
    attributes and can read the DOM value after the fill [consult: codex Q9]; those checks are hygiene.
 5. **Pin check before decrypt** in tijori: the handler calls spec 16's
@@ -1656,14 +1807,24 @@ Procedure:
    redactable in this session's later results [consult: codex Q9 "scoped patterns for known exposure windows"]; set
    the session's `filled` flag, which refuses `browser_screenshot` for the rest of the session (videos and
    screenshots show TOTP and text fields in plain text [research: sandbox Q5b]; spec 14 INV-18: off from the fill
-   until the browser context is closed). Then `PlaywrightBridge::fill_secret` sends `browser_type { element: "<component> field",
-   target: ref, text: <value>, submit, slowly: false }` with `LogPolicy::Silent`. The MCP server's `--secrets`
-   mechanism is not used: its schema says "It is a convenience and not a security feature" and it needs a secrets
-   file inside the container [research: sandbox Q9d]. `f` returns; tijori drops (zeroizes) the delivery.
-7. **Verify:** run the inspector again. If any origin of the binding changed or the element is gone →
-   `OriginChangedDuringFill`: clear the field (daemon-only evaluate `el.value = ""`), write the audit event
-   `vault.secret_possibly_exposed` (ws/after; payload `handle`, `origin_before`, `origin_after`, `call_id`; spec 08
-   §4.5), notify the owner to rotate the secret, and return an error to the model.
+   until the browser context is closed). Then `PlaywrightBridge::fill_secret`, all with `LogPolicy::Silent`:
+   (a) re-runs the inspector and compares it with `expect`; any difference → `OriginChanged`, no keystrokes;
+   (b) sends `browser_type { element: "<component> field", target: ref, text: <value>, submit: false, slowly: false }`
+   (never `submit: true`: Enter would trigger implicit submission with no check of the submit target);
+   (c) re-runs the inspector; on any difference it clears the field and follows the step 7 exposure path;
+   (d) only when `submit = true`, sends one daemon-only `browser_evaluate` (the guarded submit script) that, in one
+   synchronous JS task, re-runs the v3 inspector logic and compares it with the bound values embedded as JSON
+   constants. On a match it activates the verified default button (`HTMLElement.prototype.click.call(def)`) or, with
+   no submit control, calls `HTMLFormElement.prototype.requestSubmit.call(f)`. On a mismatch it returns
+   `{aborted:true}`, and the daemon clears the field and follows the step 7 exposure path. The submit script carries
+   no secret value.
+   The MCP server's `--secrets` mechanism is not used: its schema says "It is a convenience and not a security
+   feature" and it needs a secrets file inside the container [research: sandbox Q9d]. `f` returns; tijori drops
+   (zeroizes) the delivery.
+7. **Exposure path** (from step 6 (c) or (d), or the element gone after typing) → `OriginChangedDuringFill`: clear
+   the field (daemon-only field-clear script, `HTMLInputElement`/`HTMLTextAreaElement` `value` setter called with
+   `""`), write the audit event `vault.secret_possibly_exposed` (ws/after; payload `handle`, `origin_before`,
+   `origin_after`, `call_id`; spec 08 §4.5), notify the owner to rotate the secret, and return an error to the model.
 8. **Respond:** the server's response is discarded entirely (it may echo the value in generated code and the snapshot
    [research: sandbox Q9c]). The tool returns only spec 16's output fields (`filled`, `handle`, `component`,
    `origin`, `url`, `title`). Audit and ledger store handle, origin, ref and digest — never the value.
@@ -1672,34 +1833,96 @@ Procedure:
    stop, attach loss, `sandbox browser reset`, daemon restart), because the persistent context may still show the
    filled value.
 
-Fixed inspector (a constant in the crate; no model input):
+Fixed inspector v3 (a constant in the crate; no model input):
 
 ```js
 (element) => {
-  const d = element.ownerDocument, w = d.defaultView, f = element.form, r = element.getBoundingClientRect();
-  let anc = []; try { anc = Array.from(w.location.ancestorOrigins || []).reverse(); } catch (e) {}
-  const abs = (u) => { const x = new URL(u, d.baseURI); return x.origin + x.pathname; };
-  const fo = f ? Array.from(f.querySelectorAll('[formaction]'))
-      .map(b => new URL(b.getAttribute('formaction'), d.baseURI).origin) : [];
-  const def = f ? f.querySelector('button:not([type]), button[type=submit], input[type=submit]') : null;
-  return JSON.stringify({ v: 2, frame_origin: w.location.origin, frame_path: w.location.pathname,
-    ancestor_origins: anc, is_top: w === w.top, time_origin: w.performance.timeOrigin,
-    tag: element.tagName.toLowerCase(),
-    type: (element.getAttribute('type') || 'text').toLowerCase(), connected: element.isConnected,
+  const G = (P, k) => Object.getOwnPropertyDescriptor(P, k).get,
+        attr = (e, k) => Element.prototype.getAttribute.call(e, k),
+        has = (e, k) => Element.prototype.hasAttribute.call(e, k);
+  // `window`, `document` and `location` are [LegacyUnforgeable]; Location's own attributes are unforgeable own
+  // properties of the `location` object (not on Location.prototype), so reading them directly cannot be clobbered.
+  if (G(Node.prototype, 'ownerDocument').call(element) !== document) throw new Error('foreign document');
+  const base = G(Node.prototype, 'baseURI').call(document);
+  const abs = (u) => { const x = new URL(u, base); return x.origin + x.pathname; };
+  const tag = G(Element.prototype, 'tagName').call(element).toLowerCase();
+  const EP = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const f = G(EP, 'form').call(element);
+  const CP = (c) => Object.getPrototypeOf(c) === HTMLButtonElement.prototype
+      ? HTMLButtonElement.prototype : HTMLInputElement.prototype;
+  // Tree order over the whole document: includes controls outside the form joined by form="<id>" and
+  // input[type=image], which `f.elements` leaves out.
+  const controls = f ? Array.from(Document.prototype.querySelectorAll.call(document, 'button,input'))
+      .filter(c => G(CP(c), 'form').call(c) === f) : [];
+  const submitters = controls.filter(c => ['submit', 'image'].includes(G(CP(c), 'type').call(c)));
+  const def = submitters[0] || null;                                   // the HTML default button
+  const fo = submitters.filter(c => has(c, 'formaction')).map(c => new URL(attr(c, 'formaction'), base).origin);
+  const anc = Array.from(location.ancestorOrigins).reverse();          // no try/catch: an exception fails inspection
+  const r = element.getBoundingClientRect();
+  return JSON.stringify({ v: 3, frame_origin: location.origin, frame_path: location.pathname,
+    ancestor_origins: anc, is_top: window === window.top,
+    time_origin: G(Performance.prototype, 'timeOrigin').call(performance),
+    tag, type: (attr(element, 'type') || 'text').toLowerCase(), connected: element.isConnected,
     disabled: !!element.disabled, readonly: !!element.readOnly, visible: r.width > 0 && r.height > 0,
-    form_action: f ? abs(f.action) : null, formaction_origins: fo,
-    submit_override: def && def.hasAttribute('formaction') ? abs(def.getAttribute('formaction')) : null });
+    form_action: f ? abs(G(HTMLFormElement.prototype, 'action').call(f)) : null,  // getter: document URL if no/empty action
+    formaction_origins: fo,
+    submit_override: def && has(def, 'formaction') ? abs(attr(def, 'formaction')) : null });
 }
 ```
 
+Named form controls and named img/iframe/form elements shadow built-in properties on HTMLFormElement and Document
+(DOM clobbering: `<input name=action>` makes `f.action` an element, `<img name=baseURI>` replaces `document.baseURI`),
+so the inspector never reads a property of `f` or `document` directly; it reads through prototype getters. Any
+exception or a `v` other than 3 → `InspectorFailed`, no fill. This defends against markup an attacker can place in a
+page; a same-origin page script can still falsify anything (step 4).
+
 `location.ancestorOrigins` lists the parent first; the inspector reverses it so the top-level origin comes first, as
-`BrowserFillTarget.ancestor_urls` expects. For a top-level field the list is empty and `top_origin = frame_origin`.
+`BrowserFillTarget.ancestor_urls` expects. For a top-level field the list is empty and `top_origin = frame_origin`
+(step 4 enforces both).
+
+Guarded submit script (step 6 (d)): the same v3 body, followed by a comparison of `frame_origin`, `frame_path`,
+`ancestor_origins`, `form_action`, the sorted `formaction_origins` and `submit_override` with the bound values
+embedded as JSON constants, then `HTMLElement.prototype.click.call(def)` (or `HTMLFormElement.prototype.requestSubmit
+.call(f)` with no submit control) and `{submitted:true}`, or `{aborted:true}` on any difference, all in one synchronous
+task. Field-clear script (step 7): `Object.getOwnPropertyDescriptor(EP, 'value').set.call(element, "")`.
+
+Focused-frame script (`PlaywrightBridge::focused_frame_origin`, run on the top document):
+
+```js
+() => {
+  const G = (P, k) => Object.getOwnPropertyDescriptor(P, k).get;
+  let doc = document, origin = location.origin;
+  for (;;) {
+    const a = G(Document.prototype, 'activeElement').call(doc);
+    const t = a ? G(Element.prototype, 'tagName').call(a) : '';
+    if (t !== 'IFRAME' && t !== 'FRAME') return JSON.stringify({ v: 1, origin });
+    const P = t === 'IFRAME' ? HTMLIFrameElement.prototype : HTMLFrameElement.prototype;
+    const cd = G(P, 'contentDocument').call(a);
+    if (!cd) return JSON.stringify({ v: 1, origin: null });          // cross-origin frame: unknown
+    doc = cd; origin = cd.location.origin;
+  }
+}
+```
+
+It walks `document.activeElement` through FRAME/IFRAME elements while `contentDocument` is readable and returns that
+frame's `location.origin`; it returns `origin: null` (→ `None`) when the chain reaches a cross-origin frame.
 `time_origin` changes with every new document, so a reload or same-origin navigation between bind and fill bumps
 `document_id` even when no server result showed it (hygiene: page scripts can shadow `performance`; the URL and
 navigation observations above do not depend on page scripts).
 
 Whether `browser_evaluate` accepts an element target with an `(element) => …` function, and how its result text is
-framed, is **Probe:** P-SBX-09.
+framed, is **Probe:** P-SBX-09. **Probe:** P-SBX-09 (extension) also confirms that `browser_evaluate` with an element
+target runs the v3 inspector and the guarded submit script (with the bound values as embedded JSON constants), that
+`HTMLElement.prototype.click.call(def)` inside it submits the form with the submitter's formaction, and that
+`browser_type { submit: false }` on a stale ref after navigation fails with "ref not found" and does not type into the
+new document. That Location's attributes are own properties of `location` (so the direct reads above cannot be
+clobbered and do not throw) is part of the same probe.
+
+**Probe:** P-BROWSER-BACK-1 (live Playwright MCP, pinned version): (1) the `browser_navigate_back` result text
+includes the post-navigation page URL, which the spec 16 landed-origin check parses; (2) a daemon `browser_evaluate`
+on the top document reports `document.activeElement.tagName == 'IFRAME'` with `contentDocument == null` when focus is
+inside a cross-origin iframe, so `focused_frame_origin` returns None rather than throwing; (3) a `browser_click` with
+an `f<N>e<M>` ref taken before that subframe navigated to another origin fails as a stale ref.
 
 ### 14.6 Chromium sandbox self-test (every session start)
 
@@ -1734,6 +1957,7 @@ platform = "auto"                      # "auto" | "linux-docker" | "linux-podman
 relay_target = "auto"                  # "auto" (§3.5) | "ip:port"; "byo-docker" requires "ip:port"
 allow_reachable_gateway = false        # §3.2
 lock_wait = "10s"                      # §12.1 SandboxLocks::acquire wait
+drain_timeout = "30s"                  # §12.1 "Ending a holder" step 3: wait for the holder's OpGuards, then terminate
 [sandbox.images]
 workspace = { tag = "daromadar/workspace:1", id = "sha256:<ID>" }
 browser   = { tag = "daromadar/browser:1",   id = "sha256:<ID>" }
@@ -1775,7 +1999,7 @@ max_redirects = 5                      # ModelDownload only; ToolCall and Provid
 request_timeout = "60s"
 ```
 
-Config-load checks: `lock_wait`, `connect_timeout`, `tunnel_*`, `idle_stop_after`, `fill_window_max` and
+Config-load checks: `lock_wait`, `drain_timeout`, `connect_timeout`, `tunnel_*`, `idle_stop_after`, `fill_window_max` and
 `request_timeout` must be greater than zero; `bind` must not be an unspecified address; `seatbelt_port ≠ port`;
 `platform = "byo-docker"` requires an explicit `relay_target` and an explicit `egress.bind` (an auto-detected
 `ByoDocker` engine without them is refused at preflight, §4).
@@ -1783,7 +2007,7 @@ Config-load checks: `lock_wait`, `connect_timeout`, `tunnel_*`, `idle_stop_after
 ## 16. Probes (build step P)
 
 Each probe writes a fixture under `crates/daromadar-sandbox/testdata/probes/` or `crates/daromadar-egress/testdata/probes/`
-that unit tests replay.
+that unit tests replay. P-BROWSER-BACK-1 keeps the name other specs use for it.
 
 | id | question | consequence if false |
 |---|---|---|
@@ -1795,7 +2019,8 @@ that unit tests replay.
 | P-SBX-06 | the pinned `@playwright/mcp` accepts proxy username/password through an option other than `--proxy-server` userinfo (e.g. a config file read at launch), and Chromium then sends `Proxy-Authorization` after our 407; record the option name and document shape (§14.1) | `browser_identity = "relay"`, no credential file |
 | P-SBX-07 | negotiated MCP revision; `tools/list` names and schemas; result section headings; schema fingerprint | update mapping before pinning |
 | P-SBX-08 | `--sandbox` works with cap_drop ALL + no-new-privileges + seccomp without ptrace on Colima and Ubuntu 24.04; §14.6 detects `--no-sandbox` | adjust profile / document kernel prerequisite |
-| P-SBX-09 | `browser_evaluate` with element target and `(element) => …`; result framing | fall back to snapshot-derived checks or defer fills |
+| P-SBX-09 | `browser_evaluate` with element target and `(element) => …`; result framing; extension: v3 inspector and guarded submit script run (bound values as embedded JSON constants), `HTMLElement.prototype.click.call(def)` submits with the submitter's formaction, `browser_type {submit:false}` on a stale ref after navigation fails with "ref not found" and types nothing into the new document, Location attributes readable as unforgeable own properties | fall back to snapshot-derived checks or defer fills |
+| P-BROWSER-BACK-1 | live Playwright MCP, pinned version: `browser_navigate_back` result text includes the post-navigation page URL; `browser_evaluate` on the top document reports `activeElement.tagName == 'IFRAME'` with `contentDocument == null` for focus inside a cross-origin iframe; an `f<N>e<M>` ref taken before the subframe navigated cross-origin fails as stale in `browser_click` | `back_target` / `focused_frame_origin` always return None (spec 16 §9.4's handling of an unknown origin applies) |
 | P-SBX-10 | `--viewport-size` flag; screenshot `type` parameter | daemon-side size check only |
 | P-SBX-11 | `LogConfig none` keeps attach/exec streams working (Docker, Podman) | use `local` driver with smallest size |
 | P-SBX-12 | exec stdin half-close on Docker, Colima, Podman | pass stdin via a temp file in the volume |
@@ -1831,6 +2056,11 @@ Fast tier (`cargo nextest run --workspace --lib`, no sockets, no Docker, paused 
 - Proxy auth: missing → 407 with `Proxy-Authenticate`; wrong token → 407; other sandbox's credentials through this relay
   → 403 `identity_mismatch`; relay listener without preamble, malformed preamble, preamble timeout → closed, event
   `auth_failed`; no holder → 403 `no_active_run`; `browser_identity="relay"` accepts a browser without Basic.
+- Holder leases (CX-9, SBX-3): an open CONNECT tunnel is closed at once with event reason `holder_revoked` (byte
+  counts recorded) when `set_holder(None)` runs, and when the holder is replaced by another run's holder; an in-flight
+  absolute-form request is aborted the same way; run B, after acquiring the browser lock and becoming holder, cannot
+  send bytes over a tunnel run A opened (the duplex stream is closed before B's first write); `set_holder` with the
+  same value keeps the lease (generation unchanged).
 - Absolute-form: `Host` mismatch → 400; hop-by-hop and `Proxy-Authorization` not forwarded (assert upstream bytes);
   `Upgrade` → 403; `Content-Length` + `Transfer-Encoding` → 400; `https://` absolute-form → 400; per-request
   authorisation on keep-alive.
@@ -1843,20 +2073,18 @@ Fast tier (`cargo nextest run --workspace --lib`, no sockets, no Docker, paused 
   absolute-form `GET http://example.com/x` → `origin = "http://example.com"`, `http_method = "GET"`; browser credential
   → `source = Browser`; allowlisted address → `allow_rule` set.
 - Workspace taint: first allowed workspace connection calls `before_first_byte` with `source = Workspace` and the
-  project volume name; browser connection's `before_first_byte` is a no-op; `run_clean` passed to
-  `before_first_byte` is the AND over the candidates' `Allow.run_clean` (two candidates, one scripted
-  `run_clean = false` → `false`).
+  project volume name; browser connection's `before_first_byte` is a no-op; two candidates → `before_first_byte`
+  called once per connection with the same `req.origin`.
 - Workspace origins race (B11, recording authorizer): two workspace connections to different origins both get
-  `Allow { run_clean: true }`; the second's `before_first_byte` is scripted to run after the first's returned → each
-  call receives `run_clean = true` (the proxy forwards the evaluation-time value, never re-reads taint). The
-  store-side half (both origins recorded, nothing recorded for `run_clean = false`) is spec 12 §17.4's and spec 13
-  §10.5's test.
+  `Allow`; each `before_first_byte` is called once with its own `ConnectRequest` and no taint flag (the proxy forwards
+  no evaluation-time taint). The store-side half (only the first committer's origin recorded) is spec 12 §17.4's,
+  spec 13 §10.5's and spec 07 T7's test.
 - Events (recording `EgressSink`): every outcome emits one `EgressEvent` with correct fields; no path or query in any
   field; overflow increments `daromadar.egress.events_dropped` and writes at most one `egress.events_dropped` audit
   event per minute with payload `dropped`, `window_ms`; each proxy denial code maps to the §6.8
   `egress.denied.reason` and `verdict` (table-driven test; event-type strings asserted against spec 08's catalogue
-  constants); the first allowed connection of a run to a host emits one `egress.host_contacted` with the right
-  `before_taint`, a second connection to the same host emits none; a failing `audit` does not change the response.
+  constants); the first allowed connection of a run to a host emits one `HostContacted` with `allowed_at_ms` = the
+  injected clock's time of the `Allow`, a second connection to the same host emits none; a failing `audit` does not change the response.
 - Timers: idle timeout and max lifetime close tunnels; `max_conns_per_sandbox` → 429.
 - `netblocks` (in `daromadar-types`): every range of §6.4 present exactly once with its `Overridable` class; a
   generator test (in `daromadar-policy`, spec 07) asserts `guard-blocked-ip` covers the same list.
@@ -1870,13 +2098,34 @@ Fast tier (`cargo nextest run --workspace --lib`, no sockets, no Docker, paused 
   resolved `ip` before any byte; `Ask`/`Deny` → `ApprovalRequired`/`PolicyDenied`, transport sees no request;
   `ModelDownload` to an origin outside `FixedOrigins` → `OriginNotAllowed` without a resolver call; IP-literal URL
   classified without a resolver call.
+- `HttpClient` per-request checks (CX-8, AG-B-05; scripted `HttpTransport` plus recording authorizer and resolver):
+  two back-to-back `ToolCall` requests to the same origin from runs A and B (and from two workspaces) each produce
+  their own resolver call, their own `authorize` calls carrying their own `workspace_id` and holder, and their own
+  transport send with their own `pinned`; the same run doing GET then POST to one origin produces two `authorize`
+  calls with `http_method` GET then POST, and a scripted `Deny` for the second (after an `Allow` for the first) means
+  the transport sees exactly one request; a daemon-scope-allowlisted `Provider` request to `127.0.0.1:11434` followed
+  by a `ToolCall` to the same origin → the `ToolCall` is classified with `Scope::Sandbox` and returns
+  `BlockedAddress`, and the transport sees only the Provider request; a `ModelDownload` hop is authorised with its
+  own resolution and its own `pinned`; `pinned` contains only the candidates that got `Allow`; a scripted response
+  whose `remote_addr` is outside `pinned` → `Upstream { sent: true }`; the production template sets
+  `pool_max_idle_per_host(0)`, `no_proxy()`, `redirect(Policy::none())` and a failing `dns_resolver` (builder
+  inspection test).
+- `HttpClient::execute_streaming` (CX-17): any purpose other than `Provider` → `Malformed("streaming not allowed")`
+  with no resolver call; `ConnectAuthorizer` receives the exact `RunHolder { run_id, op: HolderOp::Turn { turn_id,
+  attempt } }` built from the request's run; a scripted transport holds an SSE stream open, the consumer drops the
+  body stream, and the transport sees the abort; exceeding `max_response_bytes` ends the stream with
+  `Err(ResponseTooLarge { limit })`; no chunk within `timeout_ms` → `Timeout`; a 302 is returned with `location`, not
+  followed.
 - `HttpClient` headers and vault: model `Authorization` (with `vault_header`) / `Cookie` / CRLF headers rejected;
   `VaultHeaderProvider` over `tijori_core::MemVaultStore`: `Bearer` inserts `authorization` marked sensitive;
-  `Raw` with a delivered name different from `VaultHeaderSpec.header` → `HeaderMismatch`, nothing inserted; `Basic`
-  uses `BasicAuthSink`; pin mismatch → `SecretRefused("pin_mismatch")` and the vault's observer records no decrypt;
-  a sealed vault and a quarantined vault → `SecretRefused("sealed")`; table-driven `from_tijori` test: every row of
-  §7.3's code table, every code distinct from `"sealed"` except the two sealed rows, and no code contains text from
-  the source error;
+  `Raw` inserts a key that is an `http::HeaderName` equal to `VaultHeaderSpec.header`; `Raw` with a delivered name
+  different from `VaultHeaderSpec.header` → `HeaderMismatch`, nothing inserted; `Basic` uses `BasicAuthSink`; pin
+  mismatch → `SecretRefused("pin_mismatch")` and the vault's observer records no decrypt; a sealed vault and a
+  quarantined vault → `SecretRefused("sealed")`; a failing `UseGate` (scripted `vault.secret_used` append failure)
+  → `SecretRefused("audit_unavailable")`, no header inserted and the transport sees no request (no connection
+  opened); table-driven `from_tijori` test (closed list): every row of §7.3's code table including
+  `AuditUnavailable` → `"audit_unavailable"`, every code distinct from `"sealed"` except the two sealed rows, and no
+  code contains text from the source error;
   `HttpTarget.url` has no query; body > cap → `body_truncated`; `Set-Cookie` removed; connection lost after write on
   POST → `Upstream { sent: true }`.
 
@@ -1915,10 +2164,19 @@ Fast tier (`cargo nextest run --workspace --lib`, no sockets, no Docker, paused 
   `Proxy-Authorization: Basic …` line is redacted too; after `Removing` both patterns are gone.
 - Locks (`SandboxLocks`, paused time): second holder waits and gets the lock FIFO on release; times out after
   `wait_ms` with `LockBusy { held_by }` and no side effect; re-entrant for the same holder; attempt k+1 of the same run
-  and turn takes over from attempt k; a cancelled waiter is skipped; `release_all` releases every key of a holder.
+  and turn takes over from attempt k only after running attempt k's `on_turn_end` and waiting for attempt k's
+  `OpGuard`s; a cancelled waiter is skipped; `release_all` releases every key of a holder; an `Exec` holder and a
+  `Turn` holder of the same run queue FIFO as distinct holders.
 - Lifecycle state machine: every row of §12.3; partial-create failure removes created resources (mock resource list
   empty); browser lock busy → `LockBusy` after `lock_wait`; `on_turn_end` releases locks and clears the holder in
   the registry; `on_run_parked` starts idle timers; `on_run_terminal` removes the run volume.
+- Ending a holder (CX-9, paused time): `on_turn_end` runs revoke → `set_holder(None)` → drain → `release_all` in that
+  order (ordered event log); an in-flight workspace exec holding an `OpGuard` delays lock hand-over until it returns;
+  past `drain_timeout` it is terminated (container restart, `KilledByRestart`) and the waiter gets the lock only
+  afterwards; a browser call past `drain_timeout` ends `BrowserSessionLost` before hand-over; after revocation a new
+  handle operation by the old holder fails with `HolderRevoked`; `on_exec_end` releases locks and clears holders taken
+  by an `Exec` holder; both hooks are idempotent (a second call is a no-op); `drain_timeout = "0s"` rejected at config
+  load.
 - Volume trust (SBX-13, recording `SandboxTrustStore`): with a non-empty record, a clean run's `workspace(…, Project)`
   → `taint_run(run, FILE_FROM_NETWORK)` recorded before the handle is returned and before any exec; its
   `workspace_trust` reports `untrusted() == true`; a clean run on a clean volume → no calls, `untrusted() == false`;
@@ -1926,6 +2184,10 @@ Fast tier (`cargo nextest run --workspace --lib`, no sockets, no Docker, paused 
   None`; `sandbox volume rm` calls `forget_volume`; `mark_volume_trusted` takes the project lock (busy → `LockBusy`,
   no store call) and calls `SandboxTrustStore::mark_volume_trusted` with the actor, after which a new clean run
   mounting the volume makes no `taint_run` call.
+- Daemon trust-store adapter (in `daromadar-daemon`, over `MemControlStore`): `sandbox_trust_store_maps_to_control_store`
+  (each method calls the §12.2 table's spec 13 method; a store error → `TrustStore(<method name>)`),
+  `mark_volume_trusted_non_owner_forbidden` (→ `Forbidden`, record unchanged, no audit event) and
+  `run_is_active_false_for_terminal_and_unknown`.
 - Reaper: mixed owned/unowned resources, terminal/active/unknown runs (`run_is_active` scripted) → exactly the §12.5
   removals; unowned untouched.
 - File primitives: `read_file` argv is `head -c <max+1> -- path` and sets `truncated` on overflow; `write_file` passes
@@ -1952,6 +2214,22 @@ Fast tier (`cargo nextest run --workspace --lib`, no sockets, no Docker, paused 
   removed after navigation to another origin or `fill_window_max`; screenshot refused after the fill for the rest of
   the session, including after the window closes, and allowed again in a new session; MCP params for the fill never
   logged.
+- `browser_fill_secret` clobbering and submit (AG-B-03, scripted inspector results and recorded bridge calls):
+  `action` clobbered by `<input name=action>` → `form_action` is the evil origin and the fill is refused; an external
+  `<button form=f1 formaction=evil>` as the default button → refused; `<input type=image form=f1 formaction=evil>` →
+  refused; `<input name=getAttribute>`, `<input name=elements>`, `<img name=baseURI>` → inspection correct or
+  `InspectorFailed`, never a pass; inspector `v: 2` output → `InspectorFailed`; `!is_top` with empty ancestors, an
+  ancestor `"null"`, and `is_top` with ancestors → `FieldRejected(ancestors)`; top origin different from the tab's
+  `PageState.url` origin → `OriginChanged`; a `formaction_origins` entry pinned but different from
+  `form_action_origin` → refused; `submit = true` without a form owner → `FieldRejected(submit_without_form)`;
+  `browser_type` is always sent with `submit: false`; the pre-type re-inspection differing from `expect` → no
+  keystrokes; the binding changed between the pre-type re-inspection and the submit evaluate (`{aborted:true}`) → no
+  submit, field cleared, `vault.secret_possibly_exposed` audited; the submit evaluate's arguments contain no secret
+  bytes.
+- `back_target` / `focused_frame_origin` (AG-B-15): after `Navigate A`, `Navigate B`, `back_target` is A's origin; it
+  is None after a page-opened tab, after a tab-index shift and after a `Back` whose resulting URL was not the popped
+  entry; a successful `Back` pops one entry; `focused_frame_origin` returns the top origin for focus in the top
+  document, the frame's origin for a same-origin iframe, and None for focus inside a cross-origin iframe.
 - `document_id` (B13): bumped by `Navigate`, `Back`, a result with a new page URL, `Tabs { Select }`, a tab close that
   shifts indices (every shifted tab), and an inspector `time_origin` change; unchanged by `Snapshot`, `WaitFor` and a
   click whose result shows the same URL; ids never repeat within a session; a new session's ids never equal an old
@@ -1985,6 +2263,9 @@ require `DAROMADAR_IT_OTLP_URL` and read the capture at `DAROMADAR_IT_OTLP_CAPTU
   succeeds when policy allows; CONNECT to `127.0.0.1:3939` through the proxy → 403; the workspace container cannot reach
   the browser container's address; IPv6 has no address.
 - Relay: loopback round trip with preamble; peers outside `--allow-peer` dropped.
+- `HttpClient` connections (CX-8, AG-B-05; real loopback listener, no container, so no variable): N sequential and N
+  concurrent requests to one origin produce N accepted TCP connections; the dialled peer equals the authorised
+  address while SNI / `Host` carry the original name.
 - Browser: Chromium sandbox self-test passes; navigation through the proxy; `browser_fill_secret` end to end against a
   test site served on an operator-allowlisted test network, then a grep of container logs, the MCP stderr ring, daemon
   logs, OTel export and audit payloads finds no trace of the value (also needs `DAROMADAR_IT_PG_URL`,
@@ -2015,7 +2296,7 @@ require `DAROMADAR_IT_OTLP_URL` and read the capture at `DAROMADAR_IT_OTLP_CAPTU
   (it spawns `sandbox-exec`, which the fast tier forbids).
 - Every probe in §16 runs here as well and refreshes its fixture, under the same gate as the test it belongs to
   (`DAROMADAR_IT_DOCKER_HOST` for P-SBX-01 … -16, -18, -20, -21 (P-SBX-21 only when the variable points at a
-  Docker Desktop or OrbStack engine); P-SBX-17 with the Seatbelt tests).
+  Docker Desktop or OrbStack engine), and P-BROWSER-BACK-1; P-SBX-17 with the Seatbelt tests).
 
 ## Out of scope for v1
 
@@ -2049,23 +2330,25 @@ require `DAROMADAR_IT_OTLP_URL` and read the capture at `DAROMADAR_IT_OTLP_CAPTU
    §14.3).
 8. The proxy durably marks `FILE_FROM_NETWORK` taint for workspace traffic before the first byte (`before_first_byte`),
    and does not add that connection's origin to the run's trusted set (the connection is what taints the run; spec 07
-   §10.4 class 4). When the connection's `evaluate_connection` saw an empty run taint (`ConnectDecision::Allow
-   { run_clean: true }`, passed to `before_first_byte`), its origin goes into the run's workspace-only set
-   `workspace_origins` in the same transaction, so further workspace traffic to it needs no step-up while every
-   other new host does (resolution B11; spec 07 §10.4 class 5, spec 13 §10.5). The evaluation-time value is used,
-   not the taint at commit time, so a clean-evaluated connection that commits after the tainting one is still
-   recorded, as spec 07 class 5 states.
+   §10.4 class 4). When the run's taint is still empty at commit time, its origin goes into the run's workspace-only
+   set `workspace_origins` in the same transaction, so further workspace traffic to it needs no step-up while every
+   other new host does (resolution B11; spec 07 §10.4 class 5, spec 13 §10.5). Whether the origin is recorded is
+   decided at commit time: only the connection whose commit finds the run's taint empty is recorded; a connection
+   that was authorised while clean but commits later is not (spec 07 class 5, T7).
 9. Any blocked address in a resolution set denies the whole connection.
 10. IPv6 eligibility = inside `2000::/3` minus listed sub-blocks; NAT64 opt-in via `allow_nat64`; 6to4/Teredo never.
 11. Sandbox-scope allowlist entries can never cover loopback, `0.0.0.0/8`, link-local or the daromadar networks.
 12. URL paths and queries are not recorded in egress events.
-13. `HttpClient` is a trait (`ReqwestHttpClient` impl) on reqwest with a validating resolver and no decompression.
+13. `HttpClient` is a trait (`ReqwestHttpClient` impl) on reqwest; resolution, classification and the connect check
+    run per request in `ReqwestHttpClient` before the request; addresses are pinned with `resolve_to_addrs`; one
+    client per request with `pool_max_idle_per_host(0)`, so no pooled connection skips the check; no decompression.
     Redirect policy is per purpose: `ToolCall` and `Provider` never follow (3xx returned with `location`); only
     `ModelDownload` follows GET/HEAD hops inside its fixed origin set; any request with `vault_header` never follows.
 14. `SandboxId` added to `daromadar-types`.
 15. No container survives a daemon restart; reaping removes all owned containers and networks at startup.
 16. Sandbox locks are an in-process FIFO mutex map (`SandboxLocks`, module `locks` in `daromadar-sandbox`) with a
-    `wait_ms` timeout, held for one turn attempt at most and lost on restart; zaamin keyed locks are not used (they are
+    `wait_ms` timeout, held for one holder operation (turn attempt or post-turn `exec:{id}`, decision 45) at most and
+    lost on restart; zaamin keyed locks are not used (they are
     workflow-context operations with no in-step or external acquire, spec 01 §5.5). No PostgreSQL advisory lock.
     `SandboxLocks` is not a port and is not implemented in `daromadar-runtime` (resolution A8).
 17. Workspace tools reach the container through `WorkspaceHandle::{exec, read_file, write_file}` (fixed argv, values
@@ -2090,7 +2373,9 @@ require `DAROMADAR_IT_OTLP_URL` and read the capture at `DAROMADAR_IT_OTLP_CAPTU
     spec 07 §3, `operator_allowlisted` for allowlist matches) and calls `evaluate_connection`; it is called once per
     dial candidate with the candidate's `ip`. The same authorizer is the connect check of the `http_request` tool
     (`source = daemon_tool`), so there is no `HopAuthorizer` trait and `daromadar-tools` never calls the policy; the
-    authorizer is held by `ReqwestHttpClient`, not passed per call.
+    authorizer is held by `ReqwestHttpClient`, not passed per call. For HttpClient the check runs on every request
+    and hop, and the request's connection is never pooled or shared (§7.1); a reqwest resolver hook is not a policy
+    point.
 28. `daromadar-runtime` declares `daromadar-egress` (to implement `ConnectAuthorizer`) and `daromadar-memory`, never
     `daromadar-sandbox` or `tijori-core`, and names no sandbox type: it calls lifecycle hooks only through its own
     `RunLifecycle` port, which the daemon implements over `SandboxManager`'s `SandboxLifecycle` (resolution A8; spec
@@ -2104,7 +2389,11 @@ require `DAROMADAR_IT_OTLP_URL` and read the capture at `DAROMADAR_IT_OTLP_CAPTU
     `daromadar-egress`, the one `SecretHeaderProvider` the daemon wires); no tijori trait is implemented outside
     tijori-core. The request field is `OutboundRequest.vault_header: Option<VaultHeaderSpec { handle, header,
     scheme: HeaderScheme::{Bearer, Basic, Raw} }>`, built by spec 16 §9.3 from its model-facing `vault_auth`
-    argument (the names spec 16 already uses).
+    argument (the names spec 16 already uses). The delivered header name (a string; tijori-core does not depend on
+    `http`) is parsed into an `http::HeaderName` and compared with `spec.header`. The closure writes no audit
+    record: tijori's `UseGate` commits `vault.secret_used` before the closure runs, and a failing gate
+    (`AuditUnavailable` → `SecretRefused("audit_unavailable")`, rendered ERROR, not `vault_pin`, no park) means no
+    header is inserted and no connection opened.
 30. Per-container proxy and relay tokens are registered as scrubber ephemerals (`proxy:<sandbox_id>`,
     `proxy-relay:<relay_id>`) for the container's lifetime and removed on unregister; exec requests may not override
     the proxy variables.
@@ -2120,8 +2409,10 @@ require `DAROMADAR_IT_OTLP_URL` and read the capture at `DAROMADAR_IT_OTLP_CAPTU
     (first allowed connection of a run to a host, in-memory dedupe), `egress.events_dropped` (§4.7),
     `vault.secret_possibly_exposed` (§4.5), `sandbox.volume_marked_trusted` (§4.9). Every other allowed
     connection is telemetry only. The proxy and `HttpClient` write through the `EgressSink` port (§6.8).
-34. `PlaywrightBridge` trait defined here (call with `BrowserOp`, page_state, frame_origin, inspect_field,
-    fill_secret, all addressed by `BrowserScope`) as the surface spec 16's handlers use; `daromadar-tools` holds
+34. `PlaywrightBridge` trait defined here (call with `BrowserOp`, page_state, frame_origin, back_target,
+    focused_frame_origin, inspect_field, fill_secret, all addressed by `BrowserScope`) as the surface spec 16's
+    handlers use; `back_target` reads the bridge's observed per-tab history (a prediction spec 16 checks after the
+    call) and `focused_frame_origin` is a fourth fixed §14.5 script; `daromadar-tools` holds
     `Arc<SandboxManager>` for the workspace tools.
 35. Configuration keys follow spec 10 §9.2's value rule: durations and sizes are unit strings, no unit suffix in key
     names (`lock_wait`, `memory`, `idle_stop_after`, `connect_timeout`, `max_response_size`, …); CPU limit is
@@ -2147,17 +2438,39 @@ require `DAROMADAR_IT_OTLP_URL` and read the capture at `DAROMADAR_IT_OTLP_CAPTU
     08's `OutboxWriter` and `AuditLog`; `SandboxTrustStore` gains `mark_volume_trusted` and `run_is_active` and loses
     `mark_volume` (volume marking moved into the dispatcher's `executing` transaction, as spec 16 §9.5 and spec 13
     `transition_call` do).
-41. `ConnectDecision::Allow` carries `run_clean` (the run taint `evaluate_connection` saw was empty) and
-    `before_first_byte(req, run_clean)` receives the AND over the connection's candidates, so `workspace_origins`
-    follows spec 07 §10.4 class 5's evaluation-time rule rather than the taint at commit time (spec 13 §10.5
-    `record_workspace_connection` takes the flag; spec 12 §17.4 passes it through).
+41. `ConnectDecision::Allow` carries no taint flag and `before_first_byte(req)` takes one argument; whether an origin
+    enters `workspace_origins` is decided atomically at commit time by spec 13 §10.5 `record_workspace_connection`
+    (spec 07 §10.4 class 5, spec 12 §17.4). Consequently `EgressAudit::HostContacted` carries `allowed_at_ms` and
+    the daemon's `EgressSink` derives spec 08's `before_taint` from the run's `tainted_at_ms`.
 42. `SecretApplyError { Vault(&'static str), HeaderMismatch, InvalidHeaderValue }` with a closed code table (§7.3);
     `Sealed` and `Quarantined` both map to `SecretRefused("sealed")`, the one code spec 16 §9.3 renders as
     VAULT_SEALED; `PinViolation` stays `"pin_mismatch"`.
 43. `SandboxTrustStore` is implemented by `daromadar-daemon` over spec 13's `ControlStore` and called only by
-    `SandboxManager`; the runtime names no sandbox type (spec 12 §17.3, A8).
+    `SandboxManager`; the runtime names no sandbox type (spec 12 §17.3, A8). The method → spec 13 mapping table lives
+    in §12.2 (moved from spec 12 §17.4); store errors → `SandboxError::TrustStore(<method name>)`, a non-owner
+    `mark_volume_trusted` → the new `SandboxError::Forbidden`.
 44. Model-download origins are `nuqta_embed::MODEL_ORIGINS` (spec 02 §20.3); daemon-side `http` fills require an
     `insecure_loopback` pin on a loopback IP literal (spec 04 §10.1), never a `localhost` name.
+45. Holders are operations, not only turn attempts: `RunHolder { run_id, op: HolderOp::{Turn { turn_id, attempt },
+    Exec { call_id }} }`. Each registry holder entry has a `generation` and a `CancellationToken` lease handed out in
+    `Authenticated.lease`; clearing or replacing a holder revokes the lease and closes every connection authenticated
+    under it (event reason `holder_revoked`). `on_turn_end` and the new `on_exec_end` run revoke → clear holders →
+    drain `OpGuard`s (at most `sandbox.drain_timeout`, default `"30s"`, then terminate) → release locks, idempotently;
+    attempt k+1 takes a lock over only through attempt k's `on_turn_end`. New `SandboxError::HolderRevoked`; new
+    dependency `tokio-util` (MIT) in `daromadar-egress` and `daromadar-sandbox`.
+46. `HttpClient::execute_streaming` (Provider only) returns `HttpStreamOutcome` with a body stream; all checks run
+    before the first byte as for `execute`; dropping the stream aborts the request; over-cap → final
+    `Err(ResponseTooLarge)`; `timeout_ms` is an idle timeout plus `OutboundRequest.stream_deadline_ms` (the caller's
+    turn deadline) as an overall cap.
+47. Fixed inspector v3 reads every DOM property of the form and document through captured prototype getters (DOM
+    clobbering), finds submit controls by form owner over the whole document (`form="<id>"`, `input type=image`),
+    and has no try/catch. `fill_secret` never sends `browser_type { submit: true }`; submission is a separate guarded
+    evaluate that re-checks the binding and activates the verified default button in one synchronous task.
+    Location attributes are read directly because they are unforgeable own properties of `location`, not prototype
+    getters (P-SBX-09 extension). `submit = true` requires a form owner (`FieldRejected(submit_without_form)`).
+48. `[trust].origins` (including the default package registries) make a destination trusted only for
+    `egress_connect` with `source = workspace`; tool-level destinations use `trusted_origins` and `[trust]
+    .tool_origins` (spec 07 §10.4 class 3w).
 
 ## Changes from the Gemini draft
 
@@ -2181,8 +2494,9 @@ require `DAROMADAR_IT_OTLP_URL` and read the capture at `DAROMADAR_IT_OTLP_CAPTU
 - "75–90% token savings" claim dropped (no source).
 - `browser_fill_secret` "with recordHar/trace masking enabled" → no such masking exists; recording is never enabled and
   the fill has a defined window [research: sandbox Q5a, Q5b].
-- `page.url()` as the only check → frame, ancestor and form-action origins, pin check before decrypt, re-check after
-  fill [consult: codex Q9; research: priorart A1c].
+- `page.url()` as the only check → frame, ancestor and form-action origins read by a clobbering-safe inspector, pin
+  check before decrypt, re-check after typing, and a separately guarded submit [consult: codex Q9; research:
+  priorart A1c].
 - Every browser run records a `.zip` trace and a `playwright_traces` table → dropped [research: sandbox Q5a].
 - Hard-blocked list extended (0.0.0.0/8, documentation, benchmarking, reserved, NAT64, 6to4, Teredo, ORCHID, site-local)
   and each range justified; "defeating DNS rebinding" → resolve once, validate all, dial validated, mixed set denied
@@ -2208,5 +2522,6 @@ require `DAROMADAR_IT_OTLP_URL` and read the capture at `DAROMADAR_IT_OTLP_CAPTU
 None. The five round-1 questions are settled by the round-2 resolution sheet: relay internet route and unencrypted
 profile volumes are accepted residual risks (B9), Docker Desktop / OrbStack are `ByoDocker` behind the isolation
 self-test (B9), `sandbox volume mark-trusted` clears a volume record (B9), and question 5 (workspace egress in a clean
-run) is resolved by B11: the origin that taints a clean run, and every workspace origin evaluated while it was clean,
-stays usable for its workspace traffic (§6.6, spec 07 §10.4 class 5). Facts still to confirm are the probes in §16.
+run) is resolved by B11: the origin of the connection whose commit sets `FILE_FROM_NETWORK` stays usable for that
+run's workspace traffic (decided at commit time, §6.6, spec 07 §10.4 class 5). Facts still to confirm are the probes
+in §16.

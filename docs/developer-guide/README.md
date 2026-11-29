@@ -22,7 +22,7 @@ For the contribution process (pull requests, review, gates, development environm
 | 5 | [Writing policies](#5-writing-policies-cedar-and-policytoml) | `policies.md` | M2 (minimal), complete in M4 |
 | 6 | [Using the engines standalone](#6-using-the-engines-standalone) | one file per engine | M1 (zaamin), M3a/M3b (tijori, silsila, nuqta), M8 (Qdrant, Valkey, quantization) |
 | 7 | [Probes and fixtures](#7-probes-and-fixtures) | `probes-and-fixtures.md` | step P (after M0) |
-| 8 | [Release process](#8-release-process) | `release-process.md` | M8 |
+| 8 | [Release process](#8-release-process) | `release-process.md` | M0 (automatic releases), crates.io part in M8 |
 | 9 | [Docs conventions](#9-docs-conventions) | `docs-conventions.md` | now |
 
 The chapter files do not exist yet. The sections below describe what each one will cover.
@@ -80,6 +80,15 @@ Gates every change passes (spec 11 owns the details):
 The full, ordered list that `cargo xtask verify` runs is in
 [CONTRIBUTING.md](../../CONTRIBUTING.md#the-verification-loop); this table is the short form.
 
+From M0 on, three GitHub Actions workflows exist ([spec 11 §8](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)).
+`.github/workflows/ci.yml` runs the same gates on every pull request and every push to `main`: lint (formatting,
+clippy, `cargo deny check`, `cargo xtask dag`, asset licences), the fast tier on Linux and macOS arm64, the per-crate
+coverage gate on Linux, and from M1/M2 on the integration tier on Linux with a PostgreSQL 16 or newer service.
+`.github/workflows/nightly.yml` runs on a daily schedule and on manual dispatch: the slow tier, and the full
+integration job with a fresh advisory database. `.github/workflows/release.yml` makes the releases (see
+[§8](#8-release-process)). There are no free Intel macOS runners, so Intel Macs are verified locally. A pull request
+is merged only when CI is green.
+
 `cargo xtask verify` runs the per-task loop in a fixed order and stops at the first failure; `--full` adds the slow
 tier, the MSRV check, the integration tier with merged coverage and the fixture and probe checks; `--release`
 checks that the shipped binaries contain no test or dev code. The chapter will explain the test tiers:
@@ -89,6 +98,17 @@ checks that the shipped binaries contain no test or dev code. The chapter will e
 | fast | unit tests, in-memory contract runs, bounded property tests, golden transcripts | no network, databases, containers or real sleeps; budget about 5 s warm |
 | slow | large property tests, real Argon2id parameters, crash fuzzing, recall matrix | modules named `slow`; nightly and before a milestone closes |
 | integration | real PostgreSQL, redb files, Qdrant, Valkey, ClickHouse, containers; live vendor CLIs in `live` modules | skips cleanly when its service variable is unset |
+
+Live tests never run in CI. `DAROMADAR_IT_LIVE_PROVIDERS` names the providers they may use (a comma list of
+`claude`, `codex`, `agy`, `api:<name>`); every entry except the free, local `api:ollama` uses the owner's quota or API
+credit, so ask the owner first (spec 11 G4). The `integration` profile's default filter excludes them, and nextest intersects that filter with `-E`, so a plain
+`-E 'test(/(^|::)live::/)'` selects nothing and still passes. The live gate therefore drops the default filter and
+fails when nothing matches ([spec 11 §5.2](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)):
+
+```bash
+DAROMADAR_IT_LIVE_PROVIDERS=api:ollama cargo nextest run --workspace --all-features --profile integration --test integration \
+  --ignore-default-filter -E 'test(/(^|::)live::/)' --no-tests=fail
+```
 
 It will also explain the contract-test macro every engine core ships (for example
 `zaamin_core::assert_journal_contract!`), which runs the same cases against the in-memory store in the fast tier and
@@ -350,23 +370,63 @@ anything that looks personal; captured files are never edited by hand (spec 11 �
 
 ### 8. Release process
 
-Planned (prepared in milestone M8).
+Planned (the release workflow arrives in milestone M0; crates.io publishing is prepared in M8). Owner decisions D10
+and D11; [spec 11 §8](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md) owns the workflow steps and
+[spec 00 §4.1](../../specs/00-WORKSPACE-AND-CRATE-DAG.md#41-versioning-and-release-stamping-owner-decisions-d10-d11)
+the version rules.
 
-Release automation (owner decision D11; spec 11 §8 is being updated to match): every merge to `main` runs the release
-workflow, which takes the latest `vA.B.C` tag, adds one to the last part (rolling over at 99, so v0.0.99 is followed
-by v0.1.0), stamps that version into the build, builds binaries for Linux and macOS (x86_64 and aarch64) with SHA-256
-checksums, and publishes a tag and a GitHub Release whose notes come from the merged pull request. Releases are
-serialised, so two merges never get the same number. The first release is v0.0.1 (milestone M0).
+How a change reaches a release (D10): the canonical repository is `gro-jp/daromadar`. Every change is a branch from an
+up-to-date `main`, pushed, opened as a pull request, self-reviewed, fixed, green in CI, squash-merged, and then its
+branch is deleted (GitHub deletes the head branch; delete the local one too). A ruleset blocks direct pushes, force
+pushes and deletion of `main`. Parallel milestone work may use git worktrees, but each worktree branch lands through
+its own pull request; rebase it on `main` before merging if `main` moved. The pull request that completes a
+milestone's exit criteria closes the milestone and is titled `M<n>: <summary>`.
+
+Every merge to `main` starts `.github/workflows/release.yml` (D11). Release runs share one concurrency group and a
+running release is never cancelled, so releases happen one at a time and two releases never get the same number.
+GitHub keeps at most one waiting run per group, though: when several pull requests merge in quick succession, a newer
+waiting run replaces an older one. So a release is not made for every merge. A release covers every merge since the
+previous tag, and its notes list all of those pull requests.
+
+1. `cargo xtask next-version` takes the highest tag matching `vA.B.C` (each part 0–99) and adds one to the last part.
+   A part above 99 becomes 0 and carries into the part before it; no tag gives v0.0.1. Examples: v0.0.1 → v0.0.2,
+   v0.0.99 → v0.1.0, v0.99.99 → v1.0.0; after v99.99.99 the job fails (sequence exhausted).
+2. A commit whose version tag already has its GitHub Release is not released again, so re-running the workflow is
+   harmless. If the tag exists but its Release does not (the last step failed after pushing the tag), a re-run
+   finishes that Release under the existing tag instead of stopping early or taking a new number.
+3. `cargo xtask set-version <x.y.z>` stamps the version into the runner's checkout only (see Versioning below), so
+   `daromadar --version` and `tijori --version` report it ([spec 11 §3.1](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)
+   says what the M0 skeleton binaries print before their milestones implement them). Nothing is pushed back to `main`;
+   there are no version-bump commits.
+4. The release gates run: `cargo xtask verify`, and from M2 on also `cargo xtask verify --release`.
+5. Binaries are built for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin` and
+   `x86_64-apple-darwin`, one cargo invocation per package. Each target is packed as
+   `daromadar-<version>-<target>.tar.gz` with the binaries that exist at that milestone, `LICENSE-MIT`,
+   `LICENSE-APACHE` and `README.md`, plus one `SHA256SUMS` file. The binaries are `daromadar` (package
+   `daromadar-cli`) and `tijori` (package `tijori-cli`); spec 00 declares these names as explicit `[[bin]]` targets,
+   because cargo would otherwise name them after the packages.
+6. The annotated tag `v<version>` is created on the merged commit, with a GitHub Release of the same name. Its notes
+   are the title and body of every pull request merged since the previous tag (the pull requests associated with the
+   commits in `git log <previous-tag>..<sha>`), plus the list of artifacts and checksums. Releases are normal
+   releases, not pre-releases; the README states that the project is pre-alpha.
+
+The first release, v0.0.1, is the merge of the M0 scaffold pull request (the first buildable workspace). The
+specs-only commits before it are not released.
+
+Versioning: the repository always holds `0.0.0`, in `[workspace.package] version` and in the `version` of every
+internal path dependency; every crate takes `version.workspace = true`. Never edit these by hand. Only the release
+workflow (and the later publish job) runs `cargo xtask set-version`, which rewrites the workspace version, every
+internal dependency requirement and the members' `Cargo.lock` entries together. A local build reports `0.0.0`.
 
 The chapter will describe how a crate is published to crates.io, one crate at a time, once it is functional: no
-placeholder crates (crates.io does not allow name squatting), and only by the owner with the owner's token. The four
-engine families are kept publishable from the start (`publish = true`, path plus version dependencies, no
-`daromadar-*` dependencies); `daromadar-*` crates and `xtask` set `publish = false` (spec 00 R10). Versioning:
-every crate takes its version from the workspace (`version.workspace = true`). The rules for when that number
-changes, and the CHANGELOG format, will be written here before the first publish; spec 11 currently lists the
-publishing itself as prepared in M8 rather than performed. The chapter will also cover what release notes must
-state: database migrations are forward-only, a dropped workflow version must be named (runs that need it park as
-`VersionMissing`), and `config_version` changes ship with `daromadar config upgrade` (spec 10 §11).
+placeholder crates (crates.io does not allow name squatting), and only with the owner's token. This is not part of the
+release workflow. It is a later, separate `publish` job gated on a `CARGO_REGISTRY_TOKEN` secret and an explicit
+per-crate allowlist, using the same computed version. The four engine families are kept publishable from the start
+(`publish = true`, path plus version dependencies, no `daromadar-*` dependencies); `daromadar-*` crates and `xtask`
+set `publish = false` (spec 00 R10) until the owner adds one to the allowlist. The CHANGELOG format will be written
+here before the first crates.io publish. The chapter will also cover what release notes must state: database
+migrations are forward-only, a dropped workflow version must be named (runs that need it park as `VersionMissing`),
+and `config_version` changes ship with `daromadar config upgrade` (spec 10 §11).
 
 ### 9. Docs conventions
 

@@ -5,8 +5,8 @@ the rules that keep the four engines (`zaamin`, `nuqta`, `silsila`, `tijori`) in
 `daromadar-*`, and the tooling that enforces those rules mechanically (`cargo xtask dag`, `cargo-deny`, clippy). It
 also owns the root `Cargo.toml`, `clippy.toml`, `deny.toml`, `rust-toolchain.toml`, the `canon` binary encoding used
 for hashing, the shared vocabulary in `daromadar-types` (§15: `TaintSet` bits, the dispatch traits, the usage type,
-the blocked-address table, the control-row MAC port), the cross-cutting conventions (time, ids, errors, async, directories, ports) and the
-table of verified dependency lines. Spec 11 owns `.config/nextest.toml`, the coverage commands and the milestone
+the blocked-address table, the control-row MAC port, the turn-attempt reference), the cross-cutting conventions (time, ids, errors, async, directories, ports) and the
+table of verified dependency lines. Spec 11 owns `.config/nextest.toml`, the `.github/workflows/` text, the coverage commands and the milestone
 order. Versions appear only in §12; every manifest in this spec says `version = "<pin at scaffold>"`.
 
 ## 1. Repository tree
@@ -14,12 +14,16 @@ order. Versions appear only in §12; every manifest in this spec says `version =
 ```text
 daromadar/
 ├── Cargo.toml                  # workspace manifest (§4)
-├── Cargo.lock                  # committed; every cargo command in `cargo xtask verify` (and in CI, if enabled) uses --locked
+├── Cargo.lock                  # committed; every cargo command in `cargo xtask verify` and in CI uses --locked
 ├── rust-toolchain.toml         # §7
 ├── clippy.toml                 # §5
 ├── deny.toml                   # §6
 ├── .cargo/config.toml          # [alias] xtask = "run --package xtask --locked --"
 ├── .config/nextest.toml        # text owned by spec 11 §5.2 (§8)
+├── .github/workflows/          # delivered in M0; text owned by spec 11 §8 (owner decisions D10, D11)
+│   ├── ci.yml                  # pull_request + push to main: lint, fast tier, coverage, later integration
+│   ├── nightly.yml             # schedule + workflow_dispatch: slow tier, integration-full with fresh advisories
+│   └── release.yml             # push to main: next version (§4.1), stamp, gates, per-package builds, tag + GitHub Release
 ├── LICENSE-MIT
 ├── LICENSE-APACHE
 ├── THIRD-PARTY                 # notices for vendored non-Rust files (htmx 2.0.11 + SSE extension, 0BSD; spec 09 §4.4)
@@ -46,7 +50,7 @@ daromadar/
 │   ├── coverage-ratchet.toml   # spec 11 §6.3
 │   ├── probes.toml             # spec 11 §3.2
 │   ├── redteam.toml            # spec 11 §10.2 (red-team placement)
-│   └── src/{main.rs,crates.rs,dag/,coverage.rs,fixtures.rs,invariants.rs,lint_deploy.rs,…}
+│   └── src/{main.rs,lib.rs,crates.rs,dag/,coverage.rs,fixtures.rs,invariants.rs,lint_deploy.rs,version.rs,models.rs,…}
 └── crates/
     ├── zaamin-core/  zaamin-pg/  zaamin-valkey/
     ├── nuqta-core/  nuqta-hnsw/  nuqta-embed/  nuqta-pg/  nuqta-redb/  nuqta-qdrant/
@@ -63,12 +67,20 @@ Per-crate layout (every crate):
 ```text
 crates/<crate>/
 ├── Cargo.toml
-├── src/lib.rs | src/main.rs     # first line after docs: #![forbid(unsafe_code)]
+├── src/lib.rs                   # every crate; first line after docs: #![forbid(unsafe_code)]
+├── src/main.rs                  # binary crates only: thin, calls into src/lib.rs (§2 "binary"); also forbid(unsafe_code)
 ├── src/system/ | src/system.rs  # the ONLY place allowed to call disallowed methods (§5); optional
 ├── migrations/NNNN_<name>.sql   # pg adapters only; embedded with include_str!, own schema + <schema>._migrations
 ├── testdata/                    # fixtures; testdata/probes/ holds live-probe captures (brief §12)
-└── tests/integration.rs         # integration tier target named `integration` (adapters, binaries)
+├── tests/integration/main.rs    # integration tier target named `integration` (adapters, binaries); submodules beside it
+└── tests/support/mod.rs         # shared harness, included via #[path = "../support/mod.rs"]
 ```
+
+A crate root behaves as a `mod.rs` file whatever its name, so `mod pg;` in `tests/integration/main.rs` resolves to
+`tests/integration/pg.rs` (a root named `tests/integration.rs` would look for `tests/pg.rs` and fail with E0583).
+Cargo discovers `tests/integration/main.rs` as the test target `integration`, so `--test integration` selects it.
+Submodule paths used by other specs (`tests/integration/<name>.rs`, `tests/integration/redteam/<area>.rs`,
+`tests/support/canary.rs`) resolve under this layout.
 
 There is no top-level `migrations/` directory: each PostgreSQL adapter owns and migrates only its own schema
 (`zaamin`, `nuqta`, `silsila`, `tijori`, `daromadar`) with its own `<schema>._migrations` table (brief §3).
@@ -78,13 +90,20 @@ There is no top-level `migrations/` directory: each PostgreSQL adapter owns and 
 Kinds: **core** = pure domain logic, no network/DB/process/filesystem I/O in the normal closure; **core-ish** = same
 rule, but larger compute dependencies; **pure** = daromadar crate held to the core rule (see Decisions);
 **lib** = daromadar runtime library that may do I/O; **adapter** = implements a core trait over one I/O crate;
-**binary** = has `src/main.rs`; **root** = composition root (library).
+**binary** = has `src/main.rs`. Every binary crate also has `src/lib.rs`, which holds all its logic and its
+`#[cfg(test)]` unit and red-team tests, and `src/main.rs` only calls into it. Reason: the fast tier and coverage run
+`--lib` only (spec 11 §5, §6.3), so tests in `main.rs` would never run. **root** = composition root (library).
 
 "Allowed workspace deps" is exhaustive for `[dependencies]` and `[build-dependencies]`; `cargo xtask dag` rule R1
 rejects any other workspace edge. `[dev-dependencies]` may add only the crate's own family (engines) or crates already
 in its normal set plus `*-core` contract macros, and never an adapter outside its own family. The one named exception
 (`DEV_EXCEPTIONS` in `xtask/src/dag/rules.rs`) is `daromadar-memory` → `nuqta-embed` with `default-features = false`,
-for `HashEmbedder` in fast tests (spec 02 §2, spec 15). "Notable external crates" lists the crates the owning spec may
+for `HashEmbedder` in fast tests (spec 02 §2, spec 15). `daromadar-memory` also has an optional normal edge to
+`nuqta-embed` (`default-features = false`), enabled only by its own feature `test-util`. That edge counts for R1 and is
+allowed only from that feature (`TEST_FEATURE_EDGES` in `xtask/src/dag/rules.rs`); R8 keeps it out of shipped builds,
+and with default features off `nuqta-embed` is I/O-free, so R2 holds. `daromadar-tools` and `daromadar-runtime` get
+`MemoryService` fakes only through a dev edge `daromadar-memory = { workspace = true, features = ["test-util"] }`.
+"Notable external crates" lists the crates the owning spec may
 use; general-purpose crates (`serde`, `serde_json`, `thiserror`, `tracing`, `async-trait`, `futures`, `bytes`,
 `uuid`) are allowed everywhere and not repeated.
 
@@ -105,24 +124,24 @@ use; general-purpose crates (`serde`, `serde_json`, `thiserror`, `tracing`, `asy
 | 13 | `tijori-core` | core | key hierarchy + slots, envelope crypto, AAD encoding, secret heads, origin pins, typed sinks, TOTP, stream scrubber, `VaultStore` + `MemVaultStore`, `KeychainBackend` trait + `MemKeychain`, contract macro + test fixtures (feature `testkit`); default-off features `age` (age key slots, export/import, backup encryption helper), `fs` (`system::FileCheckpointStore`) and `reveal` (`Vault::reveal`, spec 04 §11.1; `tijori-cli` only, R8(d)), spec 04 §1 | — | `chacha20poly1305`, `argon2`, `hkdf`, `hmac`, `sha2`, `sha1`, `ed25519-dalek`, `zeroize`, `aho-corasick`, `arc-swap`, `url`, `tokio` (sync), `getrandom` (system module only), `age` (feature `age`); no `keyring` (spec 04) |
 | 14 | `tijori-pg` | adapter | `VaultStore` on PostgreSQL | `tijori-core` | `sqlx` |
 | 15 | `tijori-redb` | adapter | `VaultStore` on redb | `tijori-core` | `redb` |
-| 16 | `tijori-cli` | binary | standalone `tijori` CLI over redb or pg; `system::OsKeychain`; enables `tijori-core` features `age`, `fs` and `reveal` (the only crate allowed to enable `reveal`, R8(d)) | `tijori-core`, `tijori-redb`, `tijori-pg` | `clap`, `rpassword`, `keyring`, `rustls`, `tokio`, `toml` |
-| 17 | `daromadar-types` | pure | ids (brief §4 list plus every further id newtype other specs name, e.g. `SandboxId`, `NotificationId`, `ScheduleId`, `ReservationId`), `TraceContext`, `Clock`/`IdGen`/`Entropy`, `TrustLevel`, `TaintSet` (§15.1), `ToolClass`, `TriggerOrigin`, `ProviderId`, `canon` (§10), `ErrorKind`, `paths` (§11.6), `config` value parsers (spec 10), `dispatch` (§15.2), `usage` (§15.3), `netblocks` (§15.4), `control_mac` (§15.5: `ControlTable`, `MacStatus`, the one trait `ControlMacKey`) | — | `sha2`, `base64` (`hash_presented`), `tokio-util` (`CancellationToken` only), `zeroize` (`McpToken`) |
+| 16 | `tijori-cli` | binary | standalone `tijori` CLI over redb or pg; binary target `[[bin]] name = "tijori" path = "src/main.rs"` (`autobins = false`, §4; `CARGO_BIN_EXE_tijori`); `system::OsKeychain`; enables `tijori-core` features `age`, `fs` and `reveal` (the only crate allowed to enable `reveal`, R8(d)); logic (clap `Cli`, command handlers, `system` module) in `src/lib.rs`, `src/main.rs` thin | `tijori-core`, `tijori-redb`, `tijori-pg` | `clap`, `rpassword`, `keyring`, `rustls`, `tokio`, `toml` |
+| 17 | `daromadar-types` | pure | ids (brief §4 list plus every further id newtype other specs name, e.g. `SandboxId`, `NotificationId`, `ScheduleId`, `ReservationId`), `TraceContext`, `Clock`/`IdGen`/`Entropy`, `TrustLevel`, `TaintSet` (§15.1), `ToolClass`, `TriggerOrigin`, `ProviderId`, `canon` (§10), `ErrorKind`, `paths` (§11.6), `config` value parsers (spec 10), `dispatch` (§15.2), `usage` (§15.3), `netblocks` (§15.4), `control_mac` (§15.5: `ControlTable`, `MacStatus`, the one trait `ControlMacKey`), `RunAttemptRef` in `ids` (§15.6) | — | `sha2`, `base64` (`hash_presented`), `tokio-util` (`CancellationToken` only), `zeroize` (`McpToken`) |
 | 18 | `daromadar-audit` | pure | audit event model, hash chain, Ed25519 checkpoints, verifier, `AuditLog` + mem impl | `daromadar-types` | `sha2`, `ed25519-dalek` (Ed25519, spec 08 §1; same crate as tijori-core), `zeroize`, `hex`, `base64`, `parking_lot`; no `ring` |
 | 19 | `daromadar-otel` | lib | tracing/OTLP setup, `Telemetry` trait, GenAI attribute constants, ClickHouse DDL, outbox exporter, analytics queries | `daromadar-types` | `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-otlp`, `opentelemetry-appender-tracing`, `tracing-subscriber`, `tracing-opentelemetry`, `reqwest` |
 | 20 | `daromadar-policy` | pure | Cedar schema + evaluator, presets → Cedar, obligations, grants, taint step-up, budgets; `GrantStore`, `BudgetStore`, `PolicyVersionStore` traits + mem impls; verifies control MACs through `Arc<dyn ControlMacKey>` (§15.5) | `daromadar-types` | `cedar-policy`, `arc-swap`, `sha2`, `toml`, `url`, `async-trait` (spec 07 §1; no `hmac`, no `tokio`) |
-| 21 | `daromadar-memory` | pure | remember/recall/forget/timeline over graph + vector + lexical + notes; `LexicalIndex`, `NoteStore`, `IndexJobStore` (spec 15 §12.3) + mem impls (`MemIndexJobStore`, …); takes `Arc<dyn nuqta_core::Embedder>` | `daromadar-types`, `daromadar-audit`, `silsila-core`, `nuqta-core` (dev exception: `nuqta-embed`, default features off) | `jiff`, `sha2` |
+| 21 | `daromadar-memory` | pure | remember/recall/forget/timeline over graph + vector + lexical + notes; `LexicalIndex`, `NoteStore`, `IndexJobStore` (spec 15 §12.3) + mem impls (`MemIndexJobStore`, …); takes `Arc<dyn nuqta_core::Embedder>`; module `test_util` (feature `test-util`): `MemoryService::in_memory_for_tests(clock, ids)` over `MemGraphStore`, `ExactStore`, the mem `NoteStore`/`LexicalIndex`/`IndexJobStore`, `MemAuditLog` and `HashEmbedder` | `daromadar-types`, `daromadar-audit`, `silsila-core`, `nuqta-core`, and `nuqta-embed` (optional, `default-features = false`, enabled only by this crate's feature `test-util`; `TEST_FEATURE_EDGES`); dev exception: `nuqta-embed`, default features off | `jiff`, `sha2` |
 | 22 | `daromadar-egress` | lib | forward proxy (HTTP + CONNECT), DNS + IP policy over `daromadar_types::netblocks`, per-container proxy credentials, `HttpClient` with vault header injection; ports `ConnectAuthorizer` (implemented in runtime `egress_auth`), `SecretHeaderProvider` (implemented here by `VaultHeaderProvider`, spec 06 §7.3) and `EgressSink` (implemented by `daromadar-daemon`, spec 06 §6.8) | `daromadar-types`, `tijori-core` | `hyper`, `hyper-util`, `http`, `reqwest`, `rustls`, `tokio` (net), `url` |
 | 23 | `daromadar-sandbox` | lib | `SandboxDriver`, OCI driver, Seatbelt dev driver, container specs, hand-written Playwright-MCP stdio client bridge, `SandboxManager`, `SandboxLocks` (in-process FIFO lock map, module `locks`; not a trait, not zaamin locks), the ports `SandboxLifecycle` and `SandboxTrustStore` (spec 06 §12.1, §12.2), `MockSandboxDriver` (feature `mock`) | `daromadar-types`, `daromadar-egress`, `tijori-core` | `bollard`, `tokio` (process via system module; sync, time for `SandboxLocks`); no `rmcp`, no `globset` (spec 06 decisions 17, 21) |
 | 24 | `daromadar-relay` | binary | fixed-destination TCP forwarder inside the relay container; logic in `src/lib.rs`, socket setup in its `system` module, `src/main.rs` thin | — | none (std only) |
-| 25 | `daromadar-tools` | lib | tool catalog (schemas, annotations, `ToolClass`, Cedar action), `ToolRegistry` + `PermitMint` (spec 14 INV-05), handlers, result shaper; `ScheduleService`, `InteractionService`, `ArtifactStore` service traits; re-exports `daromadar_types::dispatch`, the sandbox port `SandboxTrustStore` and the tijori scrubber types the runtime needs (R6) | `daromadar-types`, `daromadar-memory`, `daromadar-egress`, `daromadar-sandbox`, `tijori-core` | `image` (png, jpeg; spec 16 §6.5), `jiff`, `url`, `zeroize` |
+| 25 | `daromadar-tools` | lib | tool catalog (schemas, annotations, `ToolClass`, Cedar action), `ToolRegistry` + `PermitMint` (spec 14 INV-05), handlers, result shaper; `ScheduleService`, `InteractionService`, `ArtifactStore` service traits; re-exports `daromadar_types::dispatch` and the tijori scrubber types the runtime needs (R6) | `daromadar-types`, `daromadar-memory`, `daromadar-egress`, `daromadar-sandbox`, `tijori-core` | `image` (png, jpeg; spec 16 §6.5), `jiff`, `url`, `zeroize` |
 | 26 | `daromadar-mcp` | lib | MCP server on loopback Streamable HTTP; perimeter auth (`AuthCache` over an injected `Arc<dyn TurnCredentials>`), protocol eras, `McpAttemptWatch` (implements `AttemptRevocations`: drops cache entries and cancels in-flight calls with `TokenRevoked`), in-flight call registry, maps calls to `Arc<dyn ToolDispatcher>`; serves `tools/list` from a `Vec<ToolDescriptor>` handed over by the daemon | `daromadar-types` | `rmcp` (server), `axum`, `tower`, `tokio` (net), `tokio-util`, `subtle`, `sha2`, `base64`, `zeroize` |
 | 27 | `daromadar-providers` | lib | `ProviderHarness`, Claude/Codex/Antigravity CLI adapters, raw-API adapters over an injected `ModelHttpClient`, router, quotas; `ProviderStateStore` trait | `daromadar-types` | `tokio` (process, via system module), `rustix` (process), `sha2`, `url`, `toml` |
-| 28 | `daromadar-runtime` | lib | `agent_run` workflows, turns, call ledger, approvals, context assembly, transcript, skills, tribunal, schedules, `ControlStore` + mem impl; implements `ToolDispatcher` (the brief §6.1 pipeline), `TurnCredentials` (per-attempt token lookup over `ControlStore`, spec 16 §4.2), `ConnectAuthorizer` (module `egress_auth`; also the `http_request` connect check, spec 06 decision 27), `SandboxTrustStore` (over `ControlStore`, spec 06 §12.2), `ScheduleService`, `InteractionService`; defines the `RunLifecycle` port (spec 12 §17.3, implemented by the daemon over `SandboxManager`); calls `AttemptRevocations` after every attempt-ending or run-cancelling commit; the `CrashPoints` seam (§3.4) | `daromadar-types`, `daromadar-audit`, `daromadar-otel`, `daromadar-policy`, `daromadar-memory`, `daromadar-tools`, `daromadar-providers`, `daromadar-egress`, `zaamin-core` (never `daromadar-sandbox` or `tijori-core`: R6) | `toml`, `sha2`, `base64` |
+| 28 | `daromadar-runtime` | lib | `agent_run` workflows, turns, call ledger, approvals, context assembly, transcript, skills, tribunal, schedules, `ControlStore` + mem impl; implements `ToolDispatcher` (the brief §6.1 pipeline), `TurnCredentials` (per-attempt token lookup over `ControlStore`, spec 16 §4.2), `ConnectAuthorizer` (module `egress_auth`; also the `http_request` connect check, spec 06 decision 27), `ScheduleService`, `InteractionService`; defines the `RunLifecycle` port (spec 12 §17.3, implemented by the daemon over `SandboxManager`); calls `AttemptRevocations` after every attempt-ending or run-cancelling commit; the `CrashPoints` seam (§3.4) | `daromadar-types`, `daromadar-audit`, `daromadar-otel`, `daromadar-policy`, `daromadar-memory`, `daromadar-tools`, `daromadar-providers`, `daromadar-egress`, `zaamin-core` (never `daromadar-sandbox` or `tijori-core`: R6) | `toml`, `sha2`, `base64` |
 | 29 | `daromadar-store-pg` | adapter | PostgreSQL `ControlStore`, `AuditLog`, `NoteStore`, `LexicalIndex`, `IndexJobStore`, `GrantStore`, `BudgetStore`, `PolicyVersionStore`, `ProviderStateStore`, telemetry outbox; `daromadar` schema migrations | `daromadar-types`, `daromadar-runtime`, `daromadar-audit`, `daromadar-memory`, `daromadar-otel`, `daromadar-policy`, `daromadar-providers` | `sqlx` |
 | 30 | `daromadar-console` | lib | Axum + Maud + HTMX 2 + SSE console and `/api/v1`; its own service traits (spec 09 §6, implemented by `daromadar-daemon`); `wire` module (DTOs + SSE decoder) shared with the CLI; fakes in module `test_util` under feature `test-util` (spec 09 §1) | `daromadar-types` | `axum`, `maud` (`axum` feature), `tower`, `tower-http`, `tokio` (net, sync, time), `sha2`, `base64`, `zeroize` |
-| 31 | `daromadar-daemon` | root | composition root for `daromadar serve`: config, wiring (the only `ToolRegistry::new` call, R12), self-tests, supervision, signals; `system::OsKeychain`; `system` sets `RLIMIT_CORE` to 0 at `serve` start (spec 10 §7); egress → `ModelHttpClient` adapter; implements `EgressSink` (over `OutboxWriter` + `AuditLog`, spec 06 §6.8) and `ControlMacKey` (HMAC-SHA256 under tijori `derive_subkey("daromadar.control-mac/v1")`, §15.5); `RunLifecycle` over `SandboxManager`'s `SandboxLifecycle`; `offline` module for the CLI's offline commands; enables `tijori-core/fs`; default-off feature `age` = `["tijori-core/age"]` (backup/restore encryption, resolution B10); never `tijori-core/reveal` (R8(d)) | every crate except `daromadar-cli`, `daromadar-relay`, `tijori-cli`, `xtask` | `tokio` (full), `rustls`, `keyring`, `toml`, `rustix` (`process`; `setrlimit`), `hmac`, `sha2` (control MAC) |
-| 32 | `daromadar-cli` | binary | the `daromadar` binary (clap); local-API client; `serve` and every offline command (including `audit verify` and `policy check --file`) delegate to `daromadar_daemon::offline` (spec 09 §1); binary target `daromadar-scripted-cli` (`required-features = ["scripted-cli"]`, spec 11 §3.4); default feature `age` = `["daromadar-daemon/age"]` (B4, B10) | `daromadar-daemon`, `daromadar-types`, `daromadar-console` (`wire` DTOs only), `daromadar-providers` (optional, enabled only by feature `scripted-cli`, for `daromadar_providers::scripted`), any adapter crate (R5 allowlist; spec 09 uses none directly) | `clap`, `reqwest`, `rpassword`, `rustls`, `tokio`, `jiff` |
-| 33 | `xtask` | binary | repository tooling (§9) | — | `cargo_metadata`, `toml` |
+| 31 | `daromadar-daemon` | root | composition root for `daromadar serve`: config, wiring (the only `ToolRegistry::new` call, R12), self-tests, supervision, signals; `system::OsKeychain`; `system` sets `RLIMIT_CORE` to 0 at `serve` start (spec 10 §7); egress → `ModelHttpClient` adapter (calls `HttpClient::execute_streaming` with `EgressPurpose::Provider`, building spec 06's `RunHolder` from `ModelHttpRequest.run: Option<RunAttemptRef>`, §15.6); implements `EgressSink` (over `OutboxWriter` + `AuditLog`, spec 06 §6.8) and `ControlMacKey` (HMAC-SHA256 under tijori `derive_subkey("daromadar.control-mac/v1")`, §15.5); `RunLifecycle` over `SandboxManager`'s `SandboxLifecycle`; `SandboxTrustStore` over spec 13's `VolumeTrustStore` and `RunStore` (spec 06 §12.2; mapping and tests moved from spec 12 §17.4); `offline` module for the CLI's offline commands; enables `tijori-core/fs`; default-off feature `age` = `["tijori-core/age"]` (backup/restore encryption, resolution B10); never `tijori-core/reveal` (R8(d)) | every crate except `daromadar-cli`, `daromadar-relay`, `tijori-cli`, `xtask` | `tokio` (full), `rustls`, `keyring`, `toml`, `rustix` (`process`; `setrlimit`), `hmac`, `sha2` (control MAC) |
+| 32 | `daromadar-cli` | binary | the `daromadar` binary (clap): binary target `[[bin]] name = "daromadar" path = "src/main.rs"` (`autobins = false`, §4; `CARGO_BIN_EXE_daromadar`); local-API client; `serve` and every offline command (including `audit verify` and `policy check --file`) delegate to `daromadar_daemon::offline` (spec 09 §1); binary target `daromadar-scripted-cli` (`required-features = ["scripted-cli"]`, spec 11 §3.4); default feature `age` = `["daromadar-daemon/age"]` (B4, B10) | `daromadar-daemon`, `daromadar-types`, `daromadar-console` (`wire` DTOs only), `daromadar-providers` (optional, enabled only by feature `scripted-cli`, for `daromadar_providers::scripted`), any adapter crate (R5 allowlist; spec 09 uses none directly) | `clap`, `reqwest`, `rpassword`, `rustls`, `tokio`, `jiff` |
+| 33 | `xtask` | binary | repository tooling (§9); subcommands and their tests in `src/lib.rs`, `src/main.rs` thin; `models` module provisions the integration model cache (§9.1 `it-setup`) by spawning `curl --proto '=https' --proto-redir '=https' -fL --max-filesize <size>` on `https://huggingface.co/{model_id}/resolve/{revision}/{path}`, writing `<path>.partial`, checking size and SHA-256, then renaming, in spec 02 §20.3's `FsModelCache` layout; no Rust HTTP client | `nuqta-embed` (`default-features = false`; reads the `ModelManifest` consts and `MODEL_ORIGINS` only) | `cargo_metadata` (tooling only), `toml`, `sha2` |
 
 Where shared vocabulary lives (decision, so that specs 05/07/08/12/13/16 import from one place):
 - `daromadar-types`: ids, `TrustLevel`, `TaintSet`, `ToolClass`, `TriggerOrigin`, `ProviderId`; the dispatch-facing
@@ -131,7 +150,8 @@ Where shared vocabulary lives (decision, so that specs 05/07/08/12/13/16 import 
   `TurnEffect`, `ToolDescriptor`, `CallOrigin`, `CancelSignal`, §15.2; spec 16 §4.2 owns it); the normalised
   usage type `daromadar_types::usage` (§15.3); the blocked-address table `daromadar_types::netblocks` (§15.4); the
   control-row MAC port `daromadar_types::control_mac` (§15.5; `ControlMacKey`, used by `daromadar-policy`,
-  `daromadar-runtime` and `daromadar-store-pg`, implemented by `daromadar-daemon`).
+  `daromadar-runtime` and `daromadar-store-pg`, implemented by `daromadar-daemon`); the turn-attempt reference
+  `RunAttemptRef` (§15.6, used by spec 05's `ModelHttpRequest.run`).
   `daromadar-types` is the only workspace crate that `daromadar-providers`, `daromadar-mcp`, `daromadar-tools` and
   `daromadar-runtime` may all depend on, so the dispatcher trait must live here.
 - `daromadar-policy`: `Verdict`, `Obligation`, `ObligationKind`, `Decision`, and the `GrantStore` / `BudgetStore` /
@@ -140,7 +160,7 @@ Where shared vocabulary lives (decision, so that specs 05/07/08/12/13/16 import 
   by `daromadar-store-pg`, the HTTP client by a daemon adapter over `daromadar-egress`).
 - `daromadar-sandbox`: `SandboxDriver`, `SandboxManager`, the `SandboxLocks` struct, and the ports
   `SandboxLifecycle` (implemented by `SandboxManager`, called only by the daemon's `RunLifecycle` implementation) and
-  `SandboxTrustStore` (spec 06 §12; the only sandbox port re-exported by `daromadar-tools`).
+  `SandboxTrustStore` (spec 06 §12.2; implemented by `daromadar-daemon`, called only by `SandboxManager`).
 - `daromadar-egress`: `ConnectAuthorizer`, `SecretHeaderProvider`, `EgressSink`, `HttpClient` (spec 06 §6.6–§7.3).
 - `daromadar-tools`: `ToolSpec`/`ToolCatalog`, `ToolHandler`, `ToolRegistry`, `PermitMint`, `DispatchPermit`.
 - `daromadar-mcp`: `AuthCache`, `McpAttemptWatch` (the one `AttemptRevocations` implementation, spec 16 §4).
@@ -155,8 +175,8 @@ Cycles are broken with ports (traits owned by the lower crate, implemented highe
   tijori-core's sinks, spec 06 §7.3) and `EgressSink` (implemented by `daromadar-daemon` over spec 08's
   `OutboxWriter` and `AuditLog`, spec 06 §6.8).
 - `daromadar-sandbox` defines `SandboxLifecycle` (implemented by its own `SandboxManager`) and `SandboxTrustStore`
-  (implemented in runtime over `ControlStore`). Only `SandboxTrustStore` reaches the runtime, through the
-  `daromadar-tools` re-export, so the runtime never declares `daromadar-sandbox` (R6). The runtime never names
+  (implemented by `daromadar-daemon` over `ControlStore`). No sandbox port reaches the runtime, so the runtime never
+  declares `daromadar-sandbox` (R6). The runtime never names
   `SandboxLifecycle`: it calls the sandbox hooks through its own `RunLifecycle` port (spec 12 §17.3), which the daemon
   implements by calling `SandboxManager`'s `SandboxLifecycle` methods (resolution A8). Sandbox locks are an
   in-process structure inside `daromadar-sandbox` (spec 06 §12.1), not zaamin keyed locks: zaamin locks are
@@ -191,7 +211,7 @@ There is no `ToolBridge` port.
                    │  │  │  │  │            │  │  └──► daromadar-sandbox ─► daromadar-egress ─► tijori-core
                    │  │  │  │  │            │  └─────► daromadar-egress
                    │  │  │  │  │            └────────► tijori-core
-                   │  │  │  │  └► daromadar-egress   (implements ConnectAuthorizer; SandboxTrustStore arrives via tools)
+                   │  │  │  │  └► daromadar-egress   (implements ConnectAuthorizer)
                    │  │  │  └───► daromadar-providers ─► daromadar-types only
                    │  │  └──────► daromadar-policy, daromadar-audit, daromadar-otel
                    │  └─────────► daromadar-memory
@@ -209,12 +229,12 @@ There is no `ToolBridge` port.
 
 | id | rule | graph examined |
 |---|---|---|
-| R1 | Every workspace→workspace edge is in the crate's allowed set (§2); dev edges follow the dev rule of §2 plus `DEV_EXCEPTIONS`. Engine crates (`zaamin-*`, `nuqta-*`, `silsila-*`, `tijori-*`) never depend on another family or on `daromadar-*`. | declared deps, all kinds, all targets, optional included |
+| R1 | Every workspace→workspace edge is in the crate's allowed set (§2); dev edges follow the dev rule of §2 plus `DEV_EXCEPTIONS`. An entry of `TEST_FEATURE_EDGES = [("daromadar-memory", "nuqta-embed", "test-util")]` is allowed only as an `optional` normal edge with `default-features = false` that no `[features]` entry other than the named `TEST_FEATURES` member enables. `xtask`'s one edge (`nuqta-embed`, default features off, row 33) is checked like any other. Engine crates (`zaamin-*`, `nuqta-*`, `silsila-*`, `tijori-*`) never depend on another family or on `daromadar-*`. | declared deps, all kinds, all targets, optional included |
 | R2 | The normal closure of every core, core-ish and pure crate (rows 1, 4, 5, 6, 10, 13, 17, 18, 20, 21) contains none of: `sqlx`, `sqlx-core`, `redis`, `redb`, `qdrant-client`, `tonic`, `bollard`, `reqwest`, `hyper`, `axum`, `rmcp`. Their dev closure contains none of these either (fast tier has no network). | resolved, per target |
 | R3 | In those same crates, the resolved `tokio` feature set contains none of `net`, `process`, `fs`, `full`. | per-package feature resolution, per target |
 | R4 | Only `daromadar-memory` declares (normal) both `silsila-core` and `nuqta-core`. | declared deps |
 | R5 | Adapter crates (`*-pg`, `*-redb`, `nuqta-qdrant`, `zaamin-valkey`, `daromadar-store-pg`) are normal deps only of `daromadar-daemon`, `daromadar-cli`, or — inside the tijori family — `tijori-cli`. Dev edges to an adapter come only from crates of the same family or from those three. | declared deps |
-| R6 | Apart from the composition root `daromadar-daemon`, only `daromadar-tools` declares all four of `daromadar-egress`, `daromadar-sandbox`, `daromadar-memory`, `tijori-core` (brief §2). `daromadar-runtime` declares `daromadar-egress` and `daromadar-memory` only, never `daromadar-sandbox` or `tijori-core`; it reaches the one sandbox port it implements (`SandboxTrustStore`) and the tijori scrubber types through `daromadar-tools` re-exports, and never names `SandboxLifecycle` (resolution A8). | declared deps |
+| R6 | Apart from the composition root `daromadar-daemon`, only `daromadar-tools` declares all four of `daromadar-egress`, `daromadar-sandbox`, `daromadar-memory`, `tijori-core` (brief §2). `daromadar-runtime` declares `daromadar-egress` and `daromadar-memory` only, never `daromadar-sandbox` or `tijori-core`; it implements no sandbox port and reaches the tijori scrubber types through `daromadar-tools` re-exports, and never names `SandboxLifecycle` (resolution A8). | declared deps |
 | R7 | Native build code: in any member's normal closure, a build edge to `cc`, `cmake`, `bindgen`, `pkg-config` or `vcpkg` is allowed only from a package in `NATIVE_ALLOW = ["ring"]` (§13). Catches `onig_sys`, `esaxx-rs/cpp`, `aws-lc-sys`, `ort-sys` [research: vector Q4f]. | resolved, per target, build edges |
 | R8 | Test and dev features stay off shipped builds. `TEST_FEATURES = ["test-util", "testkit", "mock", "dev-tools", "scripted-cli"]` (the same list as spec 11 §7.4). (a) No `[dependencies]` or `[build-dependencies]` entry names a `TEST_FEATURES` member in its `features`. (b) A `[features]` entry that enables `dep/<f>` or `dep?/<f>` with `f` in `TEST_FEATURES` is itself named in `TEST_FEATURES`. (c) No `default` feature reaches a `TEST_FEATURES` member, directly or through other features. (d) Restricted features: `RESTRICTED_FEATURES = [("tijori-core", "reveal", ["tijori-cli"])]`. Only the listed crates may enable the feature, in a dependency's `features` list (any edge kind) or in a `[features]` entry (`tijori-core/reveal`, `tijori-core?/reveal`); and the feature is absent from `tijori-core`'s resolved features in the normal and dev closure of every `daromadar-*` crate (spec 04 §11.1, resolution B4, spec 14 SEC-VLT-09). Details and the release check: §3.4. | declared deps + manifest `[features]`; per-package feature resolution for (d) |
 | R9 | In the resolved closure of `daromadar-cli` and `daromadar-daemon`, `serde_json` does not have `arbitrary_precision` (it changes `Value` numbers and therefore `canon` digests, §10.5). | per-package feature resolution, per target |
@@ -267,7 +287,7 @@ DAG-R1 nuqta-hnsw: undeclared workspace edge nuqta-hnsw -> silsila-core (dev)
 `--json` prints `[{ "rule": "R2", "crate": "...", "target": "...", "kind": "normal", "path": ["..."] }]`.
 
 Implementation layout: `xtask/src/dag/{mod.rs, model.rs (Graph, EdgeKind), load.rs (metadata + cargo tree),
-rules.rs (const tables: ALLOWED_DEPS, DEV_EXCEPTIONS, CORE_SET, ADAPTERS, IO_CRATES, NATIVE_ALLOW, TEST_FEATURES,
+rules.rs (const tables: ALLOWED_DEPS, DEV_EXCEPTIONS, TEST_FEATURE_EDGES, CORE_SET, ADAPTERS, IO_CRATES, NATIVE_ALLOW, TEST_FEATURES,
 RESTRICTED_FEATURES, TOOLS_DECLARERS, REGISTRY_CALL_SITES), report.rs}`. Rule functions take
 an in-memory `Graph`, so they are unit-tested on synthetic graphs without running cargo (§Tests).
 
@@ -286,7 +306,7 @@ wrapper, so a second, independent tool rejects a stray direct edge (full table i
 | `tonic` | `qdrant-client` | R2 |
 | `bollard` | `daromadar-sandbox` | R2 |
 | `rmcp` | `daromadar-mcp` | R2 |
-| `reqwest` | `daromadar-egress`, `daromadar-otel`, `daromadar-cli`, `opentelemetry-otlp` | R2 |
+| `reqwest` | `daromadar-egress`, `daromadar-otel`, `daromadar-cli`, `opentelemetry-otlp`, `opentelemetry-http` | R2 |
 | `axum` | `daromadar-console`, `daromadar-mcp` | R2 |
 | `cedar-policy` | `daromadar-policy` | crate map |
 | `candle-core` | `nuqta-embed`, `candle-nn`, `candle-transformers` | crate map |
@@ -339,10 +359,14 @@ contain): for each shipped binary package (`daromadar-cli`, `tijori-cli`) and ea
 `cargo tree -p <pkg> --target <triple> -e features,normal,build --locked --prefix none --format "{p}|{f}"` with
 default features only (no `--all-features`). It fails if any workspace package in that closure has a `TEST_FEATURES`
 member enabled, or if `tijori-core` has `reveal` enabled in the closure of `daromadar-cli` (the same `cargo tree`
-command is also run for `-p daromadar-daemon`, which must not have it either; R8(d)), then runs `cargo build --release --locked -p daromadar-cli -p tijori-cli`. It is part of every
-milestone close from M2 on (spec 11 §7.3) and runs before packaging; CI runs it too when the owner enables CI
-(resolution B15). **Probe:** the `cargo tree` `{f}` format prints per-package resolved features for the selected
-package (same probe as §3.2 step 3).
+command is also run for `-p daromadar-daemon`, which must not have it either; R8(d)), then builds each shipped
+package in its own invocation (`cargo build --release --locked -p daromadar-cli`, then `cargo build --release --locked
+-p tijori-cli`; never one command naming both, because Cargo unifies features across the packages of one build and
+would compile `tijori-core/reveal` into the daromadar binary). It is part of every milestone close from M2 on (spec 11
+§7.3) and runs before packaging; the release workflow (`.github/workflows/release.yml`, spec 11 §8, owner decision
+D11) runs it from M2 on and builds each release package in a separate invocation for the same reason.
+**Probe:** the `cargo tree` `{f}` format prints per-package resolved features for the selected package (same probe as
+§3.2 step 3).
 
 ## 4. Root `Cargo.toml`
 
@@ -365,7 +389,7 @@ members = [                      # explicit list, the only definition (resolutio
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.0"                # never bumped in the repository; stamped at release build time (§4.1)
 edition = "2024"
 rust-version = "1.94"            # sqlx 0.9 floor [research: deps Q0-msrv]
 license = "MIT OR Apache-2.0"
@@ -394,36 +418,36 @@ cast_possible_truncation = "warn"
 cast_sign_loss = "warn"
 
 [workspace.dependencies]
-# ---- internal (path + version so engines stay publishable) ----
-zaamin-core        = { path = "crates/zaamin-core",        version = "0.1.0" }
-zaamin-pg          = { path = "crates/zaamin-pg",          version = "0.1.0" }
-zaamin-valkey      = { path = "crates/zaamin-valkey",      version = "0.1.0" }
-nuqta-core         = { path = "crates/nuqta-core",         version = "0.1.0" }
-nuqta-hnsw         = { path = "crates/nuqta-hnsw",         version = "0.1.0" }
-nuqta-embed        = { path = "crates/nuqta-embed",        version = "0.1.0" }
-nuqta-pg           = { path = "crates/nuqta-pg",           version = "0.1.0" }
-nuqta-redb         = { path = "crates/nuqta-redb",         version = "0.1.0" }
-nuqta-qdrant       = { path = "crates/nuqta-qdrant",       version = "0.1.0" }
-silsila-core       = { path = "crates/silsila-core",       version = "0.1.0" }
-silsila-pg         = { path = "crates/silsila-pg",         version = "0.1.0" }
-silsila-redb       = { path = "crates/silsila-redb",       version = "0.1.0" }
-tijori-core        = { path = "crates/tijori-core",        version = "0.1.0" }
-tijori-pg          = { path = "crates/tijori-pg",          version = "0.1.0" }
-tijori-redb        = { path = "crates/tijori-redb",        version = "0.1.0" }
-daromadar-types    = { path = "crates/daromadar-types" }
-daromadar-audit    = { path = "crates/daromadar-audit" }
-daromadar-otel     = { path = "crates/daromadar-otel" }
-daromadar-policy   = { path = "crates/daromadar-policy" }
-daromadar-memory   = { path = "crates/daromadar-memory" }
-daromadar-egress   = { path = "crates/daromadar-egress" }
-daromadar-sandbox  = { path = "crates/daromadar-sandbox" }
-daromadar-tools    = { path = "crates/daromadar-tools" }
-daromadar-mcp      = { path = "crates/daromadar-mcp" }
-daromadar-providers = { path = "crates/daromadar-providers" }
-daromadar-runtime  = { path = "crates/daromadar-runtime" }
-daromadar-store-pg = { path = "crates/daromadar-store-pg" }
-daromadar-console  = { path = "crates/daromadar-console" }
-daromadar-daemon   = { path = "crates/daromadar-daemon" }
+# ---- internal (path + version; `cargo xtask set-version` rewrites the version with the workspace version, §4.1) ----
+zaamin-core        = { path = "crates/zaamin-core",          version = "0.0.0" }
+zaamin-pg          = { path = "crates/zaamin-pg",            version = "0.0.0" }
+zaamin-valkey      = { path = "crates/zaamin-valkey",        version = "0.0.0" }
+nuqta-core         = { path = "crates/nuqta-core",           version = "0.0.0" }
+nuqta-hnsw         = { path = "crates/nuqta-hnsw",           version = "0.0.0" }
+nuqta-embed        = { path = "crates/nuqta-embed",          version = "0.0.0" }
+nuqta-pg           = { path = "crates/nuqta-pg",             version = "0.0.0" }
+nuqta-redb         = { path = "crates/nuqta-redb",           version = "0.0.0" }
+nuqta-qdrant       = { path = "crates/nuqta-qdrant",         version = "0.0.0" }
+silsila-core       = { path = "crates/silsila-core",         version = "0.0.0" }
+silsila-pg         = { path = "crates/silsila-pg",           version = "0.0.0" }
+silsila-redb       = { path = "crates/silsila-redb",         version = "0.0.0" }
+tijori-core        = { path = "crates/tijori-core",          version = "0.0.0" }
+tijori-pg          = { path = "crates/tijori-pg",            version = "0.0.0" }
+tijori-redb        = { path = "crates/tijori-redb",          version = "0.0.0" }
+daromadar-types    = { path = "crates/daromadar-types",      version = "0.0.0" }
+daromadar-audit    = { path = "crates/daromadar-audit",      version = "0.0.0" }
+daromadar-otel     = { path = "crates/daromadar-otel",       version = "0.0.0" }
+daromadar-policy   = { path = "crates/daromadar-policy",     version = "0.0.0" }
+daromadar-memory   = { path = "crates/daromadar-memory",     version = "0.0.0" }
+daromadar-egress   = { path = "crates/daromadar-egress",     version = "0.0.0" }
+daromadar-sandbox  = { path = "crates/daromadar-sandbox",    version = "0.0.0" }
+daromadar-tools    = { path = "crates/daromadar-tools",      version = "0.0.0" }
+daromadar-mcp      = { path = "crates/daromadar-mcp",        version = "0.0.0" }
+daromadar-providers = { path = "crates/daromadar-providers",  version = "0.0.0" }
+daromadar-runtime  = { path = "crates/daromadar-runtime",    version = "0.0.0" }
+daromadar-store-pg = { path = "crates/daromadar-store-pg",   version = "0.0.0" }
+daromadar-console  = { path = "crates/daromadar-console",    version = "0.0.0" }
+daromadar-daemon   = { path = "crates/daromadar-daemon",     version = "0.0.0" }
 
 # ---- async / general ----
 tokio        = { version = "<pin at scaffold>", default-features = false }   # members add features; cores never net/process/fs
@@ -576,6 +600,75 @@ proptest = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "test-util"] }
 ```
 
+Binary targets of the two shipped CLI packages (normative from the M0 skeleton on). Cargo names an inferred binary
+after its package, so without these entries the binaries would be `daromadar-cli` and `tijori-cli`. Both packages set
+`autobins = false` and list every binary target explicitly:
+
+```toml
+# crates/daromadar-cli/Cargo.toml (row 32)
+[package]
+name = "daromadar-cli"
+autobins = false
+# … the template's other keys
+
+[[bin]]
+name = "daromadar"             # the shipped binary; integration tests use CARGO_BIN_EXE_daromadar
+path = "src/main.rs"
+
+[[bin]]                        # added at its milestone, not in the M0 skeleton (spec 11 §3.1, §3.4)
+name = "daromadar-scripted-cli"
+path = "src/bin/daromadar-scripted-cli.rs"
+required-features = ["scripted-cli"]
+```
+
+```toml
+# crates/tijori-cli/Cargo.toml (row 16)
+[package]
+name = "tijori-cli"
+autobins = false
+# … the template's other keys
+
+[[bin]]
+name = "tijori"                # the shipped binary; integration tests use CARGO_BIN_EXE_tijori (spec 04 §18)
+path = "src/main.rs"
+```
+
+`daromadar-relay` and `xtask` keep the inferred binary named after the package (the relay container runs
+`daromadar-relay`, spec 06; `.cargo/config.toml` runs `xtask` by package). Every release from `v0.0.1` on ships
+binaries that answer `--version`. Each CLI's M0 skeleton `src/main.rs` is therefore not an empty `fn main() {}`. It
+uses std only: if the first argument is `--version`, it prints `<bin> <CARGO_PKG_VERSION>` (`daromadar 0.0.1`,
+`tijori 0.0.1`, the same line clap's `--version` prints later) and exits 0; any other invocation prints a one-line
+"not implemented yet" notice to stderr and exits 2 (USAGE, spec 09 §9.2). The crate's implementing milestone replaces it with the
+thin clap caller of §2, which keeps the same `--version` output. The ring-provider exemption of §13 for skeleton
+mains is unchanged.
+
+### 4.1 Versioning and release stamping (owner decisions D10, D11)
+
+- The repository always holds `version = "0.0.0"`: in `[workspace.package]` and in every internal
+  `[workspace.dependencies]` entry. Members take `version.workspace = true`. Nothing bumps the version in a commit
+  (no bump commits; the `main` ruleset admits changes only through pull requests, spec 11 §4).
+- `cargo xtask next-version` (module `xtask/src/version.rs`, pure function `next_version(tags: &[&str]) ->
+  Result<Version, VersionError>`, reading `git tag --list`) keeps only tags matching
+  `^v[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,2}$` and takes the highest by numeric order. No tag gives `v0.0.1`. Otherwise it
+  adds one to the last part; a part above 99 becomes 0 and carries into the part before it; a carry out of the first
+  part fails with `VersionError::SequenceExhausted` (exit 1). Examples: `v0.0.1 → v0.0.2`, `v0.0.99 → v0.1.0`,
+  `v0.99.99 → v1.0.0`, `v99.99.99 →` error. It prints the tag.
+- `cargo xtask set-version <x.y.z>` checks that every part is in `0..=99`, then rewrites, from the current workspace
+  version to the new one: `[workspace.package] version`, the `version` of every internal `[workspace.dependencies]`
+  entry (each entry whose `path` is under `crates/`; a path dependency must match its requirement, so both move
+  together), and the `version` of every workspace-member `[[package]]` entry in `Cargo.lock` (the entries without
+  `source`), so later `--locked` commands pass without network access. It is a textual rewrite of exact strings. It
+  fails if the number of rewritten occurrences differs from the expected count (1 + internal entries + members), or if
+  `cargo metadata --locked --offline --no-deps` fails afterwards.
+- Only the release workflow (and the later publish job) runs `set-version`, in its own checkout, after
+  `next-version`; nothing is pushed back (spec 11 §8 owns the workflow steps). A released `daromadar --version` or
+  `tijori --version` prints the stamped version (`CARGO_PKG_VERSION`); a local build prints `0.0.0`. This holds from
+  `v0.0.1` on, because the M0 skeleton mains already answer `--version` (§4, binary targets).
+- crates.io publishing is not part of the release workflow. It is a later, separate `publish` job (spec 11 §8), gated
+  on a `CARGO_REGISTRY_TOKEN` secret and an explicit per-crate allowlist, using the same computed version. R10's
+  `publish = false` on `daromadar-*` and `xtask` stays until the owner adds such a crate to that allowlist, which
+  changes R10 in the same pull request.
+
 ## 5. `clippy.toml`
 
 Rule 1.3 of CLAUDE.md (determinism) is compiler-enforced. The only code allowed to call these methods sits in a module
@@ -586,15 +679,23 @@ why. Configuration loading reads the environment through `system::env` like ever
 ```toml
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+allow-print-in-tests = true
 
 disallowed-methods = [
   { path = "std::time::SystemTime::now",   reason = "inject a Clock (now_ms) so time is deterministic in tests" },
   { path = "std::time::Instant::now",      reason = "inject a Clock; monotonic reads only in `system` modules" },
-  { path = "uuid::Uuid::new_v4",           reason = "ids are UUIDv7 from an injected IdGen" },
+  { path = "jiff::Timestamp::now",         reason = "inject a Clock" },
+  { path = "jiff::Zoned::now",             reason = "inject a Clock" },
+  { path = "uuid::Uuid::new_v4",           reason = "ids are UUIDv7 from an injected IdGen", allow-invalid = true },  # workspace uuid has no `v4` feature
   { path = "uuid::Uuid::now_v7",           reason = "use the injected IdGen so ids replay deterministically" },
+  { path = "uuid::Uuid::new_v7",           reason = "use the injected IdGen (new_v7 draws OS randomness)" },
+  { path = "uuid::Timestamp::now",         reason = "inject a Clock" },
   { path = "rand::thread_rng",             reason = "inject Entropy; deterministic in tests, OS CSPRNG in production" },
   { path = "rand::rng",                    reason = "inject Entropy" },
   { path = "getrandom::fill",              reason = "only system::OsEntropy may read the OS CSPRNG" },
+  { path = "getrandom::fill_uninit",       reason = "only system::OsEntropy may read the OS CSPRNG" },
+  { path = "getrandom::u32",               reason = "only system::OsEntropy" },
+  { path = "getrandom::u64",               reason = "only system::OsEntropy" },
   { path = "std::process::Command::new",   reason = "spawn through the injected process-spawner trait (golden transcripts)" },
   { path = "tokio::process::Command::new", reason = "spawn through the injected process-spawner trait" },
   { path = "std::env::var",                reason = "read the environment only in system::env (config loading)" },
@@ -612,9 +713,13 @@ The `std::env::var_os` … `std::thread::sleep` entries and the `ToolRegistry::n
 production call site is `crates/daromadar-daemon/src/wiring.rs` (or `src/wiring/`), with
 `#[allow(clippy::disallowed_methods)]` and a `// WIRING:` comment; the only other site is the `test_util` module of
 `daromadar-tools` (feature `test-util`). R12(b) checks the call sites by text, so a second `#[allow]` elsewhere fails
-`cargo xtask dag` even though clippy would accept it. **Probe:** whether clippy reports a configured
-path that does not resolve in a crate that lacks the dependency (e.g. `uuid` in `daromadar-relay`); if it does, add
-`allow-invalid = true` to those entries.
+`cargo xtask dag` even though clippy would accept it. Observed with clippy 0.1.100: a configured path whose crate is
+not a dependency of the crate being linted (e.g. `uuid` in `daromadar-relay`) is ignored. A path whose item is
+missing because a feature is off (e.g. `uuid::Uuid::new_v4` without uuid's `v4` feature) gives a non-fatal "does not
+refer to a reachable function" warning, which `-D warnings` does not turn into an error. Such feature-gated entries
+carry `allow-invalid = true`. `allow-print-in-tests = true` lets tests print despite the `print_stdout` /
+`print_stderr` deny lints (§4). `tokio::time::Instant::now` is deliberately not listed: spec 06 §6 uses `tokio::time`
+under paused test time, which is already deterministic.
 
 ## 6. `deny.toml`
 
@@ -712,7 +817,7 @@ deny = [
   { crate = "tonic",         wrappers = ["qdrant-client"], reason = "gRPC only under the Qdrant adapter; OTLP is http-proto" },
   { crate = "bollard",       wrappers = ["daromadar-sandbox"], reason = "container API only in the sandbox driver" },
   { crate = "rmcp",          wrappers = ["daromadar-mcp"], reason = "MCP SDK behind our own traits; the sandbox's MCP client is hand-written (spec 06)" },
-  { crate = "reqwest",       wrappers = ["daromadar-egress", "daromadar-otel", "daromadar-cli", "opentelemetry-otlp"], reason = "HTTP clients only where named" },
+  { crate = "reqwest",       wrappers = ["daromadar-egress", "daromadar-otel", "daromadar-cli", "opentelemetry-otlp", "opentelemetry-http"], reason = "HTTP clients only where named; opentelemetry-http is otlp's reqwest-blocking-client transport" },
   { crate = "axum",          wrappers = ["daromadar-console", "daromadar-mcp"], reason = "HTTP servers only where named" },
   { crate = "cedar-policy",  wrappers = ["daromadar-policy"], reason = "policy engine behind daromadar-policy" },
   { crate = "candle-core",   wrappers = ["nuqta-embed", "candle-nn", "candle-transformers"], reason = "inference only in nuqta-embed" },
@@ -741,7 +846,10 @@ allow-git = []
 unmaintained = "all"   # 0.22 defaults to "workspace"; "all" flags transitive chrono/humantime/paste [research: deps Q5-cargo-deny]
 unsound = "all"
 yanked = "deny"
-ignore = []            # each future entry: id, reason and an expiry date (key name per the installed cargo-deny)
+# Every entry needs an id, a reason and an expiry (review) date (key name per the installed cargo-deny).
+ignore = [
+  { id = "RUSTSEC-2024-0436", reason = "paste (unmaintained, archived, no patched version; proc-macro only) is a normal dependency of gemm 0.19 (candle-core) and tokenizers 0.23, both under nuqta-embed features candle/model2vec; review by 2027-06-01 or when candle/tokenizers move to pastey" },
+]
 ```
 
 `multiple-versions` stays `"warn"` (resolution B1). The `skip` entries document that these duplicates are known and
@@ -764,11 +872,11 @@ components = ["rustfmt", "clippy", "llvm-tools-preview"]
 profile = "minimal"
 ```
 
-- Development (and CI, if enabled) build with the pinned toolchain (the dev machine has rustc 1.100.1, without clippy, rustfmt or
+- Development and CI build with the pinned toolchain (the dev machine has rustc 1.100.1, without clippy, rustfmt or
   llvm-tools installed [research: deps Q0-msrv]; rustup installs the listed components on first use).
 - `rust-version = "1.94"` is the declared MSRV. `cargo xtask verify --full` runs `cargo +1.94 check --workspace
-  --all-targets --all-features --locked` (the 1.94 toolchain is installed by `cargo xtask install-tools`); CI, when
-  enabled, runs the same command (resolution B15). Clippy's `incompatible_msrv` lint reads `rust-version` and flags
+  --all-targets --all-features --locked` (the 1.94 toolchain is installed by `cargo xtask install-tools`); CI runs the
+  same command where spec 11 §8 schedules it. Clippy's `incompatible_msrv` lint reads `rust-version` and flags
   std APIs newer than 1.94. Consequence: `f32::algebraic_*` (stable since 1.98 [research: vector Q8c]) is not used;
   nuqta's f32 kernels keep deterministic multi-accumulator loops and the MSRV stays 1.94 (resolution B1).
   `std::simd` is nightly-only and is not used [research: vector Q8a].
@@ -784,14 +892,17 @@ conventions every crate follows:
 - FAST tier: `cargo nextest run --workspace --lib` (profile `default`); filter `not test(/::slow::/)`.
 - SLOW tier: same binaries, `--profile slow`. Slow tests live in a module named `slow` inside the crate's
   `#[cfg(test)]` tree, so their names contain `::slow::`; never `#[ignore]`.
-- INTEGRATION tier: one target per crate, `tests/integration.rs`, with submodules per backend; container tests in
-  modules named `containers`, live vendor-CLI or paid-API tests in modules named `live` (excluded unless selected).
+- INTEGRATION tier: one target per crate, `tests/integration/main.rs` (target `integration`), with submodules per
+  backend (§1 per-crate layout); container tests in modules named `containers`, live vendor-CLI or paid-API tests in
+  modules named `live` (excluded by the profile default filter; selected only with `--ignore-default-filter -E
+  'test(/(^|::)live::/)'`, spec 11 §5.2).
 - Integration targets skip themselves unless their variable is set. Spec 11 §5.3 is the single list of variables
   (`DAROMADAR_IT_PG_URL`, `DAROMADAR_IT_QDRANT_URL`, `DAROMADAR_IT_VALKEY_URL`, `DAROMADAR_IT_CLICKHOUSE_URL`,
   `DAROMADAR_IT_OTLP_URL`, `DAROMADAR_IT_DOCKER_HOST`, `DAROMADAR_IT_MODELS_DIR`, `DAROMADAR_IT_LIVE_PROVIDERS`, …);
   `DAROMADAR_IT_REQUIRED=1` turns a skip into a failure (brief §11). redb integration tests need no variable: they
   always run, in a temp dir.
-- Security tests named by spec 14 (`SEC-*`) live in a module or file with a `redteam` path component and their
+- Security tests named by spec 14 (`SEC-*`) live in a module or file with a `redteam` path component (under
+  `crates/*/src/`, `crates/*/tests/` or `xtask/src/`; in a binary crate, in `src/lib.rs`'s tree, §2) and their
   function names start with the lowercase id (`sec_dsp_03_…`), so `cargo xtask invariants` can find them and the
   selector `test(/(^|::)redteam::/)` (spec 11 §5.1, which owns it) matches them in both the fast and the integration
   tier.
@@ -803,17 +914,19 @@ conventions every crate follows:
 
 ### 9.1 Subcommands
 
-xtask is tooling: it may spawn processes and open sockets (`#![allow(clippy::disallowed_methods)]` at its root with a
-comment), it is exempt from DAG rules, and its coverage gate is `None`. Spec 11 owns each subcommand's milestone and
-the order inside `verify`.
+xtask is tooling: it may spawn processes and open sockets (`#![allow(clippy::disallowed_methods)]` at its library and
+binary roots with a comment), it is outside the closure rules (R2, R3, R9 do not list it; R1 checks its one workspace
+edge, row 33, and R7 and R10 apply), and its coverage gate is `None`. All subcommands and their unit tests are in
+`xtask/src/lib.rs`'s module tree; `src/main.rs` only parses arguments and calls into it (§2 "binary"). Spec 11 owns
+each subcommand's milestone and the order inside `verify`.
 
 | subcommand | does | owner |
 |---|---|---|
 | `dag [--target <triple>]… [--json]` | rules R1–R12 (§3) | this spec |
 | `coverage fast\|merged\|ratchet --input <lcov>` | per-crate line coverage gates (§9.2) | spec 11 §6 |
 | `test-budget [--max-ms] [--total-s]` | per-test and total fast-tier time budget from nextest JUnit | spec 11 §5.2 |
-| `verify [--ci] [--full] [--release]` | the per-task loop (§14); `--full` (the gate while the repository is local, resolution B15) adds slow, integration, merged coverage, the MSRV check (§7) and the planted-violation check (§Tests); `--release` the release feature check (§3.4) | spec 11 §7 |
-| `invariants [--milestone <Mn>] [--listed]` | parses `INV-NN` and `SEC-*` ids from `specs/14-THREAT-MODEL.md` and checks them against `xtask/redteam.toml`; fails if a required `SEC` id has no test in a `redteam` path component whose name starts with the lowercase id | spec 11 §10.3, spec 14 |
+| `verify [--ci] [--full] [--release]` | the per-task loop (§14); `--full` (the full local gate; spec 11 §7) adds slow, integration, merged coverage, the MSRV check (§7) and the planted-violation check (§Tests); `--release` the release feature check (§3.4) | spec 11 §7 |
+| `invariants [--milestone <Mn>] [--listed]` | parses `INV-NN` and `SEC-*` ids from `specs/14-THREAT-MODEL.md` and checks them against `xtask/redteam.toml`; fails if a required `SEC` id has no test in a `redteam` path component under `crates/*/src/`, `crates/*/tests/` or `xtask/src/` (spec 11 §10.3) whose name starts with the lowercase id | spec 11 §10.3, spec 14 |
 | `asset-licences` | checks `crates/daromadar-console/assets/VENDORED.toml` licences against the D9 rule and the `THIRD-PARTY` notice | spec 09 §4.4 |
 | `lint-deploy` | text checks on `deploy/compose.yaml` and its templates | spec 10 §4 |
 | `images pin` | resolves and writes image digests into `deploy/compose.yaml` | spec 10 §4 |
@@ -821,7 +934,9 @@ the order inside `verify`.
 | `schema-snapshot` | `daromadar` schema snapshot for migration review | spec 13 |
 | `fixtures {scrub\|check}` | fixture scrubbing and freshness | spec 11 §9 |
 | `probes {list [--check]\|server\|run [--milestone <id>] [--max-turns <n>]}` | live-probe registry (build step P); `run` refuses past the per-milestone turn cap (default 40, resolution B15) | spec 11 §3.1, §3.2 |
-| `it-setup`, `it-clean` | integration databases and roles | spec 11 §5.3 |
+| `it-setup`, `it-clean` | integration databases and roles; with `DAROMADAR_IT_MODELS_DIR` set, the pinned embedding-model cache (download, then size and SHA-256 check; row 33) | spec 11 §5.3 |
+| `next-version` | prints the next release tag from the existing tags (§4.1) | §4.1, spec 11 §8 |
+| `set-version <x.y.z>` | stamps the workspace version, internal dependency requirements and member lock entries (§4.1) | §4.1, spec 11 §8 |
 | `install-tools` | cargo-deny, cargo-llvm-cov, cargo-nextest at the §12 versions, and the 1.94 toolchain for the MSRV check | spec 11 §3.1 |
 
 `verify` always runs `asset-licences` next to `cargo deny`, and `lint-deploy` and `invariants` after `dag` (order per
@@ -1220,14 +1335,17 @@ Not used, with reason: `chrono`, `chrono-tz`, `cron` (hard chrono dependency), `
   (a C compiler is required: Xcode Command Line Tools on macOS, gcc/clang on Linux). It is the only entry in
   `NATIVE_ALLOW` (R7). No OpenSSL, no native-tls, no aws-lc-rs [research: deps Q2-openssl-paths].
 - **Provider installation:** every binary (`daromadar`, `tijori`) calls, first thing in `main`,
-  `system::tls::install_ring_provider()`, which runs `rustls::crypto::ring::default_provider().install_default()`;
+  `system::tls::install_ring_provider()` (from the crate's implementing milestone on; the M0 skeleton main of spec 11
+  §3.1 and §4 here, which only answers `--version`, is exempt), which runs `rustls::crypto::ring::default_provider().install_default()`;
   an `Err` (another provider already installed) is a fatal startup error. Tests that build a TLS client call the same
   helper. **Probe:** reqwest with `rustls-no-provider` fails at client build when no provider is installed (expected),
   and sqlx `tls-rustls-ring-*` works with the process-default ring provider.
-- **OTLP exporter:** `opentelemetry-otlp`'s `reqwest-blocking-client` feature brings reqwest into the tree.
-  **Probe:** whether otlp depends on reqwest with default features (which would enable reqwest's aws-lc-rs `rustls`
-  and fail the bans). If so, `daromadar-otel` implements `opentelemetry_http::HttpClient` over our own blocking
-  reqwest (`rustls-no-provider`) and drops `reqwest-blocking-client`.
+- **OTLP exporter:** `opentelemetry-otlp`'s `reqwest-blocking-client` feature is `["reqwest/blocking",
+  "opentelemetry-http/reqwest-blocking"]`, and `opentelemetry-http` 0.33.1 depends directly on `reqwest ^0.13.1`
+  (optional, no default features; checked on crates.io in the round-2 review). So both `opentelemetry-otlp` and
+  `opentelemetry-http` are direct parents of reqwest, and both are `[bans]` wrappers (§3.3, §6). No own
+  `opentelemetry_http::HttpClient` is needed. **Probe:** at scaffold, `cargo tree -i reqwest -e features` shows no
+  reqwest default feature (no aws-lc-rs `rustls`) under the OTel crates.
 - **Tokenizers:** `tokenizers` with `default-features = false, features = ["fancy-regex"]` is pure Rust; `onig`
   builds C Oniguruma and `esaxx_fast` builds C++ [research: vector Q4f]. Cargo features only add, so once any
   dependent enables `esaxx_fast` no other dependent can turn it off. `model2vec-rs` enables it through both of its
@@ -1486,12 +1604,35 @@ pub fn mac_input(table: ControlTable, row_digest: &[u8; 32]) -> Vec<u8>;
   spec 12's approval, schedule and skill MACs call `ControlMacKey::mac` / `verify` with the spec 13 §6.10 row digest,
   and a sealed vault shows up as `None` / `MacStatus::KeyUnavailable`.
 
+### 15.6 Turn-attempt reference (`daromadar_types::ids::RunAttemptRef`)
+
+One plain value that names one turn attempt, for crates that must say "this HTTP request belongs to that attempt"
+without depending on each other. Its first user is spec 05's `ModelHttpRequest.run: Option<RunAttemptRef>` (`Some`
+for turns, `None` for traffic outside a run).
+
+```rust
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RunAttemptRef { pub run_id: RunId, pub turn_id: TurnId, pub attempt: u32 }
+```
+
+- The fields equal spec 06's `RunHolder { run_id, turn_id, attempt }` one to one. `daromadar-providers` cannot name
+  `RunHolder` (it depends on `daromadar-types` only, §2), so the daemon's `ModelHttpClient` adapter builds the
+  `RunHolder` from this value. It calls `HttpClient::execute_streaming` (spec 06 §7) with `EgressPurpose::Provider {
+  provider, origins, run: run.map(|r| (workspace_id, RunHolder { run_id: r.run_id, turn_id: r.turn_id, attempt:
+  r.attempt })) }`, taking `workspace_id` from `ModelHttpRequest.workspace_id`.
+- It is not a replacement for spec 12's `AttemptRef` (which also carries `workspace_id`) or for `TurnBinding` (§15.2).
+
 ## Tests
 
-Fast tier (`xtask` and `daromadar-types` unit tests):
+Fast tier (`xtask` and `daromadar-types` unit tests; xtask's tests are in its `src/lib.rs` tree, so `--lib` runs
+them):
 - `dag::rules` on synthetic `Graph` fixtures (`xtask/testdata/graphs/*.json`), one passing and one failing case per
   rule R1–R12, including: optional sibling-engine dep (R1 fails); `daromadar-memory` → `nuqta-embed` as a dev edge
-  with default features off (R1 passes) and as a normal edge (R1 fails); `daromadar-providers` → `daromadar-egress`
+  with default features off (R1 passes), as a non-optional normal edge (R1 fails), as an optional normal edge with
+  default features off enabled only by `test-util` (R1 passes, R8 passes), and as an optional edge also enabled by a
+  non-test feature or with default features on (R1 fails); `daromadar-runtime` with a dev edge to `daromadar-memory`
+  with `features = ["test-util"]` (passes); `xtask` → `nuqta-embed` with default features off (R1 passes) and
+  `xtask` → `daromadar-types` (R1 fails); `daromadar-providers` → `daromadar-egress`
   (R1 fails); `tokio/net` reached only through a dev edge of a core (R3 passes, R2 dev check still runs); unified-only
   hit not confirmed by per-package features (warning, exit 0); `cc` build edge under `ring` (passes) and under
   `esaxx-rs` (fails); `daromadar-runtime` declaring egress and memory (R6 passes), additionally `tijori-core` (R6
@@ -1520,7 +1661,17 @@ Fast tier (`xtask` and `daromadar-types` unit tests):
 - `verify --release` feature check on recorded `cargo tree -e features` fixtures: a closure with
   `daromadar-tools/dev-tools` fails; a closure with `daromadar-providers/scripted-cli` fails; a `daromadar-cli` or
   `daromadar-daemon` closure with `tijori-core/reveal` fails; a `tijori-cli` closure with `tijori-core/reveal` passes;
-  a clean closure passes.
+  a clean closure passes. The build step's command plan has one `cargo build --release --locked -p <pkg>` per shipped
+  package and never one invocation naming both.
+- `version::next_version`: no tags → `v0.0.1`; `v0.0.1 → v0.0.2`; `v0.0.99 → v0.1.0`; `v0.99.99 → v1.0.0`;
+  `v99.99.99` → `SequenceExhausted`; non-matching tags (`v1.2`, `v0.0.100`, `v1.2.3-rc1`, `0.0.5`) ignored; highest by
+  numeric, not lexical, order (`v0.0.10` above `v0.0.9`).
+- `version::set_version` on fixture `Cargo.toml` + `Cargo.lock` text: every expected occurrence rewritten, registry
+  `[[package]]` entries untouched; a part above 99 rejected; an occurrence count mismatch fails without writing.
+- `models` (integration model cache): the `curl` argument vector for a manifest file (`--proto '=https'`,
+  `--proto-redir '=https'`, `-fL`, `--max-filesize <size>`, the `resolve/{revision}/{path}` URL); a size or SHA-256
+  mismatch leaves no file at the final path and removes `<path>.partial`; an already-cached, digest-matching file is
+  not fetched again (spawner faked).
 - `coverage` per-crate aggregation from a recorded LCOV fixture (spec 11 §6.3); threshold boundary 94.99 % fails,
   95.00 % passes; `system` and exempt-file filtering.
 - `invariants` on a fixture threat-model text: a `SEC-*` id with a matching test in a `redteam` path component
@@ -1542,10 +1693,11 @@ Fast tier (`xtask` and `daromadar-types` unit tests):
   `mac_input` of a fixed (table, row digest) pair matches a stored vector (`testdata/canon/control_mac.hex`).
 - `usage`: `value.is_none() == (source == Unavailable)` enforced by the constructor; derived uncached input never
   underflows (saturating, flagged `Derived`).
+- `RunAttemptRef`: `Copy`, equality and hash over all three fields.
 
 Slow tier: none in this spec.
 
-Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain; CI runs the same when enabled):
+Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain; CI's jobs per spec 11 §8):
 - `cargo xtask dag` on the real workspace for all four targets passes.
 - Planted-violation check (a `verify --full` step): copies the workspace to a temp dir, adds `reqwest` to
   `zaamin-core`, and asserts `cargo xtask dag` exits 1 with R2 and `cargo deny check bans` fails on the `reqwest`
@@ -1553,16 +1705,29 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
 - `cargo deny check` (licenses, bans, sources, advisories) passes.
 - `cargo xtask verify --release` passes on the real workspace.
 - MSRV: `cargo +1.94 check --workspace --all-targets --all-features --locked`.
-- Every binary starts with the ring provider installed (`daromadar --version`, `tijori --version` exit 0).
+- Every binary starts with the ring provider installed (`daromadar --version`, `tijori --version` exit 0), from the
+  crate's implementing milestone on (the skeleton mains of §4 are exempt, §13).
 - Daemon start-up guard (§3.4): a build without `dev-tools` given a `[dev]` table, or `DAROMADAR_CRASHPOINT`, exits
   78 with the configuration error and never binds a port.
+- Every crate's integration target compiles from `tests/integration/main.rs` (`cargo nextest list --workspace
+  --tests --locked` lists `<crate>::integration` targets with their submodule test paths).
+- `cargo xtask set-version 0.0.7` in a temp copy of the workspace, then `cargo metadata --locked --offline` and
+  `cargo build --locked -p daromadar-cli` pass and `daromadar --version` prints `daromadar 0.0.7` (from M0 on: the
+  skeleton main answers `--version`, §4).
+- Binary target names: `cargo metadata --locked --no-deps` lists exactly one `bin` target `daromadar` for
+  `daromadar-cli` (plus `daromadar-scripted-cli` with `required-features = ["scripted-cli"]` once it exists) and
+  exactly one `bin` target `tijori` for `tijori-cli`; no `bin` target is named `daromadar-cli` or `tijori-cli`.
+  `cargo build --release --locked -p daromadar-cli`, then `-p tijori-cli`, produce `target/release/daromadar` and
+  `target/release/tijori`, the files the release workflow packages (spec 11 §8.2 step 5).
+- `cargo xtask it-setup` with `DAROMADAR_IT_MODELS_DIR` set fills the cache in the `FsModelCache` layout and a
+  second run downloads nothing; `nuqta-embed`'s real-model tests then find their files.
 
 ## Out of scope for v1
 
-- Windows and wasm targets; cross-compiling the workspace (only `daromadar-relay` is built for the container's Linux
-  target, spec 06).
-- Publishing engine crates to crates.io (they are kept publishable: path + version deps, own licence, no
-  `daromadar-*` deps).
+- Windows and wasm targets; cross-compiling beyond what the release workflow needs (`daromadar-relay` for the
+  container's Linux target, spec 06; `x86_64-apple-darwin` built on the arm64 macOS runner, spec 11 §8).
+- Publishing crates to crates.io inside the v1 release workflow (a later, separate `publish` job, §4.1; engine
+  crates are kept publishable: path + version deps, own licence, no `daromadar-*` deps).
 - sqlx compile-time query macros; `std::simd`; aws-lc-rs/FIPS; ONNX Runtime.
 
 ## Decisions taken in this spec
@@ -1586,8 +1751,8 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   `ConnectAuthorizer` (egress → runtime module `egress_auth`; it is also the `http_request` connect check, so there is
   no `HopAuthorizer` and `daromadar-tools` needs no policy dependency; spec 06 decision 27), `SecretHeaderProvider`
   (implemented inside egress by `VaultHeaderProvider`) and `EgressSink` (egress → daemon, over `OutboxWriter` +
-  `AuditLog`); `SandboxTrustStore` (implemented in runtime over `ControlStore`, the only sandbox port re-exported by
-  `daromadar-tools`); `SandboxLifecycle` (implemented by `SandboxManager`, called only by the daemon's `RunLifecycle`
+  `AuditLog`); `SandboxTrustStore` (implemented by `daromadar-daemon` over `ControlStore`, called only by
+  `SandboxManager`; spec 06 §0, §12.2, decisions 28 and 43); `SandboxLifecycle` (implemented by `SandboxManager`, called only by the daemon's `RunLifecycle`
   implementation; the runtime never names it); the runtime's own `RunLifecycle` port (spec 12 §17.3, implemented by
   the daemon over `SandboxManager`, resolution A8); `ControlMacKey` (types; implemented by the daemon, used by
   policy, runtime and store-pg); `TurnCredentials` (types; implemented by `daromadar-runtime`, called by
@@ -1598,16 +1763,25 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   zaamin keyed locks (spec 01 §5.5 has no in-step or external lock API).
 - Allowed-dependency changes against the earlier draft: runtime + `daromadar-otel`, `daromadar-egress`,
   − `tijori-core`, never `daromadar-sandbox`; store-pg + `daromadar-policy`, `daromadar-providers`; memory +
-  `daromadar-audit` (normal) and `nuqta-embed` (dev exception); sandbox + `daromadar-egress`, `tijori-core`; mcp =
+  `daromadar-audit` (normal), `nuqta-embed` (dev exception) and an optional normal `nuqta-embed` edge
+  (`default-features = false`) enabled only by memory's `test-util` feature (`TEST_FEATURE_EDGES`, R1), for
+  `daromadar_memory::test_util::MemoryService::in_memory_for_tests`; xtask + `nuqta-embed` (default features off,
+  manifest constants only) and `sha2`, for the integration model cache; sandbox + `daromadar-egress`, `tijori-core`; mcp =
   types only; providers = types only; console = types only (− runtime, policy, audit, otel; spec 09 §1 and
   decision 1); cli = daemon, types, console (`wire`), adapters (R5) and an optional `daromadar-providers` enabled
   only by feature `scripted-cli` (no audit or policy edge: offline commands go through `daromadar_daemon::offline`).
-- R6: `daromadar-runtime` declares `daromadar-egress` and `daromadar-memory` only of the four; it reaches
-  `SandboxTrustStore` and the scrubber types through `daromadar-tools`.
+- R6: `daromadar-runtime` declares `daromadar-egress` and `daromadar-memory` only of the four; it reaches the
+  scrubber types through `daromadar-tools` and implements no sandbox port.
 - R6 exempts the composition root `daromadar-daemon`, which necessarily declares every library.
 - `daromadar-providers` has no egress dependency; raw-API HTTP goes through the injected `ModelHttpClient`, adapted
   from `daromadar-egress` in the daemon (spec 05).
-- `daromadar-daemon` is a library (composition root); the only daromadar binary is `daromadar-cli`.
+- `daromadar-daemon` is a library (composition root); the only daromadar binary package is `daromadar-cli`, whose
+  shipped binary target is `daromadar`.
+- The shipped binaries are named by explicit `[[bin]]` targets with `autobins = false`: `daromadar` in `daromadar-cli`
+  and `tijori` in `tijori-cli` (§4). Cargo would otherwise name them after the packages, and the release archives,
+  `CARGO_BIN_EXE_daromadar` (spec 11 §5.1, spec 12) and `CARGO_BIN_EXE_tijori` (spec 04 §18) depend on these names.
+  The M0 skeleton mains of both CLIs answer `--version`, so `v0.0.1`, the first release, already reports its version
+  (spec 11 §8.2 step 3).
 - `daromadar-cli` may depend on `daromadar-daemon` (for `serve` and every offline command, including `audit verify`
   and `policy check --file`, through `daromadar_daemon::offline`, spec 09 §1), on `daromadar-types`, on
   `daromadar-console` for the `wire` module (`/api/v1` DTOs + SSE decoder), on adapter crates (R5), and (feature
@@ -1646,11 +1820,15 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   `CrashPoints` (`NoCrashPoints` in production, `AbortingCrashPoints` in `daromadar-daemon` under `dev-tools`), armed
   only by `[dev] crashpoint` / `DAROMADAR_CRASHPOINT`.
 - Extra disallowed methods: `std::env::var_os`, `vars`, `vars_os`, `home_dir`, `std::thread::sleep`,
-  `daromadar_tools::ToolRegistry::new`.
+  `daromadar_tools::ToolRegistry::new`, `jiff::Timestamp::now`, `jiff::Zoned::now`, `uuid::Uuid::new_v7`,
+  `uuid::Timestamp::now`, `getrandom::fill_uninit`, `getrandom::u32`, `getrandom::u64`; `uuid::Uuid::new_v4` carries
+  `allow-invalid = true` (no `v4` feature in the workspace); `allow-print-in-tests = true`. `tokio::time::Instant::now`
+  is not listed (spec 06 §6 relies on tokio's paused test time). Observed clippy 0.1.100 behaviour for paths that do
+  not resolve is recorded in §5 and replaces the earlier probe.
 - Extra workspace lints: `expect_used = "deny"` (brief) plus `print_stdout`, `print_stderr`, `mem_forget`,
   `await_holding_lock`, `unimplemented`.
 - `rust-toolchain.toml` pins `1.100.1`; MSRV 1.94 is checked by `cargo +1.94 check` inside `cargo xtask verify
-  --full` (the gate while the repository is local; CI optional, resolution B15).
+  --full` (the full local gate) and by CI where spec 11 §8 schedules it (owner decision D11 makes CI part of M0).
 - MSRV stays 1.94; `f32::algebraic_*` is not used and nuqta keeps deterministic multi-accumulator f32 loops
   (resolution B1).
 - `[profile.dev.package."*"] opt-level = 2`, plus `opt-level = 2` for the workspace members `nuqta-core` and
@@ -1708,6 +1886,36 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
 - `nuqta-core` and `nuqta-hnsw` coverage at `opt-level = 2`: source-based coverage counters are placed before
   optimisation, so `Fast95` is measured on the optimised build; a scaffold **Probe** compares opt-level 0 and 2 and
   falls back to a coverage-only `--config` override if they differ by more than 0.5 percentage points (§9.2).
+- Binary crates (`tijori-cli`, `daromadar-relay`, `daromadar-cli`, `xtask`) keep all logic and tests in
+  `src/lib.rs`; `src/main.rs` is thin. The fast tier and coverage run `--lib` only, so tests in `main.rs` would never
+  run (round-2 review AG-B-14).
+- The M0 skeleton binaries (spec 11 §3.1: `fn main() {}` for `daromadar-relay`; the std-only `--version` main of §4
+  for `daromadar-cli` and `tijori-cli`) are exempt from the ring-provider rule of §13 until the crate's implementing
+  milestone, so spec 00 and spec 11 do not conflict.
+- Integration target root is `tests/integration/main.rs` (target `integration`), with the shared harness in
+  `tests/support/mod.rs`; `tests/integration.rs` cannot hold `mod pg;` submodules under `tests/integration/`
+  (E0583). Live tests are selected only with `--ignore-default-filter -E 'test(/(^|::)live::/)'` (spec 11 §5.2).
+- The release check and the release workflow build `daromadar-cli` and `tijori-cli` in separate cargo invocations,
+  because one invocation unifies features and would compile `tijori-core/reveal` into `daromadar`.
+- Versioning (owner decisions D10, D11, §4.1): the repository holds `0.0.0` everywhere; `cargo xtask next-version`
+  computes the next `v{0-99}.{0-99}.{0-99}` tag (first `v0.0.1`) and `cargo xtask set-version` stamps the workspace
+  version, internal dependency requirements and member `Cargo.lock` entries in the release job's checkout only; no
+  bump commits; `.github/workflows/{ci.yml,nightly.yml,release.yml}` are in the tree from M0 (spec 11 §8 owns their
+  text; the slow tier and `integration-full` run from `nightly.yml`, never from `ci.yml`);
+  crates.io publishing is a later, separate job.
+- `RunAttemptRef { run_id, turn_id, attempt }` lives in `daromadar_types::ids` (§15.6) for spec 05's
+  `ModelHttpRequest.run`; the daemon's `ModelHttpClient` adapter maps it to spec 06's `RunHolder` and calls
+  `HttpClient::execute_streaming`.
+- `daromadar-memory` exposes `test_util::MemoryService::in_memory_for_tests(clock, ids)` behind its `test-util`
+  feature, over an optional `nuqta-embed` edge (`default-features = false`) allowed only from that feature
+  (`TEST_FEATURE_EDGES`); the dev exception for its own tests stays.
+- `cargo xtask it-setup` provisions the pinned model cache for `DAROMADAR_IT_MODELS_DIR` with a spawned `curl`
+  (https-only, size cap, SHA-256 check, `.partial` then rename); xtask gains `nuqta-embed` (manifest constants only)
+  and `sha2`, and uses no Rust HTTP client.
+- `opentelemetry-http` is a `reqwest` wrapper next to `opentelemetry-otlp` (it is otlp's `reqwest-blocking-client`
+  transport and a direct parent of reqwest).
+- `[advisories] ignore` holds `RUSTSEC-2024-0436` (`paste`, unmaintained, via `gemm`/candle-core and `tokenizers`)
+  with a reason and a 2027-06-01 review date.
 - No new crates beyond brief §2.
 
 ## Changes from the Gemini draft
@@ -1719,6 +1927,8 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   `daromadar-store-pg`, `daromadar-daemon`, `xtask`; the embedder moved out of the HNSW crate
   [consult: agy P1 specs/00].
 - `resolver = "2"` → `"3"`; `rust-version` 1.85 → 1.94 (sqlx 0.9) [research: deps Q0-msrv].
+- The workspace's own version is `0.0.0` in the repository and is stamped at release build time by `cargo xtask
+  set-version` after `cargo xtask next-version` (owner decisions D10, D11; §4.1); there are no version-bump commits.
 - All version numbers removed from manifests; current lines are in §12. Every Gemini pin was stale (sqlx 0.8,
   redb 2.4, OTel 0.28, RustCrypto 0.10 line, cedar 4.4, bollard 0.18, reqwest 0.12) [research: deps summary].
 - sqlx `runtime-tokio-rustls` (removed in 0.9) → `runtime-tokio` + `tls-rustls-ring-native-roots`; dropped `chrono`

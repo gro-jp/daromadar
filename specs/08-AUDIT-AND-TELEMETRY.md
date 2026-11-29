@@ -125,6 +125,8 @@ Every chain entry carries these fields. All of them are covered by `entry_hash`:
   - `before`: standalone append that must commit before the action proceeds; on failure the action is denied.
   - `after`: best-effort append after the fact, retried from a bounded in-memory queue (1,000 events, 5 min). When
     the queue overflows, the dropped count is logged and shown by `daromadar doctor`.
+- Every committed `before` / `after`-queue append and every `sys` fan-out append publishes `AuditChanged { ws }` on
+  the daemon bus for each chain written (§6.3, spec 09 §8.3).
 
 ### 3.3 Payload rules
 
@@ -219,11 +221,11 @@ Common payload objects, referenced by name below:
 
 | event_type | scope/class | tx with | payload |
 |---|---|---|---|
-| `turn.started` | ws/tx | `turns` insert (`TurnStore::begin_turn`) | `turn_id`, `turn_no:u32`, `attempt:u16`, `provider_id`, `provider_version`, `transport` (`cli\|api`), `auth_mode` (`subscription\|oauth_token\|api_key\|none`), `model?`, `session_mode` (`fresh\|resume\|replay`), `receipts_injected:u32` |
+| `turn.started` | ws/tx | `turns` insert (`TurnStore::begin_turn`) | `turn_id`, `turn_no:u32`, `attempt:u16`, `provider_id`, `provider_version`, `transport` (`cli\|api`), `auth_mode` (`subscription\|oauth_token\|api_key\|none`), `model?`, `session_mode` (`resume\|replay`, spec 13 `turns.session_mode`; `replay` = a new vendor session built from the full context, spec 05 `SessionDirective::Fresh`; a first turn is always `replay`), `receipts_injected:u32` |
 | `turn.finished` | ws/tx | `turns` update (`TurnStore::end_turn`) | `turn_id`, `end` (spec 13 `AttemptOutcome` in snake_case: `completed\|paused_for_approval\|asked_user\|quota_exhausted\|provider_error\|interrupted\|not_started`; `not_started` = the attempt ended before any spawn because its budget reservation was `Rejected`, spec 12 §4.2 step 7), `provider_error_class?`, `gate` (`passed\|not_applicable`; codex reports no inventory, spec 05 §6.5; always `not_applicable` for `not_started`), `usage` (for `not_started`: every count absent, `source = unavailable`), `duration_ms:u64`, `compactions:u32`, `native_denials:u32`, `vendor_session_id_digest?`, `resets_at_ms?`. A `not_started` end carries no `llm_turns` outbox record (§15.1 rule 1) |
 | `turn.abandoned` | ws/tx | `turns` update + ledger repair (`TurnStore::abandon_turn`, once per open attempt in recovery) | `turn_id`, `attempt:u16`, `repaired_calls:u32`, `indeterminate_calls:u32` |
 | `provider.lockdown_violation` | ws/tx | `turns` update | `turn_id`, `provider_id`, `provider_version`, `phase` (`init_gate\|mid_stream`), `prompt_sent:bool`, `violations[]` (codes: `unexpected_tool:<name>`, `mcp_server_missing`, `mcp_server_error`, `extra_skill`, `extra_plugin`, `api_key_source_mismatch`, `native_item:<type>`, `baseline_mismatch`). The provider's move to `uncertified` is a separate `provider.status_changed` |
-| `session.resume_failed` | ws/tx | `turns` update (session mode → `replay`) | `turn_id`, `provider_id`, `reason_code` |
+| `session.resume_failed` | ws/tx | `turns` update (`TurnStore::end_turn` of the `resume` attempt that ended `provider_error`/`SessionUnavailable`; the `RetryReplay` attempt that follows is a new `turns` row with `session_mode = replay`, spec 12 §9.1; `session_mode` itself is immutable) | `turn_id`, `provider_id`, `reason_code` |
 | `provider.failover` | ws/tx | `turns` insert + `runs.current_provider_id` update (`TurnStore::begin_turn` of the first attempt on the new provider) | `run_id`, `turn_no:u32`, `from_provider`, `to_provider`, `reason` (`quota_exhausted\|provider_error\|lockdown_violation\|auth_required\|uncertified\|terms_not_acknowledged`) |
 | `context.compacted` | ws/tx | `messages` insert, kind `summary` (`put_summary`) | `run_id`, `message_id`, `covers_from_turn:u32`, `covers_to_turn:u32`, `est_tokens_before:u64`, `est_tokens_after:u64`, `summarizer_provider_id`, `taint_bits` |
 
@@ -288,10 +290,10 @@ rule 3) is `tool_call.failed { error_class: reeval_blocked, blocked_by: audit_in
 | `approval.decided` | ws/tx | `approvals` decided | `approval_id`, `decision` (`allow_once\|allow_for_run\|always_allow_scoped\|deny`), `via` (`console\|cli\|api`), `inline:bool`, `wait_ms:u64`, `grant_id?`, `feedback?` (§3.3), `tribunal?{verdict,quorum}` |
 | `approval.expired` | ws/tx | `approvals` → `expired` (`settle_approval`; for kind `egress` also the stale-card settle inside `create_approval` and `expire_stale_egress_cards`, called by spec 12 §10.3's reconciler; spec 13 §13) | `approval_id`, `expires_at_ms` |
 | `approval.cancelled` | ws/tx | `approvals` → `cancelled` (including the run's pending egress cards closed in the `finish:{n}` terminal transaction, spec 12 §3.2) | `approval_id`, `reason_code` (`run_cancelled\|attempt_abandoned\|superseded\|run_finished`; `run_finished` = a pending egress card of a run that completed or failed) |
-| `grant.created` | ws/tx | `grants` insert | `grant_id`, `grant_digest` (spec 07 §11.6, 64 hex), `scope` (`once\|run\|permanent`, spec 07 `GrantScope`), `run_id?` (`once`/`run`), `obligation_kind` (`rule_ask\|taint_step_up\|soft_budget`), `rule_id?`, `action` (Cedar action name), `constraint` (common object above), `soft_threshold?:u64`, `taint_snapshot?` (TaintSet bits), `max_uses?:u32`, `expires_at_ms?`, `created_from_approval?`, `created_by` (actor id) |
+| `grant.created` | ws/tx | `grants` insert | `grant_id`, `grant_digest` (spec 07 §11.6, 64 hex), `scope` (`once\|run\|permanent`, spec 07 `GrantScope`), `run_id?` (`once`/`run`), `once_call_id?` (scope `once` only, and then required: the call the grant was approved for), `obligation_kind` (`rule_ask\|taint_step_up\|soft_budget`), `rule_id?`, `action` (Cedar action name), `constraint` (common object above), `soft_threshold?:u64`, `taint_snapshot?` (TaintSet bits), `max_uses?:u32`, `expires_at_ms?`, `created_from_approval?`, `created_by` (actor id) |
 | `grant.revoked` | ws/tx | `grants` revoked | `grant_id`, `reason_code` |
 | `grant.consumed` | ws/tx | `grants` consumed (`consume_once`, same tx as `tool_call.executing`) | `grant_id`, `call_id` |
-| `budget.reserved` | ws/tx | `budget_reservations` insert | `reservation_id`, `turn_id?`, `turn_no?:u32`, `attempt?:u16`, `provider_id`, `tokens:u64`. The three turn fields are all present for a turn attempt's reservation and all absent for an auxiliary reservation (compaction, tribunal review; spec 12 D-10, spec 13 `budget_reservations.turn_id` NULL) |
+| `budget.reserved` | ws/tx | `budget_reservations` insert | `reservation_id`, `turn_id?`, `turn_no?:u32`, `attempt?:u16`, `aux_key?:string`, `provider_id`, `tokens:u64`. The three turn fields are all present for a turn attempt's reservation and all absent for an auxiliary reservation (compaction, tribunal review; spec 12 D-10, spec 13 `budget_reservations.turn_id` NULL). `aux_key` is present iff the three turn fields are absent: the auxiliary reservation's key, `compact:<n>`, `tribunal:approval:<id>` or `tribunal:plan:<message_id>` (spec 07 §12.3) |
 | `budget.reconciled` | ws/tx | `budget_reservations` → terminal | `reservation_id`, `state` (`reconciled\|released\|charged_unknown`), `charged_tokens:u64`, `cache_read_input_tokens?`, `usage_source`, `soft_crossed?:u64`, `hard_reached:bool` |
 | `budget.breaker_open` | ws/tx | `runs` budget counters | `kind` (`run_tokens\|turns\|consecutive_tool_errors\|unknown_usage`), `value:u64`, `limit:u64` |
 | `budget.breaker_reset` | ws/tx | `runs` budget counters (`reset_error_breaker`) | `kind` |
@@ -307,8 +309,8 @@ rule 3) is `tool_call.failed { error_class: reeval_blocked, blocked_by: audit_in
 | `vault.unsealed` | sys/after | `vault_id`, `slot_kind` (`passphrase\|keychain\|age`), `slot_id` |
 | `vault.unseal_failed` | sys/after | `vault_id`, `slot_kind`, `reason_code` (`bad_passphrase\|slot_corrupt\|kdf_params_rejected\|keychain_unavailable`), mapped from spec 04's `UnsealFailReason` as spec 04 §19 item 11 states: `BadCredential` → `bad_passphrase`, `SlotCorrupt` and `AgeDecrypt` → `slot_corrupt`, `KdfParamsOutOfBounds` → `kdf_params_rejected`, `KeychainUnavailable` → `keychain_unavailable` |
 | `vault.sealed` | sys/after | `vault_id`, `reason` (`manual\|shutdown\|idle_timeout`) |
-| `vault.secret_used` | ws/**before** (committed as the first action inside the sink closure, before the delivery is used; on failure the delivery is not used and `vault.use_denied { reason: audit_unavailable }` follows; spec 04 §19 item 10) | `handle`, `version:u64`, `sink` (`http_header\|basic_auth\|browser_fill\|totp\|env_var\|oauth2_refresh\|leak_scan`: spec 04's `Sink::NAME` strings, plus `leak_scan` for `Vault::leak_matcher`, §9.2), `origin` (`""` for `leak_scan`), `call_id?` |
-| `vault.use_denied` | ws/after | `handle`, `reason` (`pin_mismatch\|sealed\|quarantined\|unknown_handle\|tombstoned\|kind_mismatch\|target_rejected\|field_rejected\|integrity\|head_mac_invalid\|policy\|audit_unavailable`), `requested_origin?`, `call_id?`. Spec 04 `UseDenyReason` maps to the snake_case name, except `PinViolation` → `pin_mismatch` and `NotFound` → `unknown_handle`; `policy` and `audit_unavailable` are daromadar-side denials |
+| `vault.secret_used` | ws/**before** (committed by daromadar's `UseGate::before_use` (spec 04 §11.2 step 9), which tijori awaits after verification and before any delivery exists. `version` is the `UseRecord.version` that tijori supplies, never a separate lookup. On failure tijori releases nothing and `vault.use_denied { reason: audit_unavailable }` follows. The same rule covers `leak_scan`: `Vault::leak_matcher` awaits the gate before it builds the matcher, so a failed append builds no matcher and the scan is refused; spec 04 §19 item 10) | `handle`, `version:u64` (widened from tijori's `u32`), `sink` (`http_header\|basic_auth\|browser_fill\|totp\|env_var\|oauth2_refresh\|leak_scan`: spec 04's `Sink::NAME` strings, plus `leak_scan` for `Vault::leak_matcher`, §9.2), `origin` (`""` for `leak_scan`), `call_id?` |
+| `vault.use_denied` | ws/after | `handle`, `reason` (`pin_mismatch\|sealed\|quarantined\|unknown_handle\|tombstoned\|kind_mismatch\|target_rejected\|field_rejected\|integrity\|head_mac_invalid\|policy\|audit_unavailable`), `requested_origin?`, `call_id?`. Spec 04 `UseDenyReason` maps to the snake_case name, except `PinViolation` → `pin_mismatch` and `NotFound` → `unknown_handle`; `audit_unavailable` is spec 04's `UseDenyReason::AuditUnavailable` (the `UseGate` append failed); `policy` is a daromadar-side denial |
 | `vault.secret_written` | ws/after | `handle`, `version`, `kind`, `pins[]` |
 | `vault.secret_rotated` | ws/after | `handle`, `old_version`, `new_version` |
 | `vault.secret_deleted` | ws/after | `handle`, `tombstoned_version` |
@@ -382,8 +384,8 @@ row, where purge (§9) can remove it. "tx with" for facts is the silsila write t
 
 ### 4.10 Console and API authentication (spec 09)
 
-All `sys/tx`, in the transaction that changes the named row (the one exception, API reauth success, is stated in
-its row). Payloads hold ids and codes only.
+All `sys/tx`, in the transaction that changes the named row. There are two exceptions, each stated in its row: API
+reauth success (`before`) and `auth.mac_invalid` (`after`). Payloads hold ids and codes only.
 
 | event_type | tx with | payload |
 |---|---|---|
@@ -396,6 +398,7 @@ its row). Payloads hold ids and codes only.
 | `console.password_changed` | `console_credentials` update | `credential_id`, `via` (`console\|api\|init_reset`) |
 | `api.token_issued` | `api_tokens` insert | `token_id`, `kind`, `expires_at_ms?` |
 | `api.token_revoked` | `api_tokens` revoke | `token_id`, `reason_code` |
+| `auth.mac_invalid` | — (class **`after`**, scope `sys`: emitted by the authentication read that finds an authentication row whose integrity binding does not verify; specs 09 and 13 own the check and what the request gets. Counterpart of `control.mac_invalid` (§4.4) for the authentication tables, which a database writer (spec 14 ADV-04a) could otherwise edit to mint a token, session or credential) | `table` (`api_tokens\|console_sessions\|console_credentials`), `row_id` (uuid), `status` (`invalid\|missing`). Recorded once per row per daemon process, and raises an `audit_alert` notification (spec 13 notification kind) |
 
 ### 4.11 Daemon and audit's own events
 
@@ -408,8 +411,8 @@ its row). Payloads hold ids and codes only.
 | `audit.checkpoint_signed` | ws/tx | `audit_checkpoints` signature columns set | `checkpoint_no`, `key_id`, `deferred_ms:u64`, `basis` (`process_memory\|clickhouse\|mirror`, §7.5) |
 | `audit.checkpoint_sign_skipped` | ws/tx | — | `checkpoint_no`, `code` (`UNSIGNED_UNVERIFIABLE`) |
 | `audit.signing_key_pinned` | sys/after | — | `key_id`, `public_key`, `endorsed_by?`, `repinned:bool`, `dropped_entries:u32` |
-| `audit.payload_purged` | ws/tx | `audit_payloads` redaction | `target_seq`, `target_payload_hash`, `reason` (`leaked_secret\|personal_data\|operator`), `scan_id?` |
-| `audit.leak_purge_completed` | ws/after | — | `scan_id`, `handle?`, `counts{audit_payloads,messages,tool_calls,notifications,memory_notes,memory_facts,artifacts,outbox,clickhouse_traces}`, `physical_removal` (`not_needed\|compacted_redb\|rewritten_pg\|pending_owner`, §9.2 step 4). A later `audit purge --physical` appends a second one for the same `scan_id` with `physical_removal = rewritten_pg` and all counts 0 |
+| `audit.payload_purged` | ws/tx | `audit_payloads` redaction | `target_seq`, `target_payload_hash` (the original `audit_events.payload_hash`), `prior_purge_seq?` (seq of the previous `audit.payload_purged` of the same `target_seq`; absent on the first purge), `redacted_payload_hash` (`payload_hash(event_type, payload_version, redacted)` of the target entry, §9.1), `reason` (`leaked_secret\|personal_data\|operator`), `scan_id?` |
+| `audit.leak_purge_completed` | ws/after | — | `scan_id`, `handle?`, `counts{audit_payloads,messages,tool_calls,notifications,memory_notes,memory_facts,artifacts,outbox,clickhouse_traces,stale:u32}` (`stale` = locations not written because the content changed after the scan, §9.2 step 4), `physical_removal` (`not_needed\|compacted_redb\|rewritten_pg\|pending_owner`, §9.2 step 4). A later `audit purge --physical` appends a second one for the same `scan_id` with `physical_removal = rewritten_pg` and all counts 0 |
 | `audit.head_mismatch` | ws/tx (appended with the next event; appended alone in its own transaction when that transaction does not commit or is a refused `Effect` marker, §6.4 rules 2–3; the acknowledgement is its own transaction) | — | `expected_seq`, `expected_hash`, `found_seq`, `found_hash`. Detection: `expected_* ≠ found_*`, header actor = daemon actor. Acknowledgement (§6.4): `expected_* = found_*` = the acknowledged `found_*`, header actor = the owner |
 | `audit.restore_accepted` | ws/tx | `audit_chains.last_checkpoint_no` update (§8.6 step 4) | `kept_checkpoint_no:u64` (N), `superseded_from_no:u64` (N+1), `superseded_to_no:u64` (M), `superseded_max_seq:u64`, `restored_head_seq:u64`, `restored_head_hash`, `superseded_last_digest` (digest of checkpoint M as the external copies hold it), `sources[]` (`file\|mirror\|clickhouse`: where superseded rows were found). Header actor = the owner |
 | `audit.verification_failed` | ws/after | — | `first_bad_seq?`, `code` (§8.3 finding code, or `KEY_FILE_MISMATCH`, §7.2) |
@@ -436,6 +439,7 @@ use. Their audit-event tests assert the canonical strings (§Tests, catalog case
 | spec 06 (open question), resolution B9 | volume "mark trusted" audit event | `sandbox.volume_marked_trusted` (row in §4.9) |
 | spec 06 §12.2, spec 09 §9.3.6, spec 13 `mark_volume_trusted` | `sandbox.volume_marked_trusted` | same (row in §4.9; the cleared bits are `cleared_taint_bits`) |
 | spec 07 §9.5, §15; spec 13 §6.10; spec 14 INV-21 | `control.mac_invalid` | same (row in §4.4) |
+| specs 09, 13, 14 (authentication rows, ADV-04a) | `auth.mac_invalid` | same (row in §4.10; scope `sys`, class `after`) |
 | spec 07 §9.5 step 3, §15; spec 04 §19; spec 12 §17.6; spec 13 §6.10, §13 `remac_rows`; spec 14 INV-14, INV-21, SEC-POL-06 | `control.mac_rekeyed { table, rows }` | same (row in §4.4; scope `sys`) |
 | spec 04 §19 item 11 | `VaultEvent` → event table; "requested of spec 08" `vault.created`, `vault.rollback_accepted`, `vault.integrity_alarm`, `vault.checkpoint_write_failed`, `vault.key_slots_changed`, `vault.rekeyed`, `vault.imported` | same (rows in §4.5) |
 | spec 12 §6.2 step 4c, spec 14, spec 16 | `denied(AuditIntegrity)`, `deny_source = audit_integrity` | `tool_call.denied { reason: audit_integrity }` (§4.3, §6.4) |
@@ -579,11 +583,14 @@ Spec 13 implements exactly these columns and rules.
   equals the event's), holding `payload_hash bytea NOT NULL`, `payload_version smallint NOT NULL`, `payload jsonb NOT
   NULL`, `purged_at_ms bigint NULL`, `purge_seq bigint NULL`, `purge_reason text NULL`, `purged_by_actor_id uuid
   NULL`. `daromadar_app` has column UPDATE on `payload`, `purged_at_ms`, `purge_seq`, `purge_reason` and
-  `purged_by_actor_id` only. A guard trigger allows one change only: from `purge_seq IS NULL` to all five set together
-  (`purge_seq > seq`, payload carrying `"_purged": true`), and rejects any later change. The payload is never set to
-  NULL: a purge writes the redacted JSON (§9.1).
+  `purged_by_actor_id` only. A guard trigger allows a change only when `NEW.purge_seq > coalesce(OLD.purge_seq,
+  OLD.seq)`, all five purge columns are set together (none NULL) and the new payload carries `"_purged": true`; it
+  rejects any other change. A payload can therefore be purged again by a later scan, each time with a newer
+  `audit.payload_purged` record, but never rolled back to an older record or edited outside a purge. The payload is
+  never set to NULL: a purge writes the redacted JSON (§9.1).
 - `audit_checkpoints`: PK `(chain_id, checkpoint_no)`, holding `seq`, `entry_hash`, `entry_recorded_at_ms`,
-  `created_at_ms`, `prev_digest bytea NULL` (NULL only for `checkpoint_no = 1`), `digest bytea NOT NULL`,
+  `created_at_ms`, `prev_digest bytea NULL` (NULL only for `checkpoint_no = 1`; every later checkpoint carries a
+  digest; for the restore checkpoint after `N = 0` it is the chain's `genesis_hash`, §8.6), `digest bytea NOT NULL`,
   `public_key bytea NULL` (32 bytes), `key_id text NULL` (16 lowercase hex), `signed_at_ms bigint NULL`, `signature
   bytea NULL` (64 bytes), with `CHECK ((public_key, key_id, signed_at_ms, signature) all NULL or all NOT NULL)` and FK
   `(chain_id, seq, entry_hash)` → `audit_events`; plus `exported_at_ms bigint NULL`, set once by store-pg's
@@ -657,8 +664,13 @@ applied, drop when an injected failure (test hook) aborts it, so the §6.4 rules
 | class | append fails → |
 |---|---|
 | `tx` | the whole transaction rolls back; the caller gets `ControlStoreError::Audit` and the transition does not happen |
-| `before` | the action is denied (for vault use: `VaultUseDenied{reason: audit_unavailable}` is returned to the tool, and the denial is queued as `after`) |
+| `before` | the action is denied. For vault use the append runs in `UseGate::before_use` (spec 04 §11.2 step 9), before tijori builds any delivery (and, for `leak_scan`, before `Vault::leak_matcher` builds the matcher): tijori returns `UseDenyReason::AuditUnavailable`, the tool gets `VaultUseDenied{reason: audit_unavailable}`, no header, fill, keystroke or child environment is written, and the denial is queued as `after` |
 | `after` | queued in memory; retried with backoff 1 s → 30 s for at most 5 min; then dropped with a counter |
+
+Console change notification: every committed `before` append and every committed `after`-queue append, and every
+`sys` fan-out append, calls the daemon's bus publisher with `AuditChanged { ws }` for each chain written (spec 09
+§8.3), so the console's global stream picks up events that change no control-plane row (e.g. `provider.self_test`).
+The publish happens after the commit and never before; a failed append publishes nothing.
 
 ### 6.4 Head tracking (detects foreign appends)
 
@@ -767,7 +779,9 @@ pub struct Checkpoint {
     pub entry_hash: [u8; 32],
     pub entry_recorded_at_ms: i64,
     pub created_at_ms: i64,
-    pub prev_digest: Option<[u8; 32]>,  // digest of checkpoint_no - 1; None only for checkpoint 1
+    pub prev_digest: Option<[u8; 32]>,  // digest of checkpoint_no - 1; None only for checkpoint 1; every later
+                                        // checkpoint carries a digest; for the restore checkpoint after N = 0 it is
+                                        // the chain genesis_hash (§8.6)
     pub signature: Option<CheckpointSig>,
 }
 pub struct CheckpointSig { pub public_key: [u8; 32], pub key_id: [u8; 8], pub signed_at_ms: i64, pub sig: [u8; 64] }
@@ -779,7 +793,9 @@ Encoder::new("daromadar.audit.checkpoint.v1")
     .field(1, Uuid(chain_id)).field(2, Uuid(workspace_id))
     .field(3, U64(checkpoint_no)).field(4, U64(seq))
     .field(5, Digest(entry_hash)).field(6, I64(entry_recorded_at_ms)).field(7, I64(created_at_ms))
-    .opt_field(8, prev_digest.map(Digest));                 // omitted for checkpoint 1
+    .opt_field(8, prev_digest.map(Digest));                 // omitted only for checkpoint 1; every later checkpoint
+                                                            // carries one (genesis_hash for the restore checkpoint
+                                                            // after N = 0, §8.6)
 
 // sig_msg = finish() of (the bytes are signed directly, not hashed first)
 Encoder::new("daromadar.audit.checkpoint-sig.v1")
@@ -873,7 +889,8 @@ Timers use the injected `Clock`, which the daemon's supervisor ticks every 30 s.
    "entry_recorded_at_ms":…,"created_at_ms":…,"prev_digest":"<hex>|null","digest":"<hex>",
    "public_key":"<hex>|null","key_id":"<hex>|null","signed_at_ms":…|null,"sig":"<base64>|null"}`
 4. In one PG transaction: insert `daromadar.audit_checkpoints` (PK `(chain_id, checkpoint_no)`), update
-   `audit_chains.last_checkpoint_no` and `last_checkpoint_seq`, append `audit.checkpoint_written`, and insert the
+   `audit_chains.last_checkpoint_no`, `last_checkpoint_seq` and `last_checkpoint_at_ms` (= the checkpoint's
+   `created_at_ms`; spec 13 `put_checkpoint`), append `audit.checkpoint_written`, and insert the
    `audit_checkpoints` outbox record (ClickHouse copy, §14.2).
 5. Crash between 3 and 4: at startup, file entries missing from the DB are inserted (idempotent on the PK) when
    their `(seq, entry_hash)` exists in `audit_events` and their `checkpoint_no` is `last_checkpoint_no + 1`. They are
@@ -962,14 +979,19 @@ input: chain row C, entries E[1..] streamed in seq order (pages of 10,000, joine
      event_type not in EVENT_TYPES -> warning UNKNOWN_EVENT_TYPE (still hashed)
      prev := e.entry_hash; expect += 1; last_t := e.recorded_at_ms
 3. head: C.head_seq == expect-1 && C.head_hash == prev   else HEAD_MISMATCH
-4. purge checks: for each purged seq s: an entry at purge_seq > s exists with type audit.payload_purged,
-   payload.target_seq == s and payload.target_payload_hash == hex(E[s].payload_hash)   else PURGE_WITHOUT_RECORD
+4. purge checks: for each purged seq s, walk the records r := purge_seq, then r := E[r].payload.prior_purge_seq
+   until it is absent. Each r must be an entry at seq r > s of type audit.payload_purged with
+   payload.target_seq == s and payload.target_payload_hash == hex(E[s].payload_hash)    else PURGE_WITHOUT_RECORD
+   (each prior_purge_seq must also be lower than the record that names it)              else PURGE_WITHOUT_RECORD
+   payload_hash(E[s].event_type, payload_version, stored payload)
+       == E[purge_seq].payload.redacted_payload_hash (the newest record)                else PURGED_PAYLOAD_MISMATCH
 5. keys: parse K; each non-first key either endorsed by an earlier key (verify endorsement) or given by --trust-key
    else KEY_CHANGE_UNENDORSED
 6. checkpoints, in checkpoint_no order over F:
      digest recomputes; prev_digest == digest(n-1)      else CHECKPOINT_CHAIN_BROKEN
      checkpoint_no contiguous from 1                     else CHECKPOINT_CHAIN_BROKEN
-       (exception: the jump N → M+1 of a valid audit.restore_accepted, where prev_digest == digest(N), §8.6)
+       (exception: the jump N → M+1 of a valid audit.restore_accepted, where prev_digest == digest(N), §8.6;
+        digest(0) := C.genesis_hash, so for N = 0 the jump checkpoint's prev_digest is the genesis hash)
      signed: public_key ∈ K, key_id matches it, signature verifies
                                                          else CHECKPOINT_KEY_UNKNOWN / CHECKPOINT_BAD_SIGNATURE
      unsigned: warning UNSIGNED_CHECKPOINT
@@ -1019,7 +1041,7 @@ pub struct VerifyReport {
 pub struct Finding { pub severity: Severity /* Error | Warning */, pub code: FindingCode, pub seq: Option<u64>,
                      pub checkpoint_no: Option<u64>, pub detail: String /* codes and numbers only, never payload text */ }
 pub enum FindingCode { GenesisMismatch, SeqGap, SeqDuplicate, PrevHashMismatch, EntryHashMismatch,
-    PayloadHashMismatch, PayloadMissing, PurgeWithoutRecord, TimeRegression, HeadMismatch,
+    PayloadHashMismatch, PayloadMissing, PurgeWithoutRecord, PurgedPayloadMismatch, TimeRegression, HeadMismatch,
     CheckpointBadSignature, CheckpointKeyUnknown, CheckpointHashMismatch, CheckpointBeyondHead,
     CheckpointChainBroken, CheckpointFileMissing, CheckpointDbMismatch, CheckpointExternalAhead,
     CheckpointExternalMismatch, KeyExternalMismatch, KeyChangeUnendorsed,
@@ -1065,6 +1087,7 @@ files in `<data>/checkpoints/`.
 | Truncate the chain below the latest checkpoint | yes: `CHECKPOINT_BEYOND_HEAD` |
 | Swap a payload for another one | yes: `PAYLOAD_HASH_MISMATCH` |
 | Blank a payload while pretending it was purged | yes, unless the attacker also appends a matching purge event at the tail. That is a tail append, covered by the tail rows below |
+| Edit a payload after a genuine purge | yes: `PURGED_PAYLOAD_MISMATCH` (the stored payload no longer hashes to the newest record's `redacted_payload_hash`), unless the attacker appends a new purge record at the tail (tail rows below) |
 | Forge a checkpoint or signature without the key | yes: `CHECKPOINT_BAD_SIGNATURE` |
 | ADV-04b deletes the newest local checkpoint lines (and DB rows) | yes when ClickHouse or the mirror is reachable: `CHECKPOINT_EXTERNAL_AHEAD`; otherwise only `EXTERNAL_UNAVAILABLE` |
 | ADV-04b replaces `keys.jsonl` with its own key and re-signs a rewritten history | yes with `--trust-key`/`--keys` from an external copy (`CHECKPOINT_KEY_UNKNOWN`), or when the ClickHouse copy or mirror carries the real key (`KEY_EXTERNAL_MISMATCH`, `CHECKPOINT_EXTERNAL_MISMATCH`); the daemon detects it at the next unseal (`KEY_FILE_MISMATCH`, §7.2). **No** when verify trusts only the local file and no external copy is reachable |
@@ -1109,14 +1132,20 @@ Spec 10 §10.3 step 5's order is therefore `vault unseal --accept-rollback` (spe
    without them (temp file, rename, directory fsync); the same in the mirror. ClickHouse rows stay, since no user
    may delete them (§16.3). `CheckpointFileStore` gains `supersede(ws, from_no, to_no) -> io::Result<()>` for this.
 4. In one PG transaction appends `audit.restore_accepted` (§4.11; header actor = the owner) and sets
-   `audit_chains.last_checkpoint_no = M`, leaving `last_checkpoint_seq` and `last_checkpoint_at_ms` unchanged.
+   `audit_chains.last_checkpoint_no = M` and `last_checkpoint_at_ms = coalesce(last_checkpoint_at_ms, <store clock
+   now>)`, leaving `last_checkpoint_seq` unchanged (so the column stays non-NULL whenever `last_checkpoint_no > 0`,
+   §5.4, also when `N = 0`).
 5. Creates checkpoint `M+1` at once (§7.4) from the tracker head, which now includes the acceptance event, with
    `prev_digest = digest(N)` (the last checkpoint the restored database holds, not `M`), and signs it immediately
-   (basis `process_memory`). The `audit.verification_failed` suspension of that chain ends and signing resumes.
+   (basis `process_memory`). `digest(0) := audit_chains.genesis_hash`: when the restored database holds no
+   checkpoint (`N = 0`), checkpoint `M+1` has `prev_digest = genesis_hash`. The `audit.verification_failed`
+   suspension of that chain ends and signing resumes.
 
 Verifier rules for an accepted restore (they amend §8.2 steps 6 and 7). An `audit.restore_accepted` with
 `kept_checkpoint_no = N` and `superseded_to_no = M` is **valid** when checkpoint `M+1` exists, has
-`prev_digest = digest(N)`, is signed with a key in K, and anchors a seq at or after the acceptance event. A valid
+`prev_digest = digest(N)` (with `digest(0) := audit_chains.genesis_hash`, so an acceptance with
+`kept_checkpoint_no = 0` is valid only when checkpoint `M+1`'s `prev_digest` equals the chain's `genesis_hash`), is
+signed with a key in K, and anchors a seq at or after the acceptance event. A valid
 acceptance makes the jump `N → M+1` contiguous, and external rows numbered `N+1 ..= M` are not compared with the
 chain: they are counted under the Warning `SUPERSEDED_BY_RESTORE` (range and count in `detail`) and, when the
 `superseded/` archive is readable, compared with its lines (`CHECKPOINT_EXTERNAL_MISMATCH` on a difference). An
@@ -1134,18 +1163,25 @@ keeps the chain verifiable.
 ### 9.1 Audit payload purge (primitive)
 
 `AuditLog::purge_payload(ws, target_seq, redacted: serde_json::Value, reason, scan_id, by)` runs in one transaction:
-1. Lock the payload row. Recompute `payload_hash` of the current payload. If it differs from
-   `audit_events.payload_hash`, refuse with `AuditError::PayloadAlreadyTampered`, because a tampered row must not be
-   laundered.
-2. Append `audit.payload_purged { target_seq, target_payload_hash, reason, scan_id }`, which gets seq `p`.
-3. Set `payload = redacted`, `purged_at_ms = now`, `purge_seq = p`, `purge_reason = reason`,
+0. Idempotency: if an `audit.payload_purged` record with the same `(target_seq, scan_id)` already exists (scan_id
+   `Some`), return its receipt and change nothing.
+1. Lock the payload row. Recompute `payload_hash(event_type, payload_version, current payload)`. If the payload is
+   not yet purged (`purge_seq IS NULL`), compare it with `audit_events.payload_hash`; otherwise compare it with the
+   `redacted_payload_hash` of the latest record (the one at `purge_seq`). A difference is refused with
+   `AuditError::PayloadAlreadyTampered`, because a tampered row must not be laundered.
+2. Append `audit.payload_purged { target_seq, target_payload_hash, prior_purge_seq, redacted_payload_hash, reason,
+   scan_id }`, which gets seq `p`. `target_payload_hash` is always the original `audit_events.payload_hash`;
+   `prior_purge_seq` is the current `purge_seq` (absent on the first purge); `redacted_payload_hash =
+   payload_hash(event_type, payload_version, redacted)`.
+3. Set `payload = redacted`, `purged_at_ms = now`, `purge_seq = p` (the newest record), `purge_reason = reason`,
    `purged_by_actor_id = by` (the five columns together, which the guard trigger requires, §5.4). The redacted
-   payload is the original JSON with every matched substring replaced by `[purged]`, and `"_purged": true` added. It
-   stays JSONB and is never NULL. A payload is purged at most once; a second purge of the same seq returns
-   `AuditError::AlreadyPurged`.
+   payload is the current JSON with every matched location replaced as §9.2 step 4 states, and `"_purged": true`
+   added. It stays JSONB and is never NULL.
 
-The hash chain is untouched, because `entry_hash` covers `payload_hash`, not the payload. The verifier accepts the
-redacted payload through the purge record (§8.2 step 4).
+A payload may be purged again by a later scan (a second leaked value, or a pattern form the first scan missed): the
+new record names the previous one through `prior_purge_seq`, so the records of one entry form a chain that ends at
+the entry itself. The hash chain is untouched, because `entry_hash` covers `payload_hash`, not the payload. The
+verifier accepts the redacted payload through the purge records (§8.2 step 4).
 
 ### 9.2 Leak purge (orchestrated by the daemon, via spec 09 commands)
 
@@ -1160,17 +1196,44 @@ daromadar audit purge --physical --scan <scan_id>      # pending owner step of s
    the only route. It reads the value from a no-echo prompt and never from argv or env.
 2. The daemon builds a one-off matcher with the tijori-core scrubber pattern forms (raw, base64 standard and URL-safe
    in all alignments, percent-encoded, JSON-escaped; brief §9). Patterns live only for the scan and are zeroized
-   after it. The daemon then scans, in PostgreSQL: `audit_payloads.payload::text`, `messages`, `tool_calls`
+   after it. The daemon then scans, in PostgreSQL: `audit_payloads.payload`, `messages`, `tool_calls`
    (arguments/results), `notifications` (body), `memory_notes`, `telemetry_outbox.row`, `artifacts` (files under `<data>/artifacts`), and
    silsila fact literals and provenance attribute values through spec 15's memory scan hook. It never sends the value
    to ClickHouse. Sending it would put it into ClickHouse's query log.
-3. The scan result is `scan_id` plus counts and row keys per location: `(table, primary key, column)`. It contains
-   no values. It is held in daemon memory for 1 hour.
-4. `purge` applies the result:
-   - audit payloads → §9.1 per row;
+   JSONB columns (`audit_payloads.payload`, `tool_calls.args`/`result`, `telemetry_outbox.row`) are scanned per
+   decoded string leaf and per object key, not over `payload::text`, so offsets refer to the decoded string and JSON
+   escaping cannot split a match. Non-string leaves (numbers, booleans) are scanned in their JSON text form. The scan
+   records each match as a value-free location:
+   ```rust
+   pub struct MatchLocation {
+       pub table: ScanTable,                    // audit_payloads | messages | tool_calls | notifications | memory_notes | outbox | artifacts | memory_facts
+       pub key: RowKey,                         // primary key (for artifacts the artifact id; for memory the MemId)
+       pub column: &'static str,
+       pub json_path: Option<Vec<PathSeg>>,     // Some for JSONB columns: the leaf or key that matched
+       pub ranges: Vec<(u32, u32)>,             // byte offsets [start, end) from tijori LeakMatch (spec 04 §12.8)
+       pub content_sha256: [u8; 32],            // SHA-256 of the scanned column value (canonical JSON for JSONB) or file
+   }
+   pub enum PathSeg { Member(u32), Element(u32), MemberKey(u32) }
+   // Member(i): the value of the i-th member in UTF-8 byte order of keys; Element(i): array index;
+   // MemberKey(i): the key string of the i-th member itself (last segment only). Keys are addressed by ordinal,
+   // never by name, so a path never holds a matched key.
+   ```
+   `ranges` are byte offsets into the decoded string (JSONB), or into the column text or the file bytes. A match in a
+   non-string leaf is recorded with `ranges` covering the leaf; it is applied by replacing the whole leaf with the
+   string `"[purged]"`.
+3. The scan result is `scan_id` plus these locations and counts per table. It contains no values. It is held in
+   daemon memory only, for 1 hour. The API returns only `{table, key, column}` per location (spec 09 unchanged).
+4. `purge` applies the result. Every location is applied with compare-and-swap: under the row lock (or, for an
+   artifact, with the file opened for rewrite), the daemon recomputes `content_sha256` of the current value. If it
+   differs from the scanned one, nothing is written for that location, it is counted in `counts.stale`, and the purge
+   output tells the owner to run `daromadar audit purge-scan` again. Otherwise each range is replaced with `[purged]`
+   (string leaves, object keys, column text and text files; a redacted object key that becomes equal to a sibling key
+   gets the suffix `#<ordinal>`), and non-string leaves are replaced whole as step 2 states:
+   - audit payloads → §9.1 per row (the redacted JSON is built from the locations of that row);
    - control-plane rows → `ControlStore::redact_matches(scan_id, rows)` (spec 13; `messages` content, `tool_calls`
-     arguments/results, `notifications` body): the substring is replaced with `[purged]`, the row keeps a
-     `redacted_at_ms` marker, and each row writes `data.redacted`. `memory_notes` rows are never substring-redacted;
+     arguments/results, `notifications` body), with one entry per row carrying its `MatchLocation`s: the ranges are
+     replaced with `[purged]` under the same compare-and-swap, the row keeps a `redacted_at_ms` marker, and each row
+     writes `data.redacted`. `memory_notes` rows are never substring-redacted;
      a matched note is purged whole by `MemoryService::purge` below and writes `memory.purged` (spec 15 §9.3);
    - memory → `MemoryService::purge(ticket, mem_id)` (spec 15 §9) per matched item. For facts it calls silsila's
      one host redaction API, `Space::redact_version(&self, version: FactVersionId, ticket: RedactTicket) ->
@@ -1178,7 +1241,9 @@ daromadar audit purge --physical --scan <scan_id>      # pending owner step of s
      marker }`, which spec 15 builds from the purge ticket). It replaces the WHOLE literal object, the
      `provenance.source_id` and the provenance attribute values with the marker, in every version with the same
      object (`Expand::SameObject`), and appends a redaction revision, keeping identity and intervals. Each item
-     writes `memory.purged`;
+     writes `memory.purged`. Purge reports `audit.leak_purge_completed` only after spec 15 §9.3's index fence and
+     dependent-document regeneration have finished for every generation that has a `VectorStore` collection or
+     lexical partition;
    - physical removal of the redacted graph bytes, after the memory purges and only when at least one fact was
      redacted. A redaction overwrites values in place, so without this step the old bytes stay in freed redb pages
      or in dead PostgreSQL row versions (spec 03 §9.3, §10.3):
@@ -1209,7 +1274,8 @@ daromadar audit purge --physical --scan <scan_id>      # pending owner step of s
      hex>'` and the same for `default.otel_logs`, as `daromadar_writer` (the only user granted `ALTER DELETE` on
      those two tables, §16.3). Typed analytics tables hold no free text (§14), so they need nothing. **Probe:** lightweight `DELETE FROM` is supported on the pinned ClickHouse and removes the rows from
      `SELECT` results immediately;
-   - finally `audit.leak_purge_completed` with counts and `physical_removal`.
+   - finally `audit.leak_purge_completed` with counts (including `stale`) and `physical_removal`. A later scan may
+     match rows that an earlier purge already redacted; they are purged again (§9.1).
 5. Rotate the secret (spec 04) if that has not been done already.
 6. Backups: PostgreSQL dumps and ClickHouse backups taken before the purge still contain the value. `daromadar
    audit purge` prints the backup directory listing older than the purge (spec 10 backup layout). The owner must
@@ -1245,7 +1311,6 @@ pub enum AuditError {
     #[error("payload not canonical: {0}")] PayloadNotCanonical(&'static str),
     #[error("payload too large: {0} bytes")] PayloadTooLarge(usize),
     #[error("payload already tampered at seq {0}")] PayloadAlreadyTampered(u64),
-    #[error("payload already purged at seq {0}")] AlreadyPurged(u64),
     #[error("checkpoint conflict at {chain_id}/{no}")] CheckpointConflict { chain_id: Uuid, no: u64 },
     #[error("signature error")] Signature,
     #[error("effect marker refused: audit integrity hold")] IntegrityHold,   // §6.4 rule 3; store → StaleState
@@ -1271,8 +1336,11 @@ returns `(Arc<dyn AuditLog>, Arc<dyn Clock-controller>)`. Cases:
 8. `set_checkpoint_signature` sets the signature fields once and appends `audit.checkpoint_signed`; a second call
    with a different signature returns `CheckpointConflict`; the digest, seq and entry hash never change.
 9. `purge_payload` makes verify pass with `purged_payloads == 1` and sets all five purge columns; the stored payload
-   is the redacted JSON, not NULL; purging a tampered payload gives `PayloadAlreadyTampered`; a second purge gives
-   `AlreadyPurged`.
+   is the redacted JSON, not NULL; purging a tampered payload gives `PayloadAlreadyTampered`; a second purge of the
+   same seq with a different `scan_id` succeeds, its record carries `prior_purge_seq` = the first record's seq, and
+   verify passes with two records; a repeat with the same `(target_seq, scan_id)` returns the existing receipt and
+   appends nothing; a purged payload modified afterwards gives `PURGED_PAYLOAD_MISMATCH` on verify and
+   `PayloadAlreadyTampered` on the next purge.
 10. `read_range` paginates at boundaries.
 11. JSONB round-trip: every catalog variant (fixture per type) re-hashes identically after `read_range`.
 
@@ -1529,10 +1597,13 @@ impl Usage {
 pub enum CacheAccounting { InputIncludesCache, InputExcludesCache }
 pub enum ReasoningAccounting { OutputIncludesReasoning, OutputExcludesReasoning }
 pub struct RawUsage { pub input: Option<u64>, pub cache_read: Option<u64>, pub cache_write: Option<u64>,
-                      pub output: Option<u64>, pub reasoning: Option<u64>, pub total: Option<u64> }
+                      pub output: Option<u64>, pub reasoning: Option<u64>, pub total: Option<u64>,
+                      pub cost_usd_micros: Option<u64> }   // vendor-reported list-price estimate (e.g. claude total_cost_usd)
 /// Converts a vendor's counts to the inclusive semantics above; every present field gets `source`.
+/// `cost_usd_micros` maps to `Usage.cost_estimate_usd_micros`.
 pub fn normalise(raw: &RawUsage, cache: CacheAccounting, reasoning: ReasoningAccounting, source: UsageSource) -> Usage;
-/// Per-turn value from cumulative counters; None if any field decreased (spec 05 §9.2 rule 2 handles the reset).
+/// Per-turn value from cumulative counters, field by field, `cost_usd_micros` included; None if any field
+/// decreased (spec 05 §9.2 rule 2 handles the reset).
 pub fn delta(cumulative_now: &RawUsage, cumulative_prev: &RawUsage) -> Option<RawUsage>;
 ```
 
@@ -1548,8 +1619,8 @@ pub fn delta(cumulative_now: &RawUsage, cumulative_prev: &RawUsage) -> Option<Ra
 
 | provider | raw fields | cumulative? | accounting assumption |
 |---|---|---|---|
-| `claude` | `result.modelUsage[model]`: `inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens` [research: claude Q2b] | yes, per process; take the latest, never sum [research: claude Q2b] | `InputExcludesCache` **Probe:** `inputTokens` excludes the cache counts (normalised input = input + cacheRead + cacheCreation) |
-| `codex` | `turn.completed.usage`: `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`, `reasoning_output_tokens` [research: codex Q6] | per turn | `InputIncludesCache`, `OutputIncludesReasoning` **Probe** (both) |
+| `claude` | `result.modelUsage[model]`: `inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens` [research: claude Q2b]; `result.total_cost_usd` → `cost_usd_micros` | tokens per process; take the latest, never sum [research: claude Q2b] (Probe P-CL-05 for `--resume`); `total_cost_usd` cumulative over the session on resume [research: claude Q5a] → `delta` on resumed turns | `InputExcludesCache` **Probe:** `inputTokens` excludes the cache counts (normalised input = input + cacheRead + cacheCreation) |
+| `codex` | `turn.completed.usage`: `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`, `reasoning_output_tokens` [research: codex Q6] | thread-cumulative total (a fresh exec thread = the turn; after resume, the difference against the stored same-thread snapshot, spec 05 §9.2 rule 2); all-zero usage stored as `Unavailable` (spec 05 §9.2 rule 4b) | `InputIncludesCache`, `OutputIncludesReasoning` **Probe** (both) |
 | `agy` | `result.usage`: `input_tokens`, `output_tokens`, `thinking_tokens`, `cache_read_tokens`, `total_tokens` [research: agy Q2c] | yes, cumulative over the session [research: agy Q3] → `delta` | **Probe:** decide from `total_tokens` whether `input_tokens` includes `cache_read_tokens` and `output_tokens` includes `thinking_tokens`; record the answer as a fixture |
 | `api:*` | adapter-specific | per request; summed per turn (`Derived` when summed) | declared per adapter (spec 05) |
 
@@ -1557,6 +1628,11 @@ The vendor field names in column 2 are wire names; only the normalised names abo
 tables and attributes. Each probe writes fixtures under `crates/daromadar-providers/testdata/probes/` (brief §12).
 `normalise` and `delta` have a unit-test table per provider in `daromadar-types`; spec 05's adapters test their
 mapping into `RawUsage`.
+
+**Probe:** P-CL-05 (listed in spec 05's live-probe table, §17): run two `claude -p` turns, the second with `--resume <id>`, and compare
+`result.modelUsage[*]` token counts and `total_cost_usd` between the turns to decide whether each is cumulative
+across processes. Record the result as the fixture `claude_resume_cumulative_usage.jsonl`. Until it passes, Claude
+token fields stay `PerProcess`, meaning they are never differenced (fail closed: this can only over-count).
 
 Cost: `Usage.cost_estimate_usd_micros`, stored in ClickHouse as `est_cost_usd_micros` with `est_cost_source` =
 `vendor_list_price` | `price_table` | `none`.
@@ -1761,7 +1837,7 @@ CREATE TABLE IF NOT EXISTS daromadar_analytics.audit_checkpoints
     entry_hash            FixedString(64),
     entry_recorded_at     DateTime64(3, 'UTC'),
     created_at            DateTime64(3, 'UTC'),
-    prev_digest           String,              -- '' for checkpoint 1
+    prev_digest           String,              -- '' only for checkpoint 1; every later checkpoint carries a digest (genesis_hash for the restore checkpoint after N = 0, §8.6)
     digest                FixedString(64),
     public_key            String,              -- 64 hex, '' unsigned (§7.2 export)
     key_id                String,              -- '' unsigned
@@ -1776,7 +1852,9 @@ ORDER BY (workspace_id, chain_id, checkpoint_no, version);
 
 The TTL value 400 (days) and the database name are substituted from `telemetry.clickhouse.analytics_ttl` and
 `telemetry.clickhouse.analytics_database` when the migration is rendered. A
-later change of the setting is applied with `ALTER TABLE … MODIFY TTL` by the startup migrator.
+later change of the setting is applied with `ALTER TABLE … MODIFY TTL` by the startup migrator. The startup migrator
+applies `MODIFY TTL` only to the four TTL tables (`llm_turns`, `tool_calls`, `egress_events`, `approvals`);
+`audit_checkpoints` never gets a table or row TTL.
 
 ### 14.3 Row structs
 
@@ -1977,16 +2055,28 @@ privileges this spec needs (table level):
 
 | user | used by | privileges |
 |---|---|---|
-| `daromadar_writer` | collector exporter; outbox consumer; startup migrator (`manage_schema`); leak purge | `CREATE TABLE, INSERT, SELECT ON default.*`; `ALTER DELETE ON default.otel_traces, default.otel_logs` (purge, §9.2); `CREATE DATABASE` for `daromadar_analytics`; `CREATE TABLE, INSERT, SELECT, ALTER MODIFY TTL, ALTER ADD COLUMN ON daromadar_analytics.*`. No `ALTER DELETE`, `ALTER UPDATE`, `TRUNCATE` or `DROP` on `daromadar_analytics.*`, so not even the writer can remove a row of `audit_checkpoints` |
+| `daromadar_writer` | collector exporter; outbox consumer; startup migrator (`manage_schema`); leak purge | `CREATE TABLE, CREATE VIEW, INSERT, SELECT ON default.*` (`CREATE VIEW` because `create_schema: true` creates the exporter's materialized view `otel_traces_trace_id_ts_mv` into `otel_traces_trace_id_ts`); `ALTER DELETE ON default.otel_traces, default.otel_logs` (purge, §9.2; `otel_traces_trace_id_ts` holds only TraceId/Start/End and needs no purge); `CREATE DATABASE ON daromadar_analytics.*`; `CREATE TABLE, INSERT, SELECT, ALTER ADD COLUMN ON daromadar_analytics.*`; `ALTER MODIFY TTL ON daromadar_analytics.llm_turns, daromadar_analytics.tool_calls, daromadar_analytics.egress_events, daromadar_analytics.approvals` only (the tables that carry a TTL, §14.2). Never `ALTER MODIFY TTL` on `audit_checkpoints`, on `schema_migrations` or database-wide: `MODIFY TTL` deletes rows. No `ALTER DELETE`, `ALTER UPDATE`, `TRUNCATE`, `DROP` or wide `ALTER` on `daromadar_analytics.*`, so the writer cannot remove a row of `audit_checkpoints` |
 | `daromadar_reader` | analytics queries (§17), the console analytics page, `audit verify` and the §7.5/§8.4 comparisons, the embedded UI login | `SELECT ON daromadar_analytics.*, default.otel_traces, default.otel_logs` |
 
+A migration that adds a TTL table adds it to this per-table `MODIFY TTL` list and to spec 10 §4 in the same change.
+
 **Probe:** the `<grants>` syntax in users.d for `ALTER MODIFY TTL` / `ALTER ADD COLUMN` without the wider `ALTER`
-grant on the pinned ClickHouse. Spec 10's users table grants exactly the rows above: the writer gets no plain `ALTER`,
-no `TRUNCATE` and no `DROP` on `daromadar_analytics.*` (`stats rebuild` re-enqueues rows and never truncates,
-§15.3), because the writer credential is held by the collector and the outbox consumer, and `audit_checkpoints` is
-one of the external anchors (§7.5, §8.2). Two checks confirm it: spec 10's `daromadar doctor` check and the
-integration test below both run `TRUNCATE TABLE daromadar_analytics.audit_checkpoints` as `daromadar_writer` and
-require a privilege error.
+grant on the pinned ClickHouse, and the exact objects `create_schema: true` creates on the pinned otelcol-contrib
+(expected: `otel_traces`, `otel_traces_trace_id_ts`, `otel_traces_trace_id_ts_mv`, `otel_logs`; no `CREATE DATABASE`
+for `default`). The writer's `default.*` grants must cover exactly these.
+
+**Probe:** collector schema and grants. On the otelcol-contrib and ClickHouse versions pinned in spec 10, run with
+`create_schema: true` as a user holding only `CREATE TABLE, INSERT, SELECT ON default.*`. Record whether start fails
+on `CREATE MATERIALIZED VIEW default.otel_traces_trace_id_ts_mv` (privilege error, needs `CREATE VIEW`), list every
+object `create_schema` creates, and confirm it issues no `CREATE DATABASE` for `default`.
+
+Spec 10's users table grants exactly the rows above: the writer gets no plain `ALTER`, no database-wide or
+`audit_checkpoints` `MODIFY TTL`, no `TRUNCATE` and no `DROP` on `daromadar_analytics.*` (`stats rebuild` re-enqueues
+rows and never truncates, §15.3), because the writer credential is held by the collector and the outbox consumer, and
+`audit_checkpoints` is one of the external anchors (§7.5, §8.2). Two checks confirm it: spec 10's `daromadar doctor`
+check and the integration test below both run `TRUNCATE TABLE daromadar_analytics.audit_checkpoints` as
+`daromadar_writer` and require a privilege error; the integration test also requires a privilege error for
+`ALTER TABLE daromadar_analytics.audit_checkpoints MODIFY TTL …`.
 
 The console's "Open ClickStack UI" link is `telemetry.clickhouse.ui_url`, default `http://localhost:8123`. It is
 `localhost`, not `127.0.0.1`, because cookies are not isolated by port: the console session cookie set for `127.0.0.1`
@@ -2113,14 +2203,17 @@ pub struct Forecast { pub provider_id: String, pub window: String, pub utilizati
     pub verdict: ForecastVerdict, pub method: ForecastMethod }
 pub enum ForecastVerdict { Ok, ExhaustsBeforeReset, Exhausted, InsufficientData }
 pub enum ForecastMethod { Utilization, TokenHistory }
-pub fn forecast(points: &[QuotaPoint], now_ms: i64, reserve_utilization: f64) -> Vec<Forecast>;
+/// `reserve_utilization` is keyed by `provider_id` (routing.toml); a provider missing from the map uses 1.0.
+pub fn forecast(points: &[QuotaPoint], now_ms: i64, reserve_utilization: &BTreeMap<String, f64>) -> Vec<Forecast>;
 ```
 
 - **Utilization method** (providers that report utilization, e.g. Claude `rate_limit_event`
   `status`/`resetsAt`/`utilization`; `resetsAt` is in epoch seconds and normalised to ms by spec 05; window types
   such as `five_hour`, `seven_day` [research: claude Q2c]). Take the points of the current window, i.e. those with
   the latest `reset_ms` (within ±60 s). Fit a least-squares slope over (t, u) when there are ≥ 3 points spanning
-  ≥ 10 min. The limit is `1 − reserve_utilization` (`routing.toml`, brief §7). Then
+  ≥ 10 min. The limit is the provider's `reserve_utilization` (`routing.toml`, spec 05 §10.4: unattended runs stop
+  at `u ≥ reserve_utilization`). If `u_last ≥ limit` the verdict is `Exhausted` and `exhausts_at = t_last`.
+  Otherwise, if `slope <= 0.0` (or it is not finite), the verdict is `Ok` and `exhausts_at = None`. Otherwise
   `exhausts_at = t_last + (limit − u_last) / slope`, and the verdict is `ExhaustsBeforeReset` if
   `exhausts_at < reset`. **Probe:** `utilization` is a 0..1 fraction (spec 05 normalises percent to fraction if
   not).
@@ -2290,21 +2383,10 @@ file modes (spec 10).
   `hold(ws)` is true; acknowledge with the matching `found_seq` appends the resolving `audit.head_mismatch`, clears
   the hold and resumes signing; a stale `found_seq` → `CONFLICT`. A fresh tracker seeded from a chain whose latest
   `audit.head_mismatch` is a detection starts with the hold on (restart case).
-- `HeadTracker` commit rules (§6.4 rules 1–3, `MemControlStore` with its failure hook; spec 14 SEC-AUD-10 cites
-  them):
-  - `head_mismatch_survives_rollback`: a foreign append, then a transaction that detects it and is rolled back →
-    `hold(ws)` is true at once and stays true, the expected head is unchanged, the queued standalone
-    `audit.head_mismatch` commits, and with that append disabled the next append detects the same foreign head
-    again;
-  - `rolled_back_append_no_false_mismatch`: a normal append rolled back, then the next append → no
-    `audit.head_mismatch`;
-  - `commit_report_race`: transaction A commits but its `committed()` runs only after transaction B has taken the
-    chain lock → B promotes A's in-flight head and appends normally; A's late `committed()` is a no-op;
-  - `effect_marker_refused_on_detecting_tx`: a foreign append, then `transition_call(.., Executing)` for an `Effect`
-    call → `StoreError::StaleState { entity: "audit_chain", .. }`, no `tool_call.executing` and no
-    `grant.consumed` committed, `audit.head_mismatch` committed alone, and the caller's follow-up records
-    `tool_call.failed { error_class: reeval_blocked, blocked_by: audit_integrity }`; the same with the hold already
-    on (detection committed earlier) → refused the same way; an `IdempotentWrite` marker under the hold commits.
+- `HeadTracker` commit rules (§6.4 rules 1–3): `daromadar-audit` tests `HeadTracker` directly with a local fake
+  transaction driver only (seal, `begin`, `committed()` or drop, in-flight promotion, `IntegrityHold` for an `Effect`
+  marker under a detection or the hold). The commit rules through `transition_call` run in the ControlStore contract
+  (cases listed below).
 - Audit integrity hold (with a fake `AuditIntegrity` over `HeadTracker`, and with spec 12's dispatcher in its own
   tests): under the hold an `Effect` call ends `tool_call.denied { reason: audit_integrity }` with no `evaluation`
   and no policy evaluation run, an approved `Effect` intent ends `tool_call.failed { error_class: reeval_blocked,
@@ -2315,12 +2397,24 @@ file modes (spec 10).
   `acknowledge --restore` while sealed → `VAULT_SEALED`; with nothing superseded → `CONFLICT`; with an extra
   `PREV_HASH_MISMATCH` in the restored chain → refused, nothing changed; accepted → superseded lines moved to
   `superseded/`, `audit.restore_accepted` appended, checkpoint `M+1` signed with `prev_digest = digest(N)`, verify
-  exit 0 with `SUPERSEDED_BY_RESTORE`, and the next checkpoint is `M+2`. A forged `audit.restore_accepted` (appended
+  exit 0 with `SUPERSEDED_BY_RESTORE`, and the next checkpoint is `M+2`. `restore_accept_with_no_kept_checkpoint`:
+  `N = 0`, `M ≥ 1` → both transactions commit (`last_checkpoint_at_ms` becomes non-NULL), checkpoint `M+1` is signed
+  with `prev_digest = genesis_hash`, and verify is clean apart from the `SUPERSEDED_BY_RESTORE` warning; the same
+  acceptance with a `prev_digest` other than `genesis_hash` → `CHECKPOINT_CHAIN_BROKEN`. A forged `audit.restore_accepted` (appended
   through the tamper handle, jump checkpoint unsigned or signed with an unknown key) → `CHECKPOINT_CHAIN_BROKEN` and
   `CHECKPOINT_EXTERNAL_AHEAD`. Startup recovery (§7.4 step 5) never inserts a file line beyond the DB head.
 - Purge: a purged payload verifies via its record. Purge without record → `PURGE_WITHOUT_RECORD`. A record with the
-  wrong `target_payload_hash` → error. Purging a tampered payload → `PayloadAlreadyTampered`; a second purge →
-  `AlreadyPurged`.
+  wrong `target_payload_hash`, or a `prior_purge_seq` chain that names a missing or non-purge entry →
+  `PURGE_WITHOUT_RECORD`. Purging a tampered payload → `PayloadAlreadyTampered`. A second purge with a different
+  `scan_id` succeeds and verifies with two records; the same `scan_id` dedupes (one record). A purged payload modified
+  afterwards → `PURGED_PAYLOAD_MISMATCH`.
+- Leak scan locations (§9.2 steps 2–4): a JSONB payload with the value in a string leaf, in an object key, inside a
+  JSON-escaped string and in a numeric leaf yields `MatchLocation`s with `json_path` and decoded-string `ranges`
+  (the numeric leaf is replaced whole by `"[purged]"`); no `MatchLocation` field holds the value or a matched key;
+  the API view holds only `{table, key, column}`; a row changed between scan and purge is counted `stale`, not
+  written, and the output asks for a new `purge-scan`; `audit.leak_purge_completed.counts.stale` carries the count;
+  `audit.leak_purge_completed` is not appended before the fake memory service reports the spec 15 §9.3 index fence
+  and dependent-document regeneration done.
 - Leak purge orchestration (§9.2, fakes for memory, graph-store maintenance and owner pool): a fact match with
   `graph_store = "redb"` calls `compact()` once and records `physical_removal = compacted_redb`; with `"pg"` and
   owner credentials it calls `rewrite_redacted_tables` once (`rewritten_pg`); without them it records
@@ -2336,12 +2430,15 @@ file modes (spec 10).
   `tool_call.settled`, `tool_call.permit_mismatch`, `auth.event`, `approval.closed`, `turn.init_gate_failed`,
   `provider.init_rejected`, `policy.evaluated`, `run.cancelled`, `memory.confirmed` and `memory.quarantine_decided`
   are NOT in `EVENT_TYPES`; `sandbox.volume_marked_trusted`, `audit.head_mismatch`, `audit.restore_accepted`,
-  `control.mac_invalid`, `control.mac_rekeyed` (scope `sys`, class `tx`), `question.expired`,
+  `control.mac_invalid`, `auth.mac_invalid` (scope `sys`, class `after`), `control.mac_rekeyed` (scope `sys`,
+  class `tx`), `question.expired`,
   `question.cancelled`, `skill.enabled_changed` and the seven vault events added for spec 04 (`vault.created`, `vault.rollback_accepted`,
   `vault.integrity_alarm`, `vault.checkpoint_write_failed`, `vault.key_slots_changed`, `vault.rekeyed`,
   `vault.imported`) are. Specs 04, 05, 06, 07, 09, 12, 13, 14, 15 and 16 assert their emitted types against
   `EVENT_TYPES` in their own tests.
-- Payload shapes: `grant.created` round-trips every spec 07 §11.6 constraint kind verbatim and carries `grant_digest`;
+- Payload shapes: `grant.created` round-trips every spec 07 §11.6 constraint kind verbatim and carries `grant_digest`,
+  and `once_call_id` is present iff `scope = once` (a `once` grant without it, or a `run`/`permanent` grant with it,
+  is rejected);
   `question.asked`/`answered`/`expired`/`cancelled` require `notification_id` and `call_id`, `question.expired`
   requires `deadline_ms`, and `question.cancelled.reason_code` accepts only `run_cancelled`; `turn.finished.end`
   accepts every spec 13 `AttemptOutcome` value including `not_started`, and a `not_started` end with any usage count
@@ -2350,9 +2447,13 @@ file modes (spec 10).
   accepts exactly `policy|control_mac|audit_integrity|grant_unavailable`; `evaluation` only with `policy`);
   `tool_call.executing` requires `tool_class`; `skill.enabled_changed` requires `enabled` and `via`;
   `approval.cancelled.reason_code` accepts `run_finished`; `budget.reserved` accepts the
-  three turn fields all present or all absent, nothing in between; `console.reauth_succeeded`/`_failed` require
+  three turn fields all present without `aux_key`, or all absent with `aux_key` (`compact:<n>`,
+  `tribunal:approval:<id>`, `tribunal:plan:<message_id>`), nothing in between; `console.reauth_succeeded`/`_failed` require
   exactly one of `session_id`, `token_id`; `console.password_changed.via` accepts `console|api|init_reset`;
   `control.mac_invalid` requires `table` in spec 07's `ControlTable` names and `status` in `invalid|missing`;
+  `auth.mac_invalid` requires `table` in `api_tokens|console_sessions|console_credentials` and `status` in
+  `invalid|missing`, its `AuditTarget` is `AllWorkspaces`, and a second detection of the same row in one process is
+  not appended again;
   `control.mac_rekeyed` requires `table` in spec 07's `ControlTable` names and `rows`, and its `AuditTarget` is
   `AllWorkspaces` (one copy per chain);
   `vault.secret_used.sink` accepts every spec 04 `Sink::NAME` plus `leak_scan`; `vault.use_denied.reason` accepts the
@@ -2365,8 +2466,30 @@ file modes (spec 10).
   `CallFailKind` values; `approval.requested.kind` accepts exactly `tool|budget|egress`. A table test walks every
   edge of spec 12 §5.2 (including `approved → pending_approval`) and asserts the event built for it is the §4.3 row
   of its target state.
+- Before-class vault use (`UseGate` over a `MemAuditLog` with an injected append failure; spec 04's and spec 06's
+  sink paths repeat it in their own tests): when the audit store fails before the first header, keystroke or
+  child-environment write, the tool gets `audit_unavailable`, and no outbound request, fill or child spawn happens;
+  `vault.use_denied { reason: audit_unavailable }` is queued as `after`. With the store working, the committed
+  `vault.secret_used.version` equals the `UseRecord.version` even when a rotation commits between verification and
+  delivery. `leak_scan` with a failing store builds no matcher.
 - `assert_audit_log_contract!(MemAuditLog)`.
 - Verify output: text and `--json` insta snapshots; exit codes 0 / 9 / 12 / 2 (spec 09 §9.2).
+
+ControlStore contract cases this spec requires (`HeadTracker` commit rules through `transition_call`, §6.4 rules
+1–3; spec 13's contract cases, run by `daromadar-runtime` on `MemControlStore` with its failure hook in the fast tier
+and by `daromadar-store-pg` on PostgreSQL in its integration tier; spec 14 SEC-AUD-10 cites them):
+- `head_mismatch_survives_rollback`: a foreign append, then a transaction that detects it and is rolled back →
+  `hold(ws)` is true at once and stays true, the expected head is unchanged, the queued standalone
+  `audit.head_mismatch` commits, and with that append disabled the next append detects the same foreign head again;
+- `rolled_back_append_no_false_mismatch`: a normal append rolled back, then the next append → no
+  `audit.head_mismatch`;
+- `commit_report_race`: transaction A commits but its `committed()` runs only after transaction B has taken the
+  chain lock → B promotes A's in-flight head and appends normally; A's late `committed()` is a no-op;
+- `effect_marker_refused_on_detecting_tx`: a foreign append, then `transition_call(.., Executing)` for an `Effect`
+  call → `StoreError::StaleState { entity: "audit_chain", .. }`, no `tool_call.executing` and no `grant.consumed`
+  committed, `audit.head_mismatch` committed alone, and the caller's follow-up records
+  `tool_call.failed { error_class: reeval_blocked, blocked_by: audit_integrity }`; the same with the hold already on
+  (detection committed earlier) → refused the same way; an `IdempotentWrite` marker under the hold commits.
 
 `daromadar-otel`:
 - `semconv::genai` constants equal the strings listed in [research: clickstack Q3b] (a table test that fails if
@@ -2374,7 +2497,9 @@ file modes (spec 10).
   `service.version`, `service.instance.id`, and `cargo xtask dag` (spec 00) finds no `opentelemetry-semantic-conventions`
   edge in the workspace.
 - `daromadar_types::usage` (run in `daromadar-types`' fast tier): `normalise` table per provider (inclusive/exclusive
-  cache, reasoning); `Unavailable` preserved; `delta` returns `None` on a decrease; `cache_read ≤ input` after
+  cache, reasoning); `Unavailable` preserved; `normalise` maps `cost_usd_micros` to `cost_estimate_usd_micros`; the
+  `delta` table has a cost column (`cost_usd_micros` is differenced like the token fields) and `delta` returns
+  `None` on a decrease of any field, cost included; `cache_read ≤ input` after
   normalisation; `Usage::source()` rule; `uncached_input_tokens()` with missing cache fields.
 - `RecordingTelemetry` scenario (simulated run with two turns, one approval, one egress denial) checks span names,
   kinds, parents and attribute keys against §12.3. No content attribute key appears with `NoContent`, and exactly
@@ -2402,10 +2527,12 @@ file modes (spec 10).
   `audit.max_payload_size = "16KiB"` loads as 16,384 bytes, `"16KB"` is a parse error, and `audit.max_payload_bytes`
   is an unknown-key error.
 - `LlmTurnRow` for an auxiliary call has `purpose = compaction | tribunal_review`, `attempt = 0` and its own `turn_id`.
-- `RecordingTelemetry` with the runtime dispatcher: S4's parent is the S2 context the `AttemptRegistry` holds for
-  the attempt the dispatcher was given, for both an MCP call and an API-provider call.
-- Forecast: linear burn → exact `exhausts_at`; reserve applied; fewer than 3 points → `InsufficientData`;
-  token-history median.
+- The S4-under-S2 parent check with the runtime dispatcher is not a `daromadar-otel` test (the crate cannot depend
+  on `daromadar-runtime`): it is spec 12's `spans_match_spec08_catalog` (`RecordingTelemetry`), for both an MCP
+  call and an API-provider call.
+- Forecast: linear burn → exact `exhausts_at`; reserve 0.8 gives limit 0.8, not 0.2; reserve 1.0 gives limit 1.0;
+  a provider missing from the reserve map uses 1.0; flat or negative slope gives `Ok` with `exhausts_at = None`;
+  `u_last >= limit` gives `Exhausted`; fewer than 3 points → `InsufficientData`; token-history median.
 - Analytics SQL: insta snapshots of each file; the parameter builder rejects unknown params.
 
 ### Slow tier (`slow` nextest profile)
@@ -2420,25 +2547,32 @@ file modes (spec 10).
   - `assert_audit_log_contract!(PgAuditLog)`;
   - 16 connections appending concurrently → gapless, verified;
   - a `ControlStore` transaction that locks a run row and appends audit events while another transaction appends to
-    the same chain → no deadlock (lock-order test);
+    the same chain → no deadlock (lock-order test; in `daromadar-store-pg`'s integration target);
   - `daromadar_app` UPDATE/DELETE on `audit_events` → permission error or trigger rejection;
   - `audit_events` CHECK accepts every string of `EVENT_TYPES` (including `tool_call.*`, whose first segment has an
     underscore);
-  - `audit_payloads` guard: an UPDATE of `payload` without `purge_seq`, a second purge, or `payload = NULL` →
-    rejected; `audit_checkpoints` guard: changing `digest`/`seq`, or a second signature update → rejected; an
+  - `audit_payloads` guard: an UPDATE of `payload` without `purge_seq`, a second purge whose `purge_seq` is not
+    greater than the current one, an UPDATE that leaves one of the five purge columns NULL or drops `"_purged": true`,
+    or `payload = NULL` → rejected; a second purge with a greater `purge_seq` and all five columns set succeeds;
+    `audit_checkpoints` guard: changing `digest`/`seq`, or a second signature update → rejected; an
     unsigned insert (four signature columns NULL) succeeds; a partial signature → CHECK violation;
   - `telemetry_outbox`: `id` is allocated by identity in commit-independent order; the claim SQL of §15.2 with two
     concurrent consumers never returns one row twice;
   - JSONB round-trip re-hash for every catalog fixture;
   - golden vectors A1–A7 reproduced by `PgAuditLog` for the fixture chain;
-  - `daromadar audit verify` binary on a DB tampered with by SQL (as owner) → exit 9 with the expected code; with the
-    database stopped → exit 12.
+  - `daromadar audit verify` binary (in `daromadar-cli`'s integration target, spec 00 §8 / resolution A12) on a DB
+    tampered with by SQL (as owner) → exit 9 with the expected code; with the database stopped → exit 12.
 - `DAROMADAR_IT_CLICKHOUSE_URL`:
   - apply the migrations twice (idempotent);
   - insert every row struct, then insert the same rows again → `SELECT count() … FINAL` equals the entity count;
   - a higher `version` replaces the earlier one (ReplacingMergeTree tables); in `audit_checkpoints` both rows stay
     and `daromadar_writer` cannot `ALTER TABLE … DELETE`, `TRUNCATE TABLE daromadar_analytics.audit_checkpoints` or
-    `DROP` it (privilege error), while its `ALTER … MODIFY TTL` and `ALTER … ADD COLUMN` succeed;
+    `DROP` it (privilege error), and `ALTER TABLE daromadar_analytics.audit_checkpoints MODIFY TTL
+    toDateTime(created_at) + INTERVAL 0 SECOND` and `CREATE OR REPLACE TABLE daromadar_analytics.audit_checkpoints …`
+    also get a privilege error, with the row count unchanged; `MODIFY TTL` succeeds on the four TTL tables and
+    `ADD COLUMN` succeeds on every analytics table;
+  - the collector with `create_schema: true` starts against a fresh ClickHouse as `daromadar_writer`, and
+    `default.otel_traces_trace_id_ts_mv` exists afterwards;
   - `daromadar_reader` can `SELECT` from `daromadar_analytics.*`, `default.otel_traces` and `default.otel_logs`, and
     any `INSERT` by it fails;
   - verify against a real ClickHouse copy: delete the newest local checkpoint lines and DB rows → exit 9
@@ -2526,7 +2660,11 @@ file modes (spec 10).
   database writer cannot replace the genuine copy; the verifier reads all rows and requires one digest per
   checkpoint. This departs from brief §10's "ReplacingMergeTree dedupe" for this one table, for that reason.
 - `audit_payloads` keeps a JSONB payload with `payload_hash`, `payload_version`, `purge_seq`, `purge_reason`,
-  `purged_by_actor_id`; a purge writes redacted JSON once and never NULL. `audit_checkpoints` is keyed
+  `purged_by_actor_id`; a purge writes redacted JSON, never NULL. A payload can be purged again by a later scan: the
+  guard requires a strictly newer `purge_seq`, each `audit.payload_purged` names its predecessor
+  (`prior_purge_seq`) and the hash of the payload it wrote (`redacted_payload_hash`), and the verifier walks that
+  chain and checks the stored payload against the newest record (`PURGED_PAYLOAD_MISMATCH`). `AuditError::AlreadyPurged`
+  is removed; a repeat with the same `(target_seq, scan_id)` returns the existing receipt. `audit_checkpoints` is keyed
   `(chain_id, checkpoint_no)` with nullable, set-once signature columns (§5.4).
 - `telemetry_outbox` uses `id` identity (the ClickHouse version), `event_id` UNIQUE, `target`, `entity_id`, `row`;
   the record type is `OutboxRecord` (spec 13's `OutboxDraft` is this type). This spec owns the consumer numbers:
@@ -2536,7 +2674,8 @@ file modes (spec 10).
 - The collector requires the bearer token (`bearertokenauth`, token file `<config>/infra/secrets/otlp-bearer.token`),
   which the OTLP exporter sends. Collector file, ClickHouse users and secrets are spec 10's (`daromadar infra
   render`); this spec lists only its requirements and the privileges it needs (writer without delete rights on
-  `daromadar_analytics`, reader `SELECT` only). Spec 10's users table grants exactly §16.3's rows, and a doctor
+  `daromadar_analytics`, `MODIFY TTL` only per table on the four TTL tables because `MODIFY TTL` deletes rows, and
+  `CREATE VIEW` on `default.*` for the exporter's `create_schema` materialized view; reader `SELECT` only). Spec 10's users table grants exactly §16.3's rows, and a doctor
   check plus an integration test require the writer's `TRUNCATE` of `audit_checkpoints` to fail.
 - Config tables owned here: `[audit]`, `[telemetry]` (`otlp_token_file`, `capture_content = no_content |
   event_only`), `[telemetry.clickhouse]` (every ClickHouse key plus `ui_url`), `[outbox]`; durations and sizes as
@@ -2552,7 +2691,8 @@ file modes (spec 10).
   `workspace_id`, mapping 1:1.
 - Scope `sys` events are fanned out to every workspace chain in one transaction.
 - Three write classes (`tx`, `before`, `after`). `vault.secret_used` and `tool_call.executing` must commit before the
-  action.
+  action; `vault.secret_used` commits in `UseGate::before_use` (spec 04 §11.2 step 9), with the `version` tijori
+  supplies in `UseRecord`, for every sink including `leak_scan`.
 - The chain-head lock is always taken last, with several chains locked in ascending `chain_id`.
 - `HeadTracker` detects foreign appends while the daemon runs. Per resolution B6 a detection fails closed for
   `Effect` tools: the workspace enters the audit integrity hold, checked by the runtime dispatcher before policy
@@ -2602,7 +2742,10 @@ file modes (spec 10).
   `vault.rollback_accepted`, `vault.integrity_alarm`, `vault.checkpoint_write_failed`, `vault.key_slots_changed`,
   `vault.rekeyed`, `vault.imported` (all sys/after through the observer), plus the `oauth2_refresh` / `leak_scan`
   sinks and spec 04's remaining `UseDenyReason`s; `audit.restore_accepted` (§8.6). `vault.secret_used` is committed
-  as the first action inside the sink closure (spec 04 §19 item 10). `tool_call.denied.reason` gains
+  in `UseGate::before_use` (spec 04 §11.2 step 9; spec 04 §19 item 10), before any delivery exists, and its
+  `version` is tijori's `UseRecord.version`. Committing inside the sink closure was dropped: the closure's delivery
+  types carry no version, and a separate head lookup could record the wrong version across a rotation.
+  `audit_unavailable` is now spec 04's `UseDenyReason::AuditUnavailable`. `tool_call.denied.reason` gains
   `audit_integrity`, `tool_call.failed` gains `blocked_by`, `run.status_repaired.engine_state` may be `missing`,
   `provider.failover` shares `TurnStore::begin_turn`'s transaction, `provider.status_changed.window` gains
   `provider`, `budget.reserved`'s turn fields are optional for auxiliary reservations, the console reauth events
@@ -2622,6 +2765,32 @@ file modes (spec 10).
     vocabulary is spec 13's `AttemptOutcome`, not spec 05's harness `TurnEnd`.
   - `daromadar audit pubkey --repin` is reached through `POST /api/v1/audit/pubkey/repin` (spec 09 §3.6, §7.2,
     §9.3), the only way to clear `KEY_FILE_MISMATCH`.
+- Cross-review round 3 (verified fixes):
+  - `grant.created` gains `once_call_id?` (required iff `scope = once`): a once grant names the call it was approved
+    for, because a sibling call with the same `call_digest` must not match it.
+  - `budget.reserved` gains `aux_key?` (present iff the turn fields are absent; `compact:<n>`,
+    `tribunal:approval:<id>`, `tribunal:plan:<message_id>`, spec 07 §12.3), so an auxiliary reservation is
+    identifiable for recovery.
+  - New `auth.mac_invalid` (sys/after; `table` `api_tokens|console_sessions|console_credentials`, `row_id`,
+    `status`; once per row per process; `audit_alert` notification), the authentication-table counterpart of
+    `control.mac_invalid`, because a database writer (ADV-04a) could otherwise mint a token, session or credential.
+  - `turn.started.session_mode` is `resume|replay` (spec 13's CHECK); `fresh` was the spec 05 directive, not a mode.
+    `session.resume_failed` shares `end_turn` of the failed `resume` attempt; the retry is a new `replay` attempt
+    row, because `session_mode` is immutable.
+  - Checkpoint writes set `last_checkpoint_at_ms`; a restore acceptance sets it when NULL; `digest(0) :=
+    genesis_hash`, so a restore to a database without a checkpoint (`N = 0`) can be accepted.
+  - `RawUsage` gains `cost_usd_micros` (normalised to `cost_estimate_usd_micros`, differenced by `delta`); Claude's
+    `total_cost_usd` is cumulative over a resumed session while its token fields stay per process until P-CL-05
+    passes. Codex usage is a thread-cumulative total (spec 05 §9.2 rules 2 and 4b).
+  - The quota forecast limit is the provider's `reserve_utilization` itself (spec 05 §10.4), passed per provider;
+    `1 − reserve` was wrong. Flat or negative slopes give `Ok`, `u_last ≥ limit` gives `Exhausted`.
+  - Committed `before` / `after` and `sys` fan-out appends publish `AuditChanged { ws }` (spec 09 §8.3).
+  - ClickHouse writer: `CREATE VIEW` on `default.*` for the exporter's materialized view, and `MODIFY TTL` only per
+    table on the four TTL tables, never on `audit_checkpoints` (`MODIFY TTL` deletes rows).
+  - Test placement: `HeadTracker` commit rules through `transition_call` are ControlStore contract cases
+    (`daromadar-runtime` on `MemControlStore`, `daromadar-store-pg` on PostgreSQL); the S4 parent check is spec 12's
+    `spans_match_spec08_catalog`; the `audit verify` binary test is in `daromadar-cli`'s integration target
+    (resolution A12).
 - The resource keys `service.name`, `service.version`, `service.instance.id` are own constants in
   `daromadar_otel::semconv::resource`; `opentelemetry-semantic-conventions` is not used at all (spec 00 §12).
 - The S4 parent lookup (`turn_attempt_id → TraceContext`, held by spec 12's `AttemptRegistry`) is done by the
@@ -2645,7 +2814,12 @@ file modes (spec 10).
 - `daromadar audit verify` runs in the CLI directly against PostgreSQL, files and (by default) ClickHouse, without
   the daemon or vault.
 - Purge redacts substrings and keeps `payload_hash`. Scanning happens in PostgreSQL only; the secret is never sent to
-  ClickHouse, and affected traces are deleted by run trace id. Memory facts are purged through spec 15's
+  ClickHouse, and affected traces are deleted by run trace id. The scan keeps value-free `MatchLocation`s (JSON path
+  by member ordinal, byte ranges from tijori `LeakMatch`, `content_sha256`) in daemon memory, because the matcher is
+  zeroized before `purge` runs and the replacement cannot be recomputed later; JSONB is scanned per decoded string
+  leaf and key, not as `payload::text`. `purge` applies each location by compare-and-swap on `content_sha256` and
+  counts changed rows as `stale` instead of writing them. `audit.leak_purge_completed` waits for spec 15 §9.3's index
+  fence and dependent-document regeneration. Memory facts are purged through spec 15's
   `MemoryService::purge`, which calls spec 03's one host redaction API,
   `Space::redact_version(version: FactVersionId, ticket: RedactTicket)` (spec 03 §4.8, resolution A9), replacing the
   literal object, `provenance.source_id` and the provenance attribute values. `memory_notes` are purged whole, never
@@ -2662,7 +2836,9 @@ file modes (spec 10).
 - A legitimate PostgreSQL restore is accepted with `daromadar audit acknowledge --restore` (§8.6, re-auth, vault
   unsealed): the superseded checkpoint lines move to `<data>/checkpoints/audit/superseded/`, the new event
   `audit.restore_accepted` is appended, and the next checkpoint `M+1` jumps over the superseded numbers with
-  `prev_digest = digest(N)` and is signed at once. The verifier honours the jump and skips the superseded external rows
+  `prev_digest = digest(N)` and is signed at once; `digest(0) := audit_chains.genesis_hash`, so a restore to a
+  database with no checkpoint (`N = 0`) also works, and the acceptance sets `last_checkpoint_at_ms` when it was
+  NULL. The verifier honours the jump and skips the superseded external rows
   (Warning `SUPERSEDED_BY_RESTORE`) only when that checkpoint is signed with a trusted key, so a database writer cannot
   use a forged acceptance to hide a rollback. Checkpoint numbers are never reused, so ClickHouse rows (which nobody may
   delete) never collide. This answers spec 10 §10.3 step 5.

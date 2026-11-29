@@ -1,0 +1,65 @@
+RED-TEAM REVIEW REQUEST: rewritten "daromadar" specification suite (Rust, pre-implementation, round 2)
+
+WHAT THIS IS
+Round 1 (you may have taken part) reviewed a spec suite drafted by another model for a self-hosted personal AI agent
+plus four standalone Rust engines. Based on that review, primary-source research and the owner's decisions, the
+whole suite has now been rewritten. Implementation starts right after this review, so this is the last cheap moment
+to find mistakes. Your answer is compared with one other independent review; a wrong claim costs us time, so say how
+sure you are and mark anything you could not verify "(unverified)".
+
+READ THESE YOURSELF (absolute paths; treat /Volumes/data/munshi as READ-ONLY, change nothing there)
+  /Volumes/data/munshi/specs/00-WORKSPACE-AND-CRATE-DAG.md
+  /Volumes/data/munshi/specs/01-ZAAMIN-DURABLE-ENGINE.md
+  /Volumes/data/munshi/specs/02-NUQTA-VECTOR-ENGINE.md
+  /Volumes/data/munshi/specs/03-SILSILA-BITEMPORAL-GRAPH.md
+  /Volumes/data/munshi/specs/04-TIJORI-VAULT.md
+  /Volumes/data/munshi/specs/05-PROVIDERS-AND-ROUTING.md
+  /Volumes/data/munshi/specs/06-SANDBOX-BROWSER-AND-EGRESS.md
+  /Volumes/data/munshi/specs/07-POLICY-APPROVALS-AND-BUDGETS.md
+  /Volumes/data/munshi/specs/08-AUDIT-AND-TELEMETRY.md
+  /Volumes/data/munshi/specs/09-CONSOLE-CLI-AND-API.md
+  /Volumes/data/munshi/specs/10-OPS-AND-DEPLOYMENT.md
+  /Volumes/data/munshi/specs/11-BUILD-PLAN-AND-QUALITY-GATES.md
+  /Volumes/data/munshi/specs/12-AGENT-RUNTIME.md
+  /Volumes/data/munshi/specs/13-CONTROL-PLANE-SCHEMA.md
+  /Volumes/data/munshi/specs/14-THREAT-MODEL.md
+  /Volumes/data/munshi/specs/15-MEMORY.md
+  /Volumes/data/munshi/specs/16-MCP-SERVER-AND-TOOLS.md
+  /Volumes/data/munshi/docs/review/REVIEW-2026-11-29.md   (what changed from the first draft and why)
+  /Volumes/data/munshi/docs/review/research/*.md          (fact-check research with sources; use to verify claims)
+
+OWNER DECISIONS (fixed; challenge one only if it is unsafe or impossible, and say so plainly)
+- v1 is local-only on macOS and Linux: CLI + web console on loopback; no chat integrations; a mobile app comes later.
+- Names: app `daromadar` (one binary; daemon = `daromadar serve`), engines `zaamin`, `nuqta`, `silsila`, `tijori`.
+- Antigravity (`agy`) is used as a subscription provider through the unmodified binary in headless mode, as the
+  owner's accepted risk against Google's terms (quoted in specs 05 and 14).
+- v1 scope includes everything: redb, Qdrant and Valkey adapters, quantization, a three-model tribunal, raw-API
+  providers.
+- Unattended (scheduled) runs that hit an approval wait with a 12 h expiry (interactive 72 h).
+- CLI approvals never require the console password: the local API token (0600 file) authorises every decision,
+  including permanent grants; recorded as an accepted residual risk (spec 14 R-20).
+- 0BSD is accepted for the vendored htmx files only.
+Environment: development on an Intel Mac, macOS 26, Rust 1.100.1; Linux and Apple silicon must also work.
+
+RULES
+- Do not modify, create or delete anything under /Volumes/data/munshi. Write only your answer file.
+- You may browse the web and run read-only local commands (`<cli> --help`, `--version`, crates.io lookups). Do not
+  start agent sessions with the vendor CLIs, do not log in, do not install anything.
+- If you ARE one of the vendor CLIs the specs drive (Codex or Antigravity), check spec 05's recipe for YOUR CLI
+  line by line against what you know of your own flags, config keys, event schema and terms. That check is the most
+  valuable part of your answer.
+
+WHAT TO RETURN
+Part 1 — Blockers and majors only. For each: severity (blocker / major), file + section (or short quote), the
+  problem, why it matters, the exact fix. Include contradictions BETWEEN specs, security holes, state-machine bugs
+  (runs, turns, call ledger, approvals, promises, locks), SQL that would not work, Rust APIs that cannot compile as
+  written (lifetimes, object safety, Send bounds), external facts that are wrong, and tests that cannot run in their
+  declared tier.
+Part 2 — Your vendor-CLI recipe check (if you are Codex or Antigravity): every flag/config key/event field in spec 05
+  for your CLI → correct / wrong (with the right value) / unknown.
+Part 3 — Implementation risk: the three places where a coding agent is most likely to build the wrong thing from
+  these specs, and what one sentence would prevent it.
+Part 4 — Verdict: is the suite ready to start milestone M0/M1 (yes / yes after listed fixes / no), in one line.
+
+Markdown, headings "Part 1" to "Part 4". Under about 4,000 words. Depth on blockers over coverage of minor points;
+do not list minor issues at all.

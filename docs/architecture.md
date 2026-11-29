@@ -513,8 +513,8 @@ Crates: `tijori-core`, `tijori-pg`, `tijori-redb`, `tijori-cli`. Spec: [04-TIJOR
 
 ## 6. Safety model
 
-[Spec 14](../specs/14-THREAT-MODEL.md) is the threat model. It lists assets, adversaries, trust boundaries, 21
-numbered invariants (INV-01 to INV-21), each with the tests that prove it, and the risks that remain. This section
+[Spec 14](../specs/14-THREAT-MODEL.md) is the threat model. It lists assets, adversaries, trust boundaries, 22
+numbered invariants (INV-01 to INV-22), each with the tests that prove it, and the risks that remain. This section
 summarises it.
 
 ### 6.1 What is protected
@@ -536,7 +536,7 @@ summarises it.
 | Prompt injector | write text the model reads: web pages, files, HTTP bodies, documents, memories from tainted runs | content is data, never instructions; taint; approvals; quarantine of memory |
 | Malicious website | run JavaScript in the browser container, redirect, rebind DNS | browser in a container; proxy decides on the actual peer address; fill checks bound to frame origin and page |
 | Other local user or a web page in your own browser | connect to any `127.0.0.1` port, read the process list | every loopback server authenticates; Host and Origin checks; no credentials on command lines |
-| Database writer | arbitrary SQL, restore an old backup | vault MACs and checkpoints; control-row MACs; audit chain with external checkpoints |
+| Database writer | arbitrary SQL, restore an old backup | vault MACs and checkpoints; control-row MACs; authentication-row MACs under a key file; audit chain with external checkpoints |
 | Network attacker | sit on the path or control DNS | TLS; no non-loopback listener; address checks at connect time |
 | Compromised dependency | a malicious crate, image or CLI update | partly in scope: `cargo deny`, exact pins, image digests, CLI version recording and self-test |
 | The model or vendor CLI acting on its own | propose unrequested calls, try native tools | the dispatcher gate; lockdown and init gate; budgets |
@@ -570,6 +570,11 @@ allowed.
 - **Loopback servers authenticate** (INV-15). Console, API and MCP bind `127.0.0.1` only and check Host and Origin.
 - **Control rows are signed** (INV-21). Grants, approval decisions, schedules, policy versions and skill enablement
   carry a MAC under a key derived from the vault; a row that fails the check confers nothing.
+- **Authentication rows are signed too** (INV-22). API tokens, console sessions and the console password row carry an
+  `auth_mac` under `K_auth`, 32 random bytes in `<data>/auth-mac.key` (mode 0600, readable while the vault is sealed).
+  The `local_cli` token is accepted only when it matches the current `<data>/local-api.token` file, never on the
+  strength of a database row alone. A row whose MAC fails authenticates nothing, so editing the database cannot make
+  someone the owner.
 - **Audit is tamper-evident** (INV-14), see section 9.
 
 ### 6.4 Residual risks, honestly
@@ -628,7 +633,8 @@ config and data share `~/Library/Application Support/daromadar/`; on Linux they 
 | `<data>/artifacts/` | large tool results and files kept outside the transcript |
 | `<data>/models/` | downloaded embedding models, pinned by SHA-256 |
 | `<data>/checkpoints/` | vault checkpoints; audit checkpoints (signed, or unsigned while the vault is sealed and signed after unseal); and `audit/keys.jsonl`, the pinned public signing keys; the signing key itself is derived from the unsealed vault and never stored ([spec 08 §7.2](../specs/08-AUDIT-AND-TELEMETRY.md)) |
-| `<data>/local-api.token` | the CLI's bearer token, mode 0600 |
+| `<data>/local-api.token` | the CLI's bearer token, mode 0600; the daemon authenticates the CLI against this file, not against the database |
+| `<data>/auth-mac.key` | `K_auth`, the key that signs authentication rows (INV-22), mode 0600, created by `init`; kept outside `<data>/checkpoints/` |
 | container volumes | per-run workspace volumes, persistent project volumes, browser profile volumes (cookies and logged-in sessions) |
 | log directory | the daemon's JSON log files |
 

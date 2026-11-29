@@ -23,7 +23,6 @@ crates/daromadar-runtime/
   src/questions.rs        QuestionService (section 8)
   src/services.rs         impl daromadar_tools::{ScheduleService, InteractionService} (sections 8, 15)
   src/egress_auth.rs      impl daromadar_egress::ConnectAuthorizer (section 17.4)
-  src/sandbox_trust.rs    impl daromadar_tools::SandboxTrustStore (spec 06 §12.2) over ControlStore (section 17.4)
   src/turn.rs             run_turn: attempt lifecycle + provider supervision (section 4)
   src/recovery.rs         attempt recovery + reconciler + scratch sweep (section 10)
   src/integrity.rs        control-row MAC checks and the audit-integrity gate (section 17.6)
@@ -123,7 +122,7 @@ daromadar still shows `waiting_*` only between a resume and the next status step
 | `queued` | workflow step `init` | `running` | `init` step |
 | `running`, `waiting_approval` | before each `approval:{id}` await: turn outcome `PausedForApproval` (one step per queued approval, re-approvals included), or a turn-start budget approval | `waiting_approval`, key `approval:{id}`, deadline = the approval's | step `status:{n}:waiting_approval:approval:{id}` |
 | `running` | turn outcome `AskedUser` (key `answer:{q}`, the question's deadline); route `WaitForLogin` (`provider:{n}`); consecutive-error breaker open (`resume:{n}`) | `waiting_user` | step `status:{n}:waiting_user:<key>` |
-| `running` | vault sealed during the turn or route `WaitForUnseal` (`unseal:{n}`); a control-row MAC cannot be verified while sealed (`unseal:init:{k}`, `unseal:exec:{id}:{u}`, 17.6) | `waiting_unseal` | step `status:{n}:waiting_unseal:<key>` |
+| `running` | vault sealed during the turn, route `WaitForUnseal`, or the spec 07 §9.5 sealed policy hold (4.2 step 1b) (`unseal:{n}`); a control-row MAC cannot be verified while sealed (`unseal:init:{k}`, `unseal:exec:{id}:{u}`, 17.6) | `waiting_unseal` | step `status:{n}:waiting_unseal:<key>` |
 | `running` | route `WaitUntil` (`quota:{n}`, deadline `at_ms`) | `waiting_quota` | step `status:{n}:waiting_quota:quota:{n}` |
 | `running` | transient provider error backoff (`backoff:{n}`, no deadline) | `sleeping` | step `status:{n}:sleeping:backoff:{n}` |
 | `waiting_*`, `sleeping` | promise settled / timer fired | `running` (`wait: None`) | step `status:{n}:running:<key>` right after the wake, before any other step |
@@ -219,7 +218,7 @@ pub struct TurnResult {                       // value committed by step "turn:{
     pub also_asked: Option<NotificationId>,   // ask_user recorded in the same attempt as approvals
     pub needs_unseal: bool,                   // a call failed with vault_sealed before any effect
     pub breaker_open: bool,                   // spec 07 §12.6 consecutive-error breaker reached its limit
-    pub recovered: bool,                      // outcome derived from an abandoned attempt (10.1)
+    pub recovered: bool,                      // outcome taken from an earlier attempt of (run, n) rather than produced by this execution: an abandoned paused attempt or a finished attempt whose turn:{n} result was not committed (10.1)
 }
 pub enum TurnStep {
     Turn(TurnResult),
@@ -233,10 +232,14 @@ pub enum RouteWait { Until { at_ms: EpochMs }, Unseal, Login }
 /// `begin_turn` commit on (6.1): a call in the window before `Spawned` is processed may pause the attempt.
 pub enum AttemptState { Starting, Running, Paused, Finished, Abandoned }
 pub enum PauseReason { Approval, UserQuestion, VaultSealed }   // first reason wins, turns.pause_reason
-/// Store input of `TurnStore::end_turn` (spec 13 §12). Spec 05's `TurnEnd` is the harness's receipt enum only.
-pub struct AttemptEnd { pub outcome: AttemptOutcome, pub usage: Usage /* spec 05 */,
-                        pub vendor_session: Option<VendorSessionRef> /* spec 05 */,
-                        pub end_kind: Option<String> /* spec 05 TurnEnd variant name, None for NotStarted */ }
+/// Store input of `TurnStore::end_turn`: spec 13 §12's struct, which this spec does not redefine. Fields (spec 13
+/// owns types and order): outcome: AttemptOutcome, outcome_detail, usage (spec 05 Usage), vendor_session, end_kind
+/// (spec 05 TurnEnd variant name, None for NotStarted), model, exit_code, ttft_ms, latency_ms, compacted,
+/// cost_estimate_usd_micros, now, run_vendor_session: Option<VendorSessionRef> (written to runs.vendor_session in the
+/// same transaction; None leaves it unchanged), and
+///   pub step_result: Option<serde_json::Value> /* canonical serde of the TurnStep this attempt makes turn:{n} return; None only for NotStarted */
+/// Spec 05's `TurnEnd` is the harness's receipt enum only.
+pub use crate::store::AttemptEnd;   // spec 13 §12 (the ControlStore traits are compiled in this crate, section 18)
 pub enum AttemptOutcome { Completed, PausedForApproval, AskedUser, QuotaExhausted, ProviderError, Interrupted,
                           NotStarted }   // turns.outcome (spec 13), spec 08 turn.finished.end
 ```
@@ -266,8 +269,13 @@ input.
    preference (step 3), B1 and the B2 tool filter (step 5), dispatcher step 4b's `allowed_tools` and the attempt's
    `RunSandbox` (section 6); it is stored in the attempt's `AttemptRegistry` entry (step 6), and no later code reads the
    `skills` row again for this attempt.
-1. **Recover earlier attempts** of `(run, n)` (section 10.1). If an abandoned attempt has a `pause_reason`, return its
-   recovered outcome without spawning (approvals and questions survive a crash).
+1. **Recover earlier attempts** of `(run, n)` (10.1). If the newest attempt is `finished` with an outcome other than
+   `not_started`, return its stored `step_result` with `recovered = true` (10.1 step 4a). If an abandoned attempt has a
+   `pause_reason`, return its recovered outcome (approvals and questions survive a crash). In both cases nothing is
+   spawned, reserved or routed.
+1b. **Sealed policy hold**: if `PolicyEngine::sealed_hold()` (spec 07 §9.5) → `NoRoute(Unseal)` (the workflow parks
+   `waiting_unseal` on `unseal:{n}`, which `on_unsealed` resolves). No attempt starts while the active policy is the
+   sealed-boot fallback.
 2. **Turn-start budget** (spec 07 §12.2): `BudgetStore::view(run)` and `BudgetConfig::check_turn_start(view,
    view.turn_count + 1)`. `Deny` → `Abort(BudgetExhausted)` (or `Abort(MaxTurns)` for the turn limit).
    `NeedsApproval(obligation)` not discharged by a `SoftBudget` grant (`GrantStore::candidates`) → first
@@ -279,7 +287,9 @@ input.
    lookup the second insert would hit spec 13's `approvals_one_budget_pending` and fail the run (crash case C19,
    contract case `budget_approval_open_idempotent`). `Proceed { reserve }` → continue.
 3. **Route**: `Router::route(RouteRequest { role, trigger, needs, previous_provider: runs.current_provider,
-   exclude: status_detail.excluded_providers, now_ms })` (spec 05 §12). `Use` → continue. `WaitUntil{at_ms}` →
+   exclude: status_detail.excluded_providers, vault_sealed: vault.state() != VaultState::Unsealed, now_ms })` (spec 05
+   §12; `vault_sealed` is read at route time; spec 05 §12.2 skips vault-credentialed providers with `VaultSealed` and
+   returns `WaitForUnseal` when nothing else is eligible). `Use` → continue. `WaitUntil{at_ms}` →
    `NoRoute(Until)`; `WaitForUnseal` → `NoRoute(Unseal)`; `WaitForLogin` → `NoRoute(Login)`;
    `NoEligibleProvider` → `Abort(NoEligibleProvider)` with the skip list in `status_detail`. Eligibility of
    unattended origins is the router's (`allow_unattended`, spec 05 §12.2).
@@ -298,7 +308,8 @@ input.
    Some(turn_id), attempt: Some(attempt), provider, tokens: reserve, hard_limit, now_ms })` (spec 07 §12.3) — one
    reservation per attempt. `Rejected` (no reservation row was written, so there is nothing to release) →
    `TurnStore::end_turn(turn, AttemptEnd { outcome: AttemptOutcome::NotStarted, usage: <all fields Unavailable>,
-   vendor_session: None, end_kind: None }, Emit { audit: [turn.finished] })` (no `llm_turns` outbox row; spec 13
+   vendor_session: None, end_kind: None, run_vendor_session: None /* runs.vendor_session unchanged */, step_result:
+   None, .. }, Emit { audit: [turn.finished] })` (no `llm_turns` outbox row; spec 13
    allows `starting → finished` with outcome `not_started`), then the 6.1 revocation calls, then
    `Abort(BudgetExhausted)`.
 8. **Spawn**: `ProviderHarness::execute_turn(TurnRequest { …, tools, limits, control }, sink)` (spec 05 §3.1; there
@@ -321,13 +332,25 @@ input.
    gate changes no attempt state.
 9. **Supervise** (4.3) until `execute_turn` returns.
 10. **Finish**: derive the `TurnOutcome` (4.4) from the harness's `TurnReceipt` (spec 05 `TurnEnd`) and the
-    ledger; `BudgetStore::reconcile(reservation_id, charge(usage, reserved))` (unknown usage charges the whole
-    reservation, spec 07 §12.4); `TurnStore::end_turn(turn, AttemptEnd { outcome: <the TurnOutcome variant as
-    AttemptOutcome>, usage, vendor_session, end_kind: Some(<spec 05 TurnEnd variant name>) }, Emit { audit:
-    [turn.finished], outbox: [llm_turns] })` (the same update revokes the token); after that commit the
-    6.1 revocation calls (`AttemptRegistry` removal, `AttemptRevocations::attempt_ended(turn_id)`);
-    `RunLifecycle::on_turn_end(attempt_ref)` (releases sandbox locks, spec 06 §12.1). `execute_turn` returning `Err`
-    (nothing reached the vendor) is `ProviderError { class }` with the reservation released instead of reconciled. A `ReconcileOutcome.cached_cap_exceeded` (spec 07 §12.5) is stored
+    ledger; `BudgetStore::reconcile(reservation_id, charge(usage, reserved), &budget_config, now_ms)` (unknown usage
+    charges the whole reservation, spec 07 §12.4). Build `run_vendor_session` from `TurnReceipt.vendor_session`, with
+    `usage_snapshot = TurnReceipt.usage_snapshot`; set `ended_cleanly = false` unless the derived outcome is
+    `Completed`, `PausedForApproval` or `AskedUser`, the attempt is 1, and no interrupt ended it (13). Build the
+    complete `TurnStep::Turn(TurnResult { .. })` this execution will return, including `Completed { final_text }`,
+    `approval_deadlines`, `also_asked`, `needs_unseal` and `breaker_open`, and pass it as `AttemptEnd.step_result`.
+    Then `TurnStore::end_turn(turn, AttemptEnd { outcome: <the TurnOutcome variant as AttemptOutcome>, usage,
+    vendor_session, end_kind: Some(<spec 05 TurnEnd variant name>), run_vendor_session, step_result, .. }, Emit {
+    audit: [turn.finished], outbox: [llm_turns] })`: the same transaction revokes the token, marks the attempt
+    `finished`, stores `step_result` and writes `runs.vendor_session`. After that commit,
+    `CrashPoints::hit(AfterEndTurnCommit)`. Then run the post-commit calls, which are idempotent: the 6.1 revocation
+    calls (`AttemptRegistry` removal, `AttemptRevocations::attempt_ended(turn_id)`) and
+    `RunLifecycle::on_turn_end(attempt_ref)`. `on_turn_end` performs spec 06 §12.1's sequence: revoke the holder, close
+    its tunnels, drain-or-terminate, then release the sandbox locks. A handler still `executing` (6.1: handlers are not
+    aborted) therefore finishes or is terminated before the locks are handed over; its result is still recorded, and
+    a terminated Effect is recorded as `failed` with outcome unknown, exactly as for `BrowserSessionLost` or an exec
+    restart. Nothing at step 10 assumes the attempt's handlers are dead. Return exactly the stored value.
+    `execute_turn` returning `Err` (nothing reached the vendor) is `ProviderError { class }` with the reservation
+    released (`BudgetStore::release(reservation_id, now_ms)`) instead of reconciled. A `ReconcileOutcome.cached_cap_exceeded` (spec 07 §12.5) is stored
     in the attempt's `turns.outcome_detail` (`cached_cap_exceeded: true`); the next `compact:{n+1}` then compacts
     regardless of the threshold, which also makes the next turn replay into a fresh vendor session (13).
 
@@ -411,7 +434,7 @@ records the outcome (spec 08 §4.12).
 | from | event | to | class | performed by | audit (spec 08) |
 |---|---|---|---|---|---|
 | — | validated, bound call | `requested` | any | Dispatcher (6 step 3) | `tool_call.requested` |
-| `requested` | attempt is paused | `denied` (`TurnPaused`) | any | Dispatcher (step 4) | `tool_call.denied` |
+| `requested` | attempt is paused, or the sealed policy hold paused it at step 5 (8.3) | `denied` (`TurnPaused`) | any | Dispatcher (steps 4, 5) | `tool_call.denied` |
 | `requested` | tool outside the skill's `allowed_tools` | `denied` (`SkillScope`) | any | Dispatcher (step 4b) | `tool_call.denied` |
 | `requested` | Effect call while the workspace's audit chain has an unacknowledged head mismatch (17.6) | `denied` (`AuditIntegrity`) | Effect | Dispatcher (step 4c, or the inline 7.5 step 0 check) | `tool_call.denied` |
 | `requested` | verdict `Deny` | `denied` (`Policy`) | any | Dispatcher (step 6) | `tool_call.denied` |
@@ -422,10 +445,12 @@ records the outcome (spec 08 §4.12).
 | `requested` | inline wait elapsed / client cancelled / attempt paused by a sibling / inline 7.5 check `NeedsNewApproval` | `pending_approval` | any | Dispatcher (step 7) | `tool_call.pending_approval` |
 | `requested` | attempt abandoned (crash) | `denied` (`AttemptAbandoned`); its approval → `cancelled` | any | Recovery (`abandon_turn`) | `tool_call.denied`, `approval.cancelled` |
 | `requested` | run cancelled | `denied` (`RunCancelled`); an approval in its inline wait → `cancelled` | any | `request_cancel` | `tool_call.denied`, `approval.cancelled` |
+| `requested` | the `Allowed` CAS found the run cancelled or terminal (`StaleState { entity: "run_cancelled" }`), or the in-turn attempt no longer live (`StaleState { entity: "attempt_ended" }`) | `denied` (`RunCancelled` / `AttemptAbandoned`) | any | Dispatcher (step 8), inline 7.5 | `tool_call.denied` |
+| `allowed` | the `Executing` CAS found the run cancelled or terminal, or the in-turn attempt no longer live (`StaleState { entity: "run_cancelled" }` / `{ entity: "attempt_ended" }`) | `failed` (`Interrupted`, no effect started) | any | Dispatcher (step 8), inline 7.5 step 4 | `tool_call.failed` |
 | `allowed` | handler about to start (the transaction after the `allowed` commit) | `executing` | IdempotentWrite, Effect (mandatory); any class approved by the owner inline (once-grant consumption, 7.5) | Dispatcher (step 8) | `tool_call.executing` (+ `grant.consumed`) |
 | `allowed` | the `executing` transaction was refused: once-grant consumption failed (grant used or revoked meanwhile), the `RecheckBasis` stayed stale through the retries or the repeated check was not `Proceed`, or (Effect) the transaction detected an audit head mismatch (`StaleState { entity: "audit_chain" }`, 17.6) | `failed` (`ReevalBlocked`, `blocked_by` per 7.5) | any | Dispatcher (step 8, 7.5 step 4) | `tool_call.failed` |
 | `allowed` | handler returned | `done` / `failed` | Read only, not owner-approved | Dispatcher (step 8) | `tool_call.done` / `tool_call.failed` |
-| `allowed` | attempt abandoned | `failed` (`Interrupted`) | any | Recovery | `tool_call.failed` |
+| `allowed` | attempt abandoned; run cancelled (`request_cancel`: every `allowed` row without an `executing` marker, including a Read whose handler is running, whose result is then discarded) | `failed` (`Interrupted`) | any | Recovery, or `request_cancel` | `tool_call.failed` |
 | `executing` | handler returned Ok / Err | `done` / `failed` | any | Dispatcher or step `exec:{id}` | `tool_call.done` / `tool_call.failed` |
 | `executing` | process died | `indeterminate` | Effect | Recovery, `exec_unknown:{id}`, orphan repair (10.3) | `tool_call.indeterminate` |
 | `executing` | process died | `failed` (`InterruptedIdempotent`) | IdempotentWrite | Recovery, `exec_unknown:{id}`, orphan repair (10.3) | `tool_call.failed` |
@@ -554,7 +579,8 @@ pub trait AttemptRevocations: Send + Sync + 'static {   // impl daromadar_mcp::M
   when the handler future is dropped (worker shutdown, panic). Revoking the turn token, cancelling the run, a client
   cancel of a non-`executing` call, the MCP request ending (spec 16 §6.6 INDETERMINATE "still running") or the run
   becoming terminal never removes an entry. The orphan repair of 10.3 and the lease-loss drain of 4.3 read this
-  registry.
+  registry. A handler that keeps running after revocation keeps no network authority: its sandbox holder is cleared
+  and its tunnels are closed (spec 06 §6.1). Further sandbox operations by it fail `HolderRevoked`.
 
 ```rust
 pub struct InflightCalls { inner: std::sync::Mutex<BTreeMap<CallId, InflightEntry>>, drained: tokio::sync::Notify }
@@ -577,16 +603,16 @@ Steps run in this order for every call (MCP and API alike, SEC-DSP-04):
 
 | # | step | transaction / side effects |
 |---|---|---|
-| 1 | Live-attempt check: `binding.turn_id` has an `AttemptRegistry` entry (only attempts begun by this process can be live, 10.3) and its state (registry, or the store when the entry is stale) is `Starting`, `Running` or `Paused`, is the run's newest attempt, and the run has no `cancel_requested_at_ms`. Otherwise return spec 16's `ERROR unavailable` ("this turn has ended"). Authentication itself happened in the MCP perimeter (6.1) or by construction for API loops. | read only |
+| 1 | Advisory live-attempt check (read only, a fast path; the authoritative fence is the run-lock check in every admitting CAS, step 8 and 7.5 step 4): `binding.turn_id` has an `AttemptRegistry` entry (only attempts begun by this process can be live, 10.3) and its state (registry, or the store when the entry is stale) is `Starting`, `Running` or `Paused`, is the run's newest attempt, and the run has no `cancel_requested_at_ms`. Otherwise return spec 16's `ERROR unavailable` ("this turn has ended"). Authentication itself happened in the MCP perimeter (6.1) or by construction for API loops. | read only |
 | 2 | `ToolRegistry` lookup, `parse` (schema validation, defaults, normalisation; `INVALID_ARGUMENTS` on failure, no ledger row), `bind` (live facts such as the browser frame origin; `ToolError` → `ERROR`, no ledger row). `call_digest = SHA-256(canon(daromadar.call.digest.v1: tool, normalised args, resource binding))` with the tag table of spec 16 §7.5. | none |
 | 3 | `LedgerStore::insert_call` with dedupe on `(turn_id, vendor_call_id)` when present. `Duplicate` → return the stored response for that row (terminal: its result rendered again; non-terminal: PENDING_APPROVAL / PAUSED). `Inserted` returns the attempt's pause state. No MCP client is assumed to send a per-call id: `vendor_call_id` is set for `api:*` providers and for MCP clients that probes show to send one (**Probe:** PR-16-01..03, spec 16); otherwise it is NULL and nothing is deduplicated. | tx: insert row + `tool_call.requested` |
 | 4 | Attempt paused → `requested → denied(TurnPaused)`, return PAUSED with `paused_by` = the pause reason (`approval` / `question` / `vault_sealed`). No policy evaluation, no execution. | tx |
 | 4b | The run's pinned skill (the verified `SkillVersion` in the `AttemptRegistry` entry, 4.2 step 0; an attempt without a registry entry is not live in this process and is refused at step 1) has `allowed_tools` and the tool is not in it → `denied(SkillScope)`, DENIED. | tx |
 | 4c | Audit hold (B6), checked before policy evaluation: the resolved class is `Effect` and `AuditIntegrity::effects_suspended(workspace)` (spec 08 `HeadTracker::hold`, 17.6) → `denied(AuditIntegrity)`, DENIED with `reason_code` `audit_integrity`; no policy evaluation runs. Read and IdempotentWrite calls continue. | tx |
-| 5 | `PolicyEngine::evaluate(EvalInput { request: PolicyRequest, run: RunPolicyState (from the run row), budget: BudgetView, grants: GrantStore::candidates(..), now_ms })` (spec 07 §4–§5). While the vault is sealed, MAC'd grants count as absent (spec 07, 17.6), so a call that a grant would discharge gets Ask. | read only; span S5 `daromadar.policy.evaluate` |
+| 5 | `PolicyEngine::evaluate(EvalInput { request: PolicyRequest, run: RunPolicyState (from the run row), budget: BudgetView, grants: GrantStore::candidates(..), now_ms, execution_recheck: false })` (spec 07 §4–§5). Once grants never discharge here (spec 07 §11.2 rule 5), so an identical sibling call gets its own Ask. While the vault is sealed, MAC'd grants count as absent (spec 07, 17.6), so a call that a grant would discharge gets Ask. If `PolicyEngine::sealed_hold()` is set (spec 07 §9.5; it can be set during a sealed reload while an attempt is running), the dispatcher handles the call as 8.3 instead of evaluating: it commits `set_turn_paused(VaultSealed)`, then moves the row, still `requested`, to `denied(TurnPaused)` as in step 4 (table 5.2 has no `requested → failed` edge, brief §4) and returns VAULT_SEALED; the receipt (11.5 (c)) tells the model to repeat the call after the unseal. | read only; span S5 `daromadar.policy.evaluate` |
 | 6 | `Deny(reason)` → `denied(Policy)`, DENIED with the spec 07 `{reason}` string. | tx |
 | 7 | `Ask(obligations)` → `ApprovalService::open` (7.1), then the inline wait (7.2). | see 7 |
-| 8 | `Allow` → `transition_call(call, Requested, Allowed { stamp })`; then for IdempotentWrite and Effect `InflightCalls::enter(call_id, InflightEntry { run_id, turn_id })` (6.1; the guard lives until the terminal transaction below commits) and `transition_call(call, Allowed, Executing { consume_once: vec![], volume_taint, basis })` with `basis` = the `RecheckBasis` of step 5's inputs (7.5 step 4) — both committed BEFORE the handler (two transactions, 5.2; an owner-approved inline call takes the 7.5 path instead). `StaleState { entity: "recheck_basis" }` → repeat step 5 with the row in `allowed` (at most 3 times): `Allow` → the `Executing` CAS again with the new basis; `Ask`, `Deny` or exhausted retries → `allowed → failed(ReevalBlocked)`, `blocked_by = policy` (no `allowed → pending_approval` edge exists; the result tells the model the policy changed and to repeat the call if still needed). `StaleState { entity: "audit_chain" }` (an Effect marker transaction detected a head mismatch, 17.6) → `allowed → failed(ReevalBlocked)`, `blocked_by = audit_integrity`, DENIED with `reason_code` `audit_integrity`. `PermitMint::mint(call_id, call_digest)` only after those commits; `CrashPoints::hit(DispatchAfterMarker)`; `ToolRegistry::execute(permit, &parsed, &binding, &ctx)` (spec 16 §7.2; the registry rejects a permit whose digest differs); `CrashPoints::hit(DispatchAfterEffect)`; spec 16's shaper scrubs every string through `tijori_core::Scrubber` (spec 04 §12.1; CLAUDE.md's `SecretScrubber` is this type, no alias) and produces the stored form; a scrubber hit is replaced by `[REDACTED:<handle>]` and does not change the ledger state, which follows the handler outcome (spec 16 §7.4) (scrubbed, untrusted fields marked but not wrapped, spill to artifacts over the spec 16 §6.4 limits). ONE transaction: `transition_call(call, Executing \| Allowed, Done { .. })` or `Failed { .. }` storing the result, `result_trust`, `taint_added`, and (spec 13: `Done` also updates `runs`) `runs.taint \|= taint_added`. Only after that commit: drop the `InflightCalls` guard, `BudgetStore::record_tool_outcome`, render the result for the model with spec 16's shaper (wrapping with a fresh nonce, 11.3), return. | tx before effect (one or two); tx after effect |
+| 8 | `Allow` → `transition_call(call, Requested, Allowed { stamp })`; then for IdempotentWrite and Effect `InflightCalls::enter(call_id, InflightEntry { run_id, turn_id })` (6.1; the guard lives until the terminal transaction below commits) and `transition_call(call, Allowed, Executing { consume_once: vec![], volume_taint, basis })` (`consume_once: vec![]` is correct because an ordinary `Allow` can never rest on a once grant; the dispatcher treats a `discharged` entry whose grant scope is `once` as an internal error → `failed(ReevalBlocked)`, `blocked_by = grant_unavailable`) with `basis` = the `RecheckBasis` of step 5's inputs (7.5 step 4) — both committed BEFORE the handler (two transactions, 5.2; an owner-approved inline call takes the 7.5 path instead). **Cancellation fence**: every admitting transition (`Requested→Allowed`, `Allowed→Executing`, `Approved→Executing`) commits only if, under the run lock, `runs.status` is non-terminal and `runs.cancel_requested_at_ms IS NULL`. For an in-turn call (dispatcher or inline path, `binding.turn_id` set) the turn row must also be the run's newest attempt, in state `starting\|running\|paused`, with `mcp_token_revoked_at_ms IS NULL`. Otherwise the store writes nothing and returns `StaleState { entity: "run_cancelled" \| "attempt_ended" }`. The runtime then makes the 5.2 move: from `requested` to `denied(RunCancelled)` / `denied(AttemptAbandoned)`, from `allowed` to `failed(Interrupted)`. It mints no permit and does not retry. A Read call without a marker is fenced by its `Allowed` CAS; a cancel committed after that CAS aborts the Read handler through `TokenRevoked` (spec 16 §8.2), and `request_cancel` closes its row (section 16). `StaleState { entity: "recheck_basis" }` → repeat step 5 with the row in `allowed` (at most 3 times): `Allow` → the `Executing` CAS again with the new basis; `Ask`, `Deny` or exhausted retries → `allowed → failed(ReevalBlocked)`, `blocked_by = policy` (no `allowed → pending_approval` edge exists; the result tells the model the policy changed and to repeat the call if still needed). `StaleState { entity: "audit_chain" }` (an Effect marker transaction detected a head mismatch, 17.6) → `allowed → failed(ReevalBlocked)`, `blocked_by = audit_integrity`, DENIED with `reason_code` `audit_integrity`. `PermitMint::mint(call_id, call_digest)` only after those commits; `CrashPoints::hit(DispatchAfterMarker)`; `ToolRegistry::execute(permit, &parsed, &binding, &ctx)` (spec 16 §7.2; the registry rejects a permit whose digest differs); `CrashPoints::hit(DispatchAfterEffect)`; spec 16's shaper scrubs every string through `tijori_core::Scrubber` (spec 04 §12.1; CLAUDE.md's `SecretScrubber` is this type, no alias) and produces the stored form; a scrubber hit is replaced by `[REDACTED:<handle>]` and does not change the ledger state, which follows the handler outcome (spec 16 §7.4) (scrubbed, untrusted fields marked but not wrapped, spill to artifacts over the spec 16 §6.4 limits). ONE transaction: `transition_call(call, Executing \| Allowed, Done { .. })` or `Failed { .. }` storing the result, `result_trust`, `taint_added`, and (spec 13: `Done` also updates `runs`) `runs.taint \|= taint_added`. Only after that commit: drop the `InflightCalls` guard, `BudgetStore::record_tool_outcome`, render the result for the model with spec 16's shaper (wrapping with a fresh nonce, 11.3), return. | tx before effect (one or two); tx after effect |
 | 9 | Spans are spec 08 §12.3's: S4 `execute_tool {tool}` from step 2 to return (parent: the attempt's S2 turn span, whose `TraceContext` the `AttemptRegistry` holds), S5 for step 5, S6 `daromadar.approval.wait_inline` for the inline wait, S9 `daromadar.tool.handler` around the handler; attributes never carry argument values. Every state change appends its audit event in the same transaction. The ledger row is the source of truth. | — |
 
 Taint is persisted before untrusted bytes are released to the model [consult: codex Q13]. Calls that passed step 4
@@ -599,7 +625,7 @@ through the same pipeline; their handlers are in `daromadar-tools` and reach the
 `InteractionService` and `ScheduleService` traits, which this crate implements (sections 8, 15).
 
 After every call that ends in a terminal state, `paused`, or `pending_approval`, the dispatcher calls
-`BudgetStore::record_tool_outcome(run, class)` with the `ToolOutcomeClass` that spec 16 §6.6 assigns to the result
+`BudgetStore::record_tool_outcome(run, class, &budget_config)` with the `ToolOutcomeClass` that spec 16 §6.6 assigns to the result
 status (spec 07 §12.6 owns the counter). The runtime does not count ledger rows itself.
 
 Result texts, `isError` values and structured fields (PENDING_APPROVAL, PAUSED, DENIED, INDETERMINATE, TIMED_OUT,
@@ -614,9 +640,10 @@ VAULT_SEALED) is listed in B0 rule 4 and in spec 16's server `instructions`.
 ### 7.1 Opening
 
 `ApprovalService::open` calls `ApprovalStore::create_approval(NewApproval { kind, call_id?, call_digest?, binding?,
-obligations, policy stamp, scrubbed summary (spec 07 §13.2), deadline_ms }, Emit { audit: [approval.requested],
+obligations, policy stamp, scrubbed summary, deadline_ms }, Emit { audit: [approval.requested],
 notifications: [approval_requested] })` in one transaction; for kind `tool` it also sets `tool_calls.approval_id`
-(state stays `requested`). `deadline_ms = created_at + ttl`, with `ttl_interactive` or `ttl_unattended` from spec 07
+(state stays `requested`). The scrubbed summary (spec 07 §13.2) is built by calling `daromadar_policy::summarize(..,
+scrub)` with a closure over the `Scrubber` re-exported by `daromadar-tools` (spec 00 R6). `deadline_ms = created_at + ttl`, with `ttl_interactive` or `ttl_unattended` from spec 07
 §13.3 chosen by spec 07's `RunPolicyState::unattended()` (§4.1: `scheduled` and `followup`). The runtime uses that
 one predicate everywhere it distinguishes attended from unattended runs. Unattended runs open approvals and wait
 with the unattended TTL like attended runs (owner decision D7: "Ask, short expiry"; `approval.ttl_unattended =
@@ -756,15 +783,22 @@ Immediately before an approved intent runs (brief §8 step 5, spec 07 §13.4, IN
 2. Recompute `call_digest` from the stored arguments and the fresh binding and require equality with
    `approvals.call_digest`; a mismatch is `BindingChanged` (a browser page that navigated during the wait is caught
    here) [consult: codex Q10].
-3. `PolicyEngine::reevaluate_for_execution(&EvalInput { request (recomputed digest and fresh binding), run: fresh
-   RunPolicyState, budget: fresh BudgetView, grants: fresh GrantStore::candidates, now_ms }, &approval)` (spec 07
-   §13.4) with the current policy version. The evaluation runs outside any transaction; it is bound to the claiming
+3. `PolicyEngine::reevaluate_for_execution(&EvalInput { request (recomputed digest and fresh binding; `call_id` =
+   the ledger row being executed), run: fresh RunPolicyState, budget: fresh BudgetView, grants: fresh
+   GrantStore::candidates, now_ms, execution_recheck: true }, &approval)` (spec 07 §13.4) with the current policy
+   version. Only this re-check may discharge an obligation with a once grant (spec 07 §11.2 rule 5). The evaluation runs outside any transaction; it is bound to the claiming
    transaction by compare-and-retry (step 4, spec 07 §13.4 step 3).
 4. Map `ReevalOutcome` (spec 07 §13.4). `Proceed { consume }` → first `InflightCalls::enter(call_id, ..)` (6.1;
    held until the terminal `Done` / `Failed` commit), then post-turn: ONE `transition_call(call, Approved,
    Executing { consume_once: consume, volume_taint, basis })`; inline: `transition_call(call, Requested, Allowed {
    stamp: None })` then `transition_call(call, Allowed, Executing { consume_once: consume, volume_taint, basis })`,
-   whatever the tool class. `basis` is the `RecheckBasis` of step 3's inputs (spec 13 §12):
+   whatever the tool class. All three CASes carry the cancellation fence of 6.2 step 8: the inline `Requested→Allowed`
+   and `Allowed→Executing` apply it in full, including the attempt check; the post-turn `Approved→Executing` checks
+   only that the run is non-terminal and has no cancel request (the turn has ended, so there is no attempt check).
+   On `StaleState { entity: "run_cancelled" | "attempt_ended" }` the inline path moves `requested → denied(RunCancelled
+   | AttemptAbandoned)` or `allowed → failed(Interrupted)`; the post-turn path writes nothing (`request_cancel` has
+   already moved the row `approved → cancelled`) and returns `ExecOutcome::Closed`. `basis` is the `RecheckBasis` of
+   step 3's inputs (spec 13 §12):
 
    ```rust
    pub struct RecheckBasis { pub run_taint: TaintSet, pub tainted_at_ms: Option<i64>, pub trusted_origins_len: u32,
@@ -802,6 +836,13 @@ the call:
 Because the check runs inside `exec:{id}` and not in `approval_settle:{id}`, a grant revoked or a policy tightened
 while the daemon was down is seen: the journaled `Settled::Execute` only says the owner approved; it never caches a
 policy verdict.
+
+A post-turn execution has its own sandbox holder (`RunHolder { run_id, op: HolderOp::Exec { call_id } }`, 17.3), not
+the ended attempt's. Inside `step_at_most_once("exec:{id}…")`, after the terminal `transition_call` (`Done` /
+`Failed` / `Indeterminate`) commits, and also when the CAS fails without writing `executing`, the same code path calls
+`RunLifecycle::on_exec_end(run, call_id)`, which releases that holder and the sandbox locks it took. `exec_unknown:{id}`
+and `exec:{id}:r1` call it too. It is idempotent, so a replay is harmless. A restart needs nothing, because the boot
+reaper removes every container.
 
 ### 7.6 Expiry and cancellation
 
@@ -861,7 +902,10 @@ not yet delivered.
 
 ### 8.3 Vault sealed
 
-A handler that needs plaintext while the vault is sealed fails before any effect. The dispatcher first commits
+The sealed policy hold (spec 07 §9.5) is handled at two points: no turn starts while it is set (4.2 step 1b), and a
+call arriving while it is set during a running attempt pauses that attempt `VaultSealed` and is closed
+`denied(TurnPaused)` with VAULT_SEALED (6.2 step 5). A handler that needs plaintext while the vault is sealed fails
+before any effect. The dispatcher first commits
 `TurnStore::set_turn_paused(turn, VaultSealed, ..)`, then `transition_call(.., Failed { kind: VaultSealed, .. })`,
 and returns VAULT_SEALED (spec 16 §6.6). A crash between the two leaves a paused attempt (recovered with
 `needs_unseal`, 10.1 step 5) and an `allowed` / `executing` row that `abandon_turn` repairs. The
@@ -890,9 +934,14 @@ where F: Fn(StepCtx) -> Fut + Send, Fut: Future<Output = Result<T, AttemptError>
     }
 }
 pub enum Exit { Interrupt(Interrupt), StepFailed(StepFailure) }      // From<Interrupt> for Exit
-// call!(rt.f(a, b)) = move |_c: StepCtx| { let rt = rt.clone(); async move { rt.f(a, b).await.map_err(AttemptError::from) } }
+// call!(rt.f(e1, …, ek)) = { let rt = rt.clone(); let a1 = e1; …; let ak = ek;          // each argument expression is evaluated ONCE, at construction
+//     move |_c: StepCtx| { let rt = rt.clone(); let a1 = a1.clone(); …; let ak = ak.clone();   // fresh owned copies per attempt
+//         async move { rt.f(a1, …, ak).await.map_err(AttemptError::from) } } }
+// The caller's rt and argument places are never moved; every argument type is Clone + Send. The factory is Fn (spec 01 §5.1) and is invoked once per attempt.
+// An argument whose value is also borrowed by the step's input in the same call is passed as .clone().
 // RuntimeError → AttemptError: Store(Unavailable | Backend) → Retryable; everything else → Terminal
-// (run_turn maps RuntimeError::Integrity to Ok(TurnStep::Abort(IntegrityCheckFailed)) itself, 4.2 step 0).
+// (run_turn maps RuntimeError::Integrity and RuntimeError::StepResultMissing to Ok(TurnStep::Abort(IntegrityCheckFailed))
+// itself, 4.2 step 0, 10.1 step 4a).
 ```
 
 `Workflow::run` calls the body; `Exit::Interrupt(i)` is returned as `WorkflowError::Interrupt(i)`; `Exit::StepFailed`
@@ -1031,7 +1080,7 @@ impl AgentRun {
     }
 }
 // set_status(ctx, rt, run, n, st, wait) = s(ctx, &format!("status:{n}:{st}:{key}"), &(st, &wait),
-//         call!(rt.set_status(run, st, wait)))           // {key} = wait.key; a step without a wait never occurs
+//         call!(rt.set_status(run, st, wait.clone())))   // {key} = wait.key; a step without a wait never occurs
 // wait_promise::<T>(ctx, rt, run, n, st, key, deadline) = {
 //     set_status(ctx, rt, run, n, st, Some(WaitRef { key: key.clone(), deadline_ms: deadline })).await?;   // + on_run_parked
 //     let v = ctx.await_promise::<T>(&key, deadline.into()).await?;
@@ -1039,7 +1088,7 @@ impl AgentRun {
 //     v }
 // wait_timer(ctx, rt, run, n, st, key, t) = the same with ctx.sleep_until(&key, at) for Timer::At(at) (deadline_ms =
 //     Some(at)) or ctx.sleep(&key, ms) for Timer::For(ms) (deadline_ms = None) in place of await_promise
-// finish(ctx, rt, run, n, end)    = s(ctx, &format!("finish:{n}"), &end, call!(rt.finish(run, end)))
+// finish(ctx, rt, run, n, end)    = s(ctx, &format!("finish:{n}"), &end, call!(rt.finish(run, end.clone())))
 ```
 
 Every wait in the workflow goes through `wait_promise` or `wait_timer`, so each `waiting_*` / `sleeping` write
@@ -1090,27 +1139,66 @@ async fn body(&self, ctx: &mut WorkflowContext, input: &ScheduledTaskInput) -> R
     let rt = self.rt.clone();
     let tick: EpochMs = ctx.scheduled_tick().map(|t| t.tick_ms).ok_or(Exit::not_scheduled())?;
     let sid = input.schedule_id;
-    // Skip if the schedule is disabled/cancelled, or overlap = skip and a previous run of this schedule is not terminal.
-    let d: TickDecision = s(ctx, "check", &tick, call!(rt.check_tick(sid, tick))).await?;
-    if let TickDecision::Start(req) = &d {
-        let run_id = RunId::from(ctx.new_id()?);               // journaled: a re-run of start_run uses the same id
-        s::<_, RunId, _, _>(ctx, "start_run", &run_id, call!(rt.start_scheduled(req.clone(), run_id, tick))).await?;
+    let run_id = RunId::from(ctx.new_id()?);   // journaled before admission: every admit step of this tick uses the same id
+    // ScheduleStore::enqueue_tick(sid, tick, now): inserts the schedule_ticks row (state pending) idempotently;
+    // a row that already exists (pending or settled) is left unchanged
+    s::<_, (), _, _>(ctx, "enqueue", &tick, call!(rt.enqueue_tick(sid, tick))).await?;
+    let mut a: u32 = 0;
+    loop {
+        let name = if a == 0 { format!("admit:{tick}") } else { format!("admit:{tick}:{a}") };
+        let d: Admission = s(ctx, &name, &(tick, run_id), call!(rt.admit_tick(sid, tick, run_id))).await?;
+        match d {
+            Admission::Started(_) | Admission::Skip(_) => return Ok(()),
+            // queue mode only: no lock is held across the sleep; the next admit is a new journaled step
+            Admission::Wait { poll_ms } => { ctx.sleep(&format!("queue_wait:{tick}:{a}"), poll_ms).await?; a += 1; }
+        }
     }
-    s::<_, (), _, _>(ctx, "record", &tick, call!(rt.record_tick(sid, tick, d.summary()))).await?;
-    Ok(())
 }
+pub enum Admission { Started(RunId), Skip(SkipReason), Wait { poll_ms: u64 } }
+pub enum SkipReason { Disabled, Expired, Overlap, QueueFull }
 ```
 
-`start_scheduled` calls `RunService::start` with `run_id = Some(run_id)`, `client_request_id =
-"sched:<schedule_id>:<tick_ms>"`, `origin = Scheduled`, the schedule's stored instruction as input, the schedule's
-pinned skill, the workspace owner as actor (never the daemon actor: grants and Cedar principals are the owner's),
-and `taint_source = Schedule(schedule_id)`. `overlap` per schedule: `skip` (default) | `queue` | `allow`.
-`check_tick` on a cancelled or disabled cron schedule returns `Skip` and, when the row is cancelled, calls
-`JournalStore::set_schedule_enabled(&zaamin_schedule_id, false)` again (idempotent), so a crash between
-`cancel_schedule` and the engine call in section 15 costs at most one skipped tick.
-`check_tick` reads the schedule row without verifying its MAC; the started run verifies the schedule row and its
-copied instruction in `verify:{k}` before its first turn and parks in `waiting_unseal` while the vault is sealed
-(17.6, B7), so a tick never fires a turn from an unverified instruction.
+The tick's lifecycle is split between two store calls (spec 13 `ScheduleStore`): `enqueue_tick(id, tick_ms, now)`
+inserts the `schedule_ticks` row as `pending` (step `enqueue`), and `admit_tick` settles it (`started` or
+`skipped`). `admit_tick(sid, tick, run_id)` calls `ScheduleStore::admit_tick` (spec 13), which in ONE transaction
+locks the schedule row (`SELECT … FOR UPDATE`) and decides, first match wins:
+
+1. The tick is already settled (a re-run of this step after a crash) → the recorded decision, unchanged.
+2. Schedule cancelled or disabled → `Skip(Disabled)`.
+3. `end_at_ms IS NOT NULL AND tick_ms >= end_at_ms` → `Skip(Expired)`; after the commit the runtime calls
+   `JournalStore::set_schedule_enabled(&zaamin_schedule_id, false)` (idempotent).
+4. `overlap = skip` and a non-terminal run with this `schedule_id` exists → `Skip(Overlap)`.
+5. `overlap = queue`: the tick's queue position (the number of `pending` ticks of this schedule with `tick_ms` less
+   than or equal to this one, this one counted) exceeds `schedule.max_queued` (default 10) → `Skip(QueueFull)`;
+   otherwise, a non-terminal run of the schedule exists, or a `pending` tick with a smaller `tick_ms` exists (FIFO by
+   tick time) → `Wait { poll_ms: schedule.queue_poll }` (default `"30s"`). `Wait` writes nothing: the tick stays
+   `pending` as `enqueue_tick` wrote it, and no schedule column, audit event or notification changes. Because the
+   position counts only earlier ticks, a later tick never pushes a waiting one out of the queue.
+6. Otherwise (`allow`, or the conditions above passed) insert the run row (`create_run` steps 1-2 of 3.3 with
+   `run_id = Some(run_id)`, `client_request_id = "sched:<schedule_id>:<tick_ms>"`, `origin = Scheduled`, the
+   schedule's stored instruction as input, the schedule's pinned skill, the workspace owner as actor — never the
+   daemon actor: grants and Cedar principals are the owner's — and `taint_source = Schedule(schedule_id)`) and settle
+   the tick in the same transaction → `Started(run_id)`.
+
+Every terminal decision (`Started`, `Skip`) settles the `schedule_ticks` row (`pending` → `started` / `skipped`) and
+updates the schedule's last-tick columns (`last_tick_ms`, `last_tick_outcome`, and for `Started` also
+`last_fired_at_ms` / `last_run_id`) inside `admit_tick`'s transaction; a `Skip` also writes a
+`schedule_tick_skipped` notification. `ScheduleStore::record_tick` is not called for these decisions: it records
+only outcomes decided outside `admit_tick` (`failed`). A pending tick whose schedule was
+cancelled meanwhile, or whose `tick_ms` is at or after `end_at_ms`, is settled by the next admit as `Skip(Disabled)`
+or `Skip(Expired)`. After a `Started` commit, `CrashPoints::hit(InStartScheduledRun)`, then the step starts the zaamin run idempotently on `run_id` (spec 13 §10.3
+steps 2-3: `RunAdmin::start` then `mark_engine_started`); a crash between the commit and the start is covered by the
+reconciler's `runs_missing_engine_start` (10.3). Because the admission decision and the run insert share one
+transaction under the schedule row lock, concurrent catch-up ticks (misfire `RunAll`) cannot both start under
+`overlap = skip`. `overlap` per schedule: `skip` (default) | `queue` | `allow`.
+
+`admit_tick` reads the schedule row without verifying its MAC; the started run verifies the schedule row (whose MAC
+covers `overlap` and `end_at_ms`, spec 13 §6.10) and its copied instruction in `verify:{k}` before its first turn and
+parks in `waiting_unseal` while the vault is sealed (17.6, B7), so a tick never fires a turn from an unverified
+instruction. `verify:{k}` also fails the run with `IntegrityCheckFailed` when the MAC-verified `end_at_ms <=
+tick_ms`, so a tampered row cannot extend the schedule. A crash between `cancel_schedule` and the engine call in
+section 15 costs at most one skipped tick: the next admit returns `Skip(Disabled)` and, for a cancelled row, repeats
+`set_schedule_enabled(&zaamin_schedule_id, false)` (idempotent).
 
 ### 9.3 `followup` (version 1)
 
@@ -1154,28 +1242,42 @@ error }`).
 
 ```rust
 pub enum TribunalSubject { Approval { approval_id: ApprovalId }, Plan { run_id: RunId, text_message: MessageId } }
-pub struct TribunalInput { pub subject: TribunalSubject }
+pub struct TribunalInput { pub subject: TribunalSubject, pub providers: Option<Vec<ProviderId>> }
+// providers: spec 09 request_tribunal's override; None means routing.toml [tribunal].reviewers
 pub enum TribunalAdvice { AdvisoryApprove, AdvisoryReject, Split, Unavailable }
 
 async fn body(&self, ctx: &mut WorkflowContext, input: &TribunalInput) -> Result<(), Exit> {
     let rt = self.rt.clone();
-    let req: ReviewRequest = s(ctx, "prompt", &input.subject, call!(rt.build_review_request(input.subject.clone()))).await?;
+    let req: ReviewRequest = s(ctx, "prompt", input,
+                               call!(rt.build_review_request(input.subject.clone(), input.providers.clone()))).await?;
     let verdicts: Vec<ReviewVerdict> = s(ctx, "reviews", &input.subject, call!(rt.run_reviews(req.clone()))).await?;
     let advice = aggregate(&verdicts, rt.tribunal_quorum());   // pure function
-    s::<_, (), _, _>(ctx, "attach", &advice, call!(rt.attach_tribunal(input.subject.clone(), verdicts.clone(), advice))).await?;
+    s::<_, (), _, _>(ctx, "attach", &advice, call!(rt.attach_tribunal(input.subject.clone(), verdicts.clone(), advice.clone()))).await?;
     Ok(())
 }
 ```
 
 `build_review_request` renders the scrubbed intent (tool, normalised arguments, binding, obligations) or the plan
-text inside spec 16's untrusted markers and sets `deadline_ms = now + tribunal.timeout` (routing.toml, spec 05
-§11, unit string, default `"120s"`). Reviewers, quorum and timeout are read from `routing.toml [tribunal]`; only `enabled` and `actions` are in
-`daromadar.toml` (section 19). `aggregate`: ≥ quorum `Approve` → `AdvisoryApprove`; ≥ quorum `Reject` →
+text inside spec 16's untrusted markers, sets `deadline_ms = now + tribunal.timeout` (routing.toml, spec 05
+§11, unit string, default `"120s"`), and fills `workspace_id`, `run_id` and `turn_no`: the turn of the approval's
+call, or the turn of the plan message. The provider set is `input.providers` (spec 09 `request_tribunal`'s override)
+or, when `None`, `routing.toml [tribunal].reviewers`. Reviewers, quorum and timeout are read from `routing.toml
+[tribunal]`; only `enabled` and `actions` are in `daromadar.toml` (section 19). `run_reviews` (inside step `reviews`)
+sets `reviewers`, one `ReviewerSlot { provider, turn_id: IdGen::new_id() }` per selected provider, so a crash re-run
+mints fresh ids and fresh scratch dirs (`<data>/run/<run>/<turn_no>-0-<turn_id>/`, 10.3); the same `turn_id` is the
+reviewer's `llm_turns.turn_id` (D-44). `aggregate`: ≥ quorum `Approve` → `AdvisoryApprove`; ≥ quorum `Reject` →
 `AdvisoryReject`; all `Abstain` → `Unavailable`; else `Split`. `attach_tribunal` calls
 `ApprovalStore::attach_tribunal_advisory`. Re-running the `reviews` step after a crash repeats the reviews (token
-cost only). Reviewer usage is recorded as auxiliary model calls (D-10): each reviewer takes one budget reservation
-against the reviewed run with no turn attempt (`try_reserve(ReserveRequest { turn_id: None, attempt: None, .. })`,
-spec 07 §12.3; `budget_reservations.turn_id` NULL, spec 13) and reconciles it with its usage. `tribunal_review` writes no `daromadar.runs` or `daromadar.turns` rows.
+cost only). Reviewer usage is recorded as auxiliary model calls (D-10). At its start, before any reviewer reserves,
+`run_reviews` calls `BudgetStore::settle_orphans(OrphanScope::Aux { run_id, aux_key, live }, now)` (spec 07 §12.3)
+once, with `aux_key =
+"tribunal:approval:<approval_id>"` or `"tribunal:plan:<message_id>"`. `live` is the set of reservation ids of this key
+held by executions still running in this process, from the in-process `AuxRegistry` (keyed `(run_id, aux_key)`; an
+entry, holding the reservation id and the auxiliary `turn_id`, is held from `try_reserve` until `reconcile` /
+`release` commits). Each reviewer then reserves against the reviewed run with `try_reserve(ReserveRequest { turn_id: None,
+attempt: None, aux_key: Some(key), .. })` (`budget_reservations.turn_id` NULL, spec 13), and reconciles with its
+usage, or releases if nothing reached the vendor. `tribunal_review` writes no `daromadar.runs` or `daromadar.turns`
+rows.
 
 ## 10. Crash recovery
 
@@ -1192,17 +1294,31 @@ abandoned here or by the startup reconciler (10.3), which runs the same steps 1�
    its pending approval → `cancelled`; `pending_approval` unchanged. The store appends the repaired rows' spec 08
    events (5.2) in the same transaction. All repaired rows owe a receipt; `indeterminate` calls push a
    `call_indeterminate` notification. After the commit: the 6.1 revocation calls (`attempt_ended(turn_id)`).
-2. `BudgetStore::settle_orphans(run)` charges every open reservation of the run at its reserved amount (spec 07
-   §12.3, brief §10).
-3. `RunLifecycle::on_turn_end(attempt_ref)` for the abandoned attempt (sandbox locks).
+2. `BudgetStore::settle_orphans(OrphanScope::Attempt { turn_id }, now)` for that abandoned attempt only (spec 07
+   §12.3): it charges the attempt's open reservation at its reserved amount (brief §10). Auxiliary reservations of the
+   run are not touched here.
+3. `RunLifecycle::on_turn_end(attempt_ref)` for the abandoned attempt: spec 06 §12.1's revoke, close tunnels,
+   drain-or-terminate, then release of the sandbox locks (4.2 step 10), so a handler of the abandoned attempt that is
+   still running in this process finishes or is terminated before the locks are handed over.
 4. Orphaned provider processes from a previous daemon process are stopped by spec 05's boot reaper, which signals a
    process group only after matching the recorded boot id, process start time and executable path. The runtime never
    signals a stored pid itself. The orphan's token is revoked (step 1, before the MCP listener starts) and the MCP
    port is new after a restart, so it cannot reach daromadar tools.
+4a. If the newest attempt of `(run, n)` is `finished` and its outcome is not `not_started` (it ended, but the
+   `turn:{n}` step result was not committed), re-run the 4.2 step 10 post-commit calls for it (idempotent:
+   `AttemptRegistry` removal, `attempt_ended`, `on_turn_end`), then return its stored `turns.step_result` decoded as
+   `TurnStep`, with `recovered = true`. Do not run 4.2 steps 2-10: no budget check, routing, `put_turn_input`,
+   `begin_turn`, `try_reserve` or spawn. A finished attempt with a NULL `step_result` and an outcome other than
+   `not_started` is an integrity error (`RuntimeError::StepResultMissing`, section 20, mapped like
+   `RuntimeError::Integrity`) → `Abort(IntegrityCheckFailed)`.
 5. If the newest attempt has a `pause_reason` (it had already paused): the turn step returns that attempt's outcome
    (`PausedForApproval` / `AskedUser` / `needs_unseal`) with `recovered = true` and spawns nothing.
-6. Otherwise attempt k+1 starts with a "receipts so far" block listing every call of attempts 1..k with its state and
-   result (brief §6.2). New calls in attempt k+1 are new intents; there is no dedupe by arguments.
+6. Otherwise (no finished attempt and no paused attempt) attempt k+1 starts with a "receipts so far" block listing
+   every call of attempts 1..k with its state and result (brief §6.2). New calls in attempt k+1 are new intents; there
+   is no dedupe by arguments.
+
+The same rule (step 4a) applies when the lease is lost after the `end_turn` commit and the step re-runs on a new
+claim: the finished attempt is never executed a second time.
 
 If an attempt of `(run, n)` is still live in this process (lease lost and regained), `run_turn` first waits for its
 drain (4.3); its token is already revoked, and step 1 then abandons it.
@@ -1214,7 +1330,7 @@ Integration tests (Tests, integration tier) kill the daemon at each named `Crash
 | # | daemon dies … (`CrashPoint`) | state at death | expected outcome after restart |
 |---|---|---|---|
 | C1 | before turn start (`BeforeBeginAttempt`) | step `turn:{n}` open, no attempt row | `turn:{n}` re-runs; attempt 1 starts; same input; no receipts |
-| C2 | after `begin_turn`, before spawn (`AfterBeginAttempt`) | attempt 1 `Starting`, no calls | attempt 1 abandoned, its reservation charged by `settle_orphans`; attempt 2 starts with an empty receipts block |
+| C2 | after `begin_turn`, before spawn (`AfterBeginAttempt`) | attempt 1 `Starting`, no calls | attempt 1 abandoned, its reservation charged by `settle_orphans(Attempt)`; attempt 2 starts with an empty receipts block |
 | C3 | mid-turn, calls done (`TurnAfterToolDone`) | attempt 1 `Running` | attempt 2 receives receipts with results; each recorded effect happened exactly once (`effects.log` count = 1); attempt 2 uses a fresh vendor session (transcript replay) |
 | C4 | while an `Effect` call is `executing` (`DispatchAfterMarker`) | ledger `executing` | call → `indeterminate`; notification; receipt "OUTCOME UNKNOWN … do not repeat without asking the owner"; not re-executed |
 | C5 | while an `IdempotentWrite` is `executing` (`DispatchAfterMarker`) | ledger `executing` | `failed(InterruptedIdempotent)`; receipt says it is safe to repeat |
@@ -1228,13 +1344,19 @@ Integration tests (Tests, integration tier) kill the daemon at each named `Crash
 | C12 | in `exec:{id}` after ledger `done`, before the step result commit (`AfterExecDoneBeforeStepCommit`) | ledger `done` | `exec_unknown:{id}` uses the stored result; no second execution |
 | C13 | while suspended on `answer:{q}` | no compute | waits on; an answer after restart resumes the run once |
 | C14 | during `QuestionService::answer` after the DB commit (`AfterAnswerCommit`) | answer row, promise unsettled | reconciler resolves `answer:{q}`; a second answer returns `AlreadyAnswered` |
-| C15 | during `compact:{n}` (`InCompaction`) | summary not stored | step re-runs; summary stored once (unique on the covered turn range) |
-| C16 | during `scheduled_task` `start_run` (`InStartScheduledRun`) | run row may exist | step re-runs with the same journaled `run_id`; exactly one run per tick |
+| C15 | during `compact:{n}` (`InCompaction`) | summary not stored, summary reservation `open` | step re-runs; the crashed summary call's reservation is `charged_unknown` (startup `AllOpen`, 10.3); the re-run reserves anew; summary stored once (unique on the covered turn range); no `open` reservation remains after the step |
+| C16 | during `scheduled_task` `admit:{tick}`, after the admission commit and before the zaamin start (`InStartScheduledRun`) | run row exists, tick settled `Started` | step re-runs with the same journaled `run_id`; `admit_tick` returns the recorded `Started` and repeats the idempotent zaamin start; exactly one run per tick |
 | C17 | provider child survives the daemon (orphan) | orphan holds an ended attempt's token | orphan's tool calls get 401; spec 05's reaper stops it; no ledger rows from it |
 | C18 | between `approval_settle:{id}` and `exec:{id}`, and the owner revokes the grant / tightens policy while the daemon is down | ledger `approved` | `exec:{id}` re-evaluates (7.5): `failed(ReevalBlocked)` or a new approval; the effect does not run |
 | C19 | after the turn-start budget approval commit, before `turn:{n}` commits (`AfterBudgetApprovalCommit`) | one pending `budget` approval, step `turn:{n}` open | `turn:{n}` re-runs and returns the existing approval (4.2 step 2); exactly one pending budget approval; the run waits on it in `waiting_approval` |
 | C20 | the owner cancels the run while an approved Effect runs in `exec:{id}`, then the daemon dies before the handler returns (no crash point: the test cancels, then kills the daemon while `dev_effect_append` is held open by its `hold_ms` argument, requested from spec 11) | run `cancelled`, ledger `executing`; zaamin finalizes the cancelled run without replaying `exec_unknown:{id}` | the reconciler's orphan repair (10.3) moves the row to `indeterminate`, pushes `call_indeterminate` to the owner; never re-executed |
 | C21 | does not die: the owner cancels the run while an Effect handler is `executing` on the dispatcher path and on the `exec:{id}` path (no crash point: `dev_effect_append` held open by `hold_ms` > `runtime.reconcile_interval`, the reconciler runs at least once, then the handler is released) | run `cancelled`, attempt revoked and out of the `AttemptRegistry`, ledger `executing`, `InflightCalls` entry present | the reconciler skips the run (10.3); the row ends `done` with its result; no `tool_call.indeterminate` event, no `call_indeterminate` notification; `effects.log` count = 1 |
+| C22 | after `end_turn` commits, before the `turn:{n}` step result is recorded (`AfterEndTurnCommit`); run for a `Completed` and for a `QuotaExhausted` outcome | attempt k `finished`, step `turn:{n}` open | `turn:{n}` returns the stored result with `recovered = true` (10.1 step 4a). Exactly one spawn and one `turns` row for (run, n); exactly one reservation, reconciled once; `turns_used` +1 once; the committed `final_text` is byte-identical to the attempt's stored value; `effects.log` unchanged; no new `turn.started` |
+| C23 | does not die: the owner's cancel commits between a call's `allowed` commit and its `Executing` CAS (hook at `DispatchBeforeMarker`; both commit orders tested) | ledger `allowed`, run `cancel_requested_at_ms` set | the row ends `failed(Interrupted)` (by the fenced CAS or by `request_cancel`); no permit minted; `effects.log` count 0 |
+| C24 | between `request_cancel`'s commit and `RunAdmin::cancel` (`AfterCancelCommit`), with the workflow parked on a never-resolved promise and wake hints disabled | run `cancelled` in daromadar, zaamin run `waiting`, `engine_cancelled_at_ms` NULL | the startup reconciler delivers the cancel (`runs_cancel_undelivered`, 10.3) before the worker claims runs; the zaamin run is `cancelled`; no new attempt begins |
+| C25 | does not die: `orphan_executing_calls` with `limit = 1` on a cancelled run with two `executing` rows, one holding a live `InflightCalls` entry and not in the page | one orphan listed, one live handler | only the listed orphan is repaired; the live row ends `done` |
+| C26 | during a `tribunal_review` `reviews` step while the reviewed run has no open attempt (`InTribunalReview`) | reviewer reservations `open` | startup `settle_orphans(AllOpen)` charges them; the step re-runs with new reservations and fresh reviewer `turn_id`s; `run_tokens_reserved` returns to 0 |
+| C27 | does not die: an attempt is abandoned in-process (lease lost and regained) while a reviewer of the same run is live | reviewer reservation `open`, held in the `AuxRegistry` | `settle_orphans(Attempt)` leaves the reviewer reservation `open`; its `reconcile` records the reported usage |
 
 ### 10.3 Startup and periodic reconciler
 
@@ -1243,14 +1365,23 @@ Runs at daemon start and every `runtime.reconcile_interval` (default `"60s"`), n
 Startup only, BEFORE the daemon starts the MCP listener and before the zaamin worker claims runs: every attempt the
 previous process left `starting|running|paused` (found with `RunStore::list_runs` over the non-terminal statuses
 and `cancelled` — a cancel commits before its attempt ends, section 16 — and `TurnStore::list_turns`, filtered by
-state) gets 10.1 steps 1–3 (`TurnStore::abandon_turn`, `settle_orphans`,
-`on_turn_end`). One daemon per user (brief §1) means no such attempt is live. This makes every token of the previous
-process fail lookup before any client can connect (6.1, C17, spec 16 §4.3).
+state) gets 10.1 steps 1–3 (`TurnStore::abandon_turn`, `settle_orphans(Attempt)`, `on_turn_end`); then
+`BudgetStore::settle_orphans(OrphanScope::AllOpen, now)` runs once, before the zaamin worker claims runs and before
+any `try_reserve`. It settles every open reservation the previous process left, including auxiliary ones of runs with
+no open attempt (C15, C26). Then `RunStore::runs_cancel_undelivered` (below) delivers pending cancels. One daemon per
+user (brief §1) means no such attempt or reservation is live. This makes every token of the previous process fail
+lookup before any client can connect (6.1, C17, spec 16 §4.3).
 
 Startup and periodic:
 
+- `RunStore::runs_cancel_undelivered(limit)` (the durable intent `runs.cancel_requested_at_ms IS NOT NULL AND
+  runs.engine_cancelled_at_ms IS NULL`, section 16) → `RunAdmin::cancel(run_id, "owner")` (idempotent; spec 01 §7.1),
+  then `RunStore::mark_engine_cancelled(run, now)`. `Ok`, `AlreadyTerminal` and `RunNotFound` count as delivered; any
+  other error leaves the row for the next pass. At startup this runs before the zaamin worker claims runs (C24).
 - `RunStore::runs_missing_engine_start(older than 30 s)` → `RunAdmin::start` with `run_id` (idempotent), then
-  `mark_engine_started`.
+  `mark_engine_started`. It never starts a run with `cancel_requested_at_ms` set. A crash between start and mark is
+  covered by the undelivered-cancel bullet above, because cancelling a missing run returns `RunNotFound` and counts as
+  delivered.
 - `ApprovalStore::approvals_unresolved_promises` → resolve `approval:<id>`, `mark_promise_resolved`.
 - `NotificationStore::questions_unresolved_promises` (answered questions whose `answer:<id>` was not resolved) →
   resolve the promise (idempotent), `mark_question_promise_resolved`.
@@ -1267,15 +1398,16 @@ Startup and periodic:
   `limit` = 500.
 - Orphaned `executing` rows: `LedgerStore::orphan_executing_calls(limit)` lists `executing` rows of terminal runs.
   A row is orphaned when this process has no `InflightCalls` entry for its call id (6.1); the `AttemptRegistry` is
-  not consulted, because revocation and cancel remove the attempt while its handlers still run. For every run whose
-  listed rows are all orphaned, `LedgerStore::repair_orphan_executing(run, now, emit)` (which repairs every
-  `executing` row of the run) applies the 10.1 step 1 class mapping in ONE transaction with the spec 08 §4.3 events: `Effect` →
+  not consulted, because revocation and cancel remove the attempt while its handlers still run. For each run in the
+  page, `LedgerStore::repair_orphan_executing(run, call_ids, now, emit)`, where `call_ids` is exactly the listed rows
+  of that run that have no `InflightCalls` entry; the store repairs only those ids that are still `executing`, and
+  rows not listed in the page wait for a later pass. It applies the 10.1 step 1 class mapping in ONE transaction with the spec 08 §4.3 events: `Effect` →
   `indeterminate` + a `call_indeterminate` notification; `IdempotentWrite` → `failed(interrupted_idempotent)`; `Read`
   → `failed(interrupted)`. This is the only repair path for a row whose run was cancelled while the handler ran and
   whose daemon then died: zaamin finalizes a cancelled run without replaying the body (spec 01 §5.6, §9.2), so
-  `exec_unknown:{id}` never runs (C20, INV-09). A run with any listed row that still has an `InflightCalls` entry is
-  skipped in this pass (its handler records the real result, C21); its other rows are repaired on a later pass once
-  the entry is gone. Repaired rows owe a receipt; a cancelled run has no next turn, so the notification and the
+  `exec_unknown:{id}` never runs (C20, INV-09). A listed row that still has an `InflightCalls` entry is never passed
+  in `call_ids` (its handler records the real result, C21, C25); the orphans of the same run are repaired in the same
+  pass. Repaired rows owe a receipt; a cancelled run has no next turn, so the notification and the
   console's run view are where the owner sees it.
 - `ScheduleStore::schedules_missing_registration` → register with zaamin (section 15), `mark_schedule_registered`.
 - runs with `engine_started_at_ms` set whose zaamin state is terminal, or whose zaamin row no longer exists (deleted
@@ -1285,8 +1417,11 @@ Startup and periodic:
   `RunService::start`, or a crash between its steps 2 and 3) have no zaamin row by design and are handled only by
   `runs_missing_engine_start` above, never by this repair (spec 13 §10.2 step 4, §10.4; spec 01 §8).
 - scratch sweep: `ScratchSweeper::sweep(live, expired_runs)` empties the per-turn directories `<data>/run/<run>/
-  <turn_no>-<attempt>/` (spec 05 §4.1) of attempts not in the `AttemptRegistry`, keeping only their `stream.jsonl`
-  and `stderr.log`, and removes the whole `<data>/run/<run>/` directory of every run in `expired_runs`: terminal runs
+  <turn_no>-<attempt>-<turn_id>/` (spec 05 §4.1; auxiliary calls use `attempt = 0` and their own `turn_id`) of
+  attempts and auxiliary calls not in `live`, keeping only their `stream.jsonl` and `stderr.log`. `live` is every
+  attempt in the `AttemptRegistry` plus every auxiliary call in flight in this process (tribunal reviewers,
+  compaction), registered by `turn_id` in the `AuxRegistry` for the duration of the call (9.5, 11.6), so the periodic
+  sweep never empties a running auxiliary dir. The sweep also removes the whole `<data>/run/<run>/` directory of every run in `expired_runs`: terminal runs
   whose `finished_at_ms` is older than `now − retention.run_scratch` (daromadar.toml, spec 10 §9.2, default `"7d"`).
   There is no separate raw-stream retention key (spec 05 §4.1).
 
@@ -1411,8 +1546,13 @@ Step `compact:{n}` runs before each turn. If `estimate(B0..B5) > compact_at · (
 0.4), keeping at least `context.recent_turns_min` (default 4) turns verbatim. The summary is an auxiliary tool-less
 model call (router role `summarizer`, D-10) over the rendered turns (already scrubbed; untrusted parts wrapped), with
 fixed instructions: keep owner requests, decisions, approvals, receipts, open questions and artifact ids; drop tool
-output detail. Like a tribunal reviewer it reserves budget against the run with `try_reserve(ReserveRequest {
-turn_id: None, attempt: None, .. })` (spec 07 §12.3) and reconciles that reservation with its usage. Stored with
+output detail. Like a tribunal reviewer (9.5) it first calls `BudgetStore::settle_orphans(OrphanScope::Aux { run_id,
+aux_key, live }, now)` with `aux_key = "compact:<n>"` and `live` = the reservation ids of this key held by executions
+still running in this process (`AuxRegistry`, 9.5), then reserves against the run with `try_reserve(ReserveRequest {
+turn_id: None, attempt: None, aux_key: Some("compact:<n>"), .. })` (spec 07 §12.3), and reconciles that reservation
+with its usage, or releases it if nothing reached the vendor. The call is registered in the `AuxRegistry` (with its
+own `turn_id` from `IdGen`, scratch dir `<turn_no>-0-<turn_id>/`, 10.3) from `try_reserve` until `reconcile` /
+`release` commits. Stored with
 `TranscriptStore::put_summary(run, (from, to), message, emit)` as `messages` kind
 `summary` with `covers_from_turn`/`covers_to_turn` (unique per covered range, so a re-run stores it once), `taint` =
 union of the covered turns; rendered in B4 as "Summary of turns a–b (model-written; may contain untrusted
@@ -1446,7 +1586,10 @@ not the content; audit payload purge is spec 08.
 ## 13. Vendor sessions and failover
 
 `runs.vendor_session` stores spec 05's `VendorSessionRef`. Whether turn n resumes it is decided by spec 05 §4.11's
-`ProviderHarness::resume_verdict(prior, ctx)`; this spec does not restate the rule. The runtime fills spec 05's
+`ProviderHarness::resume_verdict(prior, ctx)`; this spec does not restate the rule. `prior` = `RunRecord.vendor_session`
+(spec 05 `VendorSessionRef`). With no `runs.vendor_session` (first turn, or the field was cleared) the mode is
+`replay` without calling `resume_verdict`. On `Resume`, `TurnRequest.prior_usage_snapshot = prior.usage_snapshot`; on
+`Replay` it is `None`. `turns.session_mode` records the mode the attempt was begun with and never changes. The runtime fills spec 05's
 `ResumeContext` (§3) with the facts only it knows, using spec 05's field names:
 
 - `attempt` (crash-recovery attempts always replay, D-13);
@@ -1455,14 +1598,20 @@ not the content; audit payload purge is spec 08.
 - `previous_turn_id` (no other provider ran a turn in between);
 - `session_in_use` (another live attempt holds the vendor session; never true in v1, one live attempt per run).
 
-`prior.ended_cleanly` is written by the runtime into `runs.vendor_session` at 4.2 step 10: true only when the
-attempt finished `Completed`, `PausedForApproval` or `AskedUser`, was not recovered from a crash and was not ended by
-an interrupt. `resume_enabled` is spec 05's per-provider resume switch (`[providers.<name>] resume`, B16): enabled for
+`prior.ended_cleanly` is written into `runs.vendor_session` by `end_turn` from `AttemptEnd.run_vendor_session` at 4.2
+step 10: true only when the attempt finished `Completed`, `PausedForApproval` or `AskedUser`, was attempt 1 (not
+recovered from a crash) and was not ended by an interrupt. `run_vendor_session.usage_snapshot` is
+`TurnReceipt.usage_snapshot`. **Probe:** P-CL-05 (listed in spec 05 §15): run two `claude -p` turns, the second with
+`--resume <id>`, and compare `result.modelUsage[*]` token counts and `total_cost_usd` between the turns to decide
+whether each is cumulative across processes; record the result as the fixture `claude_resume_cumulative_usage.jsonl`.
+Until it passes, Claude token fields stay `PerProcess`, meaning never differenced against the snapshot (fail closed:
+over-count only). `resume_enabled` is spec 05's per-provider resume switch (`[providers.<name>] resume`, B16): enabled for
 `claude`; `false` for `codex` and `agy` until spec 05's resume probes for them pass (among them the retention probes
 P-CX-05 and P-AG-11 and the session-id **Probe** in the table below). The idle limit is spec 05's single key (§4.11). `Resume` → `SessionDirective::Resume` and `TurnInput::Continue` with
 only B3 (if changed) and B5; `Replay` → `SessionDirective::Fresh` with the full context. A failed resume
-(`ProviderError{SessionUnavailable}`) is handled by the error table (9.1, `RetryReplay`); audit
-`session.resume_failed`.
+(`ProviderError{SessionUnavailable}`) ends that attempt through `end_turn` (outcome `provider_error`), whose
+transaction carries `session.resume_failed`; the error table (9.1) returns `RetryReplay`, which begins a new attempt (in
+the next loop iteration) with `session_mode = replay`. The failed attempt's row is never updated.
 
 | provider | new session | resume | session id source |
 |---|---|---|---|
@@ -1551,19 +1700,20 @@ task, when: At(ms) | Cron(expr), tz, misfire, end_at_ms, created_by_run }`). `sc
 
 `create(binding, spec)`:
 1. Validate: cron with `zaamin_core::cron::CronExpr::parse(expr, tz)` (spec 01 §12) and reject intervals below
-   `schedule.min_interval` (default `"5m"`); `at` must be in the future.
+   `schedule.min_interval` (default `"5m"`); `at` must be in the future; `end_at_ms` as spec 16 validates it.
 2. Kind: `Cron(_)` → `cron`; `At(_)` created by a model call → `followup` (the fired run continues the creating run's
    conversation, origin `Followup`); `At(_)` created by the owner in the console or CLI → `once` (origin
    `Scheduled`, no parent).
 3. Compute the schedule's control MAC (17.6); while the vault is sealed the handler fails with `vault_sealed`
    before any effect (8.3). One transaction: `ScheduleStore::create_schedule(NewSchedule { kind, name, task_text
-   (owner-approved at creation), cron_expr?, time_zone?, due_at_ms?, misfire, overlap = schedule.default_overlap,
-   skill = the creating run's skill, created_by_run_id, created_by_call_id = the schedule_create call,
+   (owner-approved at creation), cron_expr?, time_zone?, due_at_ms?, end_at_ms?, misfire, overlap =
+   schedule.default_overlap, skill = the creating run's skill, created_by_run_id, created_by_call_id = the schedule_create call,
    origin_call_digest = that call's `call_digest`, taint_at_create = runs.taint, trusted_origins_at_create =
    runs.trusted_origins, control_mac }, Emit { audit: [schedule.created] })`. Dedupe on `(workspace,
    origin_call_digest)` (an at-most-once re-execution of the same call returns the existing row, `created = false`)
    and on the live name (same name with a different definition → `ScheduleError::Conflict`). The call id reaches
-   `ScheduleService::create` as a parameter (requested from spec 16).
+   `ScheduleService::create` as a parameter (requested from spec 16). The control MAC covers `overlap` and
+   `end_at_ms` (spec 13 §6.10 `daromadar.schedule.v1`).
 4. Register with zaamin: `cron` → `RunAdmin::schedule(ScheduleSpec { name: "daromadar:<schedule_id>", cron_expr,
    time_zone, workflow_name: "scheduled_task", input: ScheduledTaskInput { schedule_id }, misfire_policy, enabled:
    true, .. })`, which returns zaamin's own `ScheduleId` (spec 01 §12: zaamin generates it and upserts by `name`, so
@@ -1575,14 +1725,14 @@ task, when: At(ms) | Cron(expr), tz, misfire, end_at_ms, created_by_run }`). `sc
    `mark_schedule_registered` is repaired by the reconciler.
 
 The stored instruction carries authority because the owner approved the call that created it (or created it in the
-console). The approval card shows the full instruction text. Runs fired by a schedule start with the creating run's
+console). The approval card shows the full instruction text, the end time and the overlap mode. Runs fired by a schedule start with the creating run's
 taint and trusted origins (3.3). `cancel` → `ScheduleStore::cancel_schedule` (audit `schedule.changed { change:
 cancelled }`) and, after commit, the engine call with the stored id: `cron` → zaamin `JournalStore::
 set_schedule_enabled(&schedules.zaamin_schedule_id, false)` (spec 01 §8, §12; `RunAdmin` has no enable method, so
 the runtime holds the `Arc<dyn JournalStore>` that its `RunAdmin` wraps and uses it only for this call); `once` / `followup` →
 `RunAdmin::cancel(&schedules.zaamin_run_id, "schedule_cancelled")`. A schedule cancelled before registration has no
 engine id and needs no engine call (the reconciler registers only uncancelled rows). A crash between the commit and
-the engine call is healed by `check_tick` (9.2), which repeats the disable for a cancelled cron schedule.
+the engine call is healed by `admit_tick` (9.2), which repeats the disable for a cancelled cron schedule.
 `list` reads `ScheduleStore::list_schedules`. Scheduled and followup runs use only providers eligible for unattended
 runs; if none is eligible the run fails with `NoEligibleProvider` and a notification. The `routing.toml` templates
 ship `allow_unattended = false` for all three subscription providers (spec 05, B5), so until the owner enables one
@@ -1594,8 +1744,11 @@ ship `allow_unattended = false` for all three subscription providers (spec 05, B
 
 1. `RunStore::request_cancel(ws, run, by, now, Emit { audit: [run.finished{status: cancelled}] })` in one
    transaction: `runs.cancel_requested_at_ms`, status `cancelled`; approvals `pending → cancelled`; ledger
-   `pending_approval → cancelled`, `approved → cancelled`, `requested → denied(RunCancelled)`, with the 5.2 events
-   (`tool_call.cancelled`, `tool_call.denied`, `approval.cancelled`) appended by the store; every `open` question of
+   `pending_approval → cancelled`, `approved → cancelled`, `requested → denied(RunCancelled)`, and every `allowed`
+   row of the run that has no `executing` marker → `failed(Interrupted)` (an IdempotentWrite or Effect row whose
+   handler has not yet passed its marker CAS; also a Read row whose handler is running, whose result is then
+   discarded, so a Read result arriving after the cancel is not stored), with the 5.2 events (`tool_call.cancelled`,
+   `tool_call.denied`, `tool_call.failed`, `approval.cancelled`) appended by the store; every `open` question of
    the run → `cancelled` (`responded_at_ms = now`, audit `question.cancelled { notification_id, call_id, reason_code:
    run_cancelled }`, spec 08 §4.3), so a cancelled run's question can no longer be answered; and
    `promise_resolved_at_ms = now` on every approval and question this transaction closes, because no workflow awaits
@@ -1613,9 +1766,18 @@ ship `allow_unattended = false` for all three subscription providers (spec 05, B
    registry (6.1) from before its `executing` CAS until its terminal transition commits. Step 1's revocation removes
    the attempt from the `AttemptRegistry` but leaves those entries, so the repair never touches a row whose handler
    is still running in this process (C21). The attempt's reservation is reconciled when the attempt
-   ends (4.2 step 10); a crash leaves it to `settle_orphans`.
-3. `RunAdmin::cancel(run_id, "owner")` — observed at the workflow's next context operation (spec 01 §5.6).
-4. `RunLifecycle::on_run_terminal(run)`.
+   ends (4.2 step 10); a crash leaves it to `settle_orphans` (10.1/10.3). After step 1 no admitting CAS of the run
+   can commit (cancellation fence, 6.2 step 8, 7.5 step 4), so no new handler starts (C23).
+3. `RunAdmin::cancel(run_id, "owner")`. It is observed at the workflow's next fenced write or context operation
+   (spec 01 §5.6). A workflow about to park on `approval:`, `answer:` or `unseal:` gets `Interrupt::Cancelled` instead
+   of parking (spec 01 §5.6 cancellation fence). This is required because step 1 marks those promises resolved and no
+   reconciler will ever settle them. Then `RunStore::mark_engine_cancelled(run, now)`. `Ok`, `AlreadyTerminal` and
+   `RunNotFound` all count as delivered. Any other error leaves the intent for the reconciler: the durable intent is
+   `runs.cancel_requested_at_ms IS NOT NULL AND runs.engine_cancelled_at_ms IS NULL`, which 10.3's
+   `runs_cancel_undelivered` delivers (C24).
+4. `RunLifecycle::on_run_terminal(run)`: spec 06 §12.1's revoke, close tunnels, drain-or-terminate, then release, so
+   an `executing` handler (not aborted, step 2) finishes or is terminated before its sandbox locks are handed over;
+   its result is still recorded, a terminated Effect as `failed` with outcome unknown.
 5. Cancel schedules owned by the run only if the owner asked (`runs cancel --with-schedules`, requested from spec 09;
    recorded as `run.finished.with_schedules`, spec 08 §4.1).
 6. Notification `run_cancelled`.
@@ -1630,8 +1792,11 @@ conversation as a new run.
 All budget state and limits are spec 07's (`daromadar_policy::BudgetStore`, implemented by `daromadar-store-pg`
 and `MemBudgetStore`). The runtime calls: `view` + `BudgetConfig::check_turn_start` at turn start (4.2 step 2);
 `try_reserve` once per attempt (step 7, `turn_id`/`attempt` set) and once per auxiliary call (compaction 11.6,
-tribunal reviewer 9.5; `turn_id: None, attempt: None`); `reconcile` at attempt end, or `release` when nothing reached the vendor
-(step 10); `settle_orphans` in recovery (10.1); `record_tool_outcome` after each call (6.2); `reset_error_breaker`
+tribunal reviewer 9.5; `turn_id: None, attempt: None, aux_key: Some(..)`); `reconcile(id, usage, &budget_config,
+now_ms)` at attempt end, or `release(id, now_ms)` when nothing reached the vendor (step 10);
+`settle_orphans(Attempt)` in 10.1, `settle_orphans(Aux)` at the start of each auxiliary step,
+`settle_orphans(AllOpen)` once at startup (10.3); `record_tool_outcome(run, class, &budget_config)` after each call
+(6.2); `reset_error_breaker`
 from `RunService::resume`. Tool calls are checked by policy step 2 (hard budget → Deny). `max_turns_per_run` and
 `max_consecutive_tool_errors` are `policy.toml [budgets]` keys.
 
@@ -1661,8 +1826,8 @@ pub enum CommitHint {
 
 - Analytics: each attempt's `end_turn` carries one `llm_turns` outbox record (table spec 08 §14.2; row builder
   `LlmTurnRow::from_turn`, spec 08 §14.3, built in this crate) with provider, usage fields with `source`, latency,
-  compaction flag and `purpose = turn`. Auxiliary calls use `purpose = compaction | tribunal` (spec 08's column
-  values), their own id from `IdGen` as `turn_id`, the `turn_no` they precede or review, and `attempt = 0`
+  compaction flag and `purpose = turn`. Auxiliary calls use `purpose = compaction | tribunal_review` (spec 08's column
+  values), their own id from `IdGen` as `turn_id` (for a reviewer, its `ReviewerSlot.turn_id`, 9.5), the `turn_no` they precede or review, and `attempt = 0`
   (`LlmTurnRow::from_auxiliary`); the record is inserted in the transaction that reconciles their budget
   reservation (spec 08 §15.1 rule 1).
 - Spans (spec 08 §12.3): S0 run root recorded at termination; S1 `daromadar.run.segment` from claim to park or
@@ -1674,16 +1839,23 @@ pub enum CommitHint {
 ```rust
 #[async_trait::async_trait]
 pub trait RunLifecycle: Send + Sync {          // implemented by daromadar-daemon over daromadar_sandbox::SandboxManager
-    async fn on_turn_end(&self, attempt: &AttemptRef);   // releases sandbox locks held by the attempt (spec 06 §12.1)
+    /// Spec 06 §12.1: revoke the attempt's holder, close its tunnels, drain-or-terminate its handlers, then release
+    /// the sandbox locks it holds.
+    async fn on_turn_end(&self, attempt: &AttemptRef);
+    /// The same sequence for the holder of a post-turn execution (`exec:{id}`, 7.5); idempotent.
+    async fn on_exec_end(&self, run: RunId, call_id: CallId);
     async fn on_run_parked(&self, run: RunId);           // starts sandbox idle-stop timers
-    async fn on_run_terminal(&self, run: RunId);         // removes run-scoped sandbox resources
+    async fn on_run_terminal(&self, run: RunId);         // same sequence for every holder of the run, then removes run-scoped resources
 }
 pub struct AttemptRef { pub workspace_id: WorkspaceId, pub run_id: RunId, pub turn_id: TurnId, pub attempt: u32 }
 ```
 
 The daemon implements `RunLifecycle` over spec 06's `SandboxLifecycle` (implemented by `SandboxManager`), mapping
-`AttemptRef` to spec 06's `RunHolder { run_id, turn_id, attempt }`; this crate never names a sandbox type (A8).
-Called at 4.2 step 10, 10.1 step 3, the status steps that park a run (3.2), `finish:{n}` and section 16. Sandbox locks
+`AttemptRef` to spec 06's `RunHolder { run_id, op: HolderOp::Turn { turn_id, attempt } }` and `on_exec_end(run,
+call_id)` to `SandboxLifecycle::on_exec_end(&RunHolder { run_id, op: HolderOp::Exec { call_id } })`; this crate never
+names a sandbox type (A8). Called at 4.2 step 10, 10.1 steps 3 and 4a, 7.5 (`on_exec_end`), the status steps that
+park a run (3.2), `finish:{n}` and section 16. A release always follows the drain, so a handler that outlives its
+attempt never shares a sandbox with the next holder. Sandbox locks
 themselves are an in-process keyed mutex in the sandbox layer (spec 06 §12.1), not zaamin locks: zaamin locks are
 workflow-context operations and cannot be taken from inside a step closure (spec 01 §5.5). They are lost on restart,
 which is safe because the boot reaper removes every container.
@@ -1693,14 +1865,18 @@ which is safe because the boot reaper removes every container.
 `RuntimeConnectAuthorizer` implements spec 06's `ConnectAuthorizer` (the only egress trait; spec 06 has no
 `HopAuthorizer`, because `http_request` never follows redirects). It is the connect check of the proxy (sources
 `Workspace`, `Browser`) and of spec 06's `HttpClient` (sources `DaemonTool` for `http_request`, `Provider` for
-`api:*` traffic), called once per dial candidate:
+`api:*` traffic), called once per dial candidate of each proxy connection and of each HttpClient request or hop
+(spec 06 §7.1: HttpClient never reuses a connection, so every request is evaluated with its own run, source and
+method):
 
 - `authorize(req)`: identifies the run from `req.holder`, loads `RunPolicyState` (taint, `tainted_at_ms`,
   `trusted_origins`, `workspace_origins`), `BudgetView` and `GrantStore::candidates`, builds spec 07's `EvalInput`
   (action `egress_connect`, resource `Origin::"<origin>"`, `ResourceBinding::Connection`, context field names exactly
   as spec 07 §3/§4.2 list them; `ConnSourceTag` mapped one to one onto spec 07's `ConnSource`) and calls
   `PolicyEngine::evaluate_connection`, mapping `ConnVerdict` to `ConnectDecision` (spec 06 §6.6 step 3). Spec 07
-  computes `destination_trusted` from `trusted_origins` and, for `source = workspace` only, `workspace_origins`. On
+  computes `destination_trusted` from `trusted_origins`, the active policy's `[trust].tool_origins` and, for `source =
+  workspace` only, `[trust].origins` and `workspace_origins` (spec 07 §10.4 classes 3, 3w, 5); classes 3 and 3w are
+  never stored on the run (the run-seeding table of 3.3 is unchanged). On
   `Ask` it opens (or reuses) the run's pending egress approval for that origin (7.1, kind `egress`).
 - `before_first_byte(req)`: for `source = Workspace` (OCI or Seatbelt workspace driver) calls
   `RunStore::record_workspace_connection(run, origin, project_volume, now, emit)` (spec 13 §10.5), which in ONE transaction under the run lock appends the origin
@@ -1711,20 +1887,9 @@ which is safe because the boot reaper removes every container.
   `Browser`, `DaemonTool` and `Provider` it is a no-op returning `Ok` (taint for those comes from the dispatcher when
   the result is released, spec 06 §6.6).
 
-`RuntimeSandboxTrust` (module `sandbox_trust`) implements spec 06 §12.2's `SandboxTrustStore` over `ControlStore`
-(re-exported by `daromadar-tools`, so this crate names no sandbox type):
-
-| `SandboxTrustStore` method | spec 13 call |
-|---|---|
-| `volume_taint(ws, volume)` | `VolumeTrustStore::volume_trust` → its `taint`, or empty when no record exists |
-| `taint_run(run, bits)` | `RunStore::add_run_taint(run, bits, now, emit)` (only grows) |
-| `forget_volume(ws, volume)` | `VolumeTrustStore::forget_volume` |
-| `mark_volume_trusted(ws, volume, by, via)` | `VolumeTrustStore::mark_volume_trusted` with spec 08's `sandbox.volume_marked_trusted { via }` in `emit`; a non-owner `by` → `Forbidden` |
-| `run_is_active(run)` | `RunStore::run` → false when the run is terminal or unknown |
-
-Store errors map to `SandboxError::TrustStore(<method name>)` (no detail). The tainted-write rule of spec 06 §12.2
-(union the run's taint into the volume record with the `executing` marker) is the dispatcher's
-`CallTransition::Executing { volume_taint }` (6.2 step 8), not this port.
+`SandboxTrustStore` (spec 06 §12.2) is implemented by `daromadar-daemon` over spec 13's `VolumeTrustStore` and
+`RunStore`; the runtime neither calls nor implements it (A8, spec 00 R6). The tainted-write rule is the dispatcher's
+`CallTransition::Executing { volume_taint }` (6.2 step 8).
 
 ### 17.5 Crash-injection seam
 
@@ -1740,15 +1905,26 @@ pub enum CrashPoint {
     // crash matrix points (10.2)
     BeforeBeginAttempt, AfterBeginAttempt, DispatchAfterMarker, DispatchAfterEffect, InInlineWait, AfterPauseCommit,
     AfterDecisionCommit, AfterExecStepMarker, AfterExecDoneBeforeStepCommit, AfterAnswerCommit, InCompaction,
-    InStartScheduledRun, AfterBudgetApprovalCommit,
+    InStartScheduledRun, AfterBudgetApprovalCommit, AfterEndTurnCommit, DispatchBeforeMarker, AfterCancelCommit,
+    InTribunalReview,
 }
 pub struct Crashed(pub CrashPoint);
 pub trait CrashPoints: Send + Sync {
     /// NoCrashPoints (production): always Ok. Fast-tier fake: Err(Crashed) for the armed point, which drops the
-    /// in-memory worker. AbortingCrashPoints (daromadar-daemon, feature `dev-tools` only): std::process::abort().
+    /// in-memory worker, or (for interleaving cases such as C23) runs a registered hook and returns Ok.
+    /// AbortingCrashPoints (daromadar-daemon, feature `dev-tools` only): std::process::abort().
     fn hit(&self, point: CrashPoint) -> Result<(), Crashed>;
 }
 ```
+
+The points added for C22–C27 are: `AfterEndTurnCommit` (4.2 step 10, after the `end_turn` commit),
+`DispatchBeforeMarker` (6.2 step 8, after the `allowed` commit and before the `Executing` CAS), `AfterCancelCommit`
+(section 16, after `request_cancel` commits and before `RunAdmin::cancel`) and `InTribunalReview` (inside step
+`reviews`, after the reviewer reservations, 9.5). They are a requested addition to spec 11's seam (§3.4). C23, C25
+and C27 need no daemon death and run in the fast tier only (C23 through a hook at `DispatchBeforeMarker`).
+C22–C25 exercise M2 code (turn commit, dispatch, cancel). The auxiliary-reservation rows, with the
+`run_tokens_reserved = 0` / hard-limit assertions, are C15 (compaction, `InCompaction`) and C26/C27 (tribunal,
+`InTribunalReview`); spec 11 schedules them with the compaction and tribunal milestones.
 
 The armed point comes from `[dev] crashpoint` or `DAROMADAR_CRASHPOINT` (spec 11), honoured only in a binary built
 with `dev-tools` (spec 00 R8). There is no other crash variable and no other test-only tool: the durable fake
@@ -1798,8 +1974,10 @@ digests it signs are unchanged by a rotation, so the rows it wrote verify under 
 | skill | registration (14) | `verify:{k}` (9.1): content digest recomputed from `manifest` + `body`, then the MAC; `load_pinned_skill` before every attempt (content digest only) | registration refused; the run parks as above (the content check still runs first) | run `failed(IntegrityCheckFailed)` (a mismatch found by `load_pinned_skill` → `Abort(IntegrityCheckFailed)`); `audit_alert` |
 
 `verify_control_rows(run, skill: Option<SkillPin>)` checks the run's pinned skill row and, for
-`Scheduled`/`Followup` runs, the schedule row and that the run's `owner_input` content equals the schedule's task
-text. Runs without a skill or schedule return `Verified` without touching the vault. The skill check is, in order
+`Scheduled`/`Followup` runs, the schedule row (its MAC covers `overlap` and `end_at_ms`) and that the run's
+`owner_input` content equals the schedule's task text; for a cron tick run it also requires `end_at_ms IS NULL OR
+tick_ms < end_at_ms` on the MAC-verified row, else `Integrity::Invalid` (a tampered row cannot extend the schedule,
+9.2). Runs without a skill or schedule return `Verified` without touching the vault. The skill check is, in order
 (the first failure decides):
 
 1. Load the row with `SkillStore::skill_by_digest(ws, pin.digest)`; require `skill_id = pin.skill_id`.
@@ -1870,23 +2048,23 @@ What the runtime requires of spec 13's methods:
 | 4.2 step 8 | `TurnStore::mark_turn_running(turn, pid, now)` | `starting → running` at spawn; on an attempt already `paused` (a call in the `starting` window paused it) writes only `provider_pid` and `running_at_ms` (new `change_seq`) and keeps `state = 'paused'`; on `finished` / `abandoned` a no-op returning the record |
 | 6.1 | `TurnStore::turn_by_mcp_token(&hash)` | only attempts in state `starting`, `running` or `paused`, unrevoked, unexpired by the store clock (A2) |
 | pause | `TurnStore::set_turn_paused(turn, PauseReason, now, emit)`, and the pause inside `park_call_for_approval` / `record_question` | from `starting` or `running` to `paused` (spec 13 §7.2); first reason wins; returns the stored reason to every caller |
-| 4.2 steps 7, 10 | `TurnStore::end_turn(turn, AttemptEnd, emit)` | `AttemptEnd { outcome: AttemptOutcome, usage, vendor_session, end_kind }` (4.1; spec 05's `TurnEnd` is never a store input); outcome, usage, vendor session, token revoked, receipts owed for (d) of 11.5; `turns_used + 1` when the outcome is not `not_started` and no other attempt of the same `(run_id, turn_no)` is already counted (under the run lock: `NOT EXISTS` another `finished` attempt of that `turn_no` with outcome `<> 'not_started'`), so each `turn_no` counts once whichever attempt finishes it and a replayed `end_turn` changes nothing (4.1); `abandon_turn` never counts; `NotStarted` from `starting` writes `usage_source = 'unavailable'`, is not counted in `turns_used` and takes no `llm_turns` outbox row |
+| 4.2 steps 7, 10 | `TurnStore::end_turn(turn, AttemptEnd, emit)` | `AttemptEnd` is spec 13 §12's struct (outcome, outcome_detail, usage, vendor_session, end_kind, model, exit_code, ttft_ms, latency_ms, compacted, cost_estimate_usd_micros, now, run_vendor_session, step_result); this spec does not redefine it (4.1; spec 05's `TurnEnd` is never a store input); outcome, usage, vendor session, token revoked, stores `step_result` (returned by 10.1 step 4a), writes `runs.vendor_session` from `run_vendor_session` when `Some`, receipts owed for (d) of 11.5; `turns_used + 1` when the outcome is not `not_started` and no other attempt of the same `(run_id, turn_no)` is already counted (under the run lock: `NOT EXISTS` another `finished` attempt of that `turn_no` with outcome `<> 'not_started'`), so each `turn_no` counts once whichever attempt finishes it and a replayed `end_turn` changes nothing (4.1); `abandon_turn` never counts; `NotStarted` from `starting` writes `usage_source = 'unavailable'`, is not counted in `turns_used` and takes no `llm_turns` outbox row |
 | 4.3, 16 | `TurnStore::revoke_turn_token(turn, now)` | lease loss; live attempt of a cancelled run |
 | 10.1, 10.3 | `TurnStore::abandon_turn(turn, now, emit)`, once per open attempt | attempt `abandoned`, token revoked, the 10.1 step 1 ledger repair and approval cancels in ONE transaction; returns `AbandonReport` |
 | 10.3 | `RunStore::list_runs`, `TurnStore::list_turns` | open attempts left by the previous process |
 | 11.5 | `TranscriptStore::put_turn_input(run, turn_no, message, receipts, emit)` | unique per `(run, turn_no)`; marks `receipt_turn_no` in the same transaction; replay returns the first row |
 | 11.6 | `TranscriptStore::put_summary(run, covers, message, emit)` | unique per covered range; replay returns the existing row |
-| 6.2, 7.5 | `LedgerStore::insert_call` / `transition_call(call, from, CallTransition, now, emit)` | dedupe `(turn_id, vendor_call_id)`; CAS on `from`, checked with `can_transition`; `Executing` compares its `basis: RecheckBasis` with `runs` and the listed grants under the run lock (`StaleState { entity: "recheck_basis" }`, nothing written), consumes once-grants, and for an `Effect` refuses a marker whose audit append detected a head mismatch (`StaleState { entity: "audit_chain" }`); `Done` extends run taint in the same transaction |
-| 10.3 | `LedgerStore::orphan_executing_calls(limit)`, `repair_orphan_executing(run, now, emit)` | terminal run only; every `executing` row → the 10.1 step 1 class mapping with its spec 08 events and `call_indeterminate` notifications, one transaction; idempotent; the runtime calls it only for a run none of whose `executing` rows has an `InflightCalls` entry in this process (6.1) |
+| 6.2, 7.5 | `LedgerStore::insert_call` / `transition_call(call, from, CallTransition, now, emit)` | dedupe `(turn_id, vendor_call_id)`; CAS on `from`, checked with `can_transition`; every admitting move (`Requested→Allowed`, `Allowed→Executing`, `Approved→Executing`) applies the cancellation fence under the run lock (run non-terminal, `cancel_requested_at_ms IS NULL`; for an in-turn call also the newest attempt, `starting\|running\|paused`, token unrevoked) and otherwise writes nothing and returns `StaleState { entity: "run_cancelled" \| "attempt_ended" }` (6.2 step 8); `Executing` compares its `basis: RecheckBasis` with `runs` and the listed grants under the run lock (`StaleState { entity: "recheck_basis" }`, nothing written), consumes once-grants, and for an `Effect` refuses a marker whose audit append detected a head mismatch (`StaleState { entity: "audit_chain" }`); `Done` extends run taint in the same transaction |
+| 10.3 | `LedgerStore::orphan_executing_calls(limit)`, `repair_orphan_executing(run, call_ids, now, emit)` | terminal run only; exactly the passed `call_ids` that are still `executing` → the 10.1 step 1 class mapping with their spec 08 events and `call_indeterminate` notifications, one transaction; other rows untouched; idempotent; the runtime passes only listed rows without an `InflightCalls` entry in this process (6.1) |
+| 10.3, 16 | `RunStore::runs_cancel_undelivered(limit)`, `mark_engine_cancelled(run, now)` | rows with `cancel_requested_at_ms IS NOT NULL AND engine_cancelled_at_ms IS NULL`; `mark_engine_cancelled` sets `engine_cancelled_at_ms` once (idempotent); `runs_missing_engine_start` excludes rows with `cancel_requested_at_ms` set |
 | 11.5 | `LedgerStore::owed_receipts`, `annotate_call` | `receipt_required AND receipt_turn_no IS NULL`; an annotation makes the receipt owed again |
 | 7.1–7.5 | `ApprovalStore::create_approval`, `park_call_for_approval`, `decide_approval`, `settle_approval`, `reapprove_call`, `mark_promise_resolved`, `approvals_unresolved_promises`, `approvals_for_run`, `expire_stale_egress_cards(now, limit)`, `attach_tribunal_advisory` | kinds `tool` / `budget` / `egress`; `create_approval` for egress first expires a stale pending card of the same (run, origin) (7.1); `expire_stale_egress_cards` settles pending egress cards past their deadline as `expired` with `approval.expired`; `decide_approval` touches only approvals and grants, rejects non-owner actors, compares the deadline with the DB clock, stores `DecideApproval.control_mac`, writes `settled_at_ms = DecideApproval.now` (never `db_now_ms()`) and `decided_by_actor_id` / `decided_via` verbatim, so the §6.10 digest recomputed from the row equals the one the runtime signed (7.3 step 2); `settle_approval` moves the ledger (7.4 step 2); `reapprove_call` (`exec:{id}` after `NeedsNewApproval`) inserts the new pending approval and moves `approved → pending_approval` in one transaction |
 | 8.1 | `NotificationStore::record_question`, `insert_notification` (`notify_user`), `answer_question`, `settle_question`, `open_questions`, `questions_unresolved_promises`, `mark_question_promise_resolved` | dedupe `source_call_id`; `trust` + `source_taint` immutable; one answer per question; `answer_question` returns `Closed` when the question is not `open` or its run is terminal; `settle_question(Expired)` carries `question.expired` in its `emit` (8.1) |
 | 14 | `SkillStore::upsert_skill(s, emit)`, `approve_skill(ws, id, by, mac, now, emit)`, `set_skill_enabled(ws, id, enabled, mac, now, emit)`, `skill_by_digest` | key `(workspace, name, version)`; `upsert_skill` stores `manifest` as the JSON form of `SkillManifest`, `body` verbatim, `allowed_tools` / `declared_domains` copied from the manifest and `content_digest = skill_digest(manifest, body)` (14), so 17.6's recomputation holds for every honest row; `approve_skill` and `set_skill_enabled` store the passed `daromadar.skill.v1` control MAC (17.6) in the same update; `set_skill_enabled`'s `emit` is `skill.enabled_changed` (14) |
-| 15 | `ScheduleStore::create_schedule`, `cancel_schedule`, `mark_schedule_registered(id, zaamin_run, zaamin_schedule, now)`, `schedules_missing_registration`, `record_tick` | dedupe `(workspace, origin_call_digest)` and live name; stores `kind`, `overlap`, `taint_at_create`, `trusted_origins_at_create`, `control_mac`; `mark_schedule_registered` stores `zaamin_schedule_id` (kind `cron`, the id `RunAdmin::schedule` returned) or `zaamin_run_id` (kinds `once` / `followup`); `zaamin_schedule_id` is immutable once set (`schedules_guard`) |
-| 16 | `RunStore::request_cancel(ws, run, by, now, emit)` | performs the section 16 step 1 moves in its transaction (approvals, ledger, `open` questions → `cancelled` with `question.cancelled`, `promise_resolved_at_ms = now` on every approval and question it closes); leaves `executing` rows untouched |
+| 9.2, 15 | `ScheduleStore::create_schedule`, `cancel_schedule`, `mark_schedule_registered(id, zaamin_run, zaamin_schedule, now)`, `schedules_missing_registration`, `enqueue_tick`, `admit_tick`, `record_tick` | dedupe `(workspace, origin_call_digest)` and live name; stores `kind`, `overlap`, `end_at_ms`, `taint_at_create`, `trusted_origins_at_create`, `control_mac`; `enqueue_tick(id, tick_ms, now)` inserts the `schedule_ticks` row `(schedule_id, tick_ms, state = pending)` idempotently (an existing row is left unchanged); `admit_tick` makes the 9.2 decision (rules 1-6, including `max_queued`) under `SELECT … FOR UPDATE` on the schedule row, settles the tick and updates the schedule's last-tick columns in the same transaction (for `Started` it also inserts the run row), and writes nothing on `Wait`; a settled tick returns its recorded decision; `record_tick` records only outcomes decided outside `admit_tick` (`failed`); `mark_schedule_registered` stores `zaamin_schedule_id` (kind `cron`, the id `RunAdmin::schedule` returned) or `zaamin_run_id` (kinds `once` / `followup`); `zaamin_schedule_id` is immutable once set (`schedules_guard`) |
+| 16 | `RunStore::request_cancel(ws, run, by, now, emit)` | performs the section 16 step 1 moves in its transaction (approvals, ledger including `allowed` rows without an `executing` marker → `failed(Interrupted)`, `open` questions → `cancelled` with `question.cancelled`, `promise_resolved_at_ms = now` on every approval and question it closes); leaves `executing` rows untouched; the durable cancel intent is `cancel_requested_at_ms IS NOT NULL AND engine_cancelled_at_ms IS NULL` until step 3's `mark_engine_cancelled` |
 | 3.2 | the terminal transaction of `finish:{n}` / `finish:internal` / the reconciler repair | also cancels the run's pending egress cards with `approval.cancelled { reason_code: run_finished }` |
 | 17.4 `before_first_byte` | `RunStore::record_workspace_connection(run, origin, project_volume, now, emit)` | spec 13 §10.5: `workspace_origins` (clean run only), run `FILE_FROM_NETWORK` and volume `FILE_FROM_NETWORK` in one transaction; never touches `trusted_origins` |
-| 17.4 `SandboxTrustStore` | `VolumeTrustStore::volume_trust`, `mark_volume_trusted`, `forget_volume`; `RunStore::add_run_taint`, `run` | as the 17.4 mapping table |
 
 Contract cases this spec requires in spec 13's macro, in addition to spec 13's own: `pause_first_wins`,
 `abandon_repairs` (10.1 mapping per class; repaired rows owe receipts), `turn_input_idempotent`,
@@ -1900,7 +2078,13 @@ without `wait` → `Constraint`; with it, `wait_key` / `wait_deadline_ms` stored
 `recheck_basis_stale_writes_nothing` (taint grown, origin counts changed, a listed grant revoked or expired → each
 `StaleState { entity: "recheck_basis" }` with no row change), `repair_orphan_executing_per_class` (terminal run;
 Effect → `indeterminate` + notification, IdempotentWrite → `failed(interrupted_idempotent)`, Read →
-`failed(interrupted)`; non-terminal run untouched), `egress_card_expired_then_replaced`,
+`failed(interrupted)`; non-terminal run untouched; an `executing` row not in `call_ids` untouched),
+`admitting_cas_fenced_by_cancel` (each of `Requested→Allowed`, `Allowed→Executing`, `Approved→Executing` after
+`request_cancel`, and the in-turn moves after the attempt ended → `StaleState { entity: "run_cancelled" |
+"attempt_ended" }`, nothing written), `cancel_closes_allowed_rows` (`allowed` without marker → `failed(interrupted)`;
+`executing` untouched), `end_turn_stores_step_result` (the stored `step_result` and `runs.vendor_session` read back
+verbatim), `admit_tick_one_start_under_skip` (concurrent `admit_tick` calls for different ticks of one `skip`
+schedule: exactly one `Started`), `egress_card_expired_then_replaced`,
 `finish_cancels_pending_egress_cards`, `pause_from_starting` (`set_turn_paused`, `park_call_for_approval` and
 `record_question` on a `starting` attempt → `paused`), `mark_running_after_pause_keeps_paused` (pid and
 `running_at_ms` written, state stays `paused`; on `finished` / `abandoned` a no-op), `end_turn_not_started_from_starting`
@@ -1940,6 +2124,8 @@ reserve_output_tokens = 16000
 [schedule]
 min_interval = "5m"
 default_overlap = "skip"     # skip | queue | allow
+queue_poll = "30s"           # overlap = queue: re-admission interval of a waiting tick (9.2)
+max_queued = 10              # overlap = queue: a tick whose queue position exceeds this is skipped (queue_full, 9.2 rule 5)
 
 [tribunal]                   # reviewers, quorum, timeout: routing.toml [tribunal] (spec 05 §11)
 enabled = false
@@ -1986,6 +2172,7 @@ pub enum RuntimeError {
     #[error("not authorised")] Forbidden,
     #[error("vault is sealed")] VaultSealed,             // a control MAC must be signed (17.6)
     #[error("control row integrity check failed: {0:?}")] Integrity(ControlTable),   // load_pinned_skill (17.6)
+    #[error("finished attempt has no stored step result")] StepResultMissing,        // 10.1 step 4a
     #[error("skill: {0}")] Skill(#[from] SkillError),
     #[error("invalid schedule: {0}")] InvalidSchedule(String),
     #[error("provider: {0}")] Provider(String),   // class name only, never vendor output
@@ -2009,7 +2196,9 @@ Error strings never contain prompt text, tool arguments, tool output or secret m
 Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaamin-core, `MemControlStore`,
 `MemGrantStore` and `MemBudgetStore` from daromadar-policy, simulated clock, a `ScriptedHarness` test double of spec
 05's `ProviderHarness` covering both tool paths (MCP-style calls through `TurnCredentials` + dispatcher, and
-`ToolExposure::InProcess`), fake policy and fake tools; no I/O):
+`ToolExposure::InProcess`), fake policy and fake tools; no I/O). Context-assembly and dispatcher tests get
+`MemoryService` from `daromadar_memory::MemoryService::in_memory_for_tests` (a dev-dependency edge with feature
+`test-util`):
 
 - `ledger::table_exhaustive` — all 12×12 pairs × 3 classes against table 5.2.
 - `ledger::audit_event_per_edge` — every row of table 5.2 emits exactly the spec 08 §4.3/§4.4 strings listed there;
@@ -2036,7 +2225,14 @@ Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaa
   `client_cancel_aborts_read_not_effect`, `record_tool_outcome_called_per_call`, `api_and_mcp_paths_same_rows`
   (SEC-DSP-04), `mcp_call_without_vendor_id_not_deduplicated`, `scrubber_hit_redacts_keeps_ledger_state`,
   `spans_match_spec08_catalog` (`RecordingTelemetry`: S4 parented under the attempt's S2, S5, S6, S9),
-  `commit_hint_after_each_commit` (fake `CommitObserver`; no hint before the commit).
+  `commit_hint_after_each_commit` (fake `CommitObserver`; no hint before the commit),
+  `cancel_between_allowed_and_marker_fails_interrupted` (C23 in-process, both commit orders: no permit, no handler
+  call), `cancel_closes_allowed_read_and_discards_result`, `cancel_during_inline_wait_fenced` (the inline
+  `Requested→Allowed` / `Allowed→Executing` CASes after `request_cancel` → `denied(run_cancelled)` /
+  `failed(interrupted)`), `ordinary_allow_with_once_discharge_is_internal_error` (a fake policy returning an `Allow`
+  whose `discharged` list names a once grant → `failed(reeval_blocked)`, `blocked_by = grant_unavailable`),
+  `sealed_hold_mid_attempt_pauses_vault_sealed` (the hold set by a sealed reload while an attempt runs: the next call
+  pauses the attempt `VaultSealed` and returns VAULT_SEALED without a policy evaluation).
 - integrity: `audit_mismatch_denies_effect_only` (Read and IdempotentWrite still run; DENIED `audit_integrity`),
   `audit_mismatch_blocks_approved_effect_exec`, `acknowledged_mismatch_reenables_effects`,
   `decide_allow_while_sealed_refused_deny_allowed`, `approval_mac_tampered_fails_reeval_blocked`,
@@ -2074,7 +2270,10 @@ Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaa
   "recheck_basis" }` four times: 3 repeats of steps 1–4, then `Blocked`; no permit minted, no handler call; a stale
   result followed by `Proceed` executes once), `sibling_taint_between_eval_and_cas_seen`,
   `dispatcher_plain_allow_stale_basis_reevaluates`, `stale_egress_card_expired_and_replaced`,
-  `finish_cancels_pending_egress_cards`.
+  `finish_cancels_pending_egress_cards`, `once_grant_not_shared_by_identical_sibling` (two calls with distinct
+  `call_id` and identical arguments and binding in one attempt; the owner answers `AllowOnce` on A during its inline
+  wait; B, dispatched after the grant insert and before A's `Executing` commit, gets Ask; Read and Effect variants;
+  A executes once; exactly one `grant.consumed`).
 - workflow (`agent_run` on MemJournal): `completed_single_turn`, `paused_then_approved_receipt_next_turn`,
   `paused_then_rejected_feedback_next_turn`, `expired_unattended`, `asked_user_answer_next_turn`,
   `ask_user_timeout_notice`, `approvals_and_question_same_attempt`, `quota_reroute_replays_transcript`,
@@ -2087,7 +2286,13 @@ Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaa
   deadline; no status write violates the spec 13 `runs` CHECK), `approval_queue_parks_before_each_await` (two
   approvals plus a re-approval: `waiting_approval` with the right key before each await, `running` after each
   wake), `exec_unseal_wake_sets_running_before_retry`, `question_then_breaker_distinct_status_steps`,
-  `on_unsealed_resolves_exact_wait_key` (`unseal:{n}`, `unseal:init:{k}`, `unseal:exec:{id}:{u}`).
+  `on_unsealed_resolves_exact_wait_key` (`unseal:{n}`, `unseal:init:{k}`, `unseal:exec:{id}:{u}`),
+  `finished_attempt_not_rerun` (MemJournal returns `LeaseLost` from `record_step_result` after `end_turn`; on
+  reclaim `turn:{n}` returns the stored `step_result` with `recovered = true`, and the harness fake's `execute_turn`
+  was called once), `sealed_policy_hold_parks_before_turn` (`sealed_hold()` set: `NoRoute(Unseal)`, status
+  `waiting_unseal` on `unseal:{n}`, no attempt row; `on_unsealed` resumes the run), `cancel_before_park_interrupts`
+  (cancel requested after the last lease renewal: the workflow gets `Interrupt::Cancelled` instead of parking on
+  `approval:` / `answer:` / `unseal:`).
 - termination and reconciler: `terminal_run_readable_after_zaamin_rows_deleted` (MemJournal retention 0 after
   finish; console-facing reads still succeed), `missing_zaamin_row_repaired_engine_terminal` (engine start
   recorded), `unstarted_run_not_repaired_as_engine_terminal` (`create_run`, no zaamin start: reconcile at age < 30 s
@@ -2105,9 +2310,20 @@ Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaa
   arrives), `cancel_during_dispatcher_effect_records_done` (C21 in-process: cancel during an MCP-path Effect held
   past a reconciler pass; the row ends `done`, no `tool_call.indeterminate`, no `call_indeterminate`),
   `lease_lost_drains_inflight_calls_of_attempt`,
-  `reconciler_expires_stale_egress_cards`, `followup_with_deleted_parent_starts_without_parent`.
+  `reconciler_expires_stale_egress_cards`, `followup_with_deleted_parent_starts_without_parent`,
+  `undelivered_cancel_delivered_by_reconciler` (C24 in-process; `Ok`, `AlreadyTerminal` and `RunNotFound` mark it
+  delivered, other errors leave it), `missing_engine_start_skips_cancelled_run`, `orphan_repair_only_listed_ids` (C25),
+  `post_turn_exec_has_own_holder_and_releases_locks` (fake `RunLifecycle`: `on_exec_end(run, call_id)` after the
+  terminal transition, after a failed CAS, and in `exec_unknown:{id}` / `exec:{id}:r1`),
+  `cancel_with_executing_workspace_handler_drains_before_lock_handover` (fake `RunLifecycle` records that the drain
+  precedes the release; the handler's result is recorded), `next_run_cannot_reuse_previous_run_browser_tunnel` (fake
+  sandbox: after `on_run_terminal` the previous holder's tunnels are closed before the next run takes the profile).
+- budgets on crash: `aux_reservation_crash_settled` (C15/C26 in-process: an auxiliary reservation left `open` by a
+  dropped worker is charged by startup `settle_orphans(AllOpen)`; the re-run reserves anew; no `open` reservation
+  remains), `attempt_settlement_spares_live_aux` (C27: `settle_orphans(Attempt)` during a live reviewer leaves its
+  reservation `open`).
 - replay crash simulation on MemJournal (a fake `CrashPoints` returns `Err(Crashed)` at the armed point and drops
-  the in-memory worker; MemJournal and MemControlStore survive): C1–C16, C18 and C19 assertions from 10.2.
+  the in-memory worker; MemJournal and MemControlStore survive): C1–C16, C18, C19 and C22–C27 assertions from 10.2.
 - questions: `question_id_is_notification_id`, `answer_promise_name`, `second_answer_already_answered`,
   `tainted_run_question_and_notice_marked_untrusted`, `answer_timeout_emits_question_expired` (once, also on
   replay), `cancel_closes_open_question_emits_question_cancelled` (a later answer → `Closed`, no promise resolve),
@@ -2121,7 +2337,11 @@ Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaa
   `receipts_format_golden`, `history_excludes_abandoned_attempts`, `tool_names_bare_in_guide`.
 - sessions: `resume_context_fields` (each runtime-owned condition forces `Replay` through spec 05's
   `resume_verdict`), `resume_failure_falls_back_to_replay`, `resume_switch_default_claude_only` (codex and agy
-  replay while their `resume` switch is false), `ended_cleanly_false_after_recovery_or_interrupt`.
+  replay while their `resume` switch is false), `ended_cleanly_false_after_recovery_or_interrupt`,
+  `end_turn_writes_run_vendor_session` (the next turn's `prior` is the stored `VendorSessionRef`; `NotStarted` leaves
+  it unchanged), `no_vendor_session_replays_without_verdict`, `resume_passes_prior_usage_snapshot` (`Resume` → the
+  snapshot; `Replay` → `None`), `resume_failure_new_attempt_mode_replay` (the failed attempt's `session_mode` is
+  unchanged; `session.resume_failed` rides in its `end_turn`).
 - skills: `parse_valid`, `unknown_key_rejected`, `unknown_tool_rejected`, `digest_stable`, `digest_changes_on_body`,
   `digest_changes_on_project_and_profile`, `digest_ignores_front_matter_comments_and_whitespace`,
   `canonical_front_matter_golden`, `digest_recomputable_from_stored_manifest` (JSON round trip of `SkillManifest`),
@@ -2132,15 +2352,23 @@ Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaa
   `schedule_id`; a second registration returns and stores the same id), `cancel_cron_disables_zaamin_schedule`
   (MemJournal: `set_schedule_enabled` called with the stored zaamin id; advancing the simulated clock past several
   ticks materialises no `scheduled_task` run), `cancel_once_cancels_followup_run`,
-  `check_tick_on_cancelled_repeats_disable` (crash between `cancel_schedule` and the engine call: the next tick is
-  skipped and disables the schedule).
+  `admit_tick_on_cancelled_repeats_disable` (crash between `cancel_schedule` and the engine call: the next tick is
+  skipped and disables the schedule), `concurrent_catchup_ticks_skip_overlap_one_start` (`RunAll` catch-up of 5
+  ticks, all `admit` steps racing: exactly one `Started`), `catchup_ticks_straddling_end_at` (ticks before `end_at`
+  follow the overlap policy, ticks at or after it `Skip(Expired)`, and the zaamin schedule is disabled),
+  `queue_fifo_by_tick` (catch-up ticks under `queue` start one at a time in tick order; a waiting tick's `admit`
+  writes nothing), `queue_max_queued` (with `max_queued + 1` ticks pending, only the last one is
+  `Skip(QueueFull)`; a later tick never evicts a waiting one), `cancel_between_ticks_no_start`, `tampered_end_at_or_overlap_fails_verify`,
+  `admit_rerun_returns_recorded_decision` (C16 in-process).
 - egress_auth: `connect_request_maps_to_spec07_context` (incl. `workspace_origins` loaded into `RunPolicyState`),
   `ask_opens_one_card_per_origin`, `before_first_byte_records_workspace_connection` (clean run: origin in
   `workspace_origins`, run and volume `FILE_FROM_NETWORK` in one commit; tainted run: no origin appended; never
   `trusted_origins`), `workspace_origin_reused_without_step_up_other_host_stepped_up` (spec 07 class 5 through the
-  fake policy), `before_first_byte_noop_for_browser_daemon_tool_provider`, `before_first_byte_store_error_refuses`.
-- sandbox_trust: `sandbox_trust_store_maps_to_control_store` (each `SandboxTrustStore` method → the 17.4 table
-  call), `mark_volume_trusted_non_owner_forbidden`, `run_is_active_false_for_terminal_and_unknown`.
+  fake policy), `before_first_byte_noop_for_browser_daemon_tool_provider`, `before_first_byte_store_error_refuses`,
+  `authorize_called_per_http_client_request` (two `http_request` calls of different runs to the same origin: two
+  `authorize` calls, each with its own run, source and method), `destination_trusted_trust_classes_per_source`
+  (`[trust].tool_origins` count for every source; `[trust].origins` and `workspace_origins` only for `source =
+  workspace`).
 - run sandbox: `run_sandbox_defaults_without_skill` (`Run`, `"default"`), `run_sandbox_from_skill_project_and_profile`,
   `skill_project_name_validated`.
 - deny all: `deny_all_pending_denies_each_with_own_digest`, `deny_all_skips_approvals_decided_meanwhile`,
@@ -2150,9 +2378,12 @@ Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaa
   `failed(budget_exhausted)`, not `failed(internal)`), `max_turns_counts_turn_after_crash_once` (attempt 1 of
   `turn:{n}` abandoned by a simulated crash, attempt 2 finished: `turn_count` advanced by 1; with
   `max_turns_per_run = n` the next turn start is `Abort(MaxTurns)`), `auxiliary_reservation_has_no_turn` (compaction and tribunal reserve with `turn_id = None`, `attempt =
-  None`), `llm_turns_purpose_values` (`turn`, `compaction`, `tribunal`; auxiliary `attempt = 0`),
+  None`, `aux_key` set), `llm_turns_purpose_values` (`turn`, `compaction`, `tribunal_review`; auxiliary `attempt = 0`),
   `audit_integrity_counts_as_policy_denied`.
-- tribunal: `aggregate_quorum_table`, `invalid_output_is_abstain`, `never_touches_approval_state`.
+- tribunal: `aggregate_quorum_table`, `invalid_output_is_abstain`, `never_touches_approval_state`,
+  `tribunal_reviewers_get_distinct_scratch_dirs` (3 reviewers plus a re-run of `reviews`: every `TurnDir::create`
+  succeeds on `MemTurnDir`), `tribunal_providers_override` (`TribunalInput.providers` replaces `[tribunal].reviewers`),
+  `review_request_carries_run_turn_and_workspace`.
 
 Slow tier (`::slow::`): `cas_single_executor_race` with 100 000 seeds; workflow fuzz — random interleavings of
 decisions, crashes, grant revocations and timer firings over MemJournal, invariant: no `Effect` call executes twice,
@@ -2168,7 +2399,8 @@ and the `live` submodule `real_cli_paused_turn`.
 - `crash_matrix.rs`: the test starts the `daromadar serve` binary built with feature `dev-tools`, with `zaamin-pg` +
   `daromadar-store-pg`, the `daromadar-scripted-cli` provider (feature `scripted-cli`, spec 11) for the MCP path and
   `dev_effect_append` as the durable fake recipient. `DAROMADAR_CRASHPOINT=<point>` arms `AbortingCrashPoints`. The
-  test restarts the daemon and asserts C1–C20 (C21 runs without a restart) against PG rows and `effects.log` (execution count, ledger states,
+  test restarts the daemon and asserts C1–C20, C22, C24 and C26 (C21 runs without a restart; C23, C25 and C27 are
+  fast-tier only, 17.5) against PG rows and `effects.log` (execution count, ledger states,
   receipt text, notifications).
 - `m2_acceptance.rs` (spec 11 M2): request a tool → approval persisted → stop the daemon → approve after restart →
   action runs once → receipt shown; same with a crash between effect and receipt → `indeterminate`, shown as
@@ -2307,8 +2539,8 @@ and the `live` submodule `real_cli_paused_turn`.
 - D-38 Ports implemented by the daemon so this crate keeps its dependency set: `RunLifecycle` (sandbox, A8),
   `CommitObserver` (console bus hints, spec 09 `BusEvent`), `ScratchSweeper` (per-turn dirs of spec 05 §4.1),
   `ControlMacKey` (spec 07 §9.5 trait over the tijori subkey), `AuditIntegrity` (spec 08 `HeadTracker`). The runtime
-  implements two ports of other crates: spec 06's `ConnectAuthorizer` (the only egress trait; no `HopAuthorizer`)
-  and `SandboxTrustStore` (spec 06 §12.2, over spec 13's `RunStore` and `VolumeTrustStore`).
+  implements one port of another crate: spec 06's `ConnectAuthorizer` (the only egress trait; no `HopAuthorizer`);
+  `SandboxTrustStore` is the daemon's (spec 06 §12.2).
 - D-39 Scheduled and followup runs act as the workspace owner actor, not the daemon actor, so owner-scoped Cedar
   principals and grants apply to them.
 - D-40 Vendor session resume (B16): enabled for `claude`; `codex` and `agy` replay until their resume probes pass
@@ -2324,8 +2556,9 @@ and the `live` submodule `real_cli_paused_turn`.
   commits `workspace_origins` (clean run only), the run taint and the volume taint in one transaction; the origin
   never enters `trusted_origins`. `workspace_origins` starts empty for every run, derived runs included.
 - D-44 Auxiliary model calls (compaction, tribunal reviewers) reserve budget with `turn_id = None, attempt = None`
-  (spec 07 §12.3) and emit an `llm_turns` record with `purpose = compaction | tribunal`, their own id as `turn_id` and
-  `attempt = 0` (spec 08 §14.2).
+  and with `aux_key` (spec 07 §12.3), and emit an `llm_turns` record with `purpose = compaction | tribunal_review`,
+  their own id as `turn_id` and `attempt = 0` (spec 08 §14.2); crash settlement of auxiliary reservations is by key
+  and at startup, never run-wide while live.
 - D-45 Every status step passes the exact awaited promise or timer name and deadline as `WaitRef` (spec 13
   `runs.wait_key` / `wait_deadline_ms`); waits go through the `wait_promise` / `wait_timer` helpers, which write the
   waiting status before every await (each queued approval, re-approvals included) and `running` after every wake
@@ -2380,8 +2613,42 @@ and the `live` submodule `real_cli_paused_turn`.
 - D-58 A cron schedule's zaamin id is zaamin's own (`RunAdmin::schedule` generates it and upserts by the name
   `daromadar:<schedule_id>`), stored by `mark_schedule_registered` in `schedules.zaamin_schedule_id`; `cancel`
   disables exactly that id through `JournalStore::set_schedule_enabled` (the only `JournalStore` method the runtime
-  calls directly, because `RunAdmin` has no enable method), and `check_tick` repeats the disable for a cancelled schedule. The
+  calls directly, because `RunAdmin` has no enable method), and `admit_tick` repeats the disable for a cancelled schedule. The
   daromadar `schedule_id` is never passed to zaamin as a schedule id.
+- D-59 A finished attempt is never executed twice: `end_turn` stores the complete `TurnStep` as `step_result` in the
+  transaction that marks the attempt `finished`, and a re-run of `turn:{n}` whose newest attempt is `finished` (crash
+  or lease loss after that commit) returns it with `recovered = true` (10.1 step 4a, C22). The post-commit calls are
+  idempotent and are repeated.
+- D-60 Once grants are discharged only by the execution re-check (`execution_recheck: true`, bound to the ledger row's
+  `call_id`); ordinary evaluation passes `execution_recheck: false`, so an identical sibling call gets its own Ask, and
+  an ordinary `Allow` resting on a once grant is an internal error (spec 07 §11.2 rule 5).
+- D-61 Cancellation fence: every admitting ledger CAS checks, under the run lock, that the run is non-terminal and has
+  no cancel request and, for in-turn calls, that the attempt is still the live newest one; 6.2 step 1 is only an
+  advisory fast path. `request_cancel` also closes `allowed` rows without a marker as `failed(interrupted)`. The cancel
+  is delivered to zaamin with a durable intent (`engine_cancelled_at_ms`) that the reconciler completes, and a
+  workflow about to park on a promise that the cancel marked resolved gets `Interrupt::Cancelled` instead (spec 01
+  §5.6).
+- D-62 The orphan repair passes the exact call ids it found orphaned (`repair_orphan_executing(run, call_ids, ..)`),
+  so a live handler's row in the same run is never repaired and the orphans are not delayed by it.
+- D-63 Egress authorisation runs per proxy connection and per `HttpClient` request or hop (spec 06 §7.1, no
+  connection reuse), so every decision carries its own run, source and method.
+- D-64 Post-turn executions hold their own sandbox holder (`HolderOp::Exec { call_id }`) released by
+  `RunLifecycle::on_exec_end`; `on_turn_end` / `on_run_terminal` drain or terminate still-running handlers before the
+  locks are handed over (spec 06 §12.1), and a revoked handler keeps no network authority.
+- D-65 Cron tick admission is one journaled step `admit:{tick}` whose store call decides and inserts the run under the
+  schedule row lock; `end_at_ms` is stored, MAC'd and enforced (also re-checked by `verify:{k}`); `overlap = queue` is
+  FIFO by tick time over `schedule_ticks`, polled every `schedule.queue_poll` with at most `schedule.max_queued`
+  pending ticks.
+- D-66 Auxiliary reservations carry an `aux_key`; recovery settles them by key at the start of the auxiliary step
+  (sparing reservations of live executions in the in-process `AuxRegistry`) and all open reservations once at startup
+  (`OrphanScope::{Attempt, Aux, AllOpen}`, spec 07 §12.3).
+- D-67 While spec 07 §9.5's sealed policy hold is set, no turn starts (`NoRoute(Unseal)`), and a call arriving during
+  a running attempt pauses it `VaultSealed`.
+- D-68 `end_turn` writes `runs.vendor_session` from `AttemptEnd.run_vendor_session` (with the usage snapshot of
+  `TurnReceipt`), so Claude resume (B16) has a `prior`; Claude token fields stay per-process until **Probe** P-CL-05
+  passes.
+- D-69 Tribunal reviewers each get their own `ReviewerSlot.turn_id` (fresh per run of `reviews`), used for the scratch
+  dir `<turn_no>-0-<turn_id>/` and as `llm_turns.turn_id`; `TribunalInput.providers` carries spec 09's override.
 
 ## Changes from the Gemini draft
 

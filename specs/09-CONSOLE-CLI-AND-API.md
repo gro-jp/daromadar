@@ -24,7 +24,9 @@ daemon for its second half) call library functions in `daromadar_daemon::offline
 `offline::audit_verify(&Dirs, &DaromadarConfig, AuditVerifyArgs) -> Result<VerifyReport, OfflineError>` (spec 08 §8
 verifier) and `offline::policy_check_file(&Path) -> Result<PolicyCompileReport, OfflineError>` (spec 07 §9.2). The
 daemon crate is the composition root and already depends on `daromadar-audit`, `daromadar-policy` and
-`daromadar-store-pg`, so the CLI needs no direct edge to them.
+`daromadar-store-pg`, so the CLI needs no direct edge to them. The hidden hook command of §9.3.8 calls
+`daromadar_providers::agy::hook::decide` through a re-export in `daromadar-daemon` in the same way, and touches no
+other part of the daemon crate.
 
 The console never touches the database. All data comes through the service traits in §6. `daromadar-daemon` (the
 composition root) implements those traits by delegating to `daromadar-runtime`, `daromadar-policy`,
@@ -111,7 +113,15 @@ v1 has exactly one human actor per workspace: the owner (`TrustLevel::Owner`). `
 default workspace (`daromadar.workspaces`), the owner actor (`daromadar.actors`, handle `owner`) and the owner's console
 credential (`daromadar.console_credentials`). Spec 13 owns the DDL and the column names; this spec owns the
 semantics. This spec uses these columns: `credential_id`, `actor_id`, `login_name` (`owner`), `phc`,
-`failed_attempts`, `locked_until_ms`, `updated_at_ms`.
+`failed_attempts`, `locked_until_ms`, `updated_at_ms`, `auth_mac`.
+
+Authentication rows carry an integrity MAC. `console_credentials`, `console_sessions` and `api_tokens` each have an
+`auth_mac` column. It is keyed by `K_auth`, the key in `<data>/auth-mac.key` (0600, owner UID). Spec 14 INV-22
+defines the key. Spec 13 owns the columns and the digest of each row's MAC'd fields. The key lives in the data
+directory, not in the vault, so login works while the vault is sealed. A database writer who cannot read `<data>/`
+(spec 14 ADV-04a) cannot insert or edit a row that the console accepts as authority. A row whose `auth_mac` does not
+verify confers nothing. Each such failure records the audit event `auth.mac_invalid` (spec 08), with the table and
+row id only.
 
 - The password must be 12–1024 bytes of UTF-8. `init` prompts twice with no echo (rpassword). Non-interactive mode
   reads it from `--password-file <path>`, and the file must be mode 0600.
@@ -119,8 +129,9 @@ semantics. This spec uses these columns: `credential_id`, `actor_id`, `login_nam
   passphrase equal to the console password (spec 10 §6 step 7). Sealing the vault must not depend on the console
   password, and the reverse holds too.
 - Forgotten password: `daromadar init --reset-password`, which connects as `daromadar_owner` through `db.owner_url` +
-  `db.owner_password_file` (spec 10 §9.2) or through `--db-admin-url`. Holding that role is the proof of authority.
-  All sessions are revoked.
+  `db.owner_password_file` (spec 10 §9.2) or through `--db-admin-url`. Proof of authority is holding that role and
+  being able to read `<data>/auth-mac.key` (owner UID). The reset writes the new `phc` with its `auth_mac`. All
+  sessions are revoked.
 
 ### 3.2 Password hashing
 
@@ -146,8 +157,17 @@ pub struct SecretInput(zeroize::Zeroizing<String>);
 - Throttling, per credential: after `console.login_max_failures` (5) consecutive failures
   `locked_until_ms = now + min(2^(n-5) s, console.login_max_lock)` (default `"15m"`). While
   locked, login returns the same generic failure page without evaluating the password. A success resets the counter.
-  The same counter guards `/reauth`, `POST /api/v1/auth/reauth` and `/vault/unseal` (vault unseal also has its own
-  throttle in spec 04).
+  The credential counter and its lock apply only to unauthenticated `POST /login`. A lock never affects existing
+  sessions, API tokens, re-authentication or unseal. Re-authentication (`/reauth`, the console `reauth_password`
+  field, `POST /api/v1/auth/reauth`) has its own counter per session or API token, held in daemon memory. After
+  `console.login_max_failures` consecutive failures on a console session, that session is revoked
+  (`BusEvent::SessionRevoked`, audit `console.session_revoked`). On an API token, further reauth on that token is
+  locked for `min(2^(n-5) s, console.login_max_lock)`. `/vault/unseal` and `POST /api/v1/vault/unseal` are throttled
+  only by spec 04's unseal throttle. `init --reset-password` clears the login counter.
+- Row integrity: login and every reauth verify `console_credentials.auth_mac` under `K_auth` (§3.1) before the PHC is
+  evaluated. If it does not verify, they return the generic failure, record `auth.mac_invalid` and evaluate no
+  password. A password change (`POST /settings/password`, `POST /api/v1/auth/password`, `init --reset-password`)
+  writes the new `phc` together with its new `auth_mac`.
 - On success: a new session (§3.4) is created. Any session cookie the request carried is revoked first (no fixation).
   The response is `303` to `next`, which must be a same-origin relative path starting with `/` and not `//`; otherwise
   it goes to `/`.
@@ -157,7 +177,8 @@ pub struct SecretInput(zeroize::Zeroizing<String>);
   (all `sys/tx`, in the transaction that changes the named row): `console.login_succeeded`, `console.login_failed`,
   `console.logout`, `console.reauth_succeeded`, `console.reauth_failed` (console form and `POST
   /api/v1/auth/reauth`), `console.session_revoked`, `console.password_changed`, `api.token_issued` (init and
-  rotation) and `api.token_revoked`, with spec 08's payloads. Payloads contain ids and codes only, never passwords or
+  rotation) and `api.token_revoked`, plus `auth.mac_invalid` (§3.1; table and row id), with spec 08's payloads.
+  Payloads contain ids and codes only, never passwords or
   tokens.
 
 ### 3.4 Session cookie
@@ -166,8 +187,13 @@ pub struct SecretInput(zeroize::Zeroizing<String>);
   `daromadar.console_sessions` stores `token_hash = SHA-256(secret)`, never the secret. Row fields used here (spec 13
   column names): `session_id`, `actor_id`, `workspace_id`, `token_hash`, `created_at_ms`, `last_seen_at_ms`,
   `idle_expires_at_ms`, `expires_at_ms` (the absolute expiry), `reauth_at_ms` (nullable), `revoked_at_ms`
-  (nullable), `user_agent` (truncated to 200 chars, display only). Nothing CSRF-related is stored: the CSRF token is
-  derived from the session secret (§3.5), so spec 13 has no CSRF column.
+  (nullable), `user_agent` (truncated to 200 chars, display only), `auth_mac`. Nothing CSRF-related is stored: the
+  CSRF token is derived from the session secret (§3.5), so spec 13 has no CSRF column.
+- Row integrity: a session row is created with `auth_mac` under `K_auth` (§3.1) over its immutable fields plus
+  `reauth_at_ms`. `AuthStore::mark_reauth` (spec 13 `mark_session_reauth`) rewrites the MAC together with
+  `reauth_at_ms`. A row returned by `AuthStore::session_by_hash` (spec 13 `session_by_token_hash`) confers a `Caller`
+  only if its MAC verifies. Otherwise the request is treated as unauthenticated and `auth.mac_invalid` is recorded.
+  The workspace and actor of the `Caller` come only from the MAC'd fields.
 - Attributes: `HttpOnly; SameSite=Strict; Path=/; Max-Age=<absolute lifetime>`, plus `Secure` when
   `console.cookie_secure = true` (default `false`). No `Domain` attribute, so the cookie is host-only.
 - Lifetimes: idle `console.session_idle` (default `"12h"`), absolute `console.session_absolute` (default `"7d"`).
@@ -217,6 +243,7 @@ spec owns the key and its value; spec 14 (decision 10, SEC-APR-10) refers to it 
 |---|---|---|
 | decide `AlwaysAllowScoped` (creates a permanent grant) | `POST /approvals/{id}/decision` | — (the local API token authorises every decision without reauth; owner decision D8) |
 | vault create / rotate / change pins / delete / TOTP enrolment | `POST /vault/secrets…` | `PUT/POST/DELETE /api/v1/vault/secrets/…` |
+| vault rekey (spec 04 §4.6; with `rotate_host_root` it re-MACs control rows, spec 07 §9.5) | — | `POST /api/v1/vault/rekey` |
 | vault rollback acceptance (unseal a quarantined vault with `accept_rollback` / `accept_missing_checkpoint`, spec 04 §5, §9.6) | — (the console shows the quarantine banner and the CLI command) | `POST /api/v1/vault/unseal` with either flag `true` |
 | policy activation (reload with diff applied, incl. the policy part of a config reload) | `POST /policies/reload` | `POST /api/v1/policy/reload`, `POST /api/v1/config/reload` (`dry_run=false`) |
 | skill registration / update (its declared domains enter the trusted host set, spec 07 §10.4) | — | `POST /api/v1/skills`, `POST /api/v1/skills/{name}/update` |
@@ -241,7 +268,8 @@ not built in v1 and can never decide `AlwaysAllowScoped` (§3.8).
 
 - Console: a sensitive form contains a `reauth_password` field (`type=password`, `autocomplete=current-password`)
   unless the session's `reauth_at_ms` is within the window. The server verifies it before acting, then sets
-  `reauth_at_ms`. A wrong password returns the form with an error, counts toward throttling, and performs no action.
+  `reauth_at_ms`. A wrong password returns the form with an error, counts toward the session's reauth counter
+  (§3.3), and performs no action.
 - API: `POST /api/v1/auth/reauth {password}` returns `{reauth_token, expires_at_ms}`. The token is 32 random bytes,
   bound to the calling API token id, held in daemon memory only (lost on restart), and valid for the window. It is
   sent as `X-Daromadar-Reauth: <token>`. A missing or stale token on a sensitive route returns `401` with code
@@ -254,14 +282,19 @@ not built in v1 and can never decide `AlwaysAllowScoped` (§3.8).
 - `daromadar.api_tokens` row (spec 13 column names): `token_id`, `workspace_id`, `actor_id`, `kind` (`local_cli` |
   `device`, the latter reserved; spec 13 uses the same two values), `name`, `token_hash = SHA-256(token)`,
   `display_prefix` (the first 8 characters after `dmd1_`, display only), `scopes` (`["owner"]` in v1),
-  `created_at_ms`, `last_used_at_ms`, `expires_at_ms` (NULL for `local_cli`), `revoked_at_ms`.
+  `created_at_ms`, `last_used_at_ms`, `expires_at_ms` (NULL for `local_cli`), `revoked_at_ms`, `auth_mac` (§3.1;
+  written with the row by `init` and by rotation).
 - Written by `init` and by token rotation. The write is atomic: create a temp file in the same directory with mode
   0600 (`OpenOptionsExt::mode`), write, `fsync`, rename, `fsync` the directory. On rotation the old token is revoked
   after the new file is in place. `serve` creates a token only if none is active and the file is missing, and never
   rotates silently.
-- Auth: `Authorization: Bearer <token>`. The server hashes the token, looks it up by `token_hash` (unique index),
-  checks it is not revoked or expired, compares the hash in constant time and yields a `Caller`. `last_used_at_ms` is
-  written at most once per 60 s.
+- Auth: `Authorization: Bearer <token>`. The server hashes the token and compares it in constant time with the
+  in-memory hash of the current `<data>/local-api.token` (v1 accepts only `local_cli` tokens). The daemon loads that hash at startup and replaces it in the
+  same step that writes a rotated file. It then looks up the row by `token_hash` (unique index), verifies its
+  `auth_mac` under `K_auth` (spec 14 INV-22, §3.1), and checks it is not revoked or expired. The `Caller`'s
+  workspace, actor and role come only from the MAC'd fields. Any mismatch is 401, and a MAC failure also records
+  `auth.mac_invalid`. A `device` token (reserved, §3.8) would be accepted only on a verified `auth_mac`.
+  `last_used_at_ms` is written at most once per 60 s.
 - CLI checks before use: the path is a regular file (`symlink_metadata`, not a symlink), `mode & 0o077 == 0`, and the
   file's uid equals the data directory's uid. Failure → exit 4 with a message naming the fix (`chmod 600 …`). The
   daemon applies the stricter startup rule of §10 step 2 (refuse to start, exit 78) to the same file.
@@ -401,10 +434,10 @@ Every page shows the vault-sealed banner and the pending-approval badge, both fe
 | `/approvals` | approval queue | pending cards across runs, oldest first; tab "decided (7 d)" | the four decisions per card, "ask tribunal" | `/events` |
 | `/approvals/{id}` | one approval | the full card | decisions | `/events` |
 | `/memory` | memory explorer | tabs: **Recall** (query, k, as-of transaction time, valid-at time → hits with kind fact/note, text, trust label, provenance: source run + cited message, per-ranker scores and fused score, quarantined flag); **Timeline** (entity → fact versions with `valid_from/valid_to`, `tx_from/tx_to`, state current/superseded/closed, source; two pickers "as known at" (tx) and "true at" (valid)); **Review** (spec 15 §10 queue: items from tainted runs and inferred items, source run, taint, hints, the `Trusted` items an approval would close); **Notes**; **Index** (generations and job counts, spec 15 §8.5) | remember (owner-authored note), forget (reason; closes versions or hides notes, never deletes history), restore, approve / edit and approve / reject / confirm a review item (superseding a `Trusted` item asks twice, spec 15 §10.1) | none (request/response) |
-| `/vault` | LLM-blind vault admin | sealed state (and, when quarantined, a red banner naming the `QuarantineReason` and the command `daromadar vault unseal --accept-rollback`; acceptance is CLI/API only, §3.6), key slot kinds, last vault checkpoint counter and time, secrets table per namespace: handle, kind, pins, current version, updated. Never a value, seed or TOTP code: no console page or API route returns a stored value; reading one back is only spec 04's `tijori reveal` (CLI, interactive TTY and a freshly typed passphrase) | unseal (passphrase), seal, create (handle, kind, value as `type=password autocomplete=off`, pins), rotate, edit pins, delete (tombstone), TOTP enrolment | `/events` (sealed state) |
+| `/vault` | LLM-blind vault admin | sealed state (and, when quarantined, a red banner naming the `QuarantineReason` and the command `daromadar vault unseal --accept-rollback`; acceptance is CLI/API only, §3.6), key slot kinds, last vault checkpoint counter and time, secrets table per namespace: handle, kind, pins, current version, updated. Rekey is CLI/API only (`vault rekey`, §3.6). Never a value, seed or TOTP code: no console page or API route returns a stored value; reading one back is only spec 04's `tijori reveal` (CLI, interactive TTY and a freshly typed passphrase) | unseal (passphrase), seal, create (handle, kind, value as `type=password autocomplete=off`, pins), rotate, edit pins, delete (tombstone), TOTP enrolment | `/events` (sealed state) |
 | `/policies` | policy view | active version, preset, source digest, loaded at, policy list (id, effect, `@ask` reason, summary), guardrail forbids, budget settings | check form (tool + args JSON + optional run id + taint → verdict, obligations, determining policy ids, matching grants), "reload policy.toml" (dry-run diff → confirm, sensitive) | none |
 | `/grants` | grants | active grants (scope `run`/`permanent`, obligation kind, rule id, action, resource constraint, created from approval, created/expires), toggle "show revoked". While the vault is sealed a banner says "Grants cannot be verified while the vault is sealed; matching calls ask again" (control-row MAC, spec 13) | revoke (confirm) | none |
-| `/schedules` | schedules | name, cron, time zone, next tick, last tick result + run link, misfire policy, provider/skill. Warning when no provider in the chain has `allow_unattended = true` (spec 05) | create, delete | none |
+| `/schedules` | schedules | name, cron, time zone, next tick, end time (if set), overlap mode (`skip` / `queue` / `allow`), state (including `finished` once the end time has passed), last tick result + run link, misfire policy, provider/skill. Warning when no provider in the chain has `allow_unattended = true` (spec 05) | create (with optional end time and overlap mode, `CreateSchedule` §7.2), delete | none |
 | `/providers` | provider health | per provider: enabled, `auth` mode, `allow_unattended`, login state + checked at, installed CLI version vs certified version (spec 05), vendor-terms acknowledgement (time, and "re-acknowledge" when the shipped quote set's digest differs from `terms_digest`), quota state (status, utilization, resets at), last self-test (ok / findings), a static note for `agy` that subscription use is the owner's accepted risk (D4, spec 14 register) | refresh status, run self-test, hold/release. Login and terms acknowledgement are NOT done in the browser: the page shows the commands `daromadar providers login <id>` and `daromadar providers terms <id> --accept` | `/events` |
 | `/skills` | skills | name, version/digest, source path, declared domains, allowed tools, enabled, approved by/at, provenance (spec 12, spec 13 `skills`) | view body (escaped plain text). Registration is CLI-only (`skills add|update`, §9.3), because it reads files from the owner's disk | none |
 | `/analytics` | retrospective analytics | panels from spec 08 §17's reports (`usage`, `cache`, `loops`, `approvals`, `quota`) via `/api/v1/stats/{report}` (ClickHouse). When ClickHouse is unreachable: banner + `usage` with `source=pg` (PostgreSQL `turns` totals) + telemetry outbox backlog (`/api/v1/stats/backlog`) | link "Open ClickStack UI" (`telemetry.clickhouse.ui_url`, spec 08 §19, default `http://localhost:8123` [research: clickstack C4]) | none |
@@ -491,6 +524,9 @@ pub enum ConflictKind { AlreadyDecided, DigestMismatch, AlreadyExists, RunTermin
     async fn list(&self, c: &Caller, q: RunQuery) -> Result<Page<RunSummary>, ServiceError>;
     async fn get(&self, c: &Caller, run: RunId) -> Result<RunDetail, ServiceError>;
     async fn transcript(&self, c: &Caller, run: RunId, after_seq: u64, limit: u32) -> Result<Vec<TranscriptEvent>, ServiceError>;
+    /// The last `limit` transcript rows in `seq` order, and snapshot_seq = the largest `seq` among them (0 if none).
+    /// Used for the HTML stream's snapshot panel (§8.3 step 3).
+    async fn transcript_tail(&self, c: &Caller, run: RunId, limit: u32) -> Result<(Vec<TranscriptEvent>, u64 /*snapshot_seq*/), ServiceError>;
     async fn tool_calls(&self, c: &Caller, run: RunId, page: PageReq) -> Result<Page<ToolCallView>, ServiceError>;
     async fn usage(&self, c: &Caller, run: RunId) -> Result<RunUsage, ServiceError>;
     /// with_schedules: also cancel the schedules the run owns (spec 12 §16 step 5; spec 08 `run.finished.with_schedules`).
@@ -553,12 +589,21 @@ pub enum RunRowView { Attempt(AttemptView), ToolCall(ToolCallView) }   // both c
     /// password and pins plus the TotpConfig, spec 04 §8.1). There is no TOTP-only kind: another kind →
     /// Validation{field:"kind"}; missing handle → NotFound; tijori `VersionConflict` (a concurrent rotation) → Conflict(DigestMismatch).
     async fn enrol_totp(&self, c: &Caller, handle: &VaultHandle, seed: TotpSeedInput, verify_code: String) -> Result<SecretMeta, ServiceError>;
+    /// Owner rekey, spec 04 §4.6. Requires Unsealed (VaultSealed otherwise); a quarantined vault → Conflict(VaultQuarantined).
+    /// The daemon builds RekeyOptions itself: export_previous is ALWAYS [daromadar.control-mac/v1, daromadar.audit-checkpoint-sign/v1] (never caller-supplied).
+    /// With rotate_host_root it runs spec 07 §9.5 'Host-root rotation' steps 1-4 (ControlStore::remac_rows per table, control.mac_rekeyed) and the spec 08 §7.2 checkpoint-key endorsement from RekeyReport.previous_subkeys before returning, then zeroizes them.
+    /// Audit vault.rekeyed (spec 08 §4.5).
+    async fn rekey(&self, c: &Caller, req: RekeyRequest) -> Result<RekeyView, ServiceError>;
 }
 pub struct UnsealOpts { pub accept_rollback: bool, pub accept_missing_checkpoint: bool }   // both false by default
+/// passphrases: the passphrase slots to keep; empty with no other slot left → Validation (spec 04 §4.6).
+pub struct RekeyRequest { pub full: bool, pub rotate_host_root: bool, pub passphrases: Vec<(SlotId, SecretString)> }
+pub struct RekeyView { pub status: VaultStatus, pub rotated_host_root: bool, pub remac: Vec<(ControlTable, u32)>, pub checkpoint_key_endorsed: bool }
 #[async_trait] pub trait MemoryService: Send + Sync {
     async fn recall(&self, c: &Caller, req: RecallRequest) -> Result<Vec<MemoryHit>, ServiceError>;
     async fn remember(&self, c: &Caller, req: RememberRequest) -> Result<String /*item_id*/, ServiceError>;
-    async fn forget(&self, c: &Caller, item_id: &str, reason: Option<String>) -> Result<(), ServiceError>;
+    /// ended_at_ms Some → spec 15 ForgetMode::Ended{ended_at_ms}; None → Retract
+    async fn forget(&self, c: &Caller, item_id: &str, reason: Option<String>, ended_at_ms: Option<i64>) -> Result<(), ServiceError>;
     async fn timeline(&self, c: &Caller, q: TimelineQuery) -> Result<TimelineView, ServiceError>;
     async fn review_queue(&self, c: &Caller, page: PageReq) -> Result<Page<ReviewItemView>, ServiceError>;
     /// spec 15 ReviewDecision: Approve | Reject | EditAndApprove(RememberRequest) | Confirm
@@ -657,6 +702,10 @@ pub enum PurgeScanRequest { Handle(VaultHandle), Value(SecretInput) }   // Value
     async fn reload_config(&self, c: &Caller, dry_run: bool) -> Result<ConfigReloadResult, ServiceError>;
 }
 
+// The daemon's adapter holds K_auth (§3.1). It writes `auth_mac` on every insert and on every change of a MAC'd
+// field (set_password, insert_session, mark_reauth, token issue/rotation), and verifies it on every read. A read
+// row whose MAC fails is returned as None after the adapter records `auth.mac_invalid`, so the console never
+// builds a Caller from an unverified row. FakeAuthStore can inject a MAC failure for tests.
 #[async_trait] pub trait AuthStore: Send + Sync {   // daemon adapts spec 13's ControlStore to this
     async fn owner_credential(&self, ws: WorkspaceId) -> Result<Option<CredentialRow>, ServiceError>;
     async fn record_login_failure(&self, actor: ActorId, locked_until_ms: Option<i64>) -> Result<u32, ServiceError>;
@@ -756,6 +805,7 @@ Auth column: `—` none, `T` bearer token, `R` token + fresh reauth (§3.6).
 | GET | `/api/v1/vault/status` | T | | `VaultStatus` |
 | POST | `/api/v1/vault/unseal` | T; R when `accept_rollback` or `accept_missing_checkpoint` is `true` | `{"slot":"passphrase","passphrase"}` \| `{"slot":"keychain"}`, plus `"accept_rollback":false`, `"accept_missing_checkpoint":false` (spec 04 `UnsealOptions`; either `true` with `slot: keychain` → 422 `accept_rollback`) | `VaultStatus`; 409 `vault_quarantined` when the vault is quarantined and the matching flag is not set |
 | POST | `/api/v1/vault/seal` | T | | `VaultStatus` |
+| POST | `/api/v1/vault/rekey` | R | `{"full":false,"rotate_host_root":false,"passphrases":[{"slot_id","passphrase"}]}` | `RekeyView`; 423 `vault_sealed`; 409 `vault_quarantined`; 422 `passphrases` when no slot would remain |
 | GET | `/api/v1/vault/secrets` | T | `?namespace=` | `{"items":[SecretMeta]}` |
 | GET | `/api/v1/vault/secrets/{ns}/{key}` | T | | `SecretMeta` |
 | PUT | `/api/v1/vault/secrets/{ns}/{key}` | R | `{"kind":"bearer\|api-key\|basic\|web-login\|oauth2\|opaque","header"?,"value","pins":[PinSpec],"allow_wildcard":false}` (create only; kind names of spec 04 §8.1, `header` only and required for `api-key`; at least one pin, spec 04 §10.1) | 201 `SecretMeta`; 409 if exists; 422 `pins` for zero pins |
@@ -765,7 +815,7 @@ Auth column: `—` none, `T` bearer token, `R` token + fresh reauth (§3.6).
 | POST | `/api/v1/vault/secrets/{ns}/{key}/totp` | R | `{"otpauth_uri"}` \| `{"secret_base32","algorithm","digits","period_s"}`, plus `"verify_code"` (no pins: the new version keeps the secret's pins) | 200 `SecretMeta` (new version of the existing `web-login` secret, spec 04 §8.1 `cas_replace`); 404; 422 `verify_code`, or `kind` when the secret is not `web-login` |
 | POST | `/api/v1/memory/recall` | T | `{"query","k":10,"as_of_ms"?,"valid_at_ms"?,"include_quarantined":false}` | `{"items":[MemoryHit]}` |
 | POST | `/api/v1/memory/remember` | T | `{"text","kind":"note\|fact","subject"?,"predicate"?,"object"?,"valid_from_ms"?}` | 201 `{"item_id"}` |
-| POST | `/api/v1/memory/forget` | T | `{"item_id","reason"?}` | 204 |
+| POST | `/api/v1/memory/forget` | T | `{"item_id","reason"?,"ended_at_ms"?}` | 204; 422 `ended_at` when `ended_at_ms` is given for a target that is not a fact version (spec 15 §9.1) |
 | GET | `/api/v1/memory/timeline` | T | `?entity=&predicate=&as_of_ms=&valid_at_ms=` | `TimelineView` |
 | GET | `/api/v1/memory/review` | T | `?run_id=&kind=&inferred=&limit=&cursor=` | `Page<ReviewItemView>` (spec 15 §10.2 `ReviewItem`) |
 | POST | `/api/v1/memory/review/{item_id}/decision` | T | `{"decision":"approve\|reject\|confirm\|edit","replacement"?:RememberRequest}` | 204 |
@@ -777,12 +827,12 @@ Auth column: `—` none, `T` bearer token, `R` token + fresh reauth (§3.6).
 | GET | `/api/v1/memory/index` | T | | `IndexStatusView` |
 | POST | `/api/v1/memory/reindex` | T | `{"action":"start\|cancel\|retry_dead","model"?}` | 202 `IndexStatusView` |
 | GET | `/api/v1/schedules` | T | | `{"items":[ScheduleView]}` |
-| POST | `/api/v1/schedules` | T | `{"name","cron","tz","prompt","provider"?,"skill"?,"misfire":"skip\|run_once\|run_all"}` | 201 `ScheduleView` |
+| POST | `/api/v1/schedules` | T | `CreateSchedule`: `{"name","cron","tz","prompt","provider"?,"skill"?,"misfire":"skip\|run_once\|run_all","end_at_ms"?,"overlap"?:"skip\|queue\|allow"}`. `end_at_ms` (spec 16's `end_at`, as ms per §7.1) is cron only. `overlap` defaults to `schedule.default_overlap`. Both are validated as in spec 16 §5.4.25 | 201 `ScheduleView` (carries `end_at_ms`, `overlap` and `state`, which can be `finished`); 422 `end_at` or `overlap` when spec 16 §5.4.25's validation fails (`end_at` without `cron` included) |
 | DELETE | `/api/v1/schedules/{schedule_id}` | T | | 204 |
 | GET | `/api/v1/providers` | T | | `{"items":[ProviderView]}` |
 | GET | `/api/v1/providers/{provider_id}` | T | | `ProviderView` |
 | POST | `/api/v1/providers/{provider_id}/refresh` | T | | `ProviderView` |
-| POST | `/api/v1/providers/{provider_id}/self-test` | T | `{"canary":true}` | 202 `{"self_test_id"}` (result via SSE `provider` and `ProviderView.last_self_test`) |
+| POST | `/api/v1/providers/{provider_id}/self-test` | T | `{"canary":true}` | 202 `{"self_test_id"}` (result via SSE `provider` and `ProviderView.last_self_test`, matched by `last_self_test.self_test_id`) |
 | POST | `/api/v1/providers/{provider_id}/hold` | T | `{"hold":true}` | `ProviderView`; 409 `provider_busy` |
 | GET | `/api/v1/providers/{provider_id}/terms` | T | | `TermsView` |
 | POST | `/api/v1/providers/{provider_id}/terms-ack` | R | `{"terms_digest":"sha256:…","quote_set_version"}` | `ProviderView`; 409 `terms_changed` |
@@ -801,8 +851,8 @@ Auth column: `—` none, `T` bearer token, `R` token + fresh reauth (§3.6).
 | POST | `/api/v1/audit/checkpoint` | T | `{"workspace_id"?}` | `AuditStatus` |
 | POST | `/api/v1/audit/acknowledge` | R | `{"workspace_id","found_seq"}` (head mismatch, spec 08 §6.4) \| `{"restore":true,"workspace_id"}` or `{"restore":true,"all_workspaces":true}` (restore acceptance, spec 08 §8.6) | `AuditStatus` (hold cleared, signing resumed; for `restore`, superseded checkpoints archived and checkpoint `M+1` signed); 409 `not_latest_detection`; for `restore`: 423 `vault_sealed`, 409 `nothing_superseded`, 409 `verify_failed` |
 | POST | `/api/v1/audit/pubkey/repin` | R | | `{"key_id","public_key","dropped_entries"}` (spec 08 §7.2: rewrites `keys.jsonl` with the entries whose endorsement chain ends at the derived key, appends `audit.signing_key_pinned { repinned: true, dropped_entries }`, resumes signing); 423 `vault_sealed` |
-| POST | `/api/v1/audit/purge-scan` | R | `{"handle":"vault://…"}` \| `{"value"}` (`SecretInput`, 64 KiB cap), `"all_workspaces"?:false` | `{"scan_id","expires_at_ms","counts":{…},"locations":[{"table","key","column"}]}` (no values) |
-| POST | `/api/v1/audit/purge` | R | `{"scan_id","reason":"leaked_secret\|personal_data\|operator"}` \| `{"scan_id","physical_done":true}` (spec 08 §9.2 step 4, after the CLI's owner-role rewrite) | `{"counts":{…},"backups_older_than_purge":[path],"physical_removal"}`; 409 `scan_expired`; `physical_done`: 404 unless the scan's latest `audit.leak_purge_completed` says `pending_owner` |
+| POST | `/api/v1/audit/purge-scan` | R | `{"handle":"vault://…"}` \| `{"value"}` (`SecretInput`, 64 KiB cap), `"all_workspaces"?:false` | `{"scan_id","expires_at_ms","counts":{…},"locations":[{"table","key","column"}]}` (no values, no ranges, no digests) |
+| POST | `/api/v1/audit/purge` | R | `{"scan_id","reason":"leaked_secret\|personal_data\|operator"}` \| `{"scan_id","physical_done":true}` (spec 08 §9.2 step 4, after the CLI's owner-role rewrite) | `{"counts":{…,"stale"},"backups_older_than_purge":[path],"physical_removal","message"|null}`. `counts.stale` = scan locations left unpurged in this pass (spec 08 §9.2 defines when a location is stale); when it is non-zero, `message` tells the owner to run `purge-scan` again. 409 `scan_expired`; `physical_done`: 404 unless the scan's latest `audit.leak_purge_completed` says `pending_owner` |
 | GET | `/api/v1/sandbox/status` | T | | `SandboxStatusView` (preflight results, engine, images, running containers, scrubbed stderr ring of the browser bridge) |
 | GET | `/api/v1/sandbox/volumes` | T | | `{"items":[VolumeView]}` (project volumes and browser profiles) |
 | DELETE | `/api/v1/sandbox/volumes/project/{name}` | T | | 204; 409 `resource_in_use` |
@@ -872,7 +922,7 @@ ProviderView {"provider_id","enabled","auth":"subscription|api_key","allow_unatt
               "version_status":"certified|uncertified|unsupported","login":{"state":"logged_in|logged_out|unknown","checked_at_ms"},
               "terms":{"acknowledged_at_ms"|null,"current":bool}|null,       // null for api:* providers
               "quota":{"status":"allowed|allowed_warning|rejected|unknown","utilization"|null,"resets_at_ms"|null},
-              "held":false,"last_self_test":{"ok","at_ms","kind":"static|canary","findings":[…]}|null}
+              "held":false,"last_self_test":{"self_test_id","ok","at_ms","kind":"static|canary","findings":[…]}|null}
 TermsView    {"provider_id","quote_set_version","text","terms_digest":"sha256:…","label":"owner's risk decision D4, not vendor policy"|null,
               "acknowledged_at_ms"|null,"acknowledged_digest"|null}
 NotificationView {"notification_id","run_id"|null,"kind","severity":"info|warning|action_required","title","body",
@@ -883,7 +933,9 @@ DoctorCheck  {"id","title","status":"pass|warn|fail|skip","detail","fix"|null}
 
 `DoctorCheck.status` uses spec 10's `CheckStatus` values (`pass | warn | fail | skip`). `TermsView.text` is spec 05
 §15's verbatim quote set for that vendor, compiled into `daromadar-providers`; `terms_digest = SHA-256` of exactly
-that text (spec 05 §14.4). `NotificationView.kind` values are spec 13's.
+that text (spec 05 §14.4). `NotificationView.kind` values are spec 13's. `ProviderView.last_self_test.self_test_id`
+is the id returned by `POST …/self-test`, stored in spec 05's `SelfTestReport`, i.e. in the `provider_profiles`
+`last_selftest_report` jsonb, so a client can tell its own self-test result from an earlier one.
 
 `ToolCallView.deny_source` and `fail_kind` carry spec 13's `tool_calls` CHECK values unchanged (spec 12 owns their
 meaning): a failed post-approval re-check is `failed` with `reeval_blocked` or `binding_changed`, an inline re-check
@@ -955,8 +1007,9 @@ publishes to it: `daromadar-runtime` cannot name console types, so after each co
 `CommitObserver::committed(CommitHint)` (spec 12 §17.2), and the daemon's implementation maps each hint 1:1 onto a
 `BusEvent` (`Transcript`, `Run` → `RunChanged`, `ToolCall` → `ToolCallChanged`, `Approval` → `ApprovalChanged`,
 `Usage` → `UsageChanged`, `Notification`); the vault, provider, audit, session and token events come from the
-daemon's own services. Publishing only after the commit follows Codex: "Queue the card after commit"
-[consult: codex Q10].
+daemon's own services. The audit appender publishes `AuditChanged{ws}` for every chain it appends to after the append
+commits, including `before`/`after`-queue appends and `sys` fan-out appends. Publishing only after the commit follows
+Codex: "Queue the card after commit" [consult: codex Q10].
 
 ```rust
 pub enum BusEvent {
@@ -995,9 +1048,13 @@ tested without timing):
 1. Authenticate. Load the run (`404` if absent or in another workspace). Then `rx = feed.subscribe()`. Subscription
    happens BEFORE any read, so nothing committed after the read can be missed.
 2. `cursor` = `Last-Event-ID` parsed as `u64` (an invalid value is treated as absent), or `?after_seq=` for the
-   JSON stream, or `0` for the JSON stream and `last_seq − 200` (floor 0) for the HTML stream.
+   JSON stream, or `0` for the JSON stream. The HTML stream ignores `Last-Event-ID` and `?after_seq=` for transcript
+   purposes: its cursor is always set from the snapshot (step 3).
 3. Emit `hello`, then `snapshot`, then catch-up: `transcript(run, cursor, 200)` repeated until empty. Each row is
-   emitted as `transcript` with `id: seq`, and `cursor = seq`.
+   emitted as `transcript` with `id: seq`, and `cursor = seq`. In the HTML stream the `snapshot` transcript panel is
+   read after `subscribe` as `transcript_tail(run, 200)`, which returns the rows and `snapshot_seq` (the largest `seq`
+   in the panel, or 0 if it is empty). `cursor = snapshot_seq` before catch-up, so catch-up emits only rows with
+   `seq > snapshot_seq`.
 4. Live loop over `rx.recv()`:
    - `Transcript{seq}` with `seq <= cursor` → drop (duplicate of catch-up).
    - `Transcript{seq}` with `seq > cursor` → read `transcript(run, cursor, 200)` and emit what is returned. This fills
@@ -1007,6 +1064,8 @@ tested without timing):
      once.
    - Other workspaces' or runs' events → drop.
    - `Err(Lagged(_))` → emit `resync{reason:"lagged"}`, a new `snapshot`, then catch-up from `cursor` as in step 3.
+     In the HTML stream, `cursor` is reset to the new snapshot's `snapshot_seq` before catch-up. The same reset
+     applies on every other path that emits a `snapshot` in the HTML stream.
    - `SessionRevoked` / `TokenRevoked` matching the caller → `auth_expired` and close. `Shutdown` → `shutdown` and close.
    - After a `run_status` with a terminal status and a final catch-up → `end` and close.
 5. Every `console.sse_auth_recheck` (default `"60s"`), and on every 100th event, the session or token is re-validated
@@ -1024,9 +1083,13 @@ Global-stream algorithm (`sse::feed::GlobalStream`, same pure state-machine styl
    each object once through the services and emit it as its state event (`run_status`, `approval`, `notification`,
    `vault`, `provider`, `audit`; `Grant` and `Schedule` refs emit nothing in v1 and only advance the cursor), then
    emit `cursor{last seq of the page}`.
-4. Live loop: any bus event of the caller's workspace (or a `ProviderChanged`) → the same catch-up from `cursor`, so
-   state events follow audit commit order and the bus is only a wake-up. `Notification{id}` for a row with no audit
-   event (a `notify_user` notification) is fetched and emitted directly, without an id. `Err(Lagged(_))` →
+4. Live loop: for a bus event that names an object (`RunChanged`, `ApprovalChanged`, `Notification`,
+   `ProviderChanged`, `VaultChanged`), first coalesce with `try_recv` as in the run stream. Then fetch each named
+   object once through the services and emit its state event directly, without an id. Then run the same catch-up
+   from `cursor`. `AuditChanged` and other events run the catch-up only. State events are idempotent (§8.2), so
+   emitting an object both directly and from catch-up is harmless. The `cursor` event still advances only through
+   audit catch-up. A `notify_user` notification, which has no audit event, therefore reaches the stream only through
+   the direct fetch. `Err(Lagged(_))` →
    `resync{lagged}`, a new `snapshot`, then catch-up from `cursor`. Revocation, `Shutdown` and the auth recheck as in
    the run stream.
 
@@ -1045,7 +1108,9 @@ several `data:` lines by the encoder, and a fast test round-trips it through `wi
 - `resync` / `snapshot` in the HTML stream carry the complete transcript panel (last 200 events plus a
   "load earlier" link to `/runs/{id}/transcript?before_seq=`), which replaces the panel. A reconnect therefore
   converges even if the extension reconnects with a fresh `EventSource` and no `Last-Event-ID` (**Probe:** htmx-ext-sse
-  reconnect behaviour in the vendored version).
+  reconnect behaviour in the vendored version). The panel's `snapshot_seq` sets the stream cursor (§8.3 step 3), so
+  no row with `seq <= snapshot_seq` is ever appended after the panel it belongs to. Allocating `seq` under the run row
+  lock makes this gap-free.
 - HTML in SSE data is rendered by the same Maud partials as the page, so §4.5 escaping applies.
 
 ## 9. CLI reference (`daromadar`)
@@ -1090,26 +1155,29 @@ define none of their own.
 | code | name | when |
 |---|---|---|
 | 0 | OK | success; `policy check` verdict Allow; `doctor` with every check `pass` or `skip`; `audit verify` with no Error finding |
-| 1 | ERROR | unexpected or internal error; a vendor login that failed (§9.6); an `init` step failure not listed below |
-| 2 | USAGE | bad arguments (clap); invalid config read by a client command; validation failure; a non-interactive invocation that lacks a required input (`--accept-terms`, `--password-file`, `--yes` for a destructive step); `backup create` without `backup.age_recipient` and without `--unencrypted`; `restore` of an encrypted backup without `--age-identity`; `vault unseal --accept-rollback` / `--accept-missing-checkpoint` together with `--keychain` |
+| 1 | ERROR | unexpected or internal error; a vendor login that failed (§9.6); an `init` step failure not listed below; a failed `pg_restore`, migration or switch in `restore` (installation unchanged or reverted, spec 10 §10.3) |
+| 2 | USAGE | bad arguments (clap); invalid config read by a client command; validation failure; a non-interactive invocation that lacks a required input (`--accept-terms`, `--password-file`, `--yes` for a destructive step); `backup create` without `backup.age_recipient` and without `--unencrypted`; `restore` of an encrypted backup without `--age-identity`, or without `--db-admin-url`; `vault unseal --accept-rollback` / `--accept-missing-checkpoint` together with `--keychain` |
 | 3 | DAEMON_UNREACHABLE | an `api` command cannot connect to `daromadar serve` at the API URL (connection refused or 5 s timeout). Used for nothing else |
 | 4 | AUTH | token file missing or bad permissions, token rejected, reauth failed, throttled |
 | 5 | NOT_FOUND | |
-| 6 | CONFLICT | already decided, digest mismatch, already exists, resource in use, run not resumable, `audit acknowledge --seq` not the latest unresolved detection, `audit acknowledge --restore` with nothing superseded, vault quarantined (unseal without `--accept-rollback`); another `serve` holds the lock or the port; an offline command that must not run beside the daemon (`db migrate`, `db rotate-passwords`, `restore`, a pending `init` migration, `backup create` with redb stores) found it running; `db migrate` `LockTimeout` (another pass holds the outer lock) |
+| 6 | CONFLICT | already decided, digest mismatch, already exists, resource in use, run not resumable, `audit acknowledge --seq` not the latest unresolved detection, `audit acknowledge --restore` with nothing superseded, vault quarantined (unseal without `--accept-rollback`); another `serve` holds the lock or the port; an offline command that must not run beside the daemon (`db migrate`, `db rotate-passwords`, `restore`, a pending `init` migration, `backup create` with redb stores) found it running; `restore` found another session connected to database `daromadar`; `db migrate` `LockTimeout` (another pass holds the outer lock); provider profile lock held by another login or vendor process after the hold drained (`providers login`, §9.6 step 4) |
 | 7 | DENIED | policy denied; `policy check` verdict Deny |
 | 8 | VAULT_SEALED | `423 vault_sealed`, including the control-MAC routes of §7.2 (e.g. `approve --once`, `--run` or `--always` while sealed; `policy reload`, `config reload` activating a changed policy while sealed, spec 07 `ReloadError::VaultSealed`, message "unseal the vault to activate a policy") |
-| 9 | VERIFY_FAILED | `audit verify` found tamper evidence (at least one Error finding, spec 08 §8.3); `audit acknowledge --restore` refused because of an Error finding other than the superseded checkpoints (`409 verify_failed`, spec 08 §8.6); `doctor` has any `fail`; `providers self-test` did not pass; `backup verify` found a hash mismatch or an unreadable dump |
+| 9 | VERIFY_FAILED | `audit verify` found tamper evidence (at least one Error finding, spec 08 §8.3); `audit acknowledge --restore` refused because of an Error finding other than the superseded checkpoints (`409 verify_failed`, spec 08 §8.6); `doctor` has any `fail`; `providers self-test` did not pass, or its result was not observed before `--timeout`; `backup verify` found a hash mismatch or an unreadable dump; `restore`: its `backup verify` pass failed or a staged file's hash did not match |
 | 10 | RUN_UNSUCCESSFUL | a watched run ended `failed` or `cancelled` |
 | 11 | NEEDS_HUMAN | `ask --watch --exit-on-wait` hit `waiting_approval` / `waiting_user`; `policy check` verdict Ask; `init` printed SQL or a command that the owner must run first (bootstrap SQL without `--db-admin-url`, `docker compose up` for `--infra compose`) |
 | 12 | UNAVAILABLE | dependency down (503), daemon stopping; `audit verify` could not verify (PostgreSQL unreachable, checkpoint directory or keys missing, I/O error); a `stats` report while ClickHouse is unavailable (the message includes the PostgreSQL outbox backlog); an offline command whose PostgreSQL, compose infrastructure or container runtime does not answer, or PostgreSQL older than 16 |
 | 13 | EXPIRED | approval expired (410); purge scan expired |
 | 14 | WARNINGS | `doctor`: no `fail` but at least one `warn` |
 | 75 | TEMPFAIL | `serve` only: PostgreSQL still unreachable after `db.startup_wait`, or the migration lock timed out (`LockTimeout`) under `db.migrate_on_start = "auto"` (EX_TEMPFAIL; the service units restart, spec 10 §7.3) |
-| 78 | CONFIG | `serve` (incl. `serve --check`): config parse or validation error, unknown key, `config_version` too new, unsafe permissions on `<data>` or a secret file (§10 step 2), lowering `RLIMIT_CORE` to 0 failed (spec 10 §7; §10 step 2), schema newer than the binary (`SchemaTooNew`), migrations pending with `db.migrate_on_start = "check"`, and under `"auto"` owner credentials missing (`OwnerCredentialsMissing`) or a failed migration pass. Also `db migrate` and `init` on `SchemaTooNew`. EX_CONFIG: spec 10's systemd unit sets `RestartPreventExitStatus=78`, so a bad config does not restart-loop |
+| 78 | CONFIG | `serve` (incl. `serve --check`): config parse or validation error, unknown key, `config_version` too new, unsafe permissions on `<data>` or a secret file (§10 step 2), lowering `RLIMIT_CORE` to 0 failed (spec 10 §7; §10 step 2), schema newer than the binary (`SchemaTooNew`), migrations pending with `db.migrate_on_start = "check"`, and under `"auto"` owner credentials missing (`OwnerCredentialsMissing`) or a failed migration pass. Also `db migrate`, `init` and `restore` on `SchemaTooNew` (`restore`: from the manifest preflight or the staging pass, nothing changed). EX_CONFIG: spec 10's systemd unit sets `RestartPreventExitStatus=78`, so a bad config does not restart-loop |
 | 130 | INTERRUPTED | SIGINT during a foreground command. The run continues in the daemon; `watch` only detaches |
 
 Codes 75 and 78 exist because spec 10's launchd and systemd units key their restart policy on them; only the
 commands named in their rows use them. A client command that reads an invalid config exits 2.
+
+The hidden hook command `daromadar provider-hook agy-pre-tool-use` (§9.3.8) is excluded from this table. It always
+exits 0, and its decision is the JSON line it prints.
 
 ### 9.3 Commands
 
@@ -1132,7 +1200,7 @@ semantics; this table fixes its name, flags, daemon requirement and exit codes.
 | `backup create` | `--out <dir>`, `--include-secrets`, `--include-artifacts`, `--unencrypted` | no | spec 10 §10.2 (`pg_dump` is online). Encrypts every backup file to the `age` recipient in `backup.age_recipient` (spec 10). Without that key and without `--unencrypted` it refuses with exit 2 and prints why and how to set the key. Exit 6 when redb stores are configured and the daemon runs |
 | `backup verify` | `<dir>`, `--age-identity <file>` (0600) | no | recompute the stored-file hashes; with `--age-identity` also decrypt, check `plain_sha256` and run `pg_restore --list`. An encrypted backup verified without an identity checks only the ciphertext and says "ciphertext verified, contents not checked" (exit 0). Exit 9 on mismatch or an unreadable dump (spec 10 §10.2) |
 | `backup list` / `backup prune` | | no | list backups / keep the newest `backup.keep` (spec 10 §10.2) |
-| `restore` | `<backup-dir>`, `--db-admin-url <url>`, `--keep-current-checkpoints` (default) \| `--use-backup-checkpoints`, `--age-identity <path>` (0600; required for an encrypted backup), `--yes` | no | spec 10 §10.3; handles encrypted and unencrypted backups (the manifest says which). When an older database meets newer kept checkpoints (the default `--keep-current-checkpoints`), the vault is then quarantined until the owner runs `vault unseal --accept-rollback` (§9.3.4, spec 10 §10.3 step 5). Exit 2 for an encrypted backup without `--age-identity`; 6 while the daemon runs; 9 when `backup verify` fails |
+| `restore` | `<backup-dir>`, `--db-admin-url <url>` (required: a staging database is always created), `--keep-current-checkpoints` (default) \| `--use-backup-checkpoints`, `--age-identity <path>` (0600; required for an encrypted backup), `--yes` | no | spec 10 §10.3: restores into a staging database and staged files, checks them, then switches by rename, keeping the previous database as `daromadar_pre_restore_<ts>`. Handles encrypted and unencrypted backups (the manifest says which). When an older database meets newer kept checkpoints (the default `--keep-current-checkpoints`), the vault is then quarantined until the owner runs `vault unseal --accept-rollback` (§9.3.4, spec 10 §10.3 step 5). A leftover staging or `daromadar_pre_restore_<ts>` database is reported by doctor check `db.restore_leftover` (spec 10 §8.1). Exit 2 for an encrypted backup without `--age-identity` or a missing `--db-admin-url`; 6 while the daemon runs, or when another session is connected to database `daromadar`; 9 when `backup verify` fails or a staged file's hash does not match; 78 `SchemaTooNew` (from the manifest preflight or the staging pass; nothing changed); 1 a failed `pg_restore`, migration or switch (installation unchanged or reverted) |
 | `uninstall` | `--keep-data`, `--purge`, `--db-admin-url <url>`, `--yes` | no | spec 10 §13; every destructive step asks unless `--yes`, and the checkpoint-deletion prompt names the directory |
 | `config upgrade` | `--dry-run` | no | rewrites `daromadar.toml` to the binary's `config_version`, keeps `daromadar.toml.bak` (spec 10 §11.1) |
 | `config reload` | `--dry-run`, `--yes` | api (R if the policy changed) | `POST /api/v1/config/reload`, the same effect as SIGHUP (§10): prints the `routing.toml` result and the policy dry-run diff; activating a changed policy asks for confirmation (unless `--yes`) and the password, as `policy reload` (spec 05, spec 07 §9.2). While the vault is sealed a changed policy is not activated: "unseal the vault to activate a policy", exit 8 |
@@ -1182,6 +1250,7 @@ semantics; this table fixes its name, flags, daemon requirement and exit codes.
 | `vault list` | `--namespace <ns>` | api | handle, kind, pins, version, updated |
 | `vault rm` | `<handle>`, `--yes` | api R | tombstone |
 | `vault totp` | `<handle>` (an existing `web-login` secret), one of `--uri-stdin` (otpauth URI) \| `--secret-stdin` (base32) with `--algorithm sha1\|sha256\|sha512 --digits 6\|8 --period 30` | api R | then prompts "current code from your authenticator" and sends `verify_code`; the TOTP config is added to the `web-login` secret as a new version that keeps its pins (spec 04 §8.1 `cas_replace`; there is no TOTP-only kind); prints the new version; never prints the seed or codes. Exit 5 unknown handle; 2 not a `web-login` secret or a wrong code |
+| `vault rekey` | `--full`, `--rotate-host-root`, `--passphrase-file <p>` (0600, repeatable per kept passphrase slot; else no-echo prompt per slot), `--yes` | api R | `POST /api/v1/vault/rekey`. Prompts for each passphrase slot to keep. With `--rotate-host-root` it prints that the daemon re-signs control rows and endorses the new audit checkpoint key (spec 07 §9.5, spec 08 §7.2), then prints the per-table re-MAC counts and the endorsement. Use this command instead of the standalone `tijori rekey` for a daromadar vault. Exit 8 sealed, 6 quarantined, 4 reauth failed, 2 no slot would remain |
 
 #### 9.3.5 Memory
 
@@ -1189,7 +1258,7 @@ semantics; this table fixes its name, flags, daemon requirement and exit codes.
 |---|---|---|---|
 | `memory recall` | `<query>`, `-k <n>` (default 10), `--as-of <time>`, `--valid-at <time>`, `--include-quarantined` | api | hits with kind, trust, provenance, fused score; untrusted text sanitised |
 | `memory remember` | `<text>` or `-`, `--fact <subject>/<predicate>/<object>`, `--valid-from <time>` | api | prints item id (owner-authored, trust `trusted`, spec 15 `MemoryTrust::Trusted`) |
-| `memory forget` | `<item-id>`, `--reason <text>`, `--ended-at <time>` (end of validity instead of retraction) | api | spec 15 §9 |
+| `memory forget` | `<item-id>`, `--reason <text>`, `--ended-at <time>` (end of validity instead of retraction) | api | spec 15 §9. `--ended-at` is sent as `ended_at_ms`; exit 2 on 422 `ended_at` (the target is not a fact version) |
 | `memory restore` | `<item-id>` | api | undoes a retraction (spec 15 §9) |
 | `memory timeline` | `<entity>`, `--predicate <p>`, `--as-of <time>`, `--valid-at <time>` | api | fact versions table (valid and transaction intervals) |
 | `memory review` | none | api | interactive queue on a TTY: shows each review item with hints and conflicts, `[a]pprove [e]dit [r]eject [c]onfirm [s]kip [q]uit`; `e` reads the replacement text; approving over a `Trusted` item asks twice (spec 15 §10). Off a TTY: exit 2 (use the subcommands) |
@@ -1206,13 +1275,13 @@ semantics; this table fixes its name, flags, daemon requirement and exit codes.
 
 | command | flags / args | daemon | behaviour, output, exit (owner) |
 |---|---|---|---|
-| `schedule add` | `<name>`, `--cron <expr>`, `--tz <IANA>` (default: system zone via jiff), `--prompt <text>` or `--prompt-file <p>`, `--provider <id>`, `--skill <name>`, `--misfire skip\|run-once\|run-all` (default skip) | api | prints schedule id + next 3 ticks (spec 12 §15) |
-| `schedule list` | | api | |
+| `schedule add` | `<name>`, `--cron <expr>`, `--tz <IANA>` (default: system zone via jiff), `--prompt <text>` or `--prompt-file <p>`, `--provider <id>`, `--skill <name>`, `--misfire skip\|run-once\|run-all` (default skip), `--end-at <time>` (cron only; sent as `end_at_ms`), `--overlap skip\|queue\|allow` (default `schedule.default_overlap`) | api | `POST /api/v1/schedules` (`CreateSchedule`, validated as in spec 16 §5.4.25); prints schedule id, end time, overlap mode and the next 3 ticks before the end time (spec 12 §15). Exit 2 on a validation error (422 `end_at` / `overlap`) |
+| `schedule list` | | api | table: id, name, cron, time zone, next tick, end time, overlap, state (`finished` after the end time) |
 | `schedule rm` | `<schedule-id\|name>`, `--yes` | api | |
 | `providers list` | | api | id, enabled, auth, unattended, login, version status, terms, quota |
 | `providers status` | `[<id>]`, `--refresh` | api | detail, incl. last self-test findings and terms acknowledgement |
-| `providers self-test` | `<id>`, `--static` (skip the canary turn, which spends a little quota) | api | spec 05 §4.10 self-test; waits for the `provider` SSE event and prints findings; exit 0 passed, 9 not passed. The only name for this command (not `probe` or `test`) |
-| `providers login` | `<id>`, `--oauth-token` (claude only), `--accept-terms` (non-TTY) | no (uses api if up) | §9.6 |
+| `providers self-test` | `<id>`, `--static` (skip the canary turn, which spends a little quota), `--timeout <dur>` (default `5m`) | api | spec 05 §4.10 self-test. The CLI opens `GET /api/v1/events` before the POST. It waits for a `provider` event for `<id>` whose `last_self_test.self_test_id` equals the returned `self_test_id`. It also polls `GET /api/v1/providers/{id}` every 5 s for the same match. It stops after `--timeout`; on timeout it prints `self-test result not observed` and exits 9. Prints findings; exit 0 passed, 9 not passed. The only name for this command (not `probe` or `test`) |
+| `providers login` | `<id>`, `--oauth-token` (claude only), `--accept-terms` (non-TTY), `--timeout <dur>` (self-test wait, default `5m`) | no (uses api if up) | §9.6. Takes the provider profile lock `<data>/run/provider-<id>.lock` for the login (exit 6 when it is held) |
 | `providers terms` | `<id>`, `--accept`, `--accept-terms` (non-TTY) | api (R with `--accept`) | prints the verbatim quote set and the acknowledgement state; `--accept` runs the acknowledgement step of §9.6 without a new login (needed after a release changes the quoted text, spec 05 §14.4) |
 | `providers hold` | `<id>`, `--release` | api | stop starting new turns on the provider (waits for in-flight turns, 409 `provider_busy` after 60 s) or release it |
 | `skills list` | | api | |
@@ -1236,7 +1305,7 @@ semantics; this table fixes its name, flags, daemon requirement and exit codes.
 | `audit acknowledge` | `--workspace <id>`, `--seq <found_seq>` \| `--restore` (with `--workspace <id>` or `--all`; clap: `--restore` conflicts with `--seq`, `--all` requires `--restore`) | api R | Without `--restore`: resolves an `audit.head_mismatch` after `audit verify` passed (spec 08 §6.4). Until then `Effect` tool calls are denied with reason `audit_integrity` (Read and IdempotentWrite tools keep working) and checkpoint signing is suspended; the acknowledgement clears that Effect-tool hold and signing resumes. Exit 6 `not_latest_detection` when `--seq` is not the latest unresolved detection. `--restore` accepts a legitimate PostgreSQL restore per spec 08 §8.6 (`POST /api/v1/audit/acknowledge {restore:true}`, vault unsealed; spec 10 §10.3 step 5 runs it after `vault unseal --accept-rollback`): archives the superseded checkpoints and signs a new one. Exit 8 sealed, 6 `nothing_superseded`, 9 `verify_failed` (another Error finding; nothing changed) |
 | `audit pubkey` | `--keys <path>` (default `<data>/checkpoints/audit/keys.jsonl`), `--repin` (clap: conflicts with `--keys`) | no; `api R` with `--repin` | Without `--repin`: prints each pinned signing key: key id, public key hex, pinned at, endorsement (spec 08 §7.2), offline. With `--repin`: `POST /api/v1/audit/pubkey/repin` (vault unsealed; rewrites `keys.jsonl`, appends `audit.signing_key_pinned { repinned: true, dropped_entries }`, resumes signing), the only way to clear `KEY_FILE_MISMATCH`; prints the pinned key and the number of dropped entries. Exit 8 while sealed, 4 reauth failed |
 | `audit purge-scan` | `--handle vault://ns/key` \| `--value-from-prompt` (no-echo prompt; never argv or env), `--workspace <id>` \| `--all` | api R | spec 08 §9.2 scan; prints `scan_id`, expiry and counts per location, never values. `--handle` needs the vault unsealed (exit 8) |
-| `audit purge` | `--scan <scan_id>`, `--reason leaked_secret\|personal_data\|operator`, `--yes` \| `--physical --scan <scan_id>` (clap: `--physical` conflicts with `--reason`) | api R | applies the scan; prints counts, `physical_removal` and the backups older than the purge that still hold the value; exit 13 when the scan expired. `--physical` is spec 08 §9.2 step 4's pending-owner step (`memory.graph_store = "pg"`): it checks the API first (exit 3 if the daemon is unreachable), runs `silsila_pg::rewrite_redacted_tables` in the CLI process as `daromadar_owner` through `daromadar_daemon::offline` (§1; `db.owner_url`, password from `db.owner_password_file` or a no-echo prompt, as `db migrate` does), then `POST /api/v1/audit/purge {scan_id, physical_done:true}`. Exit 5 when the scan is not pending the owner step; 12 when PostgreSQL does not answer |
+| `audit purge` | `--scan <scan_id>`, `--reason leaked_secret\|personal_data\|operator`, `--yes` \| `--physical --scan <scan_id>` (clap: `--physical` conflicts with `--reason`) | api R | applies the scan; prints counts (including `stale`), `physical_removal` and the backups older than the purge that still hold the value. When `counts.stale` is non-zero it prints "N locations were not purged (stale); run `daromadar audit purge-scan` again". Exit 13 when the scan expired. `--physical` is spec 08 §9.2 step 4's pending-owner step (`memory.graph_store = "pg"`): it checks the API first (exit 3 if the daemon is unreachable), runs `silsila_pg::rewrite_redacted_tables` in the CLI process as `daromadar_owner` through `daromadar_daemon::offline` (§1; `db.owner_url`, password from `db.owner_password_file` or a no-echo prompt, as `db migrate` does), then `POST /api/v1/audit/purge {scan_id, physical_done:true}`. Exit 5 when the scan is not pending the owner step; 12 when PostgreSQL does not answer |
 | `stats usage` | `--since <dur\|time>` (default `7d`), `--by provider\|model\|skill\|day`, `--workspace <id>`, `--source clickhouse\|pg` (default `clickhouse`) | api | spec 08 §17.5 `usage` report; `--source pg` reads PostgreSQL `turns` totals and works while ClickHouse is down |
 | `stats cache` | `--since` (default `30d`), `--min-turns <n>` (default 5) | api | prompt-cache efficiency per provider and skill (spec 08 §17.1) |
 | `stats loops` | `--since` (default `7d`), `--min-repeats <n>` (default 3), `--min-failures <n>` (default 3) | api | wasteful tool loops (spec 08 §17.2) |
@@ -1251,6 +1320,31 @@ semantics; this table fixes its name, flags, daemon requirement and exit codes.
 All `stats` reports print aligned tables (null as `–`) or, with `--json`, the `{"columns","rows"}` body. `--since`
 accepts spec 08's forms (`7d`, `12h`, RFC 3339) as well as the §9.1 time forms. Every report except `usage --source
 pg` and `backlog` exits 12 while ClickHouse is unavailable.
+
+#### 9.3.8 Internal commands (hidden)
+
+These commands are hidden: clap `hide = true`, not shown in `--help` and not documented for owners. Vendor CLIs run
+them as hooks that spec 05 writes into a per-turn directory.
+
+| command | flags / args | daemon | behaviour, output, exit (owner) |
+|---|---|---|---|
+| `provider-hook agy-pre-tool-use` | none; one JSON object on stdin | no (never contacts it) | agy's `PreToolUse` hook command (spec 05 §7.3). It reads one JSON object (max 1 MiB) from stdin. It calls `daromadar_providers::agy::hook::decide`, reached through a re-export in `daromadar-daemon`, so the CLI gains no direct edge to `daromadar-providers` (§1). It prints exactly one JSON decision line (spec 05 §7.3) and exits 0. It opens no socket, reads no config, data dir, vault or DB, and never prompts. Oversized, unreadable or unparsable input prints the deny line. Excluded from the §9.2 exit-code table |
+
+**Probe:** P-AG-07 / PA-5 (agy 1.5.18, one `-p` turn under spec 05's recipe with the `type: command` hook and
+matcher `.*`) records five things:
+- (a) whether the hook fires for a built-in tool (`run_command` / `view_file`) and for `mcp_daromadar_<tool>`;
+- (b) the exact stdin JSON, including `toolCall.name`, `toolCall.args` and the server-name key of a `call_mcp_tool`
+  call;
+- (c) whether stdout `{"decision":"deny"}` blocks the tool, and what `step_update` or stderr output follows;
+- (d) whether stdout `{"decision":"allow"}` lets the daromadar MCP call proceed under
+  `toolPermission:"request-review"` + `mcp(daromadar/*)`, and whether it leaves a settings deny rule in force;
+- (e) what agy does when the hook exits non-zero, prints invalid JSON or exceeds its timeout (fail-open or
+  fail-closed).
+
+If (e) shows that agy fails open, agy stays `uncertified` until a layer that fails closed is found, and the step watch
+remains the only backstop. The same probe run also checks P-AG-06, that `agentMode:""` yields
+`init.permission_mode == "request-review"`, and P-AG-05, that strict mode soft-denies allowlisted MCP calls when agy
+runs headless. Spec 05 owns these probes; this command's stdin parsing follows the fixture they record.
 
 ### 9.4 Interactive approval in `watch`
 
@@ -1285,8 +1379,8 @@ creates the profile directory 0700 before spawning (Codex requires `CODEX_HOME` 
 | `claude`, `subscription` | `claude auth login --claudeai` under spec 05 §4.1's `CLAUDE_CONFIG_DIR` (credentials and the macOS Keychain entry are keyed to that dir) | spec 05 §14.1 (local `claude auth login --help` 2.1.332); [research: claude, "Gaps the skeptic found" — dedicated `CLAUDE_CONFIG_DIR`] |
 | `claude`, `api_key` | `claude auth login --console` under the same `CLAUDE_CONFIG_DIR` (the vendor's flow stores the credential) | spec 05 §14.1 |
 | `claude --oauth-token` | the owner runs `claude setup-token` (prints a token without saving it); the CLI reads the pasted token with no echo and stores it via `PUT /api/v1/vault/secrets/providers/claude-oauth-token` (kind `bearer`, spec 04 `BearerToken`; single pin `env:CLAUDE_CODE_OAUTH_TOKEN`, no origin pin, so only `EnvVarSink` can use it), with reauth | [research: claude Q7e]; spec 05 §14.1 |
-| `codex`, `subscription` | `codex login --device-auth -c cli_auth_credentials_store="file"` under spec 05 §4.1's `CODEX_HOME`; fallback `codex login` (browser) | [research: codex Q3c, Q8b]; spec 05 §14.2 |
-| `codex`, `api_key` | `codex login --with-api-key` under the same `CODEX_HOME`; the CLI prompts with no echo and pipes the key to codex's stdin; daromadar does not store it | spec 05 §14.2 |
+| `codex`, `subscription` | `codex login --device-auth -c cli_auth_credentials_store="file"` under spec 05 §4.1's `CODEX_HOME`; fallback `codex login -c cli_auth_credentials_store="file"` (browser). Every codex command run against the profile carries the same `-c cli_auth_credentials_store="file"` pin (spec 05 owns `codex login status` and the app-server quota probe). **Probe:** P-CX-11 (extended): `codex login status -c cli_auth_credentials_store="file"` and `codex app-server -c cli_auth_credentials_store="file"` both find the device-auth login stored in the profile's `auth.json` (spec 05 §4.1's `CODEX_HOME`, `<data>/providers/codex/home/`), and no macOS Keychain item is created during login, status or the app-server probe | [research: codex Q3c, Q8b]; spec 05 §14.2 |
+| `codex`, `api_key` | `codex login --with-api-key -c cli_auth_credentials_store="file"` under the same `CODEX_HOME`; the CLI prompts with no echo and pipes the key to codex's stdin; daromadar does not store it | spec 05 §14.2 |
 | `agy`, `subscription` | interactive `agy` (TUI sign-in) or `agy acp --login` under spec 05 §4.1's profile `HOME`. **Probe:** P-AG-02, which of the two persists a login that `agy -p` under the same `HOME` finds; whether that `HOME` isolates it from the owner's own `Antigravity CLI` Keychain item is spec 05's P-AG-01 [research: agy Q1c]. If P-AG-01 shows isolation is impossible, the owner is asked at that point (spec 05); this spec does not pre-decide a fallback | spec 05 §14.3 |
 | `agy`, `api_key` | no vendor login: `daromadar vault set vault://providers/gemini-api-key --kind opaque --pin env:GEMINI_API_KEY` (spec 04 `Opaque`, env-only; injected through `EnvVarSink` as `GEMINI_API_KEY`) | spec 05 §14.3 |
 | `api:<name>` | no vendor binary: prompts for the API key and stores it at the provider's vault handle pinned to its API origin (handle naming: spec 05) | brief §7 |
@@ -1309,17 +1403,33 @@ Sequence:
    `provider.terms_acknowledged` audit event (spec 08,
    payload `provider_id`, `terms_digest`, `quote_set_version`) in one transaction. The daemon seeds its audit head
    from the database at its next start (spec 08 §6.4), so this append is not a foreign append.
-3. **Hold.** If the daemon is reachable: `POST /providers/{id}/hold {hold:true}`, which waits for in-flight turns
-   (OpenAI documents that one `auth.json` copy should serve one serialized job stream [research: codex Q8b]).
-4. **Login.** Spawn the row's command and wait.
-5. **Release.** `POST …/hold {hold:false}`. The hold is released even when login fails (drop guard plus
-   best-effort release).
-6. **Refresh and self-test.** Daemon reachable: `POST …/refresh`, then `POST …/self-test {canary:true}` (spec 05
-   §14.4), wait for the `provider` SSE event, print login state and self-test findings. Daemon not reachable: skip;
+3. **Hold.** If the daemon is reachable: `POST /providers/{id}/hold {hold:true}`, which stops new routing and waits
+   for in-flight turns to finish (OpenAI documents that one `auth.json` copy should serve one serialized job stream
+   [research: codex Q8b]). An in-flight turn holds its slot and the shared (claude, agy) or exclusive (codex)
+   profile lock until its child is reaped (spec 05 §4.4 steps 1 and 9), so the drain also frees the lock. On `409
+   provider_busy` (turns still running after 60 s, spec 05 §12.4) the CLI releases the hold and exits 6; it has
+   not taken the lock yet. Daemon not reachable: no hold.
+4. **Profile lock.** Only after the hold has resolved: take `<data>/run/provider-<id>.lock` exclusively
+   (`std::fs::File::try_lock`, spec 05 §4.4/§14), whether or not the daemon is reachable. `WouldBlock` (another
+   login, a second daemon instance, or a vendor process outside the drained turns) → release the hold (if taken) and
+   exit 6 CONFLICT "provider profile in use". The hold stops new routing; the lock is what guarantees no daemon
+   vendor process (including one started after a daemon restart) runs beside the login. Keep the lock until the
+   step 5 login child has exited and been waited for (also on failure, via drop guard). This order matters: taking
+   the lock before the hold would make any in-flight turn's shared lock fail step 4 at once, and a turn that had
+   its slot but not yet the lock would poll for it while holding the slot, so the hold's drain would time out.
+5. **Login.** Spawn the row's command and wait.
+6. **Release.** First the profile lock, once the login child has exited and been waited for; then the hold, `POST
+   …/hold {hold:false}`. Both are released even when login fails (drop guards plus best-effort release).
+7. **Refresh and self-test.** Daemon reachable: `POST …/refresh`, then `POST …/self-test {canary:true}` (spec 05
+   §14.4). The CLI opens `GET /api/v1/events` before the POST. It waits for a `provider` event for `<id>` whose
+   `last_self_test.self_test_id` equals the returned `self_test_id`. It also polls `GET /api/v1/providers/{id}` every
+   5 s for the same match. It stops after `--timeout` (default 5 min); on timeout it prints `self-test result not
+   observed` and exits 9. On a match it prints login state and self-test findings. Daemon not reachable: skip;
    the daemon's startup self-test (§10 step 10) or `init` (spec 10 §6 step 11) runs it.
 
 Exit: 0 login succeeded and the self-test passed (or was deferred); 1 vendor login failed or terms declined; 2
-non-interactive without `--accept-terms`; 9 the self-test did not pass. `daromadar providers terms <id> --accept`
+non-interactive without `--accept-terms`; 6 the hold got `409 provider_busy` (step 3) or the provider profile lock
+is held after the hold resolved (step 4); 9 the self-test did not pass or its result was not observed (step 7). `daromadar providers terms <id> --accept`
 runs steps 1–2 alone.
 
 ## 10. `daromadar serve` lifecycle
@@ -1331,7 +1441,7 @@ are in spec 10; the exit codes below are the ones spec 10 §7.3 relies on (§9.2
 | # | step | failure |
 |---|---|---|
 | 1 | load and validate `daromadar.toml` (unit-string durations and sizes, `deny_unknown_fields`, `config_version`, loopback-only `console.listen`), `policy.toml`, `routing.toml` | exit 78 |
-| 2 | lower `RLIMIT_CORE` (soft and hard) to 0 through `rustix::process::setrlimit` (spec 10 §7: no core dumps of a process that may hold the unsealed vault key). Create missing dirs with 0700. Then check `<data>`, `<data>/checkpoints/` (and its subdirectories), `<config>/secrets/`, `<config>/infra/secrets/`, `local-api.token` and every file in those secret directories: each must be owned by the daemon's uid and have `mode & 0o077 == 0`. Any group- or other-accessible entry refuses startup, naming the path and the fix (`daromadar doctor --fix` offline, or `chmod`) (spec 14 decision 14; spec 10 `dirs.perms` reports this as `fail`) | exit 78 (unsafe permissions, or lowering `RLIMIT_CORE` failed); exit 1 if a dir cannot be created |
+| 2 | lower `RLIMIT_CORE` (soft and hard) to 0 through `rustix::process::setrlimit` (spec 10 §7: no core dumps of a process that may hold the unsealed vault key). Create missing dirs with 0700. Then check `<data>`, `<data>/checkpoints/` (and its subdirectories), `<config>/secrets/`, `<config>/infra/secrets/`, `local-api.token`, `<data>/auth-mac.key` and every file in those secret directories: each must be owned by the daemon's uid and have `mode & 0o077 == 0`. Any group- or other-accessible entry refuses startup, naming the path and the fix (`daromadar doctor --fix` offline, or `chmod`) (spec 14 decision 14; spec 10 `dirs.perms` reports this as `fail`) | exit 78 (unsafe permissions, or lowering `RLIMIT_CORE` failed); exit 1 if a dir cannot be created |
 | 3 | exclusive lock `<data>/daemon.lock` (`std::fs::File::try_lock`; **Probe:** available at the workspace MSRV 1.94) | exit 6 "already running" |
 | 4 | tracing + OTel (spec 08): JSON log file in the log dir + human stderr | continue without OTLP if the collector is down |
 | 5 | connect PostgreSQL as the app role; retry with backoff for up to `db.startup_wait` (default `"60s"`) | exit 75 |
@@ -1417,7 +1527,16 @@ inputs and assert sequences, never durations.
 9. `session_fixation`: login with an existing cookie revokes the old session.
 10. `session_idle_and_absolute_expiry`: advance `FixedClock` past each limit → 303 to login.
 11. `login_throttle`: 5 failures → lock. During the lock even the right password fails. After the lock it succeeds and
-    resets the counter.
+    resets the counter. A locked `/login` does not block reauth or unseal on an existing session or token.
+11a. `reauth_throttle_per_session`: 5 failed reauths on one console session revoke only that session
+    (`SessionRevoked`, `console.session_revoked`); another session and the API token keep working. On an API token,
+    5 failed `POST /api/v1/auth/reauth` lock further reauth on that token only (429 `rate_limited`).
+11b. `auth_rows_mac_verified` (spec 14 INV-22): a `console_credentials`, `console_sessions` or `api_tokens` row whose
+    `auth_mac` does not verify under `K_auth` → login returns the generic failure without evaluating the PHC, the
+    session cookie or bearer token → 401, and `auth.mac_invalid` is recorded once per failure. A bearer token whose
+    row is valid but whose hash differs from the in-memory hash of the current `local-api.token` → 401. A row inserted
+    with a copied `auth_mac` from another row, or with an edited `workspace_id` / `actor_id` / `scopes`, → 401.
+    `mark_reauth` and a password change rewrite the MAC, and the row still verifies afterwards.
 12. `reauth_required_console`: vault create without `reauth_password` on a stale session → form with error and no
     `VaultService::create` call. With the right password → call made and `reauth_at_ms` set. Within the window, no
     password is needed. After the window (clock advanced), it is needed again.
@@ -1458,7 +1577,7 @@ inputs and assert sequences, never durations.
 29. `sse_order_contiguous`: scripted bus `Transcript{3}`, `Transcript{1}`, `Transcript{2}` with the store holding 1..3
     → client receives ids 1, 2, 3 exactly once, in order.
 30. `sse_subscribe_before_read`: an event committed between snapshot read and catch-up is delivered exactly once.
-31. `sse_last_event_id_resume`: connect with `Last-Event-ID: 3` while the store holds 1..5 → `hello`, `snapshot`, 4, 5,
+31. `sse_last_event_id_resume` (JSON stream): connect with `Last-Event-ID: 3` while the store holds 1..5 → `hello`, `snapshot`, 4, 5,
     then live 6. Invalid `Last-Event-ID` → treated as absent.
 32. `sse_lag_resync`: force `RecvError::Lagged` → `resync{lagged}`, `snapshot`, catch-up from the cursor, no duplicate
     ids.
@@ -1470,13 +1589,24 @@ inputs and assert sequences, never durations.
 36. `sse_terminal_end` and `sse_shutdown`.
 36a. `sse_global_resume_from_audit_seq`: fake chain head 20, `Last-Event-ID: 12`, changes 13..20 touching one run
     twice, one approval and the vault → `hello`, `snapshot`, one `run_status`, one `approval`, one `vault`, then
-    `cursor{20}` with `id: 20`; a live change 21 → its state event then `cursor{21}`. No `Last-Event-ID` → `snapshot`
-    and `cursor{20}`, no catch-up.
+    `cursor{20}` with `id: 20`; a live change 21 announced by `RunChanged` → the `run_status` state event (emitted
+    directly, and possibly again from catch-up) then `cursor{21}`. No `Last-Event-ID` → `snapshot` and `cursor{20}`,
+    no catch-up.
 36b. `sse_global_gap_resync`: `Last-Event-ID` greater than the head, or more than `sse_resume_max` behind →
     `resync{gap}` and `cursor{head}`, no catch-up; an `ObjectRef::None` change advances the cursor without a state event.
+36c. `sse_global_direct_object_events`: a `ProviderChanged` whose change is not yet in the audit chain (a `sys/after`
+    event still queued) → a `provider` state event is emitted at once and the `cursor` does not move; the later
+    `AuditChanged` → catch-up and `cursor{n}`. Ten `ProviderChanged` for one provider queued → one `provider` event. A
+    `VaultChanged` and a `Notification` for a `notify_user` row are emitted the same way.
+36d. `html_stream_no_duplicate_rows`: the store holds `seq` 1..250. A fresh HTML connect → the snapshot panel holds
+    51..250 and catch-up emits nothing; a row 251 committed between `subscribe` and the tail read appears once (in the
+    panel or from catch-up, never both).
+    A reconnect with `Last-Event-ID: 10` → the header is ignored, the panel holds the last 200 and no row is appended
+    twice. A forced `Lagged` → new panel, cursor reset to its `snapshot_seq`. Across all three, every `seq` is rendered
+    exactly once in the final panel.
 37. `sse_multiline_roundtrip`: a multi-line HTML fragment encodes into several `data:` lines and decodes identically.
 38. `sse_connection_limit`: the 17th stream for one caller → 429.
-39. CLI `parse_*`: `Cli::try_parse_from` for every command and flag in §9.3.1–§9.3.7 (one case per row, incl. the
+39. CLI `parse_*`: `Cli::try_parse_from` for every command and flag in §9.3.1–§9.3.8 (one case per row, incl. the
     spec 10 operations commands, `stats` subcommands, `audit` subcommands, `sandbox`, `skills add|update|remove`,
     `memory reindex|import|export|predicates add|review list|approve|reject|confirm`, `policy
     explain|suggest|show --compiled`, `grants list|revoke`, `ask --trust` repeated, `approvals deny-all`, `sandbox
@@ -1484,7 +1614,11 @@ inputs and assert sequences, never durations.
     `init --checkpoint-mirror-dir`, `db rotate-passwords --role owner|app|both`, `runs cancel --with-schedules`,
     `runs resume`, `vault unseal --accept-rollback [--accept-missing-checkpoint] [--passphrase-file]`,
     `vault set --pin env:NAME`, `audit verify --trust-key <64 hex> --mirror-dir --no-compare-clickhouse`,
-    `audit acknowledge --restore --all|--workspace`, `audit purge --physical --scan`). `audit acknowledge --restore
+    `audit acknowledge --restore --all|--workspace`, `audit purge --physical --scan`, `vault rekey --full
+    --rotate-host-root`, `memory forget <id> --ended-at <time>`, `schedule add --end-at <time> --overlap queue`,
+    `providers self-test --timeout 2m`, `providers login --timeout 2m`, `restore <dir> --db-admin-url <url>`,
+    `provider-hook agy-pre-tool-use`). `restore <dir>` without `--db-admin-url` fails to parse, and
+    `provider-hook` does not appear in `--help` output. `audit acknowledge --restore
     --seq 3`, `audit acknowledge --all` without `--restore` and `audit purge --physical --reason operator` fail to
     parse.
     `approve` requires exactly one of `--once/--run/--always/--deny`. `--deny` requires a value. `approvals deny-all`
@@ -1505,7 +1639,35 @@ inputs and assert sequences, never durations.
     digest; `a` → grant scope printed and confirmed, no password asked and no reauth call (D8); 409 → winner printed,
     watching continues.
 45. CLI `reauth_retry_once`: 401 `reauth_required` → one reauth + one retry; a second 401 → exit 4.
-46. CLI `providers_login_hold_release`: fake spawner fails → hold released anyway.
+46. CLI `providers_login_hold_release`: the recorded call order is hold, then profile lock, then spawn; fake spawner
+    fails → hold released anyway, after the profile lock, which is released only once the child has been waited for.
+46s. CLI `providers_login_profile_lock`: two concurrent `providers login codex` (tempdir data dir, fake spawner that
+    blocks) → the second exits 6 "provider profile in use", releases its hold and spawns nothing; a login with the
+    daemon unreachable still takes `<data>/run/provider-codex.lock`; `409 provider_busy` on the hold → the lock was
+    never attempted, hold released, exit 6. Login while a turn is in flight: a fake daemon whose hold resolves only
+    after a simulated `claude` turn drops its shared lock on the same tempdir lock file → the login's exclusive
+    `try_lock` succeeds after the drain, the login runs, exit 0.
+46t. CLI `self_test_waits_for_matching_id`: a `provider` event with an older `last_self_test.self_test_id` is ignored;
+    the event with the returned id ends the wait (exit 0 passed / 9 not passed); with no event, the 5 s poll of
+    `GET /api/v1/providers/{id}` finds the match; neither within `--timeout` (fake clock) → `self-test result not
+    observed`, exit 9.
+46u. `vault_rekey_route`: without reauth → 401 `reauth_required`; sealed → 423 (CLI exit 8); quarantined → 409
+    `vault_quarantined` (exit 6); with `rotate_host_root` → the fake `VaultService` receives `export_previous`
+    containing both labels, and the response carries one `remac` entry per `ControlTable`; a request that would leave
+    no slot → 422 `passphrases` (exit 2).
+46v. `memory_forget_ended_at`: `{"item_id","ended_at_ms"}` → `MemoryService::forget` called with `Some(ended_at_ms)`;
+    without it → `None`; the fake returning `Validation{field:"ended_at"}` → 422 `ended_at` (CLI exit 2).
+46w. `schedule_create_end_and_overlap`: `CreateSchedule` with `end_at_ms` and `overlap: "queue"` reaches
+    `ScheduleService::create` unchanged; without `overlap` the daemon default applies; an invalid `overlap` → 422
+    `overlap`; a `ScheduleView` in state `finished` renders on `/schedules` with its end time.
+46x. `purge_reports_stale`: a fake `purge` result with `counts.stale = 2` → the API body carries it and the CLI
+    prints the "run `daromadar audit purge-scan` again" line; with `stale = 0` no such line. The purge-scan body has
+    only `table`, `key`, `column` per location.
+46y. CLI `agy_hook_command`: the hidden command with a fixture stdin from the P-AG-07 probe → exactly one JSON line on
+    stdout and exit 0; a 1 MiB + 1 byte input, invalid JSON and a closed stdin → the deny line, exit 0; the command
+    opens no socket and reads no file (fake `Io` fails the test on any file or network access).
+46z. CLI `restore_exit_mapping` (fake offline layer): missing `--db-admin-url` → 2; another session on `daromadar` →
+    6; staged file hash mismatch → 9; `SchemaTooNew` → 78 with nothing changed; failed `pg_restore` → 1.
 46a. CLI `providers_login_terms`: digest not yet acknowledged → quote set printed (for `agy` with the D4 heading);
     input `I accept` → `terms-ack` sent with the shown text's SHA-256 before the vendor spawn; input `yes` → exit 1,
     no spawn, no ack; non-TTY without `--accept-terms` → exit 2; `409 terms_changed` → text re-fetched and asked
@@ -1571,7 +1733,7 @@ inputs and assert sequences, never durations.
     any dump starts; `restore` of an encrypted fixture without `--age-identity` → exit 2.
 47. CLI `api_url_must_be_loopback`: `--api-url http://10.0.0.1:3939` → exit 2.
 48. `serve` startup state machine (daemon crate, fakes): invalid config, unknown key or `_ms` integer duration → 78;
-    `<data>`, `local-api.token` or a file in `secrets/` with mode 0640 / 0604 → 78 naming the path; a fake
+    `<data>`, `local-api.token`, `auth-mac.key` or a file in `secrets/` with mode 0640 / 0604 → 78 naming the path; a fake
     `setrlimit(RLIMIT_CORE, 0)` that fails → 78 before the lock is taken; lock held → 6;
     port in use → 6; schema ahead → 78; schema behind with no `migrate_on_start` key (default `"check"`) or with
     `"check"` → 78 with the `daromadar db migrate` hint and the migrator never called; behind with `"auto"` →
@@ -1657,7 +1819,7 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
    token authorises them, `api.reauth_extra` defaults to `[]` and has no `approval_any` value, and spec 14 records the
    same-user token-reader risk as owner-accepted. In the console, deciding `AlwaysAllowScoped` stays sensitive. Skill
    registration, vendor-terms acknowledgement, audit purge / acknowledge, audit signing-key repin, memory import,
-   functional-predicate registration and `sandbox volume mark-trusted` are sensitive too.
+   functional-predicate registration, `sandbox volume mark-trusted` and `vault rekey` are sensitive too.
 9. Local API token format `dmd1_<base64url 32 bytes>`, SHA-256 hash stored. Atomic 0600 write. CLI permission checks.
    `serve` never rotates silently.
 10. Every id newtype (incl. `SessionId`, `ApiTokenId`, `NotificationId`) comes from `daromadar-types` (spec 13 §12);
@@ -1669,7 +1831,9 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
     refreshed by the snapshot sent on every connect. Resume = subscribe first, then PostgreSQL catch-up; the bus is a
     wake-up only. Lag → `resync` + snapshot. No ephemeral deltas in v1; any later one is never resumed.
 12. The HTML SSE stream re-renders whole panels (no OOB swaps). It re-sends the last 200 transcript events on every
-    connect, so it does not depend on the SSE extension preserving `Last-Event-ID`.
+    connect as the snapshot panel (`transcript_tail`), ignores `Last-Event-ID` for the transcript, and sets its cursor
+    to the panel's `snapshot_seq`, so it does not depend on the SSE extension preserving `Last-Event-ID` and never
+    appends a row the panel already holds.
 13. No first-party JavaScript in v1. htmx config includes `historyCacheSize: 0` and `responseHandling` that swaps
     error fragments. The vendored htmx 2.0.11 and SSE extension are 0BSD, accepted for vendored front-end assets only
     (owner decision D9): listed in `THIRD-PARTY` and checked by `cargo xtask asset-licences`; deny.toml is unchanged.
@@ -1677,7 +1841,7 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
     attachments.
 15. Every approval decision carries `expected_call_digest`. Mismatch → 409. First decision wins. A repeated identical
     decision is idempotent.
-16. §9.3 lists every CLI command of the suite, grouped §9.3.1–§9.3.7, including those whose semantics specs 05, 06,
+16. §9.3 lists every CLI command of the suite, grouped §9.3.1–§9.3.8 (§9.3.8: hidden internal commands), including those whose semantics specs 05, 06,
     07, 08, 10, 12 and 15 own. Added beyond the original assignment: `answer`, `approvals show|tribunal`,
     `notifications`, `ask --continue`, `vault set --pins-only`, `runs annotate`, `providers terms|hold`,
     `sandbox volume list`, `skills remove`, `memory restore|predicates list`, `config reload`, `approvals deny-all`
@@ -1686,7 +1850,9 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
     `runs cancel --with-schedules`, `vault unseal --accept-rollback|--accept-missing-checkpoint` (sensitive),
     `audit acknowledge --restore` (spec 08 §8.6, sensitive), `audit pubkey --repin` (spec 08 §7.2, sensitive) and
     `audit purge --physical` (spec 08 §9.2 step 4,
-    owner role in the CLI process, then the daemon API). The
+    owner role in the CLI process, then the daemon API), `vault rekey` (spec 04 §4.6, sensitive), `schedule add
+    --end-at|--overlap`, `providers self-test --timeout`, `providers login --timeout` and the hidden
+    `provider-hook agy-pre-tool-use`. The
     `memory` rows use spec 15 §11.5's forms
     (`review list|approve|reject|confirm`, `predicates add --cardinality functional|multi --object node|text`).
 17. One name per command where specs disagreed: `providers self-test` (not `probe` / `test`), `vault set` (not
@@ -1701,8 +1867,8 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
     failed `auto` migration pass or missing owner credentials (spec 10 §7.3), and 75 for PostgreSQL unreachable or an
     `auto` migration `LockTimeout` (restarted by the units). `audit acknowledge --restore` 0/8/6/9 (spec 08 §8.6). `init` uses 12 for PostgreSQL
     older than 16 (a dependency that cannot serve, not a usage error).
-19. `providers login` = terms acknowledgement (typed `I accept`, or `--accept-terms`), then hold, vendor login,
-    release, refresh, canary self-test. Without a daemon the CLI records the acknowledgement through `ControlStore`
+19. `providers login` = terms acknowledgement (typed `I accept`, or `--accept-terms`), then hold (drains in-flight
+    turns), the provider profile lock (decision 50), vendor login, release (lock, then hold), refresh, canary self-test. Without a daemon the CLI records the acknowledgement through `ControlStore`
     while holding `daemon.lock`, writing the same three columns as the online path (`terms_ack_at_ms`,
     `terms_digest`, `terms_quote_set_version`).
 20. Vault metadata routes return 423 while sealed.
@@ -1715,21 +1881,22 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
     a behind schema makes `serve` exit 78 with "run `daromadar db migrate`"; only the opt-in `"auto"` makes `serve`
     migrate on start as `daromadar_owner`.
 23. The console password and the vault passphrase are separate secrets, and `init` refuses equal values (spec 10).
-    `init --reset-password` uses the owner DB role as proof.
+    `init --reset-password` uses the owner DB role plus read access to `<data>/auth-mac.key` as proof (decision 45).
 24. The ClickStack UI link reads `telemetry.clickhouse.ui_url` from spec 08's `[telemetry.clickhouse]` table (default
     `http://localhost:8123`, a different cookie host from the console); this spec defines no `[telemetry]` or
     `[clickhouse]` key, and `telemetry.clickstack_url` does not exist. A `127.0.0.1` host draws a config warning and
     doctor check `clickstack.url` reports `warn`.
-25. `serve` refuses to start (exit 78) when `<data>`, `<data>/checkpoints`, a secrets directory, `local-api.token`
-    or any secret file is group- or other-accessible (spec 14 decision 14).
+25. `serve` refuses to start (exit 78) when `<data>`, `<data>/checkpoints`, a secrets directory, `local-api.token`,
+    `<data>/auth-mac.key` or any secret file is group- or other-accessible (spec 14 decision 14).
 26. Config keys follow spec 10 §9.2: unit strings, no `_ms` suffix (`console.session_idle = "12h"`,
     `console.reauth_window = "5m"`); `console.listen`, not `console.bind`; `db.startup_wait` and
     `daemon.shutdown_grace` are spec 10's keys.
 27. `ask_user` question id = the question's `notification_id` (spec 13 §6.5); `answer` resolves
     `answer:<notification_id>`. Notifications and questions from tainted runs render with the untrusted label.
 28. Audit events of this spec use spec 08's strings only: the nine §4.10 rows (`console.login_succeeded` …
-    `api.token_revoked`; there is no `auth.event`), `provider.terms_acknowledged`, `sandbox.volume_marked_trusted`,
-    and the acknowledgement form of `audit.head_mismatch` (written by spec 08's `acknowledge`).
+    `api.token_revoked`; there is no `auth.event`), `auth.mac_invalid`, `provider.terms_acknowledged`,
+    `sandbox.volume_marked_trusted`, `vault.rekeyed` and `control.mac_rekeyed` (from `vault rekey`), and the
+    acknowledgement form of `audit.head_mismatch` (written by spec 08's `acknowledge`).
 29. `daromadar-cli`'s workspace deps are exactly `daromadar-types`, `daromadar-console` (`wire`),
     `daromadar-daemon` and, optional behind feature `scripted-cli` only, `daromadar-providers` (for the
     `daromadar-scripted-cli` binary target, spec 11 decision 7; `scripted-cli` is a `TEST_FEATURES` member, so R8
@@ -1782,6 +1949,49 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
 44. `daromadar-cli` depends on `rustls` (ring provider only) and its `main` calls `system::tls::install_ring_provider()`
     before `entry()` (spec 00 §13), because reqwest's `rustls-no-provider` build cannot construct a client without an
     installed provider. With this the §1 dependency list matches spec 00 §2 row 32 (resolution A13).
+45. Authentication rows (`console_credentials`, `console_sessions`, `api_tokens`) carry `auth_mac` under `K_auth`
+    from `<data>/auth-mac.key` (spec 14 INV-22), a key outside the database and outside the vault, so login still
+    works while sealed. A database writer (spec 14 ADV-04a) therefore cannot mint a session or token by SQL alone.
+    The bearer token is also compared with the in-memory hash of the current `local-api.token`. `serve` refuses to
+    start when `auth-mac.key` is group- or other-accessible (exit 78). `init --reset-password` needs the owner DB role
+    and read access to that key. The daemon's `AuthStore` adapter computes and verifies the MACs, so
+    `daromadar-console` never holds `K_auth`.
+46. The login lock applies only to unauthenticated `POST /login`. Re-authentication has its own counter per session
+    or API token: too many failures revoke the session, or lock reauth on that token. Unseal has only spec 04's
+    throttle. So a failed-login flood cannot lock the owner out of an existing session, the CLI or unseal.
+47. The global stream emits objects named by bus events (`RunChanged`, `ApprovalChanged`, `Notification`,
+    `ProviderChanged`, `VaultChanged`) directly as id-less state events, then catches up from the audit chain.
+    Changes whose audit event is written later (`sys/after`, e.g. `provider.self_test`) therefore reach clients at
+    once. The audit appender publishes `AuditChanged` after every committed append, and `cursor` advances only
+    through audit catch-up. `providers self-test` and `providers login` step 6 match the result by
+    `last_self_test.self_test_id`, poll `GET /api/v1/providers/{id}` every 5 s as a fallback, and exit 9 when nothing
+    is observed before `--timeout`.
+48. `vault rekey` / `POST /api/v1/vault/rekey` is the daemon's rekey entry point (sensitive). The daemon always
+    passes both host-key labels (`daromadar.control-mac/v1`, `daromadar.audit-checkpoint-sign/v1`) in
+    `export_previous`. With `--rotate-host-root` it re-MACs the control rows (spec 07 §9.5) and endorses the new
+    checkpoint key (spec 08 §7.2) before returning. The standalone `tijori rekey` is not the path for a daromadar
+    vault.
+49. `memory forget --ended-at` reaches spec 15's `ForgetMode::Ended` through `ended_at_ms` on
+    `MemoryService::forget` and `POST /api/v1/memory/forget`; without it the mode is `Retract`.
+50. `providers login` takes the provider profile lock `<data>/run/provider-<id>.lock` (spec 05 §4.4/§14) for the
+    whole vendor login, whether or not the daemon is reachable, and exits 6 when the lock is held. It takes the lock
+    only after the daemon hold has resolved (in-flight turns drained, which frees their shared or exclusive locks);
+    lock first would deadlock against in-flight turns. The daemon hold only stops new routing. The lock is released
+    after the login child has been waited for, and then the hold.
+51. `restore` always restores into a staging database and staged files, then switches by rename and keeps the
+    previous database as `daromadar_pre_restore_<ts>` (spec 10 §10.3), so `--db-admin-url` is required. A
+    `SchemaTooNew` backup exits 78 with nothing changed; a failed `pg_restore`, migration or switch exits 1 with the
+    installation unchanged or reverted.
+52. `audit purge` reports `counts.stale` and tells the owner to scan again when it is non-zero; the scan response
+    stays `{table,key,column}` locations only (no ranges or digests).
+53. Schedule creation (`CreateSchedule`, console, API and `schedule add`) takes an optional `end_at_ms` (cron only)
+    and `overlap` (`skip|queue|allow`, default `schedule.default_overlap`), validated as in spec 16 §5.4.25; the
+    API uses `end_at_ms` for spec 16's `end_at`, following §7.1's `*_ms` time convention. `/schedules` and
+    `schedule list` show the end time, the overlap mode and the state `finished`.
+54. Hidden command `daromadar provider-hook agy-pre-tool-use` (§9.3.8) is agy's `PreToolUse` hook. It is a pure
+    stdin-to-stdout decision through `daromadar_providers::agy::hook::decide`, reached through a re-export in
+    `daromadar-daemon` so the CLI gains no direct edge to `daromadar-providers`. It always exits 0 and is outside the
+    §9.2 table. Bad input yields the deny line. Its agy behaviour is **Probe** P-AG-07 / PA-5.
 
 ## Changes from the Gemini draft
 

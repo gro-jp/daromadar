@@ -1,7 +1,7 @@
 # 13 — Control-Plane Schema
 
 This spec owns every object in the PostgreSQL schema `daromadar`: the migration files and migrator, the two database
-roles and their privileges, the full DDL of the 26 tables listed in the design brief §4b plus three tables added here,
+roles and their privileges, the full DDL of the 26 tables listed in the design brief §4b plus four tables added here,
 the indexes behind every hot query, the concurrency rules, the retention rules, and the `ControlStore` trait (defined
 in `daromadar-runtime`, implemented by `MemControlStore` and by `PgControlStore` in `daromadar-store-pg`). Other specs
 define the meaning of runs, turns, calls, approvals, policy, providers, memory and audit; this spec fixes how that
@@ -47,6 +47,11 @@ Rules:
 | JSON | `jsonb` | `serde_json::Value` or a typed struct | never hashed directly (brief §3) |
 | calendar day | `text` `^\d{4}-\d{2}-\d{2}$` | `String` from `jiff` | sqlx has no jiff feature [research: deps Q1-sqlx], so no SQL `date` columns |
 | trace ids | `text` `^[0-9a-f]{32}$` / `^[0-9a-f]{16}$` | `TraceContext` fields | |
+
+Regex CHECKs. No CHECK regex uses a repetition bound above 255 (PostgreSQL's RE_DUPMAX). A longer limit is written
+as `+`/`*` plus a separate `length(...)` predicate. PostgreSQL compiles a CHECK pattern only when it evaluates it, so
+a bound above 255 passes `CREATE TABLE` and then fails every non-NULL insert with SQLSTATE 2201B (invalid regular
+expression) instead of 23514; the fast-tier test `check_regex_bounds_within_re_dupmax` enforces this rule.
 
 Tenancy: every tenant-owned table carries `workspace_id uuid NOT NULL`. Each referenced table declares
 `UNIQUE (workspace_id, <id>)` and children reference it with a composite foreign key that includes `workspace_id`, so a
@@ -205,6 +210,15 @@ Passwords are generated and stored as defined in spec 10; the statements below a
 `daromadar init --db-admin-url …`, or printed by `daromadar db bootstrap-sql` for the user to run (spec 10 §5), with
 the passwords inserted as quoted literals.
 
+The `bootstrap.sql` renderer takes the database name as a parameter, `daromadar` by default (validated against
+`^[a-z_][a-z0-9_]{0,62}$` and quoted like the role name of §3.3). `daromadar restore` (spec 10 §10.3) renders the
+`CREATE DATABASE … OWNER daromadar_owner`, `REVOKE ALL ON DATABASE`, `GRANT CONNECT ON DATABASE` and the three
+`ALTER ROLE daromadar_app IN DATABASE <name> SET …` statements for its staging database `daromadar_restore_<ts>`, so
+the backup is restored and migrated there before the live database is touched. The two `CREATE ROLE` statements are
+issued only when the roles are missing (`SELECT 1 FROM pg_roles WHERE rolname = …`). Per-database ACLs and the
+per-database role settings stay attached to the database through the later `ALTER DATABASE … RENAME` (spec 10
+§10.3), so the renamed staging database needs no second grant pass. Shown with the default name:
+
 ```sql
 CREATE ROLE daromadar_owner LOGIN PASSWORD '<generated>';
 CREATE ROLE daromadar_app   LOGIN PASSWORD '<generated>';
@@ -239,7 +253,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
 TO :app;
 
 GRANT SELECT, INSERT, UPDATE ON daromadar.api_tokens, daromadar.skills, daromadar.schedules,
-    daromadar.memory_index_generations TO :app;
+    daromadar.schedule_ticks, daromadar.memory_index_generations TO :app;
+GRANT DELETE ON daromadar.schedule_ticks TO :app;                -- §11 GC of settled ticks
 
 GRANT SELECT, INSERT ON daromadar.workspaces, daromadar.actors, daromadar.policy_versions,
     daromadar.grants, daromadar.audit_chains, daromadar.audit_events, daromadar.audit_payloads,
@@ -289,16 +304,16 @@ Append-only properties of engine tables are enforced by their own triggers, not 
 
 ## 5. Table inventory
 
-29 tables: the 26 of brief §4b plus `memory_lexical_docs`, `memory_index_generations` (spec 15 D2) and
-`sandbox_volumes` (spec 06 volume trust).
+30 tables: the 26 of brief §4b plus `memory_lexical_docs`, `memory_index_generations` (spec 15 D2),
+`sandbox_volumes` (spec 06 volume trust) and `schedule_ticks` (serialised tick admission, §6.5).
 
 | table | purpose | main writer | retention (§11) |
 |---|---|---|---|
 | `workspaces` | tenant root; one per owner in v1 | bootstrap | never deleted |
 | `actors` | owner + daemon actor per workspace (roles admin/operator/viewer reserved) | bootstrap, console | never deleted |
-| `console_credentials` | Argon2id password hash per human actor | console | while actor exists |
-| `console_sessions` | console cookie sessions (hashes only; CSRF tokens are derived, spec 09) | console | expired/revoked: 30 d |
-| `api_tokens` | `/api/v1` bearer tokens incl. the `local-api.token` CLI token (hashes only) | console, CLI | kept |
+| `console_credentials` | Argon2id password hash per human actor, with `auth_mac` (§6.11) | console | while actor exists |
+| `console_sessions` | console cookie sessions (hashes only; CSRF tokens are derived, spec 09), with `auth_mac` | console | expired/revoked: 30 d |
+| `api_tokens` | `/api/v1` bearer tokens incl. the `local-api.token` CLI token (hashes only), with `auth_mac` | console, CLI | kept |
 | `policy_versions` | every loaded policy (spec 07): source, compiled Cedar, hash, active flag; installation-wide | policy | kept |
 | `provider_profiles` | per vendor per installation: profile dir, auth mode, certification, terms acknowledgement, self-test | providers | kept |
 | `provider_status` | quota / rate-limit / health state per provider and quota window (spec 05 §10) | providers, router | upsert, no history |
@@ -311,6 +326,7 @@ Append-only properties of engine tables are enforced by their own triggers, not 
 | `grants` | once / run / permanent discharges of obligations (spec 07 §11) | console via runtime | permanent: kept; others with run |
 | `budget_reservations` | per-attempt token reservations (spec 07 §12.3) | policy, runtime | closed: 90 d |
 | `schedules` | cron, one-shot and followup schedules (spec 12 §15) | runtime | kept (cancelled flag) |
+| `schedule_ticks` | one admission record per (schedule, tick): pending / started / skipped (§6.5) | runtime (`enqueue_tick` inserts, `admit_tick` settles) | settled: 30 d |
 | `artifacts` | large results / files in `<data>/artifacts/` | tools | expiry per row; with run |
 | `notifications` | console/CLI notifications and `ask_user` questions, with trust label | runtime | read/dismissed: 90 d |
 | `audit_chains` | chain head per workspace | store | never |
@@ -373,6 +389,7 @@ CREATE TABLE daromadar.console_credentials (
     updated_at_ms   bigint  NOT NULL,
     failed_attempts integer NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
     locked_until_ms bigint,
+    auth_mac        bytea   NOT NULL CHECK (octet_length(auth_mac) = 32),   -- §6.11, K_auth (spec 14 INV-22)
     FOREIGN KEY (workspace_id, actor_id) REFERENCES daromadar.actors (workspace_id, actor_id),
     UNIQUE (actor_id, kind),
     UNIQUE (workspace_id, login_name)
@@ -390,6 +407,7 @@ CREATE TABLE daromadar.console_sessions (
     reauth_at_ms       bigint,            -- last password re-entry (spec 09 §3.6)
     revoked_at_ms      bigint,
     user_agent         text   CHECK (length(user_agent) <= 512),
+    auth_mac           bytea  NOT NULL CHECK (octet_length(auth_mac) = 32),   -- §6.11; rewritten with reauth_at_ms
     FOREIGN KEY (workspace_id, actor_id) REFERENCES daromadar.actors (workspace_id, actor_id),
     CHECK (expires_at_ms > created_at_ms AND idle_expires_at_ms <= expires_at_ms)
 );
@@ -409,6 +427,7 @@ CREATE TABLE daromadar.api_tokens (
     last_used_at_ms bigint,
     expires_at_ms   bigint,
     revoked_at_ms   bigint,
+    auth_mac        bytea  NOT NULL CHECK (octet_length(auth_mac) = 32),   -- §6.11, K_auth (spec 14 INV-22)
     FOREIGN KEY (workspace_id, actor_id) REFERENCES daromadar.actors (workspace_id, actor_id),
     CHECK (kind <> 'device' OR expires_at_ms IS NOT NULL)
 );
@@ -416,7 +435,8 @@ CREATE UNIQUE INDEX api_tokens_one_local_cli ON daromadar.api_tokens (workspace_
     WHERE kind = 'local_cli' AND revoked_at_ms IS NULL;
 ```
 
-CSRF tokens are derived from the session secret (spec 09) and nothing about them is stored.
+CSRF tokens are derived from the session secret (spec 09) and nothing about them is stored. The three
+authentication tables carry `auth_mac` (§6.11): a row whose MAC does not verify under `K_auth` confers nothing.
 
 ### 6.2 `0002_policy_providers_skills.sql`
 
@@ -479,7 +499,7 @@ CREATE TABLE daromadar.provider_profiles (              -- one row per vendor pe
     certified_version       text    CHECK (length(certified_version) <= 64),
     certified_binary_sha256 bytea   CHECK (octet_length(certified_binary_sha256) = 32),
     certified_at_ms         bigint,
-    init_baseline           jsonb,                    -- certified init snapshot (claude/agy) or feature list (codex)
+    init_baseline           jsonb,                    -- certified init snapshot (claude/agy) or feature list plus per-model catalog record `models[]` (codex, spec 05 §6.5)
     login_status            text    NOT NULL CHECK (login_status IN ('logged_in','logged_out','keyring_locked','api_key','unknown')),
     login_detail            jsonb   NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(login_detail) = 'object'),  -- method, expires_at_ms; never credentials
     terms_ack_at_ms         bigint,
@@ -575,6 +595,16 @@ handle for `oauth_token` and for `api_key` on `agy_cli` and the API kinds; NULL 
 transport is derived from `kind` (`*_cli` = CLI subprocess, `anthropic_messages` / `openai_chat` = in-process API);
 there is no separate `transport` column. The terms acknowledgement (spec 05 §14.4 step 3) writes `terms_ack_at_ms`,
 `terms_digest` and `terms_quote_set_version` together in `save_profile`'s transaction, with its audit event.
+For `codex_cli`, `init_baseline` holds the certified feature list and the per-model catalog records (`models[]`,
+spec 05 §6.5), so a change in a model's catalog entry (for example its tool mode) is a baseline difference like a
+changed feature; the column stays opaque JSON to this spec.
+
+**Probe:** P-CX-14 (owned by spec 05). In the dedicated codex `CODEX_HOME`: (1) does `codex debug models` (without
+`--bundled`) refresh the catalog remotely, and which `tool_mode` does it give for each subscription model? (2) does
+`-c model_catalog_json=<file>`, with `tool_mode` removed (and `apply_patch_tool_type` / `shell_type` changed), take
+effect for ChatGPT-plan models? Extended P-CX-01: under the full recipe with a code-mode model, can a code-mode
+`exec` cell read a canary file outside the turn dir or open a network socket, and does it emit any `item.*` JSONL
+event? The answers decide what spec 05 stores in `models[]`; no column of this spec changes.
 
 `quota_window = 'provider'` holds provider-wide states that belong to no vendor window (`backoff`, `auth_required`,
 `uncertified`, `disabled`); the effective provider state is the worst row (spec 05 §10.1). The column is spec 05's
@@ -621,13 +651,14 @@ CREATE TABLE daromadar.runs (
     last_message_seq          bigint  NOT NULL DEFAULT 0 CHECK (last_message_seq >= 0),
     last_change_seq           bigint  NOT NULL DEFAULT 0 CHECK (last_change_seq >= 0),   -- turns/tool_calls row versions (§9.5)
     current_provider_id       text    CHECK (current_provider_id ~ '^(claude|codex|agy|api:[a-z0-9][a-z0-9_-]{0,62})$'),
-    vendor_session            jsonb   CHECK (vendor_session IS NULL OR jsonb_typeof(vendor_session) = 'object'),  -- spec 12 §13 cache
+    vendor_session            jsonb   CHECK (vendor_session IS NULL OR jsonb_typeof(vendor_session) = 'object'),  -- spec 12 §13: canonical JSON of VendorSessionRef, written only by end_turn
     trace_id                  text    CHECK (trace_id ~ '^[0-9a-f]{32}$'),
     created_at_ms             bigint  NOT NULL,
     engine_started_at_ms      bigint,                         -- zaamin run known to exist
     started_at_ms             bigint,
     updated_at_ms             bigint  NOT NULL,
     cancel_requested_at_ms    bigint,
+    engine_cancelled_at_ms    bigint,                         -- zaamin cancel_run delivered after request_cancel (§10.2)
     finished_at_ms            bigint,
     UNIQUE (workspace_id, run_id),
     FOREIGN KEY (workspace_id, actor_id) REFERENCES daromadar.actors (workspace_id, actor_id),
@@ -637,6 +668,7 @@ CREATE TABLE daromadar.runs (
     CHECK ((status = 'failed') = (fail_kind IS NOT NULL)),
     CHECK ((status IN ('waiting_approval','waiting_user','waiting_quota','waiting_unseal','sleeping')) = (wait_key IS NOT NULL)),
     CHECK (wait_deadline_ms IS NULL OR wait_key IS NOT NULL),
+    CHECK (engine_cancelled_at_ms IS NULL OR cancel_requested_at_ms IS NOT NULL),
     CHECK (trigger_origin <> 'scheduled' OR schedule_id IS NOT NULL),
     CHECK (trigger_origin IN ('scheduled','followup') OR schedule_id IS NULL)
     -- "a followup has a parent" is an insert-only rule in runs_guard, not a CHECK: the self-referencing FK below
@@ -651,6 +683,8 @@ CREATE INDEX runs_by_status   ON daromadar.runs (workspace_id, status, created_a
 CREATE INDEX runs_active      ON daromadar.runs (workspace_id, updated_at_ms DESC)
     WHERE status NOT IN ('completed','failed','cancelled');
 CREATE INDEX runs_engine_todo ON daromadar.runs (created_at_ms) WHERE engine_started_at_ms IS NULL;
+CREATE INDEX runs_cancel_todo ON daromadar.runs (cancel_requested_at_ms)
+    WHERE cancel_requested_at_ms IS NOT NULL AND engine_cancelled_at_ms IS NULL;
 CREATE INDEX runs_parent      ON daromadar.runs (parent_run_id) WHERE parent_run_id IS NOT NULL;
 CREATE INDEX runs_schedule    ON daromadar.runs (schedule_id, created_at_ms DESC) WHERE schedule_id IS NOT NULL;
 CREATE INDEX runs_policy      ON daromadar.runs (policy_version_id);
@@ -702,12 +736,14 @@ CREATE TABLE daromadar.turns (
     model                    text    CHECK (length(model) <= 128),
     state                    text    NOT NULL CHECK (state IN ('starting','running','paused','finished','abandoned')),
     pause_reason             text    CHECK (pause_reason IN ('approval','user_question','vault_sealed')),  -- first wins
-    session_mode             text    NOT NULL CHECK (session_mode IN ('resume','replay')),               -- spec 12 §13
+    session_mode             text    NOT NULL CHECK (session_mode IN ('resume','replay')),               -- spec 12 §13; first turn = replay
     provider_pid             integer CHECK (provider_pid > 0),
     outcome                  text    CHECK (outcome IN ('completed','paused_for_approval','asked_user',
                                         'quota_exhausted','provider_error','interrupted','not_started')),  -- §12 AttemptOutcome
     outcome_detail           jsonb   NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(outcome_detail) = 'object'),
     end_kind                 text    CHECK (end_kind ~ '^[a-z][a-z0-9_]{0,63}$'),   -- harness end class (spec 05)
+    step_result              jsonb   CHECK (step_result IS NULL OR jsonb_typeof(step_result) = 'object'),
+                                     -- spec 12 §4.2 step 10: the TurnStep that turn:{n} returns; replayed by §10.1 step 4a
     mcp_token_hash           bytea   UNIQUE CHECK (octet_length(mcp_token_hash) = 32),  -- SHA-256 of the per-attempt bearer
     mcp_token_expires_at_ms  bigint,                                                  -- store clock (§2)
     mcp_token_revoked_at_ms  bigint,
@@ -742,6 +778,7 @@ CREATE TABLE daromadar.turns (
     FOREIGN KEY (workspace_id, skill_id) REFERENCES daromadar.skills (workspace_id, skill_id),
     CHECK ((state IN ('finished','abandoned')) = (ended_at_ms IS NOT NULL)),
     CHECK (state <> 'finished' OR outcome IS NOT NULL),
+    CHECK (state <> 'finished' OR outcome = 'not_started' OR step_result IS NOT NULL),
     CHECK (state <> 'paused' OR (pause_reason IS NOT NULL AND paused_at_ms IS NOT NULL)),
     CHECK ((pause_reason IS NULL) = (paused_at_ms IS NULL)),
     CHECK ((mcp_token_hash IS NULL) = (mcp_token_expires_at_ms IS NULL)),
@@ -841,14 +878,16 @@ CREATE TABLE daromadar.messages (
     covers_to_turn   integer CHECK (covers_to_turn >= 1),
     provider_visible boolean NOT NULL DEFAULT true,
     created_at_ms    bigint  NOT NULL,
-    redacted_at_ms   bigint,
+    redacted_at_ms   bigint,                               -- latest redaction
     redaction_reason text    CHECK (length(redaction_reason) BETWEEN 1 AND 1000),
+    redaction_no     integer NOT NULL DEFAULT 0 CHECK (redaction_no >= 0),   -- number of redactions applied
     PRIMARY KEY (run_id, seq),
     FOREIGN KEY (workspace_id, run_id) REFERENCES daromadar.runs (workspace_id, run_id) ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, run_id, turn_id) REFERENCES daromadar.turns (workspace_id, run_id, turn_id) ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, artifact_id) REFERENCES daromadar.artifacts (workspace_id, artifact_id)
         ON DELETE SET NULL (artifact_id),
     CHECK ((redacted_at_ms IS NULL) = (redaction_reason IS NULL)),
+    CHECK ((redaction_no = 0) = (redacted_at_ms IS NULL)),
     CHECK (role = CASE kind WHEN 'owner_input' THEN 'owner' WHEN 'owner_note' THEN 'owner' WHEN 'answer' THEN 'owner'
                             WHEN 'assistant_text' THEN 'assistant' WHEN 'question' THEN 'assistant'
                             ELSE 'daemon' END),
@@ -875,11 +914,19 @@ BEGIN
         OLD.role, OLD.trust, OLD.taint, OLD.content_digest, OLD.covers_from_turn, OLD.covers_to_turn, OLD.created_at_ms) THEN
         RAISE EXCEPTION 'messages: identity columns are immutable' USING ERRCODE = 'check_violation';
     END IF;
-    IF NEW.content IS DISTINCT FROM OLD.content AND NOT (OLD.redacted_at_ms IS NULL AND NEW.redacted_at_ms IS NOT NULL) THEN
-        RAISE EXCEPTION 'messages: content changes only by redaction' USING ERRCODE = 'check_violation';
+    -- a redaction is the only content change; every redaction takes redaction_no + 1 (spec 08 §9.2: repeatable,
+    -- so a second leak found later in an already redacted row can still be removed)
+    IF NEW.redaction_no <> OLD.redaction_no
+       AND NOT (NEW.redaction_no = OLD.redaction_no + 1 AND NEW.redacted_at_ms IS NOT NULL) THEN
+        RAISE EXCEPTION 'messages: redaction_no advances by one per redaction' USING ERRCODE = 'check_violation';
     END IF;
-    IF OLD.redacted_at_ms IS NOT NULL AND (NEW.redacted_at_ms, NEW.content) IS DISTINCT FROM (OLD.redacted_at_ms, OLD.content) THEN
-        RAISE EXCEPTION 'messages: redaction is final' USING ERRCODE = 'check_violation';
+    IF NEW.content IS DISTINCT FROM OLD.content
+       AND NOT (NEW.redaction_no = OLD.redaction_no + 1 AND NEW.redacted_at_ms IS NOT NULL) THEN
+        RAISE EXCEPTION 'messages: content changes only by a redaction (redaction_no + 1)' USING ERRCODE = 'check_violation';
+    END IF;
+    IF (NEW.redacted_at_ms, NEW.redaction_reason) IS DISTINCT FROM (OLD.redacted_at_ms, OLD.redaction_reason)
+       AND NEW.redaction_no = OLD.redaction_no THEN
+        RAISE EXCEPTION 'messages: redaction columns change only with redaction_no + 1' USING ERRCODE = 'check_violation';
     END IF;
     RETURN NEW;
 END $$;
@@ -890,6 +937,9 @@ The `messages.kind` list is spec 12 §12's, which owns its meaning; a new kind i
 results are not copied into `messages`; renderers join `tool_calls` and `artifacts` by id (spec 12 §12). A `turn_input`
 row is built once per `(run, turn_no)` and reused by every attempt of that turn; a `summary` row is unique per covered
 turn range, so a re-run compaction step stores it once. `artifact_id` is cleared by the column-list `SET NULL`.
+Redaction (`redact_message`, `redact_matches`) replaces `content`, sets `redacted_at_ms` / `redaction_reason` to the
+latest redaction and increments `redaction_no`; it can be repeated, and `content_digest` (of the original content)
+and every identity column stay unchanged.
 **Probe:** `ON DELETE SET NULL (column)` is accepted on composite foreign keys on PostgreSQL 16 (feature introduced
 in 15).
 
@@ -942,7 +992,8 @@ CREATE TABLE daromadar.tool_calls (
     decided_at_ms          bigint,
     executing_at_ms        bigint,
     finished_at_ms         bigint,
-    redacted_at_ms         bigint,
+    redacted_at_ms         bigint,                        -- latest redaction
+    redaction_no           integer NOT NULL DEFAULT 0 CHECK (redaction_no >= 0),   -- number of redactions applied
     trace_id               text    CHECK (trace_id ~ '^[0-9a-f]{32}$'),
     span_id                text    CHECK (span_id ~ '^[0-9a-f]{16}$'),
     UNIQUE (workspace_id, call_id),
@@ -966,7 +1017,8 @@ CREATE TABLE daromadar.tool_calls (
     CHECK (state <> 'indeterminate' OR tool_class = 'effect'),
     CHECK (receipt_turn_no IS NULL OR receipt_required),
     CHECK ((owner_annotation IS NULL) = (owner_annotated_at_ms IS NULL)),
-    CHECK (owner_annotation IS NULL OR state = 'indeterminate')
+    CHECK (owner_annotation IS NULL OR state = 'indeterminate'),
+    CHECK ((redaction_no = 0) = (redacted_at_ms IS NULL))
 );
 CREATE UNIQUE INDEX tool_calls_vendor_dedupe ON daromadar.tool_calls (turn_id, vendor_call_id) WHERE vendor_call_id IS NOT NULL;
 CREATE INDEX tool_calls_run      ON daromadar.tool_calls (run_id, requested_at_ms);
@@ -1013,14 +1065,19 @@ BEGIN
     IF NEW.state <> OLD.state AND NOT daromadar.call_transition_ok(OLD.state, NEW.state, OLD.tool_class) THEN
         RAISE EXCEPTION 'tool_calls: illegal transition % -> %', OLD.state, NEW.state USING ERRCODE = 'check_violation';
     END IF;
-    IF (NEW.args, NEW.result) IS DISTINCT FROM (OLD.args, OLD.result)
-       AND NOT (OLD.redacted_at_ms IS NULL AND NEW.redacted_at_ms IS NOT NULL)
-       AND NOT (OLD.result IS NULL AND NEW.args = OLD.args) THEN
-        RAISE EXCEPTION 'tool_calls: args/result change only by first write or redaction' USING ERRCODE = 'check_violation';
+    -- every redaction takes redaction_no + 1 and may be repeated (spec 08 §9.2); the first result write is the only
+    -- other change of args/result
+    IF NEW.redaction_no <> OLD.redaction_no
+       AND NOT (NEW.redaction_no = OLD.redaction_no + 1 AND NEW.redacted_at_ms IS NOT NULL) THEN
+        RAISE EXCEPTION 'tool_calls: redaction_no advances by one per redaction' USING ERRCODE = 'check_violation';
     END IF;
-    IF OLD.redacted_at_ms IS NOT NULL AND (NEW.redacted_at_ms, NEW.args, NEW.result)
-       IS DISTINCT FROM (OLD.redacted_at_ms, OLD.args, OLD.result) THEN
-        RAISE EXCEPTION 'tool_calls: redaction is final' USING ERRCODE = 'check_violation';
+    IF (NEW.args, NEW.result) IS DISTINCT FROM (OLD.args, OLD.result)
+       AND NOT (NEW.redaction_no = OLD.redaction_no + 1 AND NEW.redacted_at_ms IS NOT NULL)
+       AND NOT (OLD.result IS NULL AND NEW.args = OLD.args AND NEW.redaction_no = OLD.redaction_no) THEN
+        RAISE EXCEPTION 'tool_calls: args/result change only by first write or a redaction (redaction_no + 1)' USING ERRCODE = 'check_violation';
+    END IF;
+    IF NEW.redacted_at_ms IS DISTINCT FROM OLD.redacted_at_ms AND NEW.redaction_no = OLD.redaction_no THEN
+        RAISE EXCEPTION 'tool_calls: redacted_at_ms changes only with redaction_no + 1' USING ERRCODE = 'check_violation';
     END IF;
     IF OLD.receipt_turn_no IS NOT NULL AND NEW.receipt_turn_no IS DISTINCT FROM OLD.receipt_turn_no
        AND NOT (NEW.receipt_turn_no IS NULL AND NEW.owner_annotated_at_ms IS DISTINCT FROM OLD.owner_annotated_at_ms) THEN
@@ -1043,7 +1100,7 @@ CREATE TABLE daromadar.approvals (
     turn_id                uuid,                                 -- kind 'tool' only
     call_id                uuid,                                 -- kind 'tool' only
     call_digest            bytea   CHECK (octet_length(call_digest) = 32),
-    egress_origin          text    CHECK (egress_origin ~ '^[a-z][a-z0-9+.-]*://[^/?#\s]{1,300}$'),   -- kind 'egress'
+    egress_origin          text    CHECK (egress_origin ~ '^[a-z][a-z0-9+.-]*://[^/?#\s]+$' AND length(split_part(egress_origin, '://', 2)) <= 300),   -- kind 'egress'; authority 1..300 chars (PostgreSQL regex bounds max 255, so the length is checked outside the pattern)
     egress_attempts        integer NOT NULL DEFAULT 1 CHECK (egress_attempts >= 1),        -- refused connections counted on the card
     budget_threshold       bigint  CHECK (budget_threshold > 0),                           -- kind 'budget'
     obligations            jsonb   NOT NULL CHECK (jsonb_typeof(obligations) = 'array' AND jsonb_array_length(obligations) >= 1),
@@ -1151,6 +1208,7 @@ CREATE TABLE daromadar.grants (                            -- spec 07 §11.1 Gra
     source_approval_id      uuid    NOT NULL,                 -- created_from_approval (grant_digest tag 17); no FK, see below
     scope                   text    NOT NULL CHECK (scope IN ('once','run','permanent')),
     run_id                  uuid,
+    once_call_id            uuid,                     -- spec 07 GrantScope::Once.call_id; grant_digest tag 18
     obligation_kind         text    NOT NULL CHECK (obligation_kind IN ('rule_ask','taint_step_up','soft_budget')),
     rule_id                 text    CHECK (rule_id ~ '^[A-Za-z0-9_.:-]{1,128}$'),
     cedar_action            text    NOT NULL CHECK (cedar_action ~ '^[a-z][a-z0-9_]{0,63}$'),   -- PolicyAction
@@ -1176,8 +1234,11 @@ CREATE TABLE daromadar.grants (                            -- spec 07 §11.1 Gra
     FOREIGN KEY (workspace_id, granted_by_actor_id) REFERENCES daromadar.actors (workspace_id, actor_id),
     FOREIGN KEY (workspace_id, revoked_by_actor_id) REFERENCES daromadar.actors (workspace_id, actor_id),
     FOREIGN KEY (workspace_id, run_id) REFERENCES daromadar.runs (workspace_id, run_id) ON DELETE CASCADE,
+    FOREIGN KEY (workspace_id, once_call_id) REFERENCES daromadar.tool_calls (workspace_id, call_id),
     CHECK ((scope = 'permanent') = (run_id IS NULL)),
     CHECK ((scope = 'once') = (uses_remaining IS NOT NULL)),
+    CHECK ((scope = 'once') = (once_call_id IS NOT NULL)),
+    CHECK (consumed_by_call_id IS NULL OR consumed_by_call_id = once_call_id),
     CHECK ((scope = 'once') = (resource_constraint->>'kind' = 'call_digest')),
     CHECK ((resource_constraint->>'kind' = 'call_digest') = (call_digest IS NOT NULL)),
     CHECK (call_digest IS NULL OR resource_constraint->>'digest' = encode(call_digest, 'hex')),
@@ -1190,6 +1251,7 @@ CREATE TABLE daromadar.grants (                            -- spec 07 §11.1 Gra
 );
 CREATE INDEX grants_candidates ON daromadar.grants (workspace_id, actor_id, cedar_action) WHERE revoked_at_ms IS NULL;
 CREATE INDEX grants_run        ON daromadar.grants (run_id) WHERE run_id IS NOT NULL;
+CREATE INDEX grants_once_call  ON daromadar.grants (once_call_id) WHERE once_call_id IS NOT NULL;
 CREATE INDEX grants_approval   ON daromadar.grants (source_approval_id);
 CREATE INDEX grants_list       ON daromadar.grants (workspace_id, created_at_ms DESC, grant_id DESC);
 
@@ -1208,12 +1270,12 @@ BEGIN
     END IF;
     IF daromadar.remac_only(TG_TABLE_NAME, to_jsonb(OLD), to_jsonb(NEW)) THEN RETURN NEW; END IF;   -- §6.10
     IF (NEW.workspace_id, NEW.actor_id, NEW.granted_by_actor_id, NEW.source_approval_id, NEW.scope, NEW.run_id,
-        NEW.obligation_kind, NEW.rule_id, NEW.cedar_action, NEW.resource_constraint, NEW.call_digest,
+        NEW.once_call_id, NEW.obligation_kind, NEW.rule_id, NEW.cedar_action, NEW.resource_constraint, NEW.call_digest,
         NEW.taint_snapshot, NEW.soft_threshold, NEW.policy_hash_at_creation, NEW.grant_digest, NEW.created_at_ms,
         NEW.expires_at_ms, NEW.control_mac)
        IS DISTINCT FROM
        (OLD.workspace_id, OLD.actor_id, OLD.granted_by_actor_id, OLD.source_approval_id, OLD.scope, OLD.run_id,
-        OLD.obligation_kind, OLD.rule_id, OLD.cedar_action, OLD.resource_constraint, OLD.call_digest,
+        OLD.once_call_id, OLD.obligation_kind, OLD.rule_id, OLD.cedar_action, OLD.resource_constraint, OLD.call_digest,
         OLD.taint_snapshot, OLD.soft_threshold, OLD.policy_hash_at_creation, OLD.grant_digest, OLD.created_at_ms,
         OLD.expires_at_ms, OLD.control_mac) THEN
         RAISE EXCEPTION 'grants: content is immutable' USING ERRCODE = 'check_violation';
@@ -1235,6 +1297,8 @@ CREATE TABLE daromadar.budget_reservations (               -- spec 07 §12.3, on
     run_id          uuid    NOT NULL,
     turn_id         uuid,                                 -- the attempt row; NULL for auxiliary calls (tribunal, compaction: spec 12 D-10)
     attempt         integer CHECK (attempt >= 1),
+    aux_key         text    CHECK (aux_key ~ '^(compact:[1-9][0-9]{0,9}|tribunal:(approval|plan):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$'),
+                                                          -- spec 07 §12.3 durable operation key of an auxiliary reservation
     provider_id     text    NOT NULL CHECK (provider_id ~ '^(claude|codex|agy|api:[a-z0-9][a-z0-9_-]{0,62})$'),
     reserved_tokens bigint  NOT NULL CHECK (reserved_tokens >= 0),
     charged_tokens  bigint  CHECK (charged_tokens >= 0),
@@ -1245,6 +1309,7 @@ CREATE TABLE daromadar.budget_reservations (               -- spec 07 §12.3, on
     FOREIGN KEY (workspace_id, run_id) REFERENCES daromadar.runs (workspace_id, run_id) ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, run_id, turn_id) REFERENCES daromadar.turns (workspace_id, run_id, turn_id) ON DELETE CASCADE,
     CHECK ((turn_id IS NULL) = (attempt IS NULL)),
+    CHECK ((turn_id IS NULL) = (aux_key IS NOT NULL)),
     CHECK ((state = 'open') = (closed_at_ms IS NULL)),
     CHECK ((state = 'open') = (charged_tokens IS NULL)),
     CHECK (state <> 'released' OR charged_tokens = 0),
@@ -1253,15 +1318,16 @@ CREATE TABLE daromadar.budget_reservations (               -- spec 07 §12.3, on
 );
 CREATE UNIQUE INDEX budget_one_per_attempt ON daromadar.budget_reservations (turn_id) WHERE turn_id IS NOT NULL;
 CREATE INDEX budget_open ON daromadar.budget_reservations (run_id) WHERE state = 'open';
+CREATE INDEX budget_open_aux ON daromadar.budget_reservations (run_id, aux_key) WHERE state = 'open' AND aux_key IS NOT NULL;
 CREATE INDEX budget_run  ON daromadar.budget_reservations (run_id, created_at_ms);
 CREATE INDEX budget_gc   ON daromadar.budget_reservations (closed_at_ms) WHERE state <> 'open';
 
 CREATE FUNCTION daromadar.budget_reservations_guard() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
-    IF (NEW.reservation_id, NEW.workspace_id, NEW.run_id, NEW.turn_id, NEW.attempt, NEW.provider_id,
+    IF (NEW.reservation_id, NEW.workspace_id, NEW.run_id, NEW.turn_id, NEW.attempt, NEW.aux_key, NEW.provider_id,
         NEW.reserved_tokens, NEW.created_at_ms)
-       IS DISTINCT FROM (OLD.reservation_id, OLD.workspace_id, OLD.run_id, OLD.turn_id, OLD.attempt, OLD.provider_id,
-        OLD.reserved_tokens, OLD.created_at_ms) THEN
+       IS DISTINCT FROM (OLD.reservation_id, OLD.workspace_id, OLD.run_id, OLD.turn_id, OLD.attempt, OLD.aux_key,
+        OLD.provider_id, OLD.reserved_tokens, OLD.created_at_ms) THEN
         RAISE EXCEPTION 'budget_reservations: identity is immutable' USING ERRCODE = 'check_violation';
     END IF;
     IF OLD.state <> 'open' AND ROW(NEW.*) IS DISTINCT FROM ROW(OLD.*) THEN
@@ -1289,6 +1355,19 @@ recomputed digest differ and the grant fail its MAC check. The insert branch of 
 the approval exists in the same workspace and is `approved` (`decide_approval` updates the approval before inserting
 its grants, §13). After GC the id is a dangling reference kept for audit, like `audit_events.run_id`.
 
+A `once` grant names the one call it was made for: `once_call_id` (spec 07 `GrantScope::Once.call_id`, grant_digest
+tag 18) is NOT NULL exactly for scope `once`, references that call in the same workspace, and is immutable. Two calls
+with identical arguments and binding have the same `call_digest`, so the digest alone does not tell them apart;
+`consume_once` therefore requires `once_call_id = $call` as well as `uses_remaining = 1`, and `consumed_by_call_id`
+can only ever be that call (CHECK). A sibling call with the same digest neither consumes the grant nor is discharged
+by it.
+
+Auxiliary reservations (tribunal reviews and compaction, spec 12 D-10) have no attempt row; they carry `aux_key`,
+the durable operation key of spec 07 §12.3 (`compact:<turn_no>`, `tribunal:approval:<approval_id>`,
+`tribunal:plan:<message_id>`, spec 07 `AuxKey`), and exactly one of `turn_id` and `aux_key` is set. A re-run of the
+auxiliary step after a crash finds its earlier open rows by `(run_id, aux_key)` (`budget_open_aux`) and closes them
+with `settle_orphans(OrphanScope::Aux { .. })` (§13).
+
 ### 6.5 `0005_schedules_notifications.sql`
 
 ```sql
@@ -1302,7 +1381,8 @@ CREATE TABLE daromadar.schedules (
     time_zone                 text    CHECK (length(time_zone) BETWEEN 1 AND 64),
     misfire_policy            text    CHECK (misfire_policy IN ('skip','run_once','run_all')),
     due_at_ms                 bigint,                         -- once / followup
-    overlap                   text    NOT NULL DEFAULT 'skip' CHECK (overlap IN ('skip','queue','allow')),
+    end_at_ms                 bigint,                         -- cron only: no tick at or after it is admitted (§6.5)
+    overlap                   text    NOT NULL DEFAULT 'skip' CHECK (overlap IN ('skip','queue','allow')),   -- MAC'd, immutable
     task_text                 text    NOT NULL CHECK (length(task_text) BETWEEN 1 AND 20000),   -- owner-approved instruction
     skill_id                  uuid,
     routing_role              text    NOT NULL CHECK (routing_role ~ '^[a-z0-9_-]{1,64}$'),
@@ -1319,7 +1399,8 @@ CREATE TABLE daromadar.schedules (
     engine_registered_at_ms   bigint,
     cancelled_at_ms           bigint,
     last_tick_ms              bigint,
-    last_tick_outcome         text    CHECK (last_tick_outcome IN ('started','skipped_overlap','skipped_disabled','failed')),
+    last_tick_outcome         text    CHECK (last_tick_outcome IN ('started','skipped_overlap','skipped_disabled',
+                                         'skipped_expired','skipped_queue_full','failed')),
     last_fired_at_ms          bigint,
     last_run_id               uuid,
     control_mac               bytea   NOT NULL CHECK (octet_length(control_mac) = 32),   -- §6.10, immutable
@@ -1333,6 +1414,7 @@ CREATE TABLE daromadar.schedules (
     CHECK ((kind = 'cron') = (time_zone IS NOT NULL)),
     CHECK ((kind = 'cron') = (misfire_policy IS NOT NULL)),
     CHECK ((kind = 'cron') = (due_at_ms IS NULL)),
+    CHECK (end_at_ms IS NULL OR (kind = 'cron' AND end_at_ms > created_at_ms)),
     CHECK (kind <> 'followup' OR created_by_run_id IS NOT NULL OR engine_registered_at_ms IS NOT NULL),
     CHECK (zaamin_run_id IS NULL OR kind <> 'cron'),
     CHECK (zaamin_schedule_id IS NULL OR kind = 'cron'),
@@ -1352,11 +1434,11 @@ CREATE FUNCTION daromadar.schedules_guard() RETURNS trigger LANGUAGE plpgsql SET
 BEGIN
     IF daromadar.remac_only(TG_TABLE_NAME, to_jsonb(OLD), to_jsonb(NEW)) THEN RETURN NEW; END IF;   -- §6.10
     IF (NEW.workspace_id, NEW.owner_actor_id, NEW.kind, NEW.task_text, NEW.cron_expr, NEW.time_zone, NEW.misfire_policy,
-        NEW.due_at_ms, NEW.skill_id, NEW.routing_role, NEW.origin_call_digest, NEW.taint_at_create,
-        NEW.trusted_origins_at_create, NEW.created_at_ms, NEW.control_mac)
+        NEW.due_at_ms, NEW.end_at_ms, NEW.overlap, NEW.skill_id, NEW.routing_role, NEW.origin_call_digest,
+        NEW.taint_at_create, NEW.trusted_origins_at_create, NEW.created_at_ms, NEW.control_mac)
        IS DISTINCT FROM (OLD.workspace_id, OLD.owner_actor_id, OLD.kind, OLD.task_text, OLD.cron_expr, OLD.time_zone,
-        OLD.misfire_policy, OLD.due_at_ms, OLD.skill_id, OLD.routing_role, OLD.origin_call_digest, OLD.taint_at_create,
-        OLD.trusted_origins_at_create, OLD.created_at_ms, OLD.control_mac) THEN
+        OLD.misfire_policy, OLD.due_at_ms, OLD.end_at_ms, OLD.overlap, OLD.skill_id, OLD.routing_role,
+        OLD.origin_call_digest, OLD.taint_at_create, OLD.trusted_origins_at_create, OLD.created_at_ms, OLD.control_mac) THEN
         RAISE EXCEPTION 'schedules: identity and approved instruction are immutable' USING ERRCODE = 'check_violation';
     END IF;
     IF OLD.zaamin_schedule_id IS NOT NULL AND NEW.zaamin_schedule_id IS DISTINCT FROM OLD.zaamin_schedule_id THEN
@@ -1368,6 +1450,40 @@ BEGIN
     RETURN NEW;
 END $$;
 CREATE TRIGGER schedules_guard BEFORE UPDATE ON daromadar.schedules FOR EACH ROW EXECUTE FUNCTION daromadar.schedules_guard();
+
+CREATE TABLE daromadar.schedule_ticks (                       -- admission record per (schedule, tick): inserted by enqueue_tick, settled by admit_tick
+    workspace_id   uuid    NOT NULL,
+    schedule_id    uuid    NOT NULL,
+    tick_ms        bigint  NOT NULL,
+    state          text    NOT NULL CHECK (state IN ('pending','started','skipped')),
+    run_id         uuid,                                   -- the started run; NULL after run GC
+    skip_reason    text    CHECK (skip_reason IN ('skipped_overlap','skipped_disabled','skipped_expired','skipped_queue_full')),
+    created_at_ms  bigint  NOT NULL,
+    updated_at_ms  bigint  NOT NULL,
+    PRIMARY KEY (schedule_id, tick_ms),
+    FOREIGN KEY (workspace_id, schedule_id) REFERENCES daromadar.schedules (workspace_id, schedule_id),
+    FOREIGN KEY (workspace_id, run_id) REFERENCES daromadar.runs (workspace_id, run_id) ON DELETE SET NULL (run_id),
+    CHECK ((state = 'skipped') = (skip_reason IS NOT NULL)),
+    CHECK (state <> 'pending' OR run_id IS NULL)
+);
+CREATE INDEX schedule_ticks_pending ON daromadar.schedule_ticks (schedule_id, tick_ms) WHERE state = 'pending';
+CREATE INDEX schedule_ticks_run     ON daromadar.schedule_ticks (run_id) WHERE run_id IS NOT NULL;
+CREATE INDEX schedule_ticks_gc      ON daromadar.schedule_ticks (tick_ms) WHERE state <> 'pending';
+
+CREATE FUNCTION daromadar.schedule_ticks_guard() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    IF (NEW.workspace_id, NEW.schedule_id, NEW.tick_ms, NEW.created_at_ms)
+       IS DISTINCT FROM (OLD.workspace_id, OLD.schedule_id, OLD.tick_ms, OLD.created_at_ms) THEN
+        RAISE EXCEPTION 'schedule_ticks: identity is immutable' USING ERRCODE = 'check_violation';
+    END IF;
+    -- pending -> started | skipped; settled rows change only by the referential SET NULL of run_id
+    IF OLD.state <> 'pending' AND (NEW.state, NEW.skip_reason) IS DISTINCT FROM (OLD.state, OLD.skip_reason) THEN
+        RAISE EXCEPTION 'schedule_ticks: a settled tick is final' USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER schedule_ticks_guard BEFORE UPDATE ON daromadar.schedule_ticks
+    FOR EACH ROW EXECUTE FUNCTION daromadar.schedule_ticks_guard();
 
 CREATE TABLE daromadar.notifications (
     notification_id        uuid    PRIMARY KEY,
@@ -1396,6 +1512,9 @@ CREATE TABLE daromadar.notifications (
     created_at_ms          bigint  NOT NULL,
     read_at_ms             bigint,
     responded_at_ms        bigint,
+    redacted_at_ms         bigint,                                             -- latest redaction of body
+    redaction_reason       text    CHECK (length(redaction_reason) BETWEEN 1 AND 1000),
+    redaction_no           integer NOT NULL DEFAULT 0 CHECK (redaction_no >= 0),
     UNIQUE (workspace_id, notification_id),
     FOREIGN KEY (workspace_id, recipient_actor_id) REFERENCES daromadar.actors (workspace_id, actor_id),
     FOREIGN KEY (workspace_id, responded_by_actor_id) REFERENCES daromadar.actors (workspace_id, actor_id),
@@ -1409,7 +1528,9 @@ CREATE TABLE daromadar.notifications (
     CHECK (coalesce(response_state = 'answered', false) = (response_message_seq IS NOT NULL)),
     CHECK (coalesce(response_state = 'answered', false) = (responded_by_actor_id IS NOT NULL)),
     CHECK (coalesce(response_state IN ('answered','expired','cancelled'), false) = (responded_at_ms IS NOT NULL)),
-    CHECK (promise_resolved_at_ms IS NULL OR response_state IN ('answered','expired','cancelled'))
+    CHECK (promise_resolved_at_ms IS NULL OR response_state IN ('answered','expired','cancelled')),
+    CHECK ((redacted_at_ms IS NULL) = (redaction_reason IS NULL)),
+    CHECK ((redaction_no = 0) = (redacted_at_ms IS NULL))
 );
 CREATE INDEX notifications_unread ON daromadar.notifications (workspace_id, recipient_actor_id, created_at_ms DESC)
     WHERE read_state = 'unread';
@@ -1419,15 +1540,30 @@ CREATE INDEX notifications_unsynced ON daromadar.notifications (responded_at_ms)
     WHERE response_state IN ('answered','expired','cancelled') AND promise_resolved_at_ms IS NULL;
 CREATE INDEX notifications_run    ON daromadar.notifications (run_id) WHERE run_id IS NOT NULL;
 CREATE INDEX notifications_gc     ON daromadar.notifications (created_at_ms) WHERE read_state <> 'unread';
+CREATE UNIQUE INDEX notifications_one_memory_review ON daromadar.notifications (workspace_id, run_id)
+    WHERE kind = 'memory_review';
 
 CREATE FUNCTION daromadar.notifications_guard() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
     IF (NEW.workspace_id, NEW.recipient_actor_id, NEW.kind, NEW.severity, NEW.trust, NEW.source_taint, NEW.title,
-        NEW.body, NEW.options, NEW.deadline_ms, NEW.created_at_ms)
+        NEW.options, NEW.deadline_ms, NEW.created_at_ms)
        IS DISTINCT FROM
        (OLD.workspace_id, OLD.recipient_actor_id, OLD.kind, OLD.severity, OLD.trust, OLD.source_taint, OLD.title,
-        OLD.body, OLD.options, OLD.deadline_ms, OLD.created_at_ms) THEN
+        OLD.options, OLD.deadline_ms, OLD.created_at_ms) THEN
         RAISE EXCEPTION 'notifications: content and trust label are immutable' USING ERRCODE = 'check_violation';
+    END IF;
+    -- body changes only by a redaction (redact_matches), which takes redaction_no + 1 and may be repeated
+    IF NEW.redaction_no <> OLD.redaction_no
+       AND NOT (NEW.redaction_no = OLD.redaction_no + 1 AND NEW.redacted_at_ms IS NOT NULL) THEN
+        RAISE EXCEPTION 'notifications: redaction_no advances by one per redaction' USING ERRCODE = 'check_violation';
+    END IF;
+    IF NEW.body IS DISTINCT FROM OLD.body
+       AND NOT (NEW.redaction_no = OLD.redaction_no + 1 AND NEW.redacted_at_ms IS NOT NULL) THEN
+        RAISE EXCEPTION 'notifications: body changes only by a redaction (redaction_no + 1)' USING ERRCODE = 'check_violation';
+    END IF;
+    IF (NEW.redacted_at_ms, NEW.redaction_reason) IS DISTINCT FROM (OLD.redacted_at_ms, OLD.redaction_reason)
+       AND NEW.redaction_no = OLD.redaction_no THEN
+        RAISE EXCEPTION 'notifications: redaction columns change only with redaction_no + 1' USING ERRCODE = 'check_violation';
     END IF;
     IF OLD.response_state IS DISTINCT FROM 'open' AND NEW.response_state IS DISTINCT FROM OLD.response_state THEN
         RAISE EXCEPTION 'notifications: a settled question is final' USING ERRCODE = 'check_violation';
@@ -1451,6 +1587,22 @@ Trust label (spec 14 INV-12). `notify_user` and `ask_user` notifications from a 
 with `trust = 'untrusted'` and `source_taint = runs.taint` at creation, read inside the creating transaction under the
 run lock; other daemon notifications have `trust = 'daemon'`. The label is immutable. Spec 09 renders untrusted rows
 in its untrusted style with a "from a run that read untrusted content" label and never auto-links their text.
+`body` is the one content column that changes, and only by a leak redaction (`redact_matches`, `redaction_no + 1`,
+repeatable); the trust label, title and options never change.
+
+Memory review (spec 15). A run has at most one `memory_review` notification (`notifications_one_memory_review`). The
+first quarantine of a run inserts it with a fixed title and body (`INSERT … ON CONFLICT DO NOTHING`, no run text in
+it); a later quarantine on the same run only sets `read_state = 'unread', read_at_ms = NULL` on the existing row,
+which the guard allows (both columns are mutable).
+
+Scheduled ticks. `schedule_ticks` holds one row per `(schedule_id, tick_ms)`: `enqueue_tick` (§12, §13) inserts it
+`pending`, and `admit_tick` settles it `started` with the run it created or `skipped` with the reason. Under
+`overlap = 'queue'` a tick stays `pending` (`Wait`, nothing written) while the schedule has a non-terminal run or an
+earlier pending tick (FIFO by `tick_ms`), and is `skipped_queue_full` when more than `schedule.max_queued` ticks are
+pending. Admission takes the `schedules` row `FOR UPDATE`, so two ticks of one schedule
+are decided one after the other and `overlap = 'skip'` can never start two runs. `end_at_ms` (cron only, set at
+create from spec 16's `end_at`) ends the schedule: a tick at or after it is `skipped_expired`. `overlap` and
+`end_at_ms` are part of the schedule MAC (§6.10, fields 15 and 16) and immutable.
 
 ### 6.6 `0006_audit.sql`
 
@@ -1544,11 +1696,13 @@ BEGIN
        IS DISTINCT FROM (OLD.chain_id, OLD.seq, OLD.payload_hash, OLD.payload_version) THEN
         RAISE EXCEPTION 'audit_payloads: identity is immutable' USING ERRCODE = 'check_violation';
     END IF;
-    IF OLD.purge_seq IS NOT NULL AND ROW(NEW.*) IS DISTINCT FROM ROW(OLD.*) THEN
-        RAISE EXCEPTION 'audit_payloads: purge is final' USING ERRCODE = 'check_violation';
-    END IF;
-    IF NEW.payload IS DISTINCT FROM OLD.payload AND NOT (OLD.purge_seq IS NULL AND NEW.purge_seq IS NOT NULL) THEN
-        RAISE EXCEPTION 'audit_payloads: the payload changes once, together with purge_seq' USING ERRCODE = 'check_violation';
+    -- spec 08 §5.4: every purge (a first one or a later one for a newly found leak) sets all five purge columns
+    -- together with a purge_seq above the previous one (or above seq for the first purge); nothing else changes
+    IF ROW(NEW.*) IS DISTINCT FROM ROW(OLD.*)
+       AND NOT (NEW.purge_seq IS NOT NULL AND NEW.purge_seq > coalesce(OLD.purge_seq, OLD.seq)
+                AND NEW.purged_at_ms IS NOT NULL AND NEW.purge_reason IS NOT NULL
+                AND NEW.purged_by_actor_id IS NOT NULL) THEN
+        RAISE EXCEPTION 'audit_payloads: changes only by a purge with a later purge_seq' USING ERRCODE = 'check_violation';
     END IF;
     IF NEW.purge_seq IS NOT NULL AND NOT coalesce((NEW.payload->>'_purged')::boolean, false) THEN
         RAISE EXCEPTION 'audit_payloads: a purged payload carries "_purged": true' USING ERRCODE = 'check_violation';
@@ -1609,7 +1763,9 @@ The `(chain_id, seq, payload_hash)` and `(chain_id, seq, entry_hash)` foreign ke
 payload or checkpoint whose hash differs from the chained event. Hash formula, genesis value, canonical encoding,
 checkpoint digest and signature: spec 08 (brief §10). Purge (spec 08 §9.1) replaces `payload` with the redacted JSON
 (matched substrings → `[purged]`, `"_purged": true`) and sets `purged_at_ms`, `purge_seq`, `purge_reason` and
-`purged_by_actor_id` in the same statement;
+`purged_by_actor_id` in the same statement. A payload can be purged again when a later leak scan finds another value
+in it (spec 08 §5.4): each purge writes all five columns together with a `purge_seq` greater than the previous one
+(greater than `seq` for the first), so `purge_seq` always names the latest `audit.payload_purged` event;
 `payload_hash` stays, so the chain still verifies and the verifier checks the purge record at `purge_seq`
 [consult: agy Q19] [consult: codex Q15]. Checkpoints are written unsigned while the vault is sealed and signed once
 later (`public_key`, `key_id`, `signed_at_ms`, `signature` go from NULL to set together, once; spec 08 §7.5). The
@@ -1729,8 +1885,9 @@ BEGIN
             RAISE EXCEPTION 'memory_notes: purge needs daromadar.purge_ticket = purge_audit_event_id'
                 USING ERRCODE = 'check_violation';
         END IF;
+        -- jsonb_set create_missing = false: only a source that already has a url key (ToolResult) is blanked
         IF NEW.title IS NOT NULL OR NEW.body <> '' OR cardinality(NEW.tags) <> 0
-           OR NEW.provenance IS DISTINCT FROM jsonb_set(OLD.provenance, '{source,url}', 'null'::jsonb) THEN
+           OR NEW.provenance IS DISTINCT FROM jsonb_set(OLD.provenance, '{source,url}', 'null'::jsonb, false) THEN
             RAISE EXCEPTION 'memory_notes: purge blanks title, body, tags and provenance.source.url'
                 USING ERRCODE = 'check_violation';
         END IF;
@@ -1858,7 +2015,8 @@ CREATE INDEX memory_index_jobs_gc    ON daromadar.memory_index_jobs (updated_at_
 `put_revision` inserts revision r+1 and sets `tx_to_ms` of revision r in one transaction (spec 15 §12.2); every
 status change other than purge is such a new revision (spec 15 §10.1), so no status changes in place. The only
 in-place content change is the purge transition (status → `purged`, `title` → NULL, `body` → `''`, `tags` → `'{}'`,
-`provenance.source.url` → null, `purged_at_ms`, `purge_audit_event_id` and `status_changed_*` set; `content_sha256`
+`provenance.source.url` → null where that key exists, `jsonb_set(…, false)`, so a source without a `url` such as
+a `ModelAssertion` keeps its shape; `purged_at_ms`, `purge_audit_event_id` and `status_changed_*` set; `content_sha256`
 and `chunk_count` kept), allowed only when the transaction has set `SET LOCAL daromadar.purge_ticket = '<audit event
 id>'` from spec 15's `PurgeTicket` and that value equals the row's new `purge_audit_event_id`. Tags and source URLs
 are blanked because a leaked value can sit in either.
@@ -1936,6 +2094,8 @@ deleted only together with the volume (`forget_volume`, called by `daromadar san
 
 Authority-bearing rows carry `control_mac` (columns defined in `0002`, `0004`, `0005` above) so that a writer with
 database access but without the vault (spec 14 ADV-04a, R-07) cannot mint authority by inserting or editing rows.
+Authentication rows (`console_credentials`, `console_sessions`, `api_tokens`) are authority too, but they must work
+while the vault is sealed; they carry `auth_mac` under a separate key instead (§6.11).
 The key, the trait and the MAC envelope are spec 07 §9.5's: `K_ctl = derive_subkey(HostKeyLabel::parse(
 "daromadar.control-mac/v1"))` (spec 04 §6), held by `daromadar-daemon` while the vault is unsealed, exposed as
 `daromadar_types::control_mac::ControlMacKey` with
@@ -1949,7 +2109,7 @@ rules for all five. Every row digest covers immutable authority columns only (as
 | `grants` | `grant_digest` (spec 07 §9.5, §11.6) | the store's `GrantStore` impl via `ControlMacKey`; `candidates()` returns only `Valid` rows | never (insert while sealed → `KeyUnavailable`, spec 07) |
 | `policy_versions` | `version_digest`, domain `daromadar.policy-version.v1` (spec 07 §9.5) | the store's `PolicyVersionStore` impl; `PolicyVersionInfo.mac` | only for the built-in bundle row (spec 07 §9.5) |
 | `approvals` | `canon::digest`, domain `daromadar.approval-decision.v1`: 1 Uuid `approval_id`, 2 Uuid `workspace_id`, 3 Uuid `run_id`, 4 Str `kind`, 5 Digest `call_digest`?, 6 Str `egress_origin`?, 7 U64 `budget_threshold`?, 8 Str `decision`, 9 Uuid `decided_by_actor_id`, 10 Str `decided_via`, 11 I64 `settled_at_ms` | runtime (spec 12 §17.6): computed in `ApprovalService::decide`, passed in `DecideApproval.control_mac`; verified before `exec:{id}` | unless the decision is Allow* (pending, `deny`, expired, cancelled rows carry none) |
-| `schedules` | `canon::digest`, domain `daromadar.schedule.v1`: 1 Uuid `schedule_id`, 2 Uuid `workspace_id`, 3 Uuid `owner_actor_id`, 4 Str `kind`, 5 Digest SHA-256(`task_text`), 6 Str `cron_expr`?, 7 Str `time_zone`?, 8 Str `misfire_policy`?, 9 I64 `due_at_ms`?, 10 Uuid `skill_id`?, 11 Str `routing_role`, 12 U32 `taint_at_create`, 13 Set<Str> `trusted_origins_at_create`, 14 I64 `created_at_ms` | runtime: computed in `ScheduleService::create`, passed in `NewSchedule.control_mac`; verified by the started run's `verify:{k}` step (spec 12 §9.1) | never (create while sealed is refused by spec 12) |
+| `schedules` | `canon::digest`, domain `daromadar.schedule.v1`: 1 Uuid `schedule_id`, 2 Uuid `workspace_id`, 3 Uuid `owner_actor_id`, 4 Str `kind`, 5 Digest SHA-256(`task_text`), 6 Str `cron_expr`?, 7 Str `time_zone`?, 8 Str `misfire_policy`?, 9 I64 `due_at_ms`?, 10 Uuid `skill_id`?, 11 Str `routing_role`, 12 U32 `taint_at_create`, 13 Set<Str> `trusted_origins_at_create`, 14 I64 `created_at_ms`, 15 Str `overlap`, 16 I64 `end_at_ms`? | runtime: computed in `ScheduleService::create`, passed in `NewSchedule.control_mac`; verified by the started run's `verify:{k}` step (spec 12 §9.1) | never (create while sealed is refused by spec 12) |
 | `skills` | `canon::digest`, domain `daromadar.skill.v1`: 1 Uuid `skill_id`, 2 Uuid `workspace_id`, 3 Digest `content_digest`, 4 Str `trust`, 5 Bool `enabled`, 6 Uuid `approved_by_actor_id`?, 7 I64 `approved_at_ms`?, 8 Set<Str> `allowed_tools`?, 9 Set<Str> `declared_domains` | runtime: passed in `approve_skill` / `set_skill_enabled`; verified by `verify:{k}` | until the skill is approved |
 
 `?` marks an optional field (`opt_field`, omitted when NULL). Approval field 11 is the value `decide_approval`
@@ -2004,6 +2164,39 @@ authenticates content, not freshness, and covers no narrowing column (revocation
 `enabled`/`cancelled_at_ms`): restoring an earlier state of those columns is not detected here (spec 07 §9.5,
 spec 14 residual R-07; the audit chain records the change).
 
+### 6.11 Authentication-row MACs (INV-22)
+
+`console_credentials`, `console_sessions` and `api_tokens` carry `auth_mac bytea NOT NULL` (32 bytes, §6.1), so a
+database writer without `<data>/` (spec 14 ADV-04a) cannot insert or edit a row that the console or the local API
+accepts as a login, a session or a bearer token. The key is `K_auth`, the key in `<data>/auth-mac.key` (0600, owner
+UID; spec 14 INV-22 defines it, spec 09 §3.1 uses it). `K_auth` is not `K_ctl`: it does not come from the vault, so
+it is available while the vault is sealed and login, sessions and the CLI token keep working then.
+
+```
+auth_mac   = HMAC-SHA256(K_auth, canon("daromadar.auth-mac.v1": 1 Str table, 2 Digest row_digest))
+row_digest = canon::digest(<domain>, fields below)          -- `?` = opt_field, omitted when NULL
+```
+
+| table | domain | fields |
+|---|---|---|
+| `api_tokens` | `daromadar.api-token.v1` | 1 Uuid `token_id`, 2 Uuid `workspace_id`, 3 Uuid `actor_id`, 4 Str role (`owner`), 5 Str `kind`, 6 Digest `token_hash`, 7 Set<Str> `scopes`, 8 I64 `created_at_ms`, 9 I64 `expires_at_ms`? |
+| `console_sessions` | `daromadar.console-session.v1` | 1 Uuid `session_id`, 2 Uuid `workspace_id`, 3 Uuid `actor_id`, 4 Str role, 5 Digest `token_hash`, 6 I64 `created_at_ms`, 7 I64 `expires_at_ms`, 8 I64 `reauth_at_ms`? |
+| `console_credentials` | `daromadar.console-credential.v1` | 1 Uuid `credential_id`, 2 Uuid `workspace_id`, 3 Uuid `actor_id`, 4 Str role, 5 Str `login_name`, 6 Digest SHA-256(`phc`), 7 I64 `updated_at_ms` |
+
+`role` is the actor's `actors.role` at write time (these tables have no role column); the lookups below return it
+from a join with `actors`, so a changed `actors.role` no longer verifies. Not covered, by design (spec 14 R-07):
+`revoked_at_ms`, `last_used_at_ms`, `last_seen_at_ms`, `idle_expires_at_ms`, `user_agent`, `failed_attempts` and
+`locked_until_ms`. Revocation and lockout only narrow authority; restoring an earlier value of those columns is not
+detected here, as for the control rows (§6.10).
+
+The store never holds `K_auth`. The console layer computes the MAC and passes it in: `bootstrap_workspace` (the
+owner credential), `update_password` (new `phc` and `updated_at_ms` with their MAC), `create_session`,
+`mark_session_reauth` (new `reauth_at_ms` with its MAC, one update) and `create_api_token`. `session_by_token_hash`,
+`api_token_by_hash` and `credential_by_login` return the stored `auth_mac` and the joined role; the console layer
+verifies them before the row confers anything, and on failure records `auth.mac_invalid` (spec 08; table and row id
+only) and treats the request as unauthenticated (spec 09 §3.1, §3.3, §3.4, §3.7). The MAC'd fields are the only
+source of the `Caller`'s workspace, actor and role.
+
 ## 7. State machines enforced by the store
 
 Each state machine is enforced twice with the same table: in Rust (`transition_allowed` in `daromadar-runtime`,
@@ -2031,7 +2224,7 @@ policy evaluation (spec 12 §7.4 step 2).
 | pending_approval | cancelled | any | `request_cancel` | |
 | allowed | executing | any (mandatory for effect and idempotent_write) | dispatcher, marker committed before the handler, only if its `RecheckBasis` still matches (§12) | once-grants consumed, volume taint |
 | allowed | done | read only | dispatcher, no marker | result, `result_trust`, taint |
-| allowed | failed | any | dispatcher (failure before the handler, e.g. `vault_sealed`; the `Executing` CAS refused after the `Allowed` commit, on the plain-Allow and the inline path alike: `RecheckBasis` still stale after 3 retries or its repeated check not `Proceed`, once-grant consumption failed, audit head mismatch detected by that transaction → `reeval_blocked`, spec 12 D-8 / D-47, spec 07 §13.4 steps 3 and 5), recovery (`interrupted`) | `fail_kind`; re-check stamp when a repeated check ran |
+| allowed | failed | any | dispatcher (failure before the handler, e.g. `vault_sealed`; the `Executing` CAS refused after the `Allowed` commit, on the plain-Allow and the inline path alike: `RecheckBasis` still stale after 3 retries or its repeated check not `Proceed`, once-grant consumption failed, audit head mismatch detected by that transaction → `reeval_blocked`, spec 12 D-8 / D-47, spec 07 §13.4 steps 3 and 5), recovery (`interrupted`), `request_cancel` (`interrupted`, audit `tool_call.failed`) | `fail_kind`; re-check stamp when a repeated check ran |
 | approved | executing | any | `exec:{id}`: re-check `Proceed` and an unchanged `RecheckBasis`; once-grants consumed in the same transaction | re-check stamp, once-grants consumed, volume taint |
 | approved | failed | any | `exec:{id}`: re-check `Blocked` (`reeval_blocked`), `BindingChanged` or digest mismatch (`binding_changed`) | `fail_kind`, re-check stamp |
 | approved | pending_approval | any | `exec:{id}`: re-check `NeedsNewApproval` → `reapprove_call` (new approval row, new `approval_id`, one transaction) | new `approval_id`; the earlier approval row stays `approved` |
@@ -2040,8 +2233,8 @@ policy evaluation (spec 12 §7.4 step 2).
 | executing | failed | any | handler error; recovery (`abandon_turn`, or `repair_orphan_executing` for a terminal run) for idempotent_write (`interrupted_idempotent`) and read (`interrupted`) | `fail_kind` |
 | executing | indeterminate | effect only | recovery found the marker without a result (`abandon_turn`; `exec_unknown` on replay; `repair_orphan_executing` when the run became terminal and the call has no `InflightCalls` entry in this process, spec 12 §10.3, e.g. a crash or dropped handler future after cancel, before the handler's result was stored; a handler still running after cancel keeps its row and ends `done` / `failed`); never retried | `call_indeterminate` notification |
 
-Not allowed: `requested → cancelled` (run cancel denies instead), `allowed → cancelled` (an abandoned allowed call
-fails as `interrupted`), `approved → denied` (a post-turn re-check deny is `approved → failed(reeval_blocked)`),
+Not allowed: `requested → cancelled` (run cancel denies instead), `allowed → cancelled` (an abandoned or
+run-cancelled allowed call fails as `interrupted`), `approved → denied` (a post-turn re-check deny is `approved → failed(reeval_blocked)`),
 `allowed → denied` (once the inline row is `allowed`, every later failure is `allowed → failed(reeval_blocked)`;
 `denied(policy_recheck)` applies only while the row is still `requested`),
 `pending_approval → rejected` by policy (`reject_source` is only `owner`), `approved → done` for any class (post-turn
@@ -2051,6 +2244,19 @@ execution always commits `executing`, because the once-grant consumption shares 
 failed, indeterminate. Re-approval is a state transition on both paths: inline `requested → pending_approval`
 (`create_approval` for the new approval, then `park_call_for_approval`), post-turn `approved → pending_approval`
 (`reapprove_call`); the workflow then awaits the new `approval:<id>` promise (spec 12 §7.4 step 3).
+
+Cancellation and attempt fence. `transition_call` admits a call to `allowed` or `executing` only while the run can
+still act and, on the in-turn path, only for a live attempt. Under the run lock and before the `RecheckBasis`
+comparison it checks:
+- `Allowed` and `Executing` targets: the `runs` row is non-terminal with `cancel_requested_at_ms IS NULL`, else
+  `StaleState { entity: "run_cancelled" }`;
+- an in-turn transition (`Allowed`, and `Executing` from `allowed`: the dispatcher path, whose call belongs to a
+  live attempt; `Executing` from `approved` runs in `exec:{id}` after the attempt ended and carries no in-turn
+  binding): the call's `turns` row is the run's newest attempt, in `starting|running|paused`, with
+  `mcp_token_revoked_at_ms IS NULL`, else `StaleState { entity: "attempt_ended" }`.
+Nothing is written on failure. Together with `request_cancel` moving `allowed` rows to `failed(interrupted)` in its
+own transaction under the same lock, no call is admitted to `allowed` / `executing` after `request_cancel` commits,
+and no Effect handler is entered for a cancelled run.
 
 ### 7.2 Attempts (`turns.state`) — spec 12 §4.1 `AttemptState`
 
@@ -2076,10 +2282,11 @@ attempt it is a no-op that returns the stored record.
 |---|---|---|
 | `runs.status` | any non-terminal → any other non-terminal except `queued`; a waiting status → itself with a different `wait_key` (e.g. `waiting_approval` from `approval:A` to `approval:B`); any non-terminal → completed / failed / cancelled (spec 12 §3.2 decides which edges it uses). `wait_key` is set exactly when the status is waiting, to the name the workflow awaits (`WaitRef`, §12) | completed, failed, cancelled |
 | `approvals.state` | pending → approved / rejected (`decide_approval`; approved needs `control_mac`, §6.10); pending → expired (`settle_approval(Expire)`, `decide_approval` after the deadline, and for egress cards `create_approval` finding the run's card for that origin past its deadline or `expire_stale_egress_cards`); pending → cancelled (`request_cancel`, `abandon_turn`, `settle_approval(Cancel)`, and for egress cards `set_run_status` to completed / failed with `close_reason = 'run_finished'`). A re-approval (`create_approval` inline, `reapprove_call` in `exec:{id}`) inserts a NEW pending row for the same call and leaves the earlier `approved` row unchanged | all but pending |
-| `grants` | active → revoked (once); `uses_remaining` 1 → 0 once (`consume_once`) | revoked |
+| `grants` | active → revoked (once); `uses_remaining` 1 → 0 once (`consume_once` by the call named in `once_call_id`) | revoked |
 | `budget_reservations.state` | open → reconciled / released / charged_unknown (spec 07 §12.3) | all but open |
 | `notifications.response_state` | open → answered (`answer_question`, audit `question.answered`); open → expired (`settle_question(Expired)` from spec 12's `answer_settle:{q}`, audit `question.expired`); open → cancelled (`request_cancel`, audit `question.cancelled { reason_code: run_cancelled }`; `settle_question(Cancelled)` for the same edge, same event) | all but open |
 | `schedules` | enabled ↔ disabled; any → cancelled | cancelled |
+| `schedule_ticks.state` | (insert, `enqueue_tick`) → pending; pending → started / skipped (`admit_tick`) | started, skipped |
 | `memory_notes.status` | any → purged (ticket) only; every other status change is a new revision (spec 15 §10.1) | purged |
 | `memory_index_generations.state` | building → active / failed; active → retired; retired → dropped | failed, dropped |
 | `memory_index_jobs.state` | pending → running → done / pending (retry) / dead / superseded; dead → pending (`requeue_dead`) | done, superseded |
@@ -2120,7 +2327,9 @@ are the outbox and index-job queues (§9.3).
 | outbox ready rows | outbox consumer | `telemetry_outbox_ready` |
 | index jobs ready / pending for a run | memory indexer, read-your-writes | `memory_index_jobs_ready`, `memory_index_jobs_run` |
 | lexical recall | memory (`LexicalIndex::search`) | `memory_lexical_docs_tsv`, `memory_lexical_docs_keys` |
-| reconcilers: runs without engine start, schedules not registered, approvals / questions with unresolved promise | daemon | `runs_engine_todo`, `schedules_engine_todo`, `approvals_unsynced`, `notifications_unsynced` |
+| reconcilers: runs without engine start, cancels not yet delivered to zaamin, schedules not registered, approvals / questions with unresolved promise | daemon | `runs_engine_todo`, `runs_cancel_todo`, `schedules_engine_todo`, `approvals_unsynced`, `notifications_unsynced` |
+| tick admission: non-terminal runs of a schedule, pending ticks of a schedule (count for `max_queued`, smaller `tick_ms` for FIFO) (`admit_tick`); tick dedupe (`enqueue_tick`) | runtime (`scheduled_task`) | `runs_schedule`, `schedule_ticks` PK, `schedule_ticks_pending` |
+| open auxiliary reservations of `(run, aux_key)` (`settle_orphans` scope `Aux`) | runtime recovery | `budget_open_aux` |
 | volume trust | sandbox driver | `sandbox_volumes` PK |
 | session / API token lookup by hash | console auth | UNIQUE `token_hash` |
 
@@ -2140,7 +2349,7 @@ WHERE t.mcp_token_hash = $1 AND t.state IN ('starting','running','paused') AND t
   AND t.mcp_token_expires_at_ms > daromadar.db_now_ms();
 
 -- GrantStore::candidates (spec 07 §11.5); MAC check (§6.10, only Valid rows returned) and constraint matching
--- happen in Rust on the decoded rows
+-- happen in Rust on the decoded rows; a once grant matches only the call named in once_call_id (spec 07 §11.2)
 SELECT * FROM daromadar.grants
 WHERE workspace_id = $1 AND actor_id = $2 AND revoked_at_ms IS NULL
   AND (expires_at_ms IS NULL OR expires_at_ms > $5)
@@ -2172,7 +2381,7 @@ unique indexes, CHECKs and the guard triggers; v1 has no SERIALIZABLE section. L
 2. Transaction-scoped advisory lock `pg_advisory_xact_lock(hashtextextended('daromadar.policy_versions', 0))` — only
    for policy activation.
 3. Other rows by table in this order: `turns`, `tool_calls`, `approvals`, `grants`, `budget_reservations`,
-   `schedules`, `notifications`, `messages`, `sandbox_volumes`, `memory_notes`, `memory_index_generations`,
+   `schedules`, `schedule_ticks`, `notifications`, `messages`, `sandbox_volumes`, `memory_notes`, `memory_index_generations`,
    `memory_lexical_docs`, `memory_index_jobs`, `provider_profiles`, `provider_status`.
 4. `audit_chains` row (`FOR UPDATE`; several chains in ascending `chain_id`) — always last, immediately before
    commit, so the per-workspace chain lock is held for the shortest time [consult: codex Q15] (spec 08 §6.1 rule 1).
@@ -2216,8 +2425,10 @@ Chain head detection inside an owning transaction (spec 08 §6.4, resolution B6)
 | decision vs. inline-timeout park race | `park_call_for_approval` locks the run, reads the approval `FOR UPDATE`; if already settled it returns `AlreadyDecided` and does not park |
 | one executor per approved call | both executors CAS from `requested` (inline) or `approved` (workflow) |
 | an `executing` marker commits only if the evaluation's inputs are unchanged | `CallTransition::Executing.basis` compared with `runs` and the discharging grants under the run lock (`StaleState { entity: "recheck_basis" }`) |
+| no call is admitted to `allowed` / `executing` after `request_cancel` commits; no in-turn admission for an ended or revoked attempt | `transition_call` checks `runs` (non-terminal, `cancel_requested_at_ms IS NULL`) and, in-turn, the newest live attempt with an unrevoked token, under the run lock before the basis (`StaleState { entity: "run_cancelled" }` / `"attempt_ended"`, §7.1); `request_cancel` moves `allowed` rows to `failed(interrupted)` under the same lock; `begin_turn` refuses a cancelled or terminal run (`Closed`) |
 | no `Effect` marker commits in a transaction that detected a foreign chain append | §9.1 head detection rule (`StaleState { entity: "audit_chain" }`) |
-| a `once` grant is used once | `UPDATE grants SET uses_remaining = 0, … WHERE grant_id = ANY($1) AND uses_remaining = 1 AND revoked_at_ms IS NULL`; row count ≠ number of ids → rollback, `ConsumeError` (spec 07), inside the `executing` transaction |
+| a `once` grant is used once, and only by the call it was made for | `UPDATE grants SET uses_remaining = 0, consumed_by_call_id = $call, … WHERE grant_id = ANY($1) AND uses_remaining = 1 AND once_call_id = $call AND revoked_at_ms IS NULL`; row count ≠ number of ids → rollback, `ConsumeError` (spec 07), inside the `executing` transaction; CHECK `consumed_by_call_id = once_call_id` as backstop |
+| two ticks of one schedule are admitted one at a time (`overlap = 'skip'` starts at most one run) | `admit_tick` locks the `schedules` row `FOR UPDATE` before reading the schedule's runs and ticks; PK `(schedule_id, tick_ms)` and `runs_client_request` dedupe a replayed tick |
 | hard budget never exceeded by concurrent reservations | run lock, `tokens_used + Σ open reserved + tokens ≤ hard_limit`, insert (spec 07 §12.3) |
 | run taint only grows, durably before results reach a model | `UPDATE runs SET taint = taint \| $bits` in the same transaction that stores the call result; trigger rejects shrinking [consult: codex Q13] |
 | a workspace connection's run taint, volume taint and `workspace_origins` entry commit together | `record_workspace_connection` (§10.5): run lock, then `sandbox_volumes`, one transaction |
@@ -2310,13 +2521,23 @@ reconnect may fetch only `rows_changed_since` the largest version it holds inste
    `Existing`, a different digest is `IdempotencyConflict` (spec 01).
 3. `mark_engine_started(run_id, now)`.
 4. A reconciler (at boot and every `runtime.reconcile_interval`, spec 12) lists `runs_missing_engine_start` older than
-   30 s and repeats steps 2–3.
+   30 s (runs with `cancel_requested_at_ms` set are excluded) and repeats steps 2–3.
+
+Cancellation follows the same pattern: `request_cancel` commits first (§13), then the runtime calls zaamin
+`cancel_run` and `mark_engine_cancelled(run, now)`. The cancel reconciler lists `runs_cancel_undelivered(limit)`
+(`cancel_requested_at_ms IS NOT NULL AND engine_cancelled_at_ms IS NULL`, index `runs_cancel_todo`) and repeats the
+zaamin call and the mark, so a crash between the commit and `cancel_run` never leaves the workflow running.
 
 Scheduled runs (spec 12 §9.2): the zaamin cron tick starts a separate `scheduled_task` workflow run (spec 01
-idempotency key `(schedule_id, tick_ms)`). Its `start_run` step journals `run_id = ctx.new_id()` and calls
-`RunService::start`, which follows steps 1–3 with `trigger_origin = scheduled`, `schedule_id` set, the workspace
-owner actor as `actor_id` (spec 12 D-39) and
-`client_request_id = "sched:<schedule_id>:<tick_ms>"`; a re-run of the step returns `Existing`. One-shot and followup
+idempotency key `(schedule_id, tick_ms)`). It journals `run_id = ctx.new_id()`, records the tick with
+`ScheduleStore::enqueue_tick(schedule_id, tick_ms, now)` (row `pending`), then calls
+`ScheduleStore::admit_tick(schedule_id, tick_ms, run, max_queued, now)` (through spec 12's scheduled start, repeated
+after each `Wait`), which decides the tick
+and, when it is admitted, follows step 1 inside the same transaction, then steps 2–3, with
+`trigger_origin = scheduled`, `schedule_id` set, the workspace owner actor as `actor_id` (spec 12 D-39) and
+`client_request_id = "sched:<schedule_id>:<tick_ms>"`; a re-run of the step returns the recorded admission. Overlap,
+disablement and `end_at_ms` are decided there under the schedule row lock (§6.5), not in a separate earlier step,
+so two concurrent ticks cannot both see "no run in progress". One-shot and followup
 schedules (kinds `once`, `followup`) are started by the `followup` workflow (spec 12 §9.3) the same way with
 `client_request_id = "sched:<schedule_id>:<due_at_ms>"`; kind `followup` sets `trigger_origin = followup` and
 `parent_run_id = created_by_run_id`, kind `once` sets `trigger_origin = scheduled` and no parent. Schedules follow the
@@ -2379,8 +2600,9 @@ GC runs in the daemon once per hour (`MaintenanceStore::gc`), deleting in batche
 | `console_sessions` | `max(expires_at_ms, revoked_at_ms) < now − retention.sessions` | `"30d"` |
 | `notifications` read / dismissed | `created_at_ms < now − retention.notifications` | `"90d"` |
 | `budget_reservations` closed | `closed_at_ms < now − retention.budget_reservations` | `"90d"` |
+| `schedule_ticks` settled (`started`, `skipped`) | `tick_ms < now − 30 d` (fixed: a row is needed only while its `scheduled_task` run can replay, and zaamin keeps terminal runs 30 days, resolution B2); `pending` rows are never deleted | 30 d |
 | `artifacts` | row with `expires_at_ms < now` (set at insert from spec 10's `retention.artifacts`): file deleted when no other live row has the same `sha256`, then `deleted_at_ms` set | per row |
-| terminal `runs` (cascades turns, messages, tool_calls, approvals, run/once grants, reservations, artifacts, notifications) | `finished_at_ms < now − retention.runs` when `retention.runs ≠ "0"` | `"0"` = keep forever |
+| terminal `runs` (cascades turns, messages, tool_calls, approvals, run/once grants, reservations, artifacts, notifications; nulls `schedule_ticks.run_id`) | `finished_at_ms < now − retention.runs` when `retention.runs ≠ "0"` | `"0"` = keep forever |
 
 Partitioning: none in v1. Every table is keyed for single-owner volumes and retention deletes rows by index; the
 decision is revisited when `daromadar doctor` reports a table above 10 million rows.
@@ -2432,6 +2654,7 @@ pub enum StoreError {
     #[error("forbidden: {reason}")] Forbidden { reason: &'static str },        // e.g. decision by a non-owner actor
     #[error("constraint {name} violated")] Constraint { name: String },        // constraint/trigger name only
     #[error("control MAC key unavailable (vault sealed)")] KeyUnavailable,     // §6.10; maps to spec 07's KeyUnavailable
+    #[error("run is cancelled or terminal")] Closed,                          // begin_turn on a cancelled / terminal run
     #[error("schema version mismatch")] Schema(#[from] SchemaMismatch),
     #[error("database unavailable")] Unavailable,
     #[error("backend error SQLSTATE {sqlstate}")] Backend { sqlstate: String }, // never bound values or row data
@@ -2453,11 +2676,15 @@ pub trait TenancyStore: Send + Sync {
     async fn daemon_actor(&self, ws: WorkspaceId) -> StoreResult<ActorRecord>;
     async fn credential_by_login(&self, ws: WorkspaceId, login: &str) -> StoreResult<Option<CredentialRecord>>;
     async fn record_login_attempt(&self, id: CredentialId, a: LoginAttempt, emit: Emit) -> StoreResult<()>;
-    async fn update_password(&self, id: CredentialId, phc: String, now: EpochMs, emit: Emit) -> StoreResult<()>;
+    /// §6.11: `phc`, `updated_at_ms = now` and the caller's `auth_mac` over the new row, one update.
+    async fn update_password(&self, id: CredentialId, phc: String, auth_mac: Sha256, now: EpochMs, emit: Emit) -> StoreResult<()>;
+    /// `NewSession.auth_mac` (§6.11) is stored verbatim; `BootstrapWorkspace` and `NewApiToken` carry theirs the same way.
     async fn create_session(&self, s: NewSession, emit: Emit) -> StoreResult<SessionRecord>;
+    /// Returns the row with its stored `auth_mac` and the actor's joined `role`; the caller verifies (§6.11).
     async fn session_by_token_hash(&self, h: &Sha256, now: EpochMs) -> StoreResult<Option<SessionRecord>>;
     async fn touch_session(&self, id: SessionId, now: EpochMs, idle_expires_at: EpochMs) -> StoreResult<()>;
-    async fn mark_session_reauth(&self, id: SessionId, now: EpochMs, emit: Emit) -> StoreResult<()>;
+    /// `reauth_at_ms = now` and the new `auth_mac` over the row with that value, one update (§6.11).
+    async fn mark_session_reauth(&self, id: SessionId, now: EpochMs, auth_mac: Sha256, emit: Emit) -> StoreResult<()>;
     async fn revoke_session(&self, id: SessionId, now: EpochMs, emit: Emit) -> StoreResult<()>;
     async fn create_api_token(&self, t: NewApiToken, emit: Emit) -> StoreResult<ApiTokenRecord>;
     async fn api_token_by_hash(&self, h: &Sha256, now: EpochMs) -> StoreResult<Option<ApiTokenRecord>>;
@@ -2470,7 +2697,12 @@ pub trait RunStore: Send + Sync {
     /// Dedupe by run_id, then (workspace, client_request_id); applies taint inheritance (§10.3).
     async fn create_run(&self, r: NewRun, initial: Vec<NewMessage>, emit: Emit) -> StoreResult<Created<RunRecord>>;
     async fn mark_engine_started(&self, run: RunId, now: EpochMs) -> StoreResult<()>;
+    /// `engine_started_at_ms IS NULL AND cancel_requested_at_ms IS NULL`, older than `older_than`.
     async fn runs_missing_engine_start(&self, older_than: EpochMs, limit: u32) -> StoreResult<Vec<RunRecord>>;
+    /// Cancel reconciler (§10.2): `cancel_requested_at_ms IS NOT NULL AND engine_cancelled_at_ms IS NULL`; no lock.
+    async fn runs_cancel_undelivered(&self, limit: u32) -> StoreResult<Vec<RunRecord>>;
+    /// Sets `engine_cancelled_at_ms` after zaamin `cancel_run` returned; no-op if already set.
+    async fn mark_engine_cancelled(&self, run: RunId, now: EpochMs) -> StoreResult<()>;
     async fn run(&self, ws: WorkspaceId, run: RunId) -> StoreResult<RunRecord>;
     async fn list_runs(&self, f: RunFilter, page: PageReq) -> StoreResult<Page<RunRecord>>;   // f.workspace required
     /// CAS on `c.from`; writes status, wait_key/wait_deadline_ms (from `c.wait`), fail_kind, blocked_reason,
@@ -2482,9 +2714,10 @@ pub trait RunStore: Send + Sync {
     async fn record_workspace_connection(&self, run: RunId, origin: String, project_volume: Option<String>, now: EpochMs,
                                          emit: Emit) -> StoreResult<TaintState>;
     async fn set_current_provider(&self, run: RunId, p: ProviderId, now: EpochMs, emit: Emit) -> StoreResult<()>;
-    async fn set_vendor_session(&self, run: RunId, s: Option<VendorSession>, now: EpochMs) -> StoreResult<()>;
+    // No set_vendor_session: `runs.vendor_session` is written only by `TurnStore::end_turn` (AttemptEnd.run_vendor_session).
     /// Spec 12 §16 step 1 in one transaction: status cancelled; approvals pending → cancelled;
-    /// ledger pending_approval → cancelled, approved → cancelled, requested → denied(run_cancelled); receipts owed;
+    /// ledger pending_approval → cancelled, approved → cancelled, requested → denied(run_cancelled),
+    /// allowed → failed(interrupted) with `tool_call.failed`; receipts owed;
     /// every `open` question of the run → cancelled (`responded_at_ms = now`, audit `question.cancelled
     /// { reason_code: run_cancelled }` per question, from `emit`); `promise_resolved_at_ms = now` on every approval
     /// (with a promise) and question of the run whose promise is still unresolved, since nothing awaits them.
@@ -2512,6 +2745,7 @@ pub trait TurnStore: Send + Sync {
     /// attempt = max + 1; stores SHA-256 of the per-attempt MCP token, expiry = db_now + token_ttl (§2),
     /// provider, session mode; state 'starting' (the token is accepted from here on). No nonce: untrusted-wrapping
     /// nonces are fresh per rendered result and never stored (resolution A16, spec 12 D-32, spec 16 §6.3).
+    /// A run with `cancel_requested_at_ms` set or a terminal status → `StoreError::Closed`, nothing written.
     async fn begin_turn(&self, t: NewAttempt, emit: Emit) -> StoreResult<TurnRecord>;
     /// Store clock; only state starting|running|paused (resolution A2), unexpired and unrevoked tokens; §8 SQL.
     async fn turn_by_mcp_token(&self, h: &Sha256) -> StoreResult<Option<TurnAuth>>;
@@ -2524,15 +2758,20 @@ pub trait TurnStore: Send + Sync {
     /// starting | running → paused (§7.2). First reason wins; returns the stored reason to every caller.
     async fn set_turn_paused(&self, turn: TurnId, reason: PauseReason, now: EpochMs, emit: Emit) -> StoreResult<PauseReason>;
     async fn revoke_turn_token(&self, turn: TurnId, now: EpochMs) -> StoreResult<()>;          // lease lost (spec 12 §4.3)
-    /// state finished, outcome, usage, timings, vendor session id, end kind; token revoked; runs counters
-    /// (usage_incomplete; turns_used + 1 when the outcome is not `not_started` and no other attempt of the same
+    /// state finished, outcome, usage, timings, vendor session id, end kind, and `step_result` (the `TurnStep` that
+    /// `turn:{n}` returns, spec 12 §4.2 step 10) in the same update; `step_result` absent for an outcome other than
+    /// `not_started` → `Constraint`, nothing written. Token revoked; `runs.vendor_session` = canonical JSON of
+    /// `end.run_vendor_session` (NULL when None) for every outcome except `not_started`, under the run lock; runs
+    /// counters (usage_incomplete; turns_used + 1 when the outcome is not `not_started` and no other attempt of the same
     /// (run_id, turn_no) is already counted, i.e. no other `finished` attempt with outcome <> 'not_started', checked
     /// under the run lock; abandoned attempts never count, so each turn_no counts exactly once, when its final
     /// attempt ends, spec 12 §4.1 `turn_count`); calls of the attempt owe receipts per spec 12 §11.5 (d);
-    /// outbox `llm_turns` snapshot. An attempt already `finished` (replay) returns the stored record and writes
-    /// nothing. `AttemptOutcome::NotStarted` (spec 12 §4.2 step 7, reservation `Rejected`):
+    /// outbox `llm_turns` snapshot. An attempt already `finished` (replay) returns the stored record unchanged,
+    /// including its `step_result`, and writes nothing (a different `step_result` in the replay is ignored).
+    /// `AttemptOutcome::NotStarted` (spec 12 §4.2 step 7, reservation `Rejected`):
     /// accepted only from `starting` (else `StaleState { entity: "turn" }`); writes `usage_source = 'unavailable'`
-    /// with NULL token columns, leaves `turns_used` and `usage_incomplete` unchanged, and its `emit` carries
+    /// with NULL token columns, leaves `turns_used`, `usage_incomplete` and `runs.vendor_session` unchanged
+    /// (`run_vendor_session` must be None, else `Constraint`), and its `emit` carries
     /// `turn.finished { end: not_started }` and no `llm_turns` outbox record (one present → `Constraint`).
     async fn end_turn(&self, turn: TurnId, end: AttemptEnd, emit: Emit) -> StoreResult<TurnRecord>;
     /// Recovery (spec 12 §10.1 steps 1 + 3): state abandoned, token revoked, ledger repair in one transaction:
@@ -2548,7 +2787,11 @@ pub struct AttemptEnd {
     pub outcome: AttemptOutcome,                     // turns.outcome
     pub outcome_detail: serde_json::Value,           // object: provider error class, resets_at_ms, cached_cap_exceeded
     pub usage: daromadar_providers::Usage,           // spec 05 §9; stored unavailable for NotStarted
-    pub vendor_session: Option<VendorSession>,       // turns.vendor_session_id
+    pub vendor_session: Option<daromadar_providers::VendorSessionRef>,   // turns.vendor_session_id = its vendor_session_id
+    pub run_vendor_session: Option<daromadar_providers::VendorSessionRef>, // runs.vendor_session (spec 12 §13), written by
+                                                     // end_turn under the run lock; NotStarted must pass None and leaves
+                                                     // the column unchanged
+    pub step_result: Option<serde_json::Value>,      // object; required unless outcome is NotStarted (else Constraint)
     pub end_kind: Option<String>,                    // harness end class (spec 05)
     pub model: Option<String>,
     pub exit_code: Option<i32>,
@@ -2560,6 +2803,9 @@ pub struct AttemptEnd {
 }
 /// `turns.outcome` values one to one (schema_enum_drift).
 pub enum AttemptOutcome { Completed, PausedForApproval, AskedUser, QuotaExhausted, ProviderError, Interrupted, NotStarted }
+// TurnRecord follows the record rule (one field per `turns` column), so it carries
+// `pub step_result: Option<serde_json::Value>` and recovery (spec 12 §10.1 step 4a) returns that value for a newest
+// attempt that is already `finished` instead of running the turn again.
 
 /// Row of the §8 `turn_by_mcp_token` SQL. `binding()` gives spec 16 §4.2's `TurnBinding`, from which the runtime's
 /// `TurnCredentials` impl builds `AuthenticatedTurn { binding, token_hash, expires_at_ms }`.
@@ -2590,6 +2836,7 @@ pub trait TranscriptStore: Send + Sync {
     /// Idempotent per covered range.
     async fn put_summary(&self, run: RunId, covers: (u32, u32), m: NewMessage, emit: Emit) -> StoreResult<Created<MessageRecord>>;
     async fn messages_since(&self, run: RunId, after_seq: u64, limit: u32) -> StoreResult<Vec<MessageRecord>>;
+    /// Replaces `content`, sets `redacted_at_ms` / `redaction_reason`, `redaction_no + 1`; repeatable (§6.3).
     async fn redact_message(&self, run: RunId, seq: u64, reason: String, now: EpochMs, emit: Emit) -> StoreResult<()>;
 }
 
@@ -2598,7 +2845,9 @@ pub trait LedgerStore: Send + Sync {
     /// requested; dedupe (turn_id, vendor_call_id); taint_at_request = runs.taint; returns the attempt state so
     /// the dispatcher applies the paused check (spec 12 §6 step 4).
     async fn insert_call(&self, c: NewCall, emit: Emit) -> StoreResult<CallInsert>;
-    /// CAS from `from`; validated against §7.1 before SQL.
+    /// CAS from `from`; validated against §7.1 before SQL. `Allowed` / `Executing` targets first pass the §7.1
+    /// cancellation and attempt fence under the run lock (`StaleState { entity: "run_cancelled" | "attempt_ended" }`,
+    /// nothing written), then the `RecheckBasis` comparison.
     async fn transition_call(&self, call: CallId, from: CallState, step: CallTransition, now: EpochMs, emit: Emit)
         -> StoreResult<CallRecord>;
     async fn call(&self, call: CallId) -> StoreResult<CallRecord>;
@@ -2608,21 +2857,23 @@ pub trait LedgerStore: Send + Sync {
     /// Indeterminate calls only; makes the receipt owed again.
     async fn annotate_call(&self, ws: WorkspaceId, call: CallId, a: OwnerAnnotation, by: ActorId, now: EpochMs, emit: Emit)
         -> StoreResult<CallRecord>;
+    /// Replaces `args` / `result`, sets `redacted_at_ms`, `redaction_no + 1`; repeatable (§6.4).
     async fn redact_call(&self, call: CallId, reason: String, now: EpochMs, emit: Emit) -> StoreResult<()>;
     /// Reconciler listing (spec 12 §10.3, startup and periodic): `executing` rows whose run is terminal
     /// (completed / failed / cancelled), ordered by (run_id, call_id).
     async fn orphan_executing_calls(&self, limit: u32) -> StoreResult<Vec<CallRecord>>;
-    /// Spec 12 §10.3: for every `executing` row of the terminal run `run`, the §10.1 step 1 class mapping in one
-    /// transaction: effect → indeterminate (+ `call_indeterminate` notification), idempotent_write →
-    /// failed(interrupted_idempotent), read → failed(interrupted); spec 08 §4.3 events in `emit`; repaired rows owe
-    /// receipts (as `abandon_turn`). The runtime calls it only for calls with no `InflightCalls` entry in this
-    /// process (spec 12 §10.3: one registry of call ids entered by the dispatcher and by `exec:{id}` before the
+    /// Spec 12 §10.3: for each listed call of the terminal run `run` that is still `executing`, the §10.1 step 1
+    /// class mapping in one transaction: effect → indeterminate (+ `call_indeterminate` notification),
+    /// idempotent_write → failed(interrupted_idempotent), read → failed(interrupted); spec 08 §4.3 events in `emit`;
+    /// repaired rows owe receipts (as `abandon_turn`). The runtime lists only calls with no `InflightCalls` entry in
+    /// this process (spec 12 §10.3: one registry of call ids entered by the dispatcher and by `exec:{id}` before the
     /// `executing` CAS and left only after the terminal `transition_call` commits or the handler future is dropped,
-    /// independent of the `AttemptRegistry`, so a revoked attempt's still-running handler is never repaired). A run
-    /// that is not terminal → `StaleState { entity: "run" }`; a row in `emit` that
-    /// is no longer `executing` at commit → `StaleState { entity: "tool_call" }`, nothing written; no rows → `Ok`
-    /// with an empty report and no `emit`.
-    async fn repair_orphan_executing(&self, run: RunId, now: EpochMs, emit: Emit) -> StoreResult<AbandonReport>;
+    /// independent of the `AttemptRegistry`, so a revoked attempt's still-running handler is never repaired); an
+    /// `executing` row of the run that is not listed is never touched. A run that is not terminal →
+    /// `StaleState { entity: "run" }`. A listed id that is no longer `executing` at commit is skipped, and the
+    /// `emit` entries that name it are not applied; no row repaired → `Ok` with an empty report and no `emit`.
+    /// Idempotent: a second call with the same ids finds them settled and writes nothing.
+    async fn repair_orphan_executing(&self, run: RunId, calls: &[CallId], now: EpochMs, emit: Emit) -> StoreResult<AbandonReport>;
     /// Console row versions (§9.5): turns and tool_calls rows of the run with change_seq > after, by change_seq.
     async fn rows_changed_since(&self, run: RunId, after_change_seq: u64, limit: u32) -> StoreResult<Vec<RunChange>>;
 }
@@ -2733,8 +2984,9 @@ pub enum SettleOutcome { Settled { approval: ApprovalRecord, call: Option<CallRe
 pub trait ScheduleStore: Send + Sync {
     /// Dedupe (workspace, origin_call_digest) → Existing (spec 12 §15); live name with a different definition →
     /// AlreadyExists;
-    /// stores taint_at_create / trusted_origins_at_create (§10.3) and `NewSchedule.control_mac: Sha256` (§6.10;
-    /// required, not Option: the column is NOT NULL and spec 12 refuses to create a schedule while sealed).
+    /// stores taint_at_create / trusted_origins_at_create (§10.3), `NewSchedule.overlap` and `NewSchedule.end_at_ms`
+    /// (cron only; both immutable and covered by the MAC, §6.10 fields 15–16) and `NewSchedule.control_mac: Sha256`
+    /// (§6.10; required, not Option: the column is NOT NULL and spec 12 refuses to create a schedule while sealed).
     async fn create_schedule(&self, s: NewSchedule, emit: Emit) -> StoreResult<Created<ScheduleRecord>>;
     /// Sets `engine_registered_at_ms` and the engine link (§10.1): kind cron needs `zaamin_schedule` (the id
     /// `RunAdmin::schedule` returned) and no `zaamin_run`; kinds once / followup need `zaamin_run` and no
@@ -2747,9 +2999,38 @@ pub trait ScheduleStore: Send + Sync {
     async fn list_schedules(&self, ws: WorkspaceId, include_cancelled: bool) -> StoreResult<Vec<ScheduleRecord>>;
     async fn set_schedule_enabled(&self, ws: WorkspaceId, id: ScheduleId, enabled: bool, now: EpochMs, emit: Emit) -> StoreResult<()>;
     async fn cancel_schedule(&self, ws: WorkspaceId, id: ScheduleId, by: ActorId, now: EpochMs, emit: Emit) -> StoreResult<ScheduleRecord>;
-    /// Idempotent per (schedule, tick_ms).
+    /// Spec 12 §9.2 step `enqueue`: inserts the `schedule_ticks` row `(id, tick_ms, state = 'pending')`
+    /// (`INSERT … ON CONFLICT DO NOTHING`); a row that already exists, pending or settled, is left unchanged and
+    /// the call is `Ok` (replay). No decision, no audit, no `schedules` write. Unknown schedule → `NotFound`.
+    async fn enqueue_tick(&self, id: ScheduleId, tick_ms: EpochMs, now: EpochMs) -> StoreResult<()>;
+    /// Cron tick admission (§6.5, spec 12 §9.2 rules 1–6), one transaction: `schedules` row `FOR UPDATE`, then
+    /// first match wins:
+    /// 1. the `schedule_ticks` row for (id, tick_ms) is `started` / `skipped` → its recorded result (replay; also
+    ///    an existing run with `client_request_id = "sched:<id>:<tick_ms>"` → `Started`); no row (no
+    ///    `enqueue_tick` first) → `NotFound { entity: "schedule_tick" }`;
+    /// 2. cancelled or disabled → `Skipped(SkippedDisabled)`;
+    /// 3. `end_at_ms` set and `tick_ms >= end_at_ms` → `Skipped(SkippedExpired)`;
+    /// 4. `overlap = 'skip'` and a non-terminal run of the schedule (`runs_schedule`) → `Skipped(SkippedOverlap)`;
+    /// 5. `overlap = 'queue'`: more `pending` ticks of the schedule than `max_queued` (spec 12
+    ///    `schedule.max_queued`, this tick counted) → `Skipped(SkippedQueueFull)`; else a non-terminal run of the
+    ///    schedule, or a `pending` tick with a smaller `tick_ms` (FIFO by tick time) → `Wait`, nothing written
+    ///    (the row stays `pending`, no `schedules` update, no audit);
+    /// 6. otherwise (`'allow'`, or the conditions above passed) admit: `create_run(run)` in this transaction
+    ///    (taint inheritance §10.3), tick row `started` with the run id → `Started`.
+    /// Every terminal decision (`Started`, `Skipped`) settles the tick row (`pending` → `started` / `skipped`) and
+    /// applies the `record_tick` bookkeeping in the same transaction: `last_tick_ms` / `last_tick_outcome` (and
+    /// `last_fired_at_ms` / `last_run_id` when started), same no-op rule as `record_tick`; it appends its audit
+    /// from `emit`. A pending tick whose schedule was cancelled, or whose `tick_ms` reached `end_at_ms`, while it
+    /// waited is settled by its next call under rules 2–3. `run.schedule_id` must be `id` and
+    /// `run.client_request_id` `"sched:<id>:<tick_ms>"` (else `Constraint`).
+    async fn admit_tick(&self, id: ScheduleId, tick_ms: EpochMs, run: NewRun, max_queued: u32, now: EpochMs, emit: Emit) -> StoreResult<TickAdmission>;
+    /// The `schedules` bookkeeping alone, idempotent per (schedule, tick_ms), for outcomes decided outside
+    /// `admit_tick` (`failed`); `admit_tick` applies the same bookkeeping inside its own transaction.
     async fn record_tick(&self, id: ScheduleId, tick_ms: EpochMs, outcome: TickOutcome, run: Option<RunId>, now: EpochMs) -> StoreResult<()>;
 }
+pub enum TickAdmission { Started(RunId), Skipped(TickSkip), Wait }
+/// `schedule_ticks.skip_reason` and the matching `schedules.last_tick_outcome` values one to one.
+pub enum TickSkip { SkippedOverlap, SkippedDisabled, SkippedExpired, SkippedQueueFull }
 
 #[async_trait::async_trait]
 pub trait SkillStore: Send + Sync {
@@ -2777,7 +3058,9 @@ pub trait ArtifactRecordStore: Send + Sync {
 
 #[async_trait::async_trait]
 pub trait NotificationStore: Send + Sync {
-    async fn insert_notification(&self, n: NewNotification) -> StoreResult<Created<NotificationRecord>>;  // dedupe source_call_id
+    /// Dedupe `source_call_id`. Kind `memory_review`: one per run (`notifications_one_memory_review`); an existing row
+    /// is returned as `Existing` after `read_state = 'unread', read_at_ms = NULL` (§6.5).
+    async fn insert_notification(&self, n: NewNotification) -> StoreResult<Created<NotificationRecord>>;
     /// ask_user (spec 12 §8): notification kind 'question' (trust from runs.taint, deadline = db_now + ttl),
     /// messages kind 'question', set_turn_paused(UserQuestion) (attempt `starting` or `running` → `paused`, §7.2),
     /// one transaction; dedupe source_call_id.
@@ -2817,9 +3100,14 @@ pub trait MaintenanceStore: Send + Sync {
     async fn schema_status(&self) -> StoreResult<Vec<SchemaStatusRow>>;
     async fn gc(&self, policy: RetentionPolicy, now: EpochMs) -> StoreResult<GcReport>;
     async fn consistency_report(&self, ws: WorkspaceId) -> StoreResult<ConsistencyReport>;
-    /// Leak purge (spec 08 §9.2): replace matched substrings with "[purged]" in the named rows (messages content,
-    /// tool_calls args/result, notifications body), set redacted_at_ms, one transaction per row batch, with audit.
-    async fn redact_matches(&self, scan_id: uuid::Uuid, rows: Vec<RedactRow>, now: EpochMs, emit: Emit) -> StoreResult<u64>;
+    /// Leak purge (spec 08 §9.2): for each `RedactRow`, under the run lock of its run, read the string at
+    /// (`column`, `json_path`), compare its SHA-256 with `content_sha256` (CAS), replace each byte range with
+    /// "[purged]" (ranges applied from the end, so earlier offsets stay valid), set `redacted_at_ms` (and
+    /// `redaction_reason` where the table has it) and `redaction_no + 1`. A CAS mismatch, a missing path or a range
+    /// outside the string skips that row and lists it in `stale`; the scan is re-run for it. One transaction per row
+    /// batch, with audit. The rows hold offsets only (tijori `LeakMatch { start, end, .. }`, spec 04), never values,
+    /// so the purge needs neither the matcher nor the secret after the scan.
+    async fn redact_matches(&self, scan_id: uuid::Uuid, rows: Vec<RedactRow>, now: EpochMs, emit: Emit) -> StoreResult<RedactReport>;
     /// Host-root rotation (§6.10): rows of `table` ordered by id, keyset after `after`; approvals only with an
     /// Allow* decision. No MAC check here; the daemon verifies under the previous key.
     async fn control_rows(&self, table: ControlTable, after: Option<uuid::Uuid>, limit: u32)
@@ -2829,6 +3117,19 @@ pub trait MaintenanceStore: Send + Sync {
     /// `control.mac_rekeyed { table, rows }` (scope `sys`, every workspace chain). The only method that changes an existing MAC (as `ControlStore::remac_rows`).
     async fn remac_rows(&self, table: ControlTable, rows: Vec<RemacRow>, emit: Emit) -> StoreResult<u64>;
 }
+pub struct RedactRow {
+    pub table: RedactTable,                 // Messages | ToolCalls | Notifications
+    pub key: RowKey,
+    pub column: RedactColumn,               // Content (messages) | Args | Result (tool_calls) | Body (notifications)
+    pub json_path: Option<Vec<PathSeg>>,    // path to a JSON string inside a jsonb column; None for text `body`
+    pub ranges: Vec<(u32, u32)>,            // [start, end) byte offsets in that string, sorted, non-overlapping
+    pub content_sha256: Sha256,             // SHA-256 of the UTF-8 string the ranges index into, as scanned
+}
+pub enum RedactTable { Messages, ToolCalls, Notifications }
+pub enum RedactColumn { Content, Args, Result, Body }
+pub enum PathSeg { Key(String), Index(u32) }
+pub enum RowKey { Message { run: RunId, seq: u64 }, Call(CallId), Notification(NotificationId) }
+pub struct RedactReport { pub redacted: u64, pub stale: Vec<RowKey> }
 pub struct ControlRow { pub id: uuid::Uuid, pub row_digest: Sha256, pub control_mac: Option<Sha256> }
 pub struct RemacRow { pub id: uuid::Uuid, pub old_mac: Sha256, pub new_mac: Sha256 }
 
@@ -2844,6 +3145,16 @@ impl<T> ControlStore for T where T: TenancyStore + RunStore + TurnStore + Transc
 trait (including the three spec 07 supertraits, delegating to spec 07's mem semantics) with the same transition
 tables, the same dedupe keys and the same `Emit` atomicity, uses its injected `Clock` as the store clock, and keeps its
 audit chain through `daromadar_audit::MemAuditLog` so chain hashes match the PG implementation byte for byte.
+
+Vendor session (spec 12 §13, owner decision B16). `runs.vendor_session` is the canonical JSON of spec 05's
+`VendorSessionRef` (including its usage snapshot) and has exactly one writer: `end_turn`, from
+`AttemptEnd.run_vendor_session`, under the run lock. There is no `RunStore::set_vendor_session` (and none in
+`MemControlStore`). `turns.vendor_session_id` is the attempt's own `AttemptEnd.vendor_session.vendor_session_id`.
+**Probe:** P-CL-05 (spec 05 §15): run two `claude -p` turns, the second with `--resume <id>`, and compare
+`result.modelUsage[*]` token counts and `total_cost_usd` between the turns to decide whether each is cumulative
+across processes; the result is recorded as the fixture `claude_resume_cumulative_usage.jsonl`. Until it passes,
+Claude token fields stay `PerProcess`, meaning the stored usage snapshot is never differenced against the next turn
+(fail closed: usage can only be over-counted).
 
 MCP token verification (resolution A2): the per-attempt token (spec 16 format `dmcp_` + base64url of 32 bytes from
 `Entropy`, TTL per spec 16) is minted by the runtime and passed to `begin_turn`; only its SHA-256 is stored. The MCP
@@ -2864,34 +3175,38 @@ skill approval / enablement from the caller's input).
 
 | method | reads | writes | locks / notes |
 |---|---|---|---|
-| `bootstrap_workspace` | — | workspaces, actors (owner + daemon), console_credentials, audit_chains (genesis, `audit.chain_created` seq 1) | slug UNIQUE → `AlreadyExists` |
-| `record_login_attempt` | console_credentials | console_credentials (`failed_attempts`, `locked_until_ms`) | row `FOR UPDATE` |
-| `create_session` / `revoke_session` / `mark_session_reauth` | — | console_sessions | |
-| `session_by_token_hash` | console_sessions | — | filters `revoked_at_ms IS NULL AND expires_at_ms > now AND idle_expires_at_ms > now` |
-| `create_api_token` / `revoke_api_token` | — | api_tokens | one live `local_cli` per workspace (partial unique) |
+| `bootstrap_workspace` | — | workspaces, actors (owner + daemon), console_credentials (`auth_mac` from the input, §6.11), audit_chains (genesis, `audit.chain_created` seq 1) | slug UNIQUE → `AlreadyExists` |
+| `record_login_attempt` | console_credentials | console_credentials (`failed_attempts`, `locked_until_ms`; not MAC'd) | row `FOR UPDATE` |
+| `update_password` | console_credentials | console_credentials (`phc`, `updated_at_ms`, `auth_mac` from the caller, one update) | row `FOR UPDATE` |
+| `create_session` / `revoke_session` / `mark_session_reauth` | — | console_sessions (`create_session`: `auth_mac` from the input; `mark_session_reauth`: `reauth_at_ms` and the caller's new `auth_mac` together; revoke: `revoked_at_ms` only) | |
+| `session_by_token_hash` / `api_token_by_hash` / `credential_by_login` | the table ⋈ actors (`role`) | — | session filter `revoked_at_ms IS NULL AND expires_at_ms > now AND idle_expires_at_ms > now`; token filter not revoked, not expired; each returns the stored `auth_mac` and the joined `role` for the console layer to verify (§6.11) |
+| `create_api_token` / `revoke_api_token` | — | api_tokens (`create`: `auth_mac` from the input) | one live `local_cli` per workspace (partial unique) |
 | `PolicyVersionStore::record_and_activate` (spec 07) | policy_versions by `policy_hash` | policy_versions (old `active=false, deactivated_at_ms`; new or existing row `active=true, activated_at_ms`; a new row's `control_mac` from `ControlMacKey`, NULL only for the built-in bundle) | advisory lock; `version_no = max + 1` for a new hash; sealed and not built-in → `KeyUnavailable` (spec 07 §9.5) |
 | `create_run` | runs (dedupe), parent run, schedule | runs (taint inheritance §10.3), messages (seq 1..n), runs.last_message_seq | run lock on the parent (if any); duplicate → `Existing` without applying `emit` |
 | `mark_engine_started` | — | runs.engine_started_at_ms | no-op if set |
+| `runs_missing_engine_start` | runs (`runs_engine_todo`, `AND cancel_requested_at_ms IS NULL`) | — | no lock |
+| `runs_cancel_undelivered` | runs (`runs_cancel_todo`) | — | no lock |
+| `mark_engine_cancelled` | — | runs.engine_cancelled_at_ms | after zaamin `cancel_run` returned; no-op if set |
 | `set_run_status` | runs; approvals (pending egress cards of the run) when `to` is completed / failed | runs (status, `wait_key` / `wait_deadline_ms` = `c.wait` or both NULL, fail_kind, blocked_reason, status_detail, started/finished, updated); for `to` ∈ completed / failed (spec 12 §3.2 `finish:{n}`): every pending egress card of the run → `cancelled` (`close_reason = 'run_finished'`, audit `approval.cancelled { reason_code: run_finished }` built by the store per card, spec 08 §4.4), outbox `approvals` | run lock; CAS on `from`; `wait` must be `Some` iff `to` is a waiting status (else `Constraint`, nothing written); a waiting status may be rewritten to itself with a different `wait` (the next approval of a queue, spec 12 §9.1); identical `to` + `wait` + detail → idempotent replay, no `emit`; NOTIFY run |
 | `add_run_taint` | runs | runs (`taint = taint \| $bits`, `tainted_at_ms` if first) | run lock |
-| `set_current_provider` / `set_vendor_session` | runs | runs | run lock |
+| `set_current_provider` | runs | runs | run lock (`runs.vendor_session` has no setter of its own: `end_turn` writes it) |
 | `record_workspace_connection` | runs, sandbox_volumes | runs (`workspace_origins` if taint was empty, `taint \|= FILE_FROM_NETWORK`, `tainted_at_ms`), sandbox_volumes (insert or `taint \|= FILE_FROM_NETWORK`) | run lock; §10.5 |
-| `request_cancel` | runs, approvals, tool_calls, notifications (questions of the run) `FOR UPDATE` | runs (cancel_requested_at_ms, status cancelled), approvals (pending → cancelled; `promise_resolved_at_ms = now` on every row of the run with a `promise_name` and no resolution yet), tool_calls (§7.1 cancel edges, receipts owed), notifications (`open` questions → `cancelled`, `responded_at_ms = now`; `promise_resolved_at_ms = now` on every question of the run not yet resolved), audit `question.cancelled { reason_code: run_cancelled }` per question | run lock; zaamin `cancel_run` is called by the runtime after commit; budget reservations follow spec 07 |
-| `begin_turn` | runs, turns | turns (`starting`, attempt = max + 1, token hash + expiry from `db_now_ms()`), runs.current_provider_id | run lock |
+| `request_cancel` | runs, approvals, tool_calls, notifications (questions of the run) `FOR UPDATE` | runs (cancel_requested_at_ms, status cancelled), approvals (pending → cancelled; `promise_resolved_at_ms = now` on every row of the run with a `promise_name` and no resolution yet), tool_calls (§7.1 cancel edges; `allowed` → `failed(interrupted)` with `tool_call.failed`; receipts owed), notifications (`open` questions → `cancelled`, `responded_at_ms = now`; `promise_resolved_at_ms = now` on every question of the run not yet resolved), audit `question.cancelled { reason_code: run_cancelled }` per question | run lock; zaamin `cancel_run` is called by the runtime after commit, then `mark_engine_cancelled` (the cancel reconciler retries both, §10.2); budget reservations follow spec 07 |
+| `begin_turn` | runs, turns | turns (`starting`, attempt = max + 1, token hash + expiry from `db_now_ms()`), runs.current_provider_id | run lock; `cancel_requested_at_ms` set or terminal status → `StoreError::Closed`, nothing written |
 | `turn_by_mcp_token` | turns ⋈ runs | — | §8 SQL; no lock |
 | `mark_turn_running` | turns | turns (`starting` → `running`, `provider_pid`, `running_at_ms`); on a `paused` attempt only `provider_pid` and `running_at_ms` (state stays `paused`) | run lock; `finished` / `abandoned` → no-op returning the record |
 | `set_turn_paused` | turns | turns (`starting` or `running` → `paused`, `pause_reason` if unset, `paused_at_ms`) | run lock; first reason wins; idempotent |
 | `revoke_turn_token` | turns | turns.mcp_token_revoked_at_ms | run lock; idempotent |
-| `end_turn` | turns, runs, tool_calls | turns (`finished`, outcome, usage, timings, vendor_session_id, end_kind, token revoked), runs (`turns_used` + 1 when the outcome is not `not_started` and `NOT EXISTS (SELECT 1 FROM daromadar.turns WHERE run_id = $run AND turn_no = $n AND turn_id <> $turn AND state = 'finished' AND outcome <> 'not_started')`, so each turn_no counts once however many attempts crashed; `usage_incomplete`), tool_calls (receipts owed, rule (d)), outbox `llm_turns` | run lock (the `NOT EXISTS` runs under it; `MemControlStore` applies the same rule); attempt already `finished` → returns the record, writes nothing; input `AttemptEnd` (§12); `NotStarted` only from `starting`: `usage_source = 'unavailable'`, runs counters unchanged, no `llm_turns` row |
+| `end_turn` | turns, runs, tool_calls | turns (`finished`, outcome, usage, timings, vendor_session_id, end_kind, `step_result`, token revoked; `step_result` absent for an outcome other than `not_started` → `Constraint`), runs (`vendor_session` = canonical JSON of `run_vendor_session`, NULL when None, for every outcome except `not_started`; `turns_used` + 1 when the outcome is not `not_started` and `NOT EXISTS (SELECT 1 FROM daromadar.turns WHERE run_id = $run AND turn_no = $n AND turn_id <> $turn AND state = 'finished' AND outcome <> 'not_started')`, so each turn_no counts once however many attempts crashed; `usage_incomplete`), tool_calls (receipts owed, rule (d)), outbox `llm_turns` | run lock (the `NOT EXISTS` runs under it; `MemControlStore` applies the same rule); attempt already `finished` → returns the stored record unchanged, including its `step_result`, writes nothing; input `AttemptEnd` (§12); `NotStarted` only from `starting`: `usage_source = 'unavailable'`, runs counters and `runs.vendor_session` unchanged, no `llm_turns` row |
 | `abandon_turn` | turns, tool_calls, approvals | turns (`abandoned`, token revoked), tool_calls (§7.1 recovery edges, receipts owed), approvals (pending of `requested` calls → cancelled), notifications (`call_indeterminate`), outbox `tool_calls` | run lock |
 | `append_messages` | runs | runs.last_message_seq, messages | run lock gives gapless seq; NOTIFY message |
 | `put_turn_input` | messages (unique turn_input) | messages (`turn_input`), tool_calls.receipt_turn_no | run lock; conflict → `Existing`, receipts untouched |
 | `put_summary` | messages (unique summary) | messages (`summary`) | run lock; conflict → `Existing` |
 | `insert_call` | runs, turns, tool_calls (dedupe) | turns.last_call_seq, tool_calls (`requested`, `taint_at_request = runs.taint`) | run lock; returns the attempt state |
-| `transition_call` | tool_calls; `Executing`: runs (`RecheckBasis` columns) and the basis grants | tool_calls; `Executing` also grants (`consume_once`) and sandbox_volumes (insert or `taint \|= bits` for `volume_taint`, spec 06 §12.2); `Done` also runs (`taint`, `consecutive_tool_errors`); outbox `tool_calls` on terminal states | run lock; CAS on `from`; validated against §7.1; `Executing`: basis compared first (`StaleState { entity: "recheck_basis" }`, nothing written); an `Effect` marker whose audit append detects a chain head mismatch is not committed (§9.1, `StaleState { entity: "audit_chain" }`) |
+| `transition_call` | tool_calls; `Executing`: runs (`RecheckBasis` columns) and the basis grants | tool_calls; `Executing` also grants (`consume_once`) and sandbox_volumes (insert or `taint \|= bits` for `volume_taint`, spec 06 §12.2); `Done` also runs (`taint`, `consecutive_tool_errors`); outbox `tool_calls` on terminal states | run lock; CAS on `from`; validated against §7.1; `Allowed` and `Executing` targets: the `runs` row must be non-terminal with `cancel_requested_at_ms IS NULL`, otherwise `StaleState { entity: "run_cancelled" }`; for a call whose transition carries an in-turn binding (`Allowed`, `Executing` from `allowed`), the `turns` row must be the run's newest attempt, in `starting\|running\|paused`, with `mcp_token_revoked_at_ms IS NULL`, otherwise `StaleState { entity: "attempt_ended" }`; both checks run under the run lock before the basis comparison, and nothing is written on failure; `Executing`: basis compared next (`StaleState { entity: "recheck_basis" }`, nothing written); an `Effect` marker whose audit append detects a chain head mismatch is not committed (§9.1, `StaleState { entity: "audit_chain" }`) |
 | `annotate_call` | tool_calls | tool_calls (owner_annotation, receipt owed again) | run lock; owner actor only |
 | `orphan_executing_calls` | tool_calls (`tool_calls_open`, state `executing`) ⋈ runs (terminal) | — | no lock |
-| `repair_orphan_executing` | runs (terminal), tool_calls (`executing`) `FOR UPDATE` | tool_calls (executing → indeterminate / failed(interrupted_idempotent) / failed(interrupted) by class, receipts owed), notifications (`call_indeterminate` per effect row), outbox `tool_calls` | run lock; run must be terminal; idempotent (a second call finds no `executing` row and writes nothing); called by the runtime only for calls with no `InflightCalls` entry (spec 12 §10.3) |
+| `repair_orphan_executing` | runs (terminal), the listed `calls` `FOR UPDATE` | tool_calls (only the listed `calls` still in `executing`: executing → indeterminate / failed(interrupted_idempotent) / failed(interrupted) by class, receipts owed), notifications (`call_indeterminate` per effect row), outbox `tool_calls` | run lock; run must be terminal; a listed id no longer `executing` is skipped (its `emit` entries are not applied); unlisted rows untouched; idempotent (a second call with the same ids writes nothing); the runtime lists only calls with no `InflightCalls` entry (spec 12 §10.3) |
 | `create_approval` | tool_calls (`requested`) for kind tool; approvals (pending egress card for (run, origin) / pending budget approval of the run) `FOR UPDATE` | approvals (`pending`, deadline = db_now + ttl), tool_calls (approval_id, verdict `ask`, obligations, policy stamp, `decided_at_ms`; state stays `requested`), notifications (`approval_requested`), outbox `approvals`; egress with a stale card: that card → `expired` (`close_reason = 'expired'`, audit `approval.expired`) before the insert | run lock; tool: partial unique → `AlreadyExists`; egress: live card (`deadline_ms > db_now_ms()`) → `Existing` with `egress_attempts + 1`, stale card → expired, new card `Created`; budget: pending row with the same `budget_threshold` → `Existing` (other threshold → `AlreadyExists`); `Existing` applies no `emit` |
 | `expire_stale_egress_cards` | approvals (`approvals_egress_deadline`, `deadline_ms <= db_now_ms()`, no lock), then per run the cards again `FOR UPDATE` | approvals (`expired`, `close_reason = 'expired'`, `settled_at_ms`), audit `approval.expired`, outbox `approvals` per card | one transaction per run: run lock first (§9.1 order), re-check `pending` and the deadline, skip cards settled meanwhile; called by spec 12 §10.3's periodic reconciler |
 | `park_call_for_approval` | approvals `FOR UPDATE` | tool_calls → `pending_approval`, turns `starting` / `running` → `paused` (`pause_reason` first wins) | run lock; settled approval → `AlreadyDecided`, nothing written |
@@ -2899,25 +3214,27 @@ skill approval / enablement from the caller's input).
 | `settle_approval` | approvals `FOR UPDATE`, tool_calls | approvals (Expire / Cancel), tool_calls (pending_approval → approved / rejected(owner) / expired / cancelled; receipts owed for the closed ones), outbox `approvals`, `tool_calls` | run lock; no policy evaluation; Expire compares with `db_now_ms()`; idempotent |
 | `reapprove_call` | tool_calls (`approved`), approvals | approvals (new `pending` row, deadline = db_now + ttl), tool_calls (approved → pending_approval, `approval_id` = new, re-check stamp), notifications (`approval_requested`), outbox `approvals`, `tool_calls` | run lock; CAS on `approved`; replay with the same approval id → `Existing` |
 | `mark_promise_resolved` | — | approvals.promise_resolved_at_ms | reconciler re-resolves rows of `approvals_unresolved_promises` (zaamin resolve is first-write-wins, brief §6.3) and marks a row resolved also when zaamin answers `RunTerminal` / `RunNotFound` (spec 12 §10.3); same for `mark_question_promise_resolved` |
-| `GrantStore::candidates` / `consume_once` / `revoke` (spec 07) | grants | grants (`uses_remaining`, `last_used_at_ms`, `consumed_by_call_id`; revoked_*) | §8 SQL; `consume_once` is all-or-nothing; revoke: row `FOR UPDATE` |
+| `GrantStore::candidates` / `consume_once` / `revoke` (spec 07) | grants | grants (`uses_remaining`, `last_used_at_ms`, `consumed_by_call_id`; revoked_*) | §8 SQL; `consume_once` also requires `once_call_id = $call` for every listed grant (`uses_remaining = 1 AND once_call_id = $call`), all-or-nothing: one grant made for another call → nothing written, `ConsumeError`; revoke: row `FOR UPDATE` |
 | `BudgetStore::try_reserve` (spec 07) | runs, budget_reservations | budget_reservations (`open`) | run lock; idempotent on `reservation_id` |
-| `BudgetStore::reconcile` / `release` / `settle_orphans` | budget_reservations, runs | budget_reservations (closed state), runs (`tokens_used += charged`, `consecutive_unknown_usage` +1 or reset) | run lock; `settle_orphans`: every open reservation of the run → `charged_unknown` (charged = reserved) |
+| `BudgetStore::reconcile` / `release` / `settle_orphans` | budget_reservations, runs | budget_reservations (closed state), runs (`tokens_used += charged`, `consecutive_unknown_usage` +1 or reset) | run lock; `settle_orphans(scope)`: `Attempt` → the open row with that `turn_id`; `Aux` → open rows with that `(run_id, aux_key)` and id not in `live`; `AllOpen` → every open row (startup only); each → `charged_unknown` (charged = reserved); run lock on each affected run, taken in `run_id` order |
 | `BudgetStore::record_tool_outcome` / `reset_error_breaker` | runs | runs.consecutive_tool_errors | run lock |
 | `ProviderStateStore::apply` / `save_profile` (spec 05) | provider_status / provider_profiles | `INSERT … ON CONFLICT DO UPDATE`; audit `provider.status_changed`, outbox | NOTIFY provider on state change |
-| `create_schedule` | schedules (dedupe `origin_call_digest`), creating run | schedules (`NewSchedule.control_mac`) | run lock on the creating run; live-name partial unique → `AlreadyExists` |
+| `create_schedule` | schedules (dedupe `origin_call_digest`), creating run | schedules (`overlap`, `end_at_ms`, `NewSchedule.control_mac`) | run lock on the creating run; live-name partial unique → `AlreadyExists` |
+| `admit_tick` | schedules `FOR UPDATE`, runs of the schedule (`runs_schedule`), schedule_ticks (PK, `schedule_ticks_pending`), runs (dedupe `runs_client_request`) | runs (via `create_run`, taint inheritance §10.3, initial messages), schedule_ticks (`pending` → `started` / `skipped`), schedules (`last_tick_ms`, `last_tick_outcome`, `last_fired_at_ms`, `last_run_id`: the `record_tick` bookkeeping, same transaction), audit from `emit` | one transaction; the schedules row lock serialises ticks of one schedule; replay of the same (schedule_id, tick_ms) returns the recorded result (dedupe on `runs_client_request` and the `schedule_ticks` PK) without applying `emit`; `Wait` writes nothing; no tick row → `NotFound` |
+| `enqueue_tick` | schedules (workspace of the schedule) | schedule_ticks (`INSERT … ON CONFLICT DO NOTHING`, state `pending`) | idempotent per (schedule_id, tick_ms): an existing row, pending or settled, is unchanged; the FK check's `FOR KEY SHARE` on the schedules row waits for a concurrent `admit_tick`'s `FOR UPDATE` |
 | `mark_schedule_registered` | schedules | schedules (`engine_registered_at_ms`; `zaamin_schedule_id` for cron, `zaamin_run_id` for once / followup) | after the engine registration (spec 12 §15 step 4); replay with the same ids writes nothing |
 | `cancel_schedule` / `set_schedule_enabled` | schedules | schedules (`control_mac` unchanged: not covered) | after commit the runtime calls zaamin `set_schedule_enabled(zaamin_schedule_id, false)` (cron) or `RunAdmin::cancel(zaamin_run_id)` (once / followup), both read from the returned record (spec 12 §15) |
 | `record_tick` | schedules | schedules (last_tick_ms, last_tick_outcome, last_fired_at_ms, last_run_id) | no-op when `last_tick_ms >= tick_ms` |
 | `upsert_skill` / `approve_skill` | skills | skills (`control_mac` = the given MAC on approve); `upsert_skill`'s `emit` is `skill.registered` (spec 08 §4.9) | CHECK: enabled requires approval; approved requires a MAC |
 | `set_skill_enabled` | skills | skills (`enabled`, `control_mac` = the given MAC); its `emit` is `skill.enabled_changed { name, version, digest, enabled, via }` (spec 08 §4.9; disable from `daromadar skills remove`, spec 09, or re-enable), header `actor_id` = the owner | unchanged `enabled` → idempotent replay, no `emit`; CHECK: enabled requires approval |
 | `insert_artifact` | — | artifacts | file written and fsynced BEFORE the row is inserted |
-| `insert_notification` | notifications (dedupe `source_call_id`) | notifications | NOTIFY notification |
+| `insert_notification` | notifications (dedupe `source_call_id`; `memory_review`: `notifications_one_memory_review`) | notifications (`memory_review`: `INSERT … ON CONFLICT DO NOTHING` with a fixed title and body; on conflict `read_state = 'unread', read_at_ms = NULL` on the existing row) | NOTIFY notification |
 | `record_question` | runs (taint), turns | notifications (`question`, trust, deadline), messages (`question`), turns (`starting` / `running` → `paused`, `user_question` if first) | run lock; dedupe `source_call_id` |
 | `answer_question` | runs (status), notifications `FOR UPDATE` | messages (`answer`), runs.last_message_seq, notifications (`answered`), audit `question.answered` | run lock; owner check; deadline vs `db_now_ms()`; terminal run → `Closed`, nothing written; runtime resolves `answer:<notification_id>` after commit |
 | `settle_question` | notifications `FOR UPDATE` | notifications (`expired` / `cancelled`, `responded_at_ms`), audit `question.expired` / `question.cancelled` (spec 08 §4.3) | run lock; idempotent (replay applies no `emit`) |
 | `mark_volume_trusted` | sandbox_volumes `FOR UPDATE` | sandbox_volumes (`taint = 0`, `tainted_at_ms = NULL`, `marked_trusted_*`) | owner check in Rust (`Forbidden`) and trigger; audit `sandbox.volume_marked_trusted` |
 | `rows_changed_since` | turns, tool_calls by `(run_id, change_seq)` | — | no lock; §9.5 |
-| `redact_matches` | named rows | messages / tool_calls / notifications content, `redacted_at_ms` | run lock per affected run |
+| `redact_matches` | named rows `FOR UPDATE` | messages `content` / tool_calls `args` / `result` / notifications `body` (byte ranges → `[purged]`), `redacted_at_ms`, `redaction_reason` where present, `redaction_no + 1` | run lock per affected run, in `run_id` order; CAS on `content_sha256` per row, a mismatch skips the row and returns it in `RedactReport.stale` |
 | `control_rows` | the table's rows (approvals: `decision` Allow*), keyset by id | — | no lock; row digest per §6.10 |
 | `remac_rows` | the listed rows `FOR UPDATE` | `control_mac` only, under `SET LOCAL daromadar.remac_table`; audit `control.mac_rekeyed` (scope `sys`: appended to every workspace chain, heads locked last in ascending `chain_id`, spec 08 §4) | one transaction for the whole table; for run-scoped rows (approvals, run / once grants) the run locks of the affected runs first, in ascending `run_id` (§9.1 order); CAS on `old_mac` |
 | `gc` | per §11 | deletes per §11 | batches of 1,000; never touches audit tables, memory_notes or the outbox |
@@ -2941,7 +3258,7 @@ Signatures are owned by the named specs; this table fixes the SQL each method us
 | `NoteStore` (15 §12.2) | `put_revision(rev, expected_prev, jobs, audit)` | one transaction: CAS current revision = `expected_prev` (`tx_to_ms IS NULL`), set its `tx_to_ms`, insert r+1, insert `jobs` (`ON CONFLICT DO NOTHING`), append `audit` (chain lock last); idempotency_key conflict → `Existing`, nothing written |
 | | `get(ws, id, view)` / `get_revision` / `history` / `list` | `Current`: `tx_to_ms IS NULL`; `AtTx(t)`: `tx_from_ms <= t AND (tx_to_ms IS NULL OR tx_to_ms > t)` |
 | | `find_active_by_content` / `active_summary` | `memory_notes_content` / `memory_notes_one_summary` |
-| | `purge(ws, id, ticket, at_ms, audit)` | one transaction with `SET LOCAL daromadar.purge_ticket = ticket.audit_event_id`: every revision → `status = 'purged'`, `title = NULL`, `body = ''`, `tags = '{}'`, `provenance = jsonb_set(provenance, '{source,url}', 'null')`, `purged_at_ms = at_ms`, `purge_audit_event_id = ticket.audit_event_id`, `status_changed_at_ms = at_ms`, `status_changed_by_actor_id = ticket.actor`; append `audit` (`memory.purged`) |
+| | `purge(ws, id, ticket, at_ms, audit)` | one transaction with `SET LOCAL daromadar.purge_ticket = ticket.audit_event_id`: every revision → `status = 'purged'`, `title = NULL`, `body = ''`, `tags = '{}'`, `provenance = jsonb_set(provenance, '{source,url}', 'null', false)`, `purged_at_ms = at_ms`, `purge_audit_event_id = ticket.audit_event_id`, `status_changed_at_ms = at_ms`, `status_changed_by_actor_id = ticket.actor`; append `audit` (`memory.purged`) |
 | `IndexJobStore` (15 §12.3) | `enqueue` / `claim` / `finish` / `pending_for_run` / `stats` / `requeue_dead` | `memory_index_jobs`, §9.3 shape |
 | | `record_graph_write(GraphWriteRecord { ws, ns, rev, jobs, audit })` | one transaction: `active` / `building` generations of `ws` `FOR UPDATE`; any `graph_cursor_<ns>` already `>= rev` → `Conflict`, nothing written; else insert `jobs` (`ON CONFLICT DO NOTHING`), set that namespace's cursor := `rev`, append `audit` (chain lock last) |
 | | `generations` / `create_generation` / `set_backfill_cursor` / `transition` / `activate` / `set_backend` | `memory_index_generations`; `create_generation` (`generation_no = max + 1`), `transition(→ failed)` (sets `failed_code`, `finished_at_ms`) and `activate` (building → active and the previous active → retired, partial uniques as backstop) append `memory.generation.created` / `failed` / `activated`, built by the store from the row, in the same transaction; `set_backend(ws, generation, from, to)` is `UPDATE … SET backend_id = $to WHERE … AND backend_id = $from AND state IN ('building','active')` (0 rows → `Conflict`), no audit |
@@ -3009,11 +3326,28 @@ Fast tier (`cargo nextest run --workspace --lib`, no database):
   `turns_used_counts_turn_after_abandoned_attempt` (attempt 1 of turn n abandoned, attempt 2 finished →
   `turns_used = 1`; a second `end_turn` of attempt 2 (replay) leaves it at 1; a further finished attempt of the same
   turn_no adds nothing; an attempt ending `not_started` never counts),
+  `end_turn_persists_step_result` (the stored `step_result` round-trips byte-identically; a second `end_turn` with
+  a different value leaves the first one in place; `step_result` missing for an outcome other than `not_started` →
+  `Constraint`, nothing written), `end_turn_persists_run_vendor_session` (`runs.vendor_session` round-trips the
+  `VendorSessionRef` including `usage_snapshot`; a `not_started` end leaves it unchanged),
+  `begin_turn_refused_after_cancel` (after `request_cancel`, and on a terminal run → `Closed`, nothing written),
+  `cancel_undelivered_listed_until_marked` (`runs_cancel_undelivered` lists a cancelled run until
+  `mark_engine_cancelled`; a second mark is a no-op; `runs_missing_engine_start` omits cancelled runs),
   `insert_call_allocates_gapless_call_seq`, `insert_call_dedupes_vendor_call_id_within_attempt_only`,
   `insert_call_reports_paused_attempt`, `call_transitions_match_table_exhaustively` (all 12×12×3 pairs, same table as
   spec 12's `ledger::table_exhaustive`), `idempotent_write_cannot_skip_executing`, `effect_call_cannot_finish_without_executing`,
   `approved_never_goes_to_done` (every class), `reject_source_is_owner_only`,
   `done_extends_run_taint_in_same_commit`, `executing_consumes_once_grants_atomically`,
+  `consume_once_rejects_other_call` (a once grant consumed with a different call id, e.g. a sibling call with the
+  same `call_digest`, fails and nothing is written), `once_grant_call_id_roundtrip` (a once grant's `once_call_id`
+  is stored, read back equal to spec 07 `GrantScope::Once.call_id`, and the recomputed `grant_digest` (tag 18)
+  verifies; a once grant without it, or a run grant with it → `Constraint`),
+  `executing_refused_after_cancel` and `allowed_refused_after_cancel` (`request_cancel` commits between the
+  dispatcher's read-only check and the `Allowed` / `Executing` CAS → `StaleState { entity: "run_cancelled" }`, no
+  marker, no grant consumption, no audit; `request_cancel` moves an `allowed` row to `failed(interrupted)` with
+  `tool_call.failed`), `executing_refused_for_revoked_attempt` (`Executing` from `allowed` for an attempt whose
+  token was revoked, that ended, or that is no longer the newest → `StaleState { entity: "attempt_ended" }`;
+  `Executing` from `approved` in `exec:{id}` is not subject to the attempt check),
   `executing_records_volume_taint`, `calls_for_turn_no_spans_attempts_in_order`, `abandon_repairs` (spec 12 §10.1
   step 3 per class; repaired rows owe receipts; pending approval of a requested call cancelled),
   `turn_input_idempotent` (second `put_turn_input` returns the first row; receipts marked once),
@@ -3038,8 +3372,24 @@ Fast tier (`cargo nextest run --workspace --lib`, no database):
   absent from `questions_unresolved_promises` / `approvals_unresolved_promises`; a later `answer_question` →
   `Closed`), `answer_on_terminal_run_closed` (open question of a failed run → `Closed`, nothing written),
   `settle_question_emits_once` (`Expired` appends `question.expired`; replay appends nothing),
-  `append_messages_gapless_and_since`, `redact_message_keeps_digest_and_is_final`, `schedule_create_dedupes_origin_call_digest`,
-  `schedule_kind_shapes` (cron needs cron_expr; once/followup need due_at_ms), `record_tick_idempotent`,
+  `append_messages_gapless_and_since`, `redact_message_keeps_digest_and_increments_redaction_no`,
+  `second_redaction_succeeds` (a second redaction of an already redacted message, tool_call and notification
+  succeeds with `redaction_no = 2`; `content_digest` unchanged), `redaction_without_increment_rejected` (a content,
+  `args` / `result` or `body` change without `redaction_no + 1` → `Constraint`), `redact_matches_cas_mismatch_stale`
+  (a row whose string changed since the scan is skipped and returned in `RedactReport.stale`; the other rows are
+  redacted), `redact_matches_notification_body` (byte ranges in a notification `body` become `[purged]`,
+  `redacted_at_ms` / `redaction_reason` set, trust label unchanged), `memory_review_notification_once_per_run` (two
+  quarantines of one run leave one `memory_review` row, set `unread` again by the second),
+  `schedule_create_dedupes_origin_call_digest`,
+  `schedule_kind_shapes` (cron needs cron_expr; once/followup need due_at_ms; `end_at_ms` only on cron and after
+  `created_at_ms`), `record_tick_idempotent`, `enqueue_tick_idempotent` (a second call, or a call after the tick
+  settled, leaves the row unchanged), `admit_tick_without_enqueue_not_found`, `admit_tick_expired` (a tick at or after `end_at_ms` →
+  `Skipped(SkippedExpired)`, no run), `admit_tick_replay_returns_recorded` (a second call for the same tick returns
+  the same `Started` run id or the same skip, without audit), `admit_tick_overlap_modes` (`skip` with a running run
+  → `SkippedOverlap`; `queue` → `Wait` with the row still `pending` and nothing else written, then `Started` once
+  the run ends; `allow` → `Started`), `admit_tick_queue_fifo_by_tick` (two pending ticks, no running run: the later
+  one gets `Wait` until the earlier one is settled), `admit_tick_queue_max_queued` (`max_queued + 1` pending ticks →
+  the tick being admitted is `SkippedQueueFull`; `max_queued` pending → `Wait` or `Started`),
   `cron_schedule_cancel_disables_engine_schedule` (store half: `mark_schedule_registered` of a cron row stores the
   given `zaamin_schedule`, and a cron registration without it, or a once / followup one with it → `Constraint`;
   a replay with the same id writes nothing, a different id → `Constraint`; `cancel_schedule` returns the record
@@ -3055,7 +3405,14 @@ Fast tier (`cargo nextest run --workspace --lib`, no database):
   `change_seq_per_run` (every turn and call insert or update takes the next run `change_seq`; `rows_changed_since`
   returns each changed row once, in change order), `workspace_connection_records_origin_only_when_clean` (clean run
   → origin in `workspace_origins`, run and volume get `FILE_FROM_NETWORK` together; tainted run → taint only; derived
-  runs do not inherit `workspace_origins`), `mark_volume_trusted_owner_only` (owner clears to 0 with audit; daemon
+  runs do not inherit `workspace_origins`; two calls for different origins on a clean run, run sequentially under
+  the run lock → only the first origin is appended and both leave `FILE_FROM_NETWORK` set),
+  `auth_rows_store_and_return_mac` (§6.11: `bootstrap_workspace`, `create_session`, `create_api_token` and
+  `update_password` store the caller's `auth_mac` verbatim; `mark_session_reauth` writes `reauth_at_ms` and the new
+  MAC in one update; the three lookups return the stored MAC and the actor's role),
+  `settle_orphans_scopes` (`Attempt` closes only that attempt's open row; `Aux` closes the open rows of that
+  `(run, aux_key)` except the `live` ids; `AllOpen` closes every open row; each `charged_unknown` with charged =
+  reserved; a reservation with both or neither of `turn_id` / `aux_key` → `Constraint`), `mark_volume_trusted_owner_only` (owner clears to 0 with audit; daemon
   actor `Forbidden`; a later tainted write marks it again), spec 12's `reapprove_call_atomic` and `ledger_table`
   (the same table check as `call_transitions_match_table_exhaustively`), and the control-MAC cases (§6.10): `grant_insert_sealed_key_unavailable`
   (nothing written), `grant_candidates_return_only_valid` (a row whose MAC or `grant_digest` was altered is skipped),
@@ -3077,9 +3434,11 @@ Fast tier (`cargo nextest run --workspace --lib`, no database):
   `egress_attempts + 1`), `expire_stale_egress_cards_past_deadline_only`, `finish_cancels_pending_egress_cards`
   (`set_run_status` to completed and to failed → cards `cancelled`, `close_reason = run_finished`,
   `approval.cancelled { reason_code: run_finished }`; tool and budget approvals untouched),
-  `repair_orphan_executing_by_class` (terminal run: effect → `indeterminate` + `call_indeterminate`,
-  idempotent_write → `failed(interrupted_idempotent)`, read → `failed(interrupted)`, one transaction; second call
-  writes nothing; non-terminal run → `StaleState`), `orphan_executing_calls_lists_terminal_runs_only`,
+  `repair_orphan_executing_listed_ids_only` (terminal run: each listed `executing` call by class, effect →
+  `indeterminate` + `call_indeterminate`, idempotent_write → `failed(interrupted_idempotent)`, read →
+  `failed(interrupted)`, one transaction; an `executing` row that is not listed stays `executing`; a listed id that
+  is no longer `executing` is skipped; second call writes nothing; non-terminal run → `StaleState`),
+  `orphan_executing_calls_lists_terminal_runs_only`,
   `executing_recheck_basis_stale` (taint grown, `tainted_at_ms` set, an origin added, a basis grant revoked or
   expired or a once grant consumed, each between evaluation and CAS → `StaleState { entity: "recheck_basis" }`,
   no marker, no consumption, no audit), `effect_marker_refused_on_detecting_tx` and `head_mismatch_survives_rollback`
@@ -3093,6 +3452,8 @@ Fast tier (`cargo nextest run --workspace --lib`, no database):
 - `NoteStore` / `IndexJobStore` cases owned here (in addition to spec 15's macros): `note_status_changes_only_by_revision`
   (an in-place `quarantined → rejected` is refused), `note_purge_blanks_tags_and_source_url` (purge needs the ticket
   equal to `purge_audit_event_id`; tags empty, `provenance.source.url` null, other columns unchanged),
+  `purge_preserves_provenance_shape` (a `ModelAssertion` note stays free of a `url` key after purge; a `ToolResult`
+  note's existing `url` becomes null),
   `record_graph_write_per_namespace_cursor` (jobs, audit and the `ns` cursor commit together; `rev` at or below the
   cursor → `Conflict`, nothing written), `set_backend_cas`, `generation_events_same_tx`.
 - Spec 07's `assert_grant_store_contract!`, `assert_budget_store_contract!` and policy-version cases, spec 05's
@@ -3101,13 +3462,17 @@ Fast tier (`cargo nextest run --workspace --lib`, no database):
 - `schema_enum_drift`: parses every `CHECK (<col> IN (...))` list, the `call_transition_ok`, `turn_state_ok` and
   `memory_generation_ok` VALUES lists from the embedded migration files and asserts equality with the Rust enums
   (spec 12 `CallState`, `DenySource`, `RejectSource`, `CallFailKind`, `AttemptState`, `PauseReason`, transcript kinds,
-  this spec's `AttemptOutcome` → `turns.outcome`,
+  this spec's `AttemptOutcome` → `turns.outcome`, `TickSkip` → `schedule_ticks.skip_reason`,
   `FailKind` → `runs.fail_kind`; spec 07 `ObligationKind`, `GrantConstraint` kinds, reservation states, `ApprovalKind`;
   spec 05 `ProviderKind` → `provider_profiles.kind`, `ProviderState`, `AuthMode`, `LoginStatus`; spec 15 `NoteKind`, `NoteStatus`, `MemoryTrust`, job and generation
   states, `backend_id` / `graph_store_id` values; spec 08 `AnalyticsTable`, `PurgeReason`) and the transition tables.
 - `control_row_digest_vectors`: one fixed row per §6.10 domain owned here (`daromadar.approval-decision.v1`,
-  `daromadar.schedule.v1`, `daromadar.skill.v1`), digest byte-exact against
-  `crates/daromadar-runtime/testdata/control_mac/*.hex`.
+  `daromadar.schedule.v1` including fields 15 `overlap` and 16 `end_at_ms`, `daromadar.skill.v1`), digest byte-exact
+  against `crates/daromadar-runtime/testdata/control_mac/*.hex`; `auth_row_digest_vectors`: the same for the §6.11
+  domains (`daromadar.api-token.v1`, `daromadar.console-session.v1` with and without `reauth_at_ms`,
+  `daromadar.console-credential.v1`) and the `daromadar.auth-mac.v1` envelope.
+- `check_regex_bounds_within_re_dupmax`: a static test over `migrations/*.sql` that extracts every `~ '...'` literal
+  and fails on any `{m,n}` or `{n}` with a count above 255 (§2).
 - `grant_constraint_json_roundtrip`: every `GrantConstraint` variant serialises to the §6.4 form and back unchanged;
   unknown fields are rejected.
 - Migrator unit tests (no DB): file-name parsing, contiguous numbering, checksum with CRLF normalisation,
@@ -3138,10 +3503,21 @@ Integration tier (`tests/pg_*.rs` in `daromadar-store-pg`, gated by `DAROMADAR_I
   the two `provider_profiles.credential_handle` CHECKs (a `codex_cli` `api_key` row with a NULL handle is accepted),
   the `audit_events.event_type` regex (accepts `tool_call.denied`, `memory.generation.created`; rejects `Tool.x`,
   `tool_call`, `1x.y`), `memory_index_generations.collection` (accepts `daromadar.mem.<uuid>.g1`), the checkpoint
-  signature group incl. `public_key`, and `(purged_at_ms IS NULL) = (purged_by_actor_id IS NULL)`.
+  signature group incl. `public_key`, `(purged_at_ms IS NULL) = (purged_by_actor_id IS NULL)`, the
+  `approvals.egress_origin` CHECK (accepts `https://api.example.com:443`, `https://[2001:db8::1]:8443` and an
+  authority of exactly 300 characters; rejects a 301-character authority, `https://a/b`, `https://` and an authority
+  containing whitespace, each with 23514, never 2201B), the once-grant CHECKs (`once_call_id` iff scope `once`;
+  `consumed_by_call_id` other than `once_call_id`), the `budget_reservations` `turn_id` / `aux_key` exclusivity and
+  `aux_key` regex, `schedules.end_at_ms` (cron only, after `created_at_ms`), `schedule_ticks` (`skip_reason` iff
+  `skipped`), the `turns` CHECK requiring `step_result` on a started `finished` attempt, the `auth_mac` length on
+  the three authentication tables, and the `(redaction_no = 0) = (redacted_at_ms IS NULL)` pairs.
 - `guard_triggers`: taint shrink, terminal run change, illegal call transition, illegal attempt transition, pause
   reason overwrite, token hash change, settled approval change, decision by a non-owner, grant content change,
-  `uses_remaining` 0 → 1, grant un-revoke, payload change without `purge_seq`, second purge, checkpoint re-sign,
+  `uses_remaining` 0 → 1, grant un-revoke, grant `once_call_id` change, payload change without a new
+  `purge_seq`, a purge whose `purge_seq` is not above the previous one (a second purge with a larger `purge_seq`
+  and all five columns set is accepted), a message / tool_call / notification content change without
+  `redaction_no + 1`, `schedules.overlap` or `end_at_ms` change (`schedules_guard_rejects_overlap_and_end_at_update`),
+  a settled `schedule_ticks` row change, checkpoint re-sign,
   chain head regression, note content change without ticket, note purge with a ticket different from
   `purge_audit_event_id`, any in-place note status change other than purge, grant `source_approval_id` change,
   generation `collection_spec` change, graph cursor regression, `backend_id` change on a retired generation, volume taint shrink
@@ -3161,6 +3537,9 @@ Integration tier (`tests/pg_*.rs` in `daromadar-store-pg`, gated by `DAROMADAR_I
   check spec 12 §17.6 adds).
 - Concurrency: `chain_append_8_concurrent_gapless`, `message_seq_concurrent_gapless`, `decide_race_one_applied`,
   `park_vs_decide_race`, `pause_race_first_wins`, `reserve_race_respects_limit`, `once_grant_race_one_use`,
+  `admit_tick_serializes_concurrent_ticks` (two connections admit two ticks of one `overlap = 'skip'` schedule at
+  once: exactly one run row), `cancel_vs_executing_race` (`request_cancel` and an `Executing` CAS on two
+  connections: either the marker commits before the cancel or the CAS fails with `run_cancelled`, never both),
   `outbox_two_consumers_no_double_claim`, `outbox_late_commit_not_lost` (tx A inserts, tx B inserts and commits,
   consumer drains, A commits, consumer drains again → both delivered) [research: priorart B3c],
   `outbox_version_monotonic_per_entity`.
@@ -3185,11 +3564,59 @@ Integration tier (`tests/pg_*.rs` in `daromadar-store-pg`, gated by `DAROMADAR_I
   advisory lock key `hashtextextended('<schema>._migrations', 0)` nested inside spec 10's outer orchestration lock;
   grants only from the generic engine rule of §4.3 (applied to every engine schema in use; engines ship no grant
   routine, resolution A14) plus a re-applied `grants.sql`; no `ALTER DEFAULT PRIVILEGES`; roles in a one-time
-  `bootstrap.sql` issued by `daromadar init --db-admin-url` or printed by `daromadar db bootstrap-sql`.
+  `bootstrap.sql` issued by `daromadar init --db-admin-url` or printed by `daromadar db bootstrap-sql`. The
+  `bootstrap.sql` renderer takes the database name (default `daromadar`), so `daromadar restore` creates and prepares
+  its staging database `daromadar_restore_<ts>` with the same ACLs and role settings before the live database is
+  touched; role creation stays conditional on the roles being missing (spec 10 §10.3).
 - Startup follows spec 10's `db.migrate_on_start`: default `"check"` (behind → exit 78, `serve` never runs owner DDL),
   `"auto"` opt-in; a database ahead of the binary always refuses (spec 10 `SchemaTooNew`).
-- Three tables added to brief §4b: `memory_lexical_docs` and `memory_index_generations` (spec 15 D2) and
-  `sandbox_volumes` (spec 06 persistent-volume taint). 29 tables in total.
+- Four tables added to brief §4b: `memory_lexical_docs` and `memory_index_generations` (spec 15 D2),
+  `sandbox_volumes` (spec 06 persistent-volume taint) and `schedule_ticks` (serialised tick admission). 30 tables in
+  total.
+- Cron tick admission is one store method, `ScheduleStore::admit_tick`, that locks the `schedules` row, reads the
+  schedule's runs and ticks, decides `overlap` / disablement / `end_at_ms`, creates the run and records the tick in
+  one transaction, so two concurrent ticks under `overlap = 'skip'` start at most one run; `enqueue_tick` first
+  inserts the tick `pending`, `overlap = 'queue'` waits FIFO by `tick_ms` (`Wait` writes nothing) and skips past
+  `schedule.max_queued` pending ticks; `schedule_ticks` records each decision (`pending` / `started` / `skipped`) for
+  replay, and settled ticks are deleted after a fixed 30 days.
+  `schedules.end_at_ms` (cron only) stores spec 16's `end_at`; `overlap` and `end_at_ms` are immutable and join the
+  schedule MAC as fields 15 and 16; `last_tick_outcome` adds `skipped_expired` and `skipped_queue_full`.
+- Authentication rows (`console_credentials`, `console_sessions`, `api_tokens`) carry `auth_mac` under `K_auth`
+  (`<data>/auth-mac.key`, spec 14 INV-22), not `K_ctl`, so login works while sealed; §6.11 fixes the envelope
+  `daromadar.auth-mac.v1` and the three row digests. The store never holds `K_auth`: the console layer passes the MAC
+  in and verifies the MAC and joined role the lookups return. Revocation, last-use, lockout and idle-expiry columns
+  are not covered (R-07).
+- A `once` grant names its call (`grants.once_call_id`, spec 07 `GrantScope::Once.call_id`, grant_digest tag 18,
+  FK to `tool_calls`); `consume_once` requires `once_call_id = $call`, and `consumed_by_call_id` can only be that
+  call, so a sibling call with the same `call_digest` neither consumes nor is discharged by it.
+- Cancellation fence: `transition_call` refuses `Allowed` / `Executing` for a cancelled or terminal run
+  (`StaleState { entity: "run_cancelled" }`) and, on the in-turn path, for an attempt that is not the newest live
+  one with an unrevoked token (`"attempt_ended"`), under the run lock before the basis; `request_cancel` also moves
+  `allowed` calls to `failed(interrupted)`; `begin_turn` refuses a cancelled or terminal run (`StoreError::Closed`,
+  a new variant); `runs.engine_cancelled_at_ms` with `runs_cancel_undelivered` / `mark_engine_cancelled` makes the
+  zaamin `cancel_run` call reconciled like the engine start; `runs_missing_engine_start` skips cancelled runs.
+- `repair_orphan_executing(run, calls, now, emit)` repairs only the listed calls still `executing` (the runtime
+  lists those without an `InflightCalls` entry), skips listed ids that settled meanwhile, and never touches an
+  unlisted row.
+- `turns.step_result` stores the `TurnStep` that `turn:{n}` returns (spec 12 §4.2 step 10), written by `end_turn`
+  and required for every started `finished` attempt, so recovery (spec 12 §10.1 step 4a) returns it for an attempt
+  that already finished instead of running the turn a second time.
+- `runs.vendor_session` has one writer, `end_turn` (`AttemptEnd.run_vendor_session`, spec 05 `VendorSessionRef`);
+  `RunStore::set_vendor_session` is removed. Claude token fields stay `PerProcess` until probe P-CL-05 passes.
+- Redaction is repeatable: `messages`, `tool_calls` and `notifications` carry `redaction_no`, and content changes
+  only together with `redaction_no + 1`; `audit_payloads` may be purged again with a larger `purge_seq` (spec 08
+  §5.4). `redact_matches` takes value-free `RedactRow`s (byte ranges plus a SHA-256 CAS of the scanned string) and
+  reports stale rows instead of failing the batch. Notifications gain `redacted_at_ms` / `redaction_reason`; their
+  `body` changes only by redaction.
+- One `memory_review` notification per run (partial unique index); a later quarantine marks it unread again.
+- Purge blanks `provenance.source.url` with `jsonb_set(…, false)`, so a provenance source without a `url` key keeps
+  its shape.
+- Auxiliary budget reservations carry `aux_key` (spec 07 §12.3), exactly one of `turn_id` / `aux_key` is set, and
+  `settle_orphans(scope)` closes `Attempt`, `Aux` (except `live`) or `AllOpen` rows.
+- No CHECK regex uses a repetition bound above 255 (PostgreSQL RE_DUPMAX); `approvals.egress_origin` checks its
+  300-character authority limit with `length(split_part(…))`, tested statically and in the constraint catalogue.
+- `provider_profiles.init_baseline` for codex also records the per-model catalog entries `models[]` (spec 05 §6.5);
+  probe P-CX-14 decides their content.
 - `policy_versions`, `provider_profiles` and `provider_status` are installation-wide (no `workspace_id`), following
   spec 07 (one policy for all workspaces) and spec 05 (one profile per vendor per installation).
 - `provider_status.quota_window` (spec 05's `window`, renamed because it is a SQL keyword) with the value `provider`
@@ -3327,8 +3754,9 @@ Integration tier (`tests/pg_*.rs` in `daromadar-store-pg`, gated by `DAROMADAR_I
 - Grants store spec 07's `GrantConstraint` as canonical JSON (`resource_constraint`) plus `taint_snapshot`,
   `soft_threshold` and `uses_remaining`; matching runs in Rust on the decoded value.
 - Budgets: spec 07's `BudgetStore` is the only budget trait; one reservation per attempt (`open → reconciled |
-  released | charged_unknown`); `runs.consecutive_unknown_usage` added; unknown usage of a crashed attempt is charged
-  at the reserved amount by `settle_orphans`.
+  released | charged_unknown`); `runs.consecutive_unknown_usage` added; unknown usage of a crashed attempt or
+  auxiliary call is charged at the reserved amount by `settle_orphans` (attempt, auxiliary-key, or startup-wide
+  scope).
 - `ControlStore` sub-traits: tenancy, runs, turns, transcript, ledger, approvals, schedules, skills,
   `ArtifactRecordStore` (renamed so it does not collide with spec 16's `daromadar_tools::ArtifactStore`),
   notifications, volume trust, maintenance; plus spec 07's `GrantStore`, `BudgetStore` and `PolicyVersionStore` as
@@ -3392,7 +3820,8 @@ Integration tier (`tests/pg_*.rs` in `daromadar-store-pg`, gated by `DAROMADAR_I
 - Gemini spec 02/03 `seq_no > watermark` tailing → state-based outbox claims [research: priorart B3c].
 - Gemini spec 10 single database user with fallback passwords → `daromadar_owner` / `daromadar_app` split with a
   privilege matrix [consult: codex Part 1, 10 Major].
-- Chat channel and webhook state removed (brief D1); console sessions and API tokens store hashes only.
+- Chat channel and webhook state removed (brief D1); console sessions and API tokens store hashes only, and every
+  authentication row carries an `auth_mac` under a key outside the database (§6.11, spec 14 INV-22).
 - Gemini spec 08 `redacted_prompt` / `redacted_completion` columns → no prompt or completion text in the outbox by
   default (brief §10).
 
