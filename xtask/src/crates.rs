@@ -115,8 +115,8 @@ use Milestone::{M0, M1, M2, M3, M4, M5, M8};
 
 /// Every crate of spec 00 §2, in row order (the order of spec 00 §4's `members`).
 pub const CRATES: &[CrateEntry] = &[
-    entry("zaamin-core", Core, Fast95, M1, false),
-    entry("zaamin-pg", Adapter, Ratchet, M1, false),
+    entry("zaamin-core", Core, Fast95, M1, true),
+    entry("zaamin-pg", Adapter, Ratchet, M1, true),
     entry("zaamin-valkey", Adapter, Ratchet, M8, false),
     entry("nuqta-core", Core, Fast95, M3, false),
     entry("nuqta-hnsw", CoreIsh, Fast95, M3, false),
@@ -266,13 +266,16 @@ mod tests {
     }
 
     #[test]
-    fn m0_activates_daromadar_types_and_xtask_only() {
+    fn closed_milestones_m0_and_m1_activate_their_crates_only() {
         let active: Vec<&str> = CRATES.iter().filter(|e| e.active).map(|e| e.name).collect();
-        assert_eq!(active, ["daromadar-types", "xtask"]);
+        assert_eq!(
+            active,
+            ["zaamin-core", "zaamin-pg", "daromadar-types", "xtask"]
+        );
         assert!(
             CRATES
                 .iter()
-                .all(|e| e.active == (e.milestone == Milestone::M0))
+                .all(|e| e.active == matches!(e.milestone, Milestone::M0 | Milestone::M1))
         );
     }
 

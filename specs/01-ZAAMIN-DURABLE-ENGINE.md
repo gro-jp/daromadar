@@ -544,7 +544,8 @@ pub struct ParentLink { pub parent_run_id: RunId, pub promise_name: String, pub 
 pub struct ScheduledTick { pub schedule_id: ScheduleId, pub tick_ms: i64 }
 pub enum EnqueueOutcome { Created(RunId), Existing { run_id: RunId, status: RunStatus } }
 pub struct ClaimedRun { pub lease: LeaseToken, pub workflow: WorkflowKey, pub input: serde_json::Value,
-    pub lease_expires_at_ms: i64, pub db_now_ms: i64, pub reclaim_count: u32, pub cancel_requested: bool }
+    pub lease_expires_at_ms: i64, pub db_now_ms: i64, pub reclaim_count: u32, pub cancel_requested: bool,
+    pub claim_count: u32, pub labels: serde_json::Value, pub schedule: Option<ScheduledTick> } // last three feed the §5 accessors
 pub struct RenewOutcome { pub lease_expires_at_ms: i64, pub cancel_requested: bool }
 pub struct NewEntry { pub seq: u32, pub kind: EntryKind, pub name: String, pub input_hash: [u8; 32],
     pub state: EntryState, pub output: Option<serde_json::Value>, pub attempt: u32 }
@@ -663,6 +664,8 @@ Rules for every implementation:
 - `locals` are inserted in the same transaction before the main write. A conflicting existing row at the same seq →
   `JournalConflict` unless byte-identical (idempotent retry after an ambiguous commit).
 - `promise_await`, `park_timer`, `lock_acquire` on a run that holds locks (for promise/timer) → `LockHeldAcrossSuspend`.
+  A contended `lock_acquire` on a run that holds other keys is not refused: it parks the run, which keeps the keys
+  it holds; the context's ascending-order rule (§5.5) rules out cycles between such waiters.
 - Transient backend errors are `ZaaminError::Store(StoreError{transient: true, ..})`. An error during COMMIT is
   ambiguous: the worker abandons the run in memory and lets lease expiry and replay establish the truth.
 
@@ -774,7 +777,7 @@ below, and spec 10 §9.2 lists them with these defaults. The daemon converts eac
 | `retention_every` | `retention_every_ms` | `"1h"` | |
 | `heartbeat_every` | `heartbeat_every_ms` | `"10s"` | |
 | `shutdown_grace` | `shutdown_grace_ms` | `"10s"` | must be < spec 10's `[daemon] shutdown_grace` (whole-process budget) |
-| `payload_max` | `payload_max_bytes` | `"1MiB"` | size string |
+| `payload_max` | `payload_max_bytes` | `"1MiB"` | size string; the daemon passes the same value to the store, `RunAdmin` and `PromiseResolver` (`with_payload_max`) |
 
 Any other key in `[zaamin]` is rejected (`deny_unknown_fields`, spec 10 §9.2). Config errors, including a violated
 rule from the validation paragraph above, make the daemon exit 78 before it claims anything (spec 10). The wake
@@ -794,7 +797,8 @@ impl Worker {
                clock: Arc<dyn Clock>, ids: Arc<dyn IdGen>, entropy: Arc<dyn Entropy>,
                sleeper: Arc<dyn Sleeper>, config: WorkerConfig) -> Result<Self, ZaaminError>;
     pub async fn run(&self, shutdown: CancelSignal) -> Result<(), ZaaminError>;
-    pub async fn run_once(&self) -> Result<TickReport, ZaaminError>;  // one claim+execute+sweep pass, no waiting
+    pub async fn run_once(&self) -> Result<PassReport, ZaaminError>;  // one claim+execute+sweep pass, no waiting
+    pub async fn take_over_leases(&self, previous: &[WorkerId]) -> Result<u64, ZaaminError>;      // §9.5
 }
 ```
 
@@ -851,10 +855,12 @@ worker repeatedly fails with `reclaim_limit` instead of looping.
 ### 9.5 Startup lease takeover
 
 After the daemon holds both single-instance locks (spec 09 §10 `serve` steps 3 and 6: `<data>/daemon.lock` and the
-PostgreSQL advisory lock), it may call `expire_worker_leases` for worker ids in
+PostgreSQL advisory lock), it may call `expire_worker_leases` (through `Worker::take_over_leases`, which skips the
+worker's own id) for worker ids in
 `zaamin.workers` with the same `host` and `stopped_at_ms IS NULL`, so that runs of the crashed previous process are
 claimable immediately instead of after `lease_ms`. It sets `lease_expires_at_ms = next_wake_at_ms = now` and does not
-change `lease_epoch` (the next claim increments it).
+change `lease_epoch` (the next claim increments it). `JournalStore` has no method that lists workers, so the daemon
+reads those ids from `zaamin.workers` itself and passes them in.
 
 ## 10. zaamin-pg
 
@@ -1339,7 +1345,7 @@ impl CronExpr {
     pub fn latest_at_or_before(&self, t_ms: i64) -> Option<i64>;   // greatest tick ≤ t_ms
 }
 pub const TICK_WALK_CAP: u64 = 100_000;
-pub struct TickPlan { pub fire: Vec<i64>, pub skipped: u64, pub next_tick_ms: Option<i64> }
+pub struct TickPlan { pub fire: Vec<i64>, pub skipped: u64, pub next_tick_ms: Option<i64>, pub saturated: bool }
 pub fn plan_ticks(expr: &CronExpr, next_tick_ms: i64, now_ms: i64, policy: MisfirePolicy,
                   grace_ms: u64, max_catchup: u32) -> TickPlan;
 ```
@@ -1381,6 +1387,17 @@ pub fn plan_ticks(expr: &CronExpr, next_tick_ms: i64, now_ms: i64, policy: Misfi
   `delete_schedule` take that `ScheduleId`, not the name, so a caller that needs to disable or delete a schedule
   later stores the returned id (daromadar: `schedules.zaamin_schedule_id`, spec 13 §6.5).
 - `upsert_schedule` recomputes `next_tick_ms = next_after(now)` when the expression, zone or `enabled` changes.
+- Probe results (M1, croner 5.0.1): croner has a backward search (`find_previous_occurrence`), which backs
+  `latest_at_or_before`; the doubling-window fallback is unused. croner's own zoned search differs from zaamin's DST
+  rule for interval patterns (it fires both halves of an overlap), so the adapter layer is required: `CronExpr`
+  matches on the wall clock and maps through jiff with the rule above. The rule fires each repeated local time once,
+  so in America/New_York on 2026-11-01 `*/30 * * * *` fires 01:00 EDT, 01:30 EDT, then 02:00 EST (a 90-minute gap),
+  and on 2026-03-08 `15,45 * * * *` fires once, at 03:00 EDT, for the gap times 02:15 and 02:45.
+- `plan_ticks` details: a schedule that is not due (`next_tick_ms > now`) gets an empty plan that keeps
+  `next_tick_ms`. When the walk saturates, `n_due` = the walked ticks + 1 (the due tick after them) + 1 if
+  `t_latest` lies beyond that tick: a lower bound. `TickPlan::saturated` records it, and stores copy it into
+  `TickReport::saturated`; `plan_ticks` logs `cron_skip_count_saturated` (once per plan). Stores build the run key
+  with `cron::tick_idempotency_key` and the new `last_tick_ms` with `TickPlan::last_tick_ms(previous)`.
 
 ## 13. Testing support in zaamin-core
 
@@ -1394,7 +1411,7 @@ impl SimulatedClock {
     pub fn set_ms(&self, ms: i64) -> Result<(), ZaaminError>;   // must not go backwards
 }
 impl Clock for SimulatedClock { … }  impl Sleeper for SimulatedClock { … }
-pub struct SeqIdGen;  pub struct SeqEntropy;     // deterministic counters for tests
+pub struct SeqIdGen { /* counter */ }  pub struct SeqEntropy { /* seeded counter */ }  // deterministic, for tests
 pub struct MemJournal { /* Mutex<MemState>, clock: Arc<dyn Clock>, ids: Arc<dyn IdGen>, wake: MemWake */ }
 impl MemJournal { pub fn new(clock: Arc<dyn Clock>, ids: Arc<dyn IdGen>) -> Arc<Self>; pub fn wake(&self) -> MemWake; }
 ```
@@ -1460,7 +1477,8 @@ was requested):
 6. Liveness: after the drain phase every run is terminal, and each output equals the model's expected output for
    the settlements and indeterminate outcomes that occurred.
 7. Every run that received `Cancel` becomes terminal in a drain phase that issues no `Resolve`/`Reject` for that run.
-Fast tier: 64 cases, ≤ 30 actions. Slow tier (`::slow::` module, brief §11): 2,000 cases, ≤ 300 actions, 5 workers.
+Fast tier: 64 cases, ≤ 30 actions. Slow tier (`::slow::` module, brief §11): 2,048 cases (spec 11 §3.3), ≤ 300
+actions, 5 workers.
 
 ## Tests
 
@@ -1486,7 +1504,7 @@ Slow tier (same binaries, `slow` profile): crash fuzzer 2,000 cases; a 10,000-ru
 `MemJournal`.
 
 Integration tier (`crates/zaamin-pg/tests/`, gated by `DAROMADAR_IT_PG_URL`; PostgreSQL ≥ 16):
-- `assert_journal_contract!(PgEnv::new())` with the fake-clock function.
+- `assert_journal_contract!(create())` (`async fn create() -> Option<PgContractEnv>`) with the fake-clock function.
 - Migrations: `migrate` on a database without schema `zaamin` succeeds (bootstrap step 2 before the first read);
   a second `migrate` applies nothing; checksum mismatch, `Gap` and `DatabaseAhead` refuse without applying;
   two concurrent `migrate` calls serialize on the per-schema advisory lock; with spec 10's outer `MIGRATE_LOCK_KEY`
@@ -1605,6 +1623,73 @@ Integration tier (`crates/zaamin-pg/tests/`, gated by `DAROMADAR_IT_PG_URL`; Pos
   (spec 13 §10.2), and treats a missing zaamin row as terminal only for runs whose engine start is recorded (spec 12
   §10.3), since `get_run` returns `None` both before enqueue and after retention deletes the row.
 - Integration tests replace `zaamin.now_ms()` with a fake-clock function in the test database.
+- M1 integration (choices where this spec was silent; the public API of `zaamin-core` follows them):
+  - `WorkflowContext::step`, `step_at_most_once` and `enqueue_child` are `fn … -> impl Future<Output = …> + Send`
+    instead of `async fn` (call sites are unchanged): the input is encoded when the operation is called, so the
+    future does not borrow `input` and is `Send` without `I: Sync`.
+  - `Worker::run_once` returns `PassReport` (claimed, full batch, promises timed out, version-missing, ticks fired,
+    deleted); `TickReport` is the per-schedule result of `materialize_due_ticks`. `Worker::take_over_leases` wraps
+    `expire_worker_leases` for §9.5. `ClaimedRun` carries `claim_count`, `labels` and `schedule` for the §5 accessors.
+  - Records the trait names without defining them follow the §10.1 columns: `RunRecord`, `PromiseRecord`,
+    `ScheduleRecord`, `WorkerInfo`; `RunFilter` = statuses, workflow name, parent, schedule and an optional limit,
+    ordered by `(created_at_ms, run_id)`. `RunAdmin::count_runs_by_version` counts non-terminal runs via `list_runs`.
+  - `canon` nodes are `tag:u8, len:u32 BE, payload` with `count:u32 BE` first in array and object payloads; `kind`,
+    `name` and object keys are string nodes. The settlement digest is `canon::digest("settlement", state, value)`
+    with `value = null` for `timed_out` and `cancelled` and `{"code","message"}` for rejections.
+  - Journal outputs written by stores: `promise_await` completed → the `PromiseSettlement` as JSON
+    (`{"state", "value"}`); `promise_create` / `promise_peek` → `Option<PromiseSettlement>` (`null` while
+    pending); `timer` → the `wake_at_ms` column only; `lock_acquire` → no output. Engine-written outputs: `now` i64,
+    `random` u64, `new_id` and `child` the UUID string.
+  - Stores settle a parent's `child:{name}` promise with `settled_by = "zaamin:child"`; deadline and terminal
+    settlements use `zaamin:deadline` and `zaamin:terminal`. Resolvers are refused reserved names (`zaamin:`,
+    `child:`) and rejection codes outside `[a-z0-9_]{1,64}`; a settled row created by a resolver keeps
+    `created_by_run = false` until the run creates or awaits it. `requeue_blocked` accepts `nondeterministic` and
+    `version_missing` runs. `RetryPolicy::validate` also rejects `jitter_x100 > 100`; `delay_ms` treats attempt 0
+    as 1. `OsEntropy::next_u64` panics if the OS random source fails (the trait is infallible).
+  - A contended `lock_acquire` while holding lower keys parks the run with its keys (§5.5, §8); only promise and
+    timer suspends with held locks are `LockHeldAcrossSuspend` (contract case `lock_wait_while_holding_lower_key`).
+  - `zaamin-pg` exports, beyond §10.1: `Migration`, `MIGRATIONS`, `plan` (the step-3 checks as a pure function),
+    `migrate_with` (an explicit migration list, for tests), `PgJournal::pool`, `PgWakeSignal::{new, from_pool}`,
+    `PgWakeSubscription`, `LISTENER_APPLICATION_NAME` (`zaamin-listener`) and `WAKE_CHANNEL` (`zaamin_wake`).
+    `PgWakeSignal` turns sqlx's automatic reconnect off and reconnects itself, so every lost listener connection is
+    reported as `WakeEvent::Gap`.
+  - `testkit` also exports `FaultyStore` (armed faults before a call or after its commit, a shared `CallLog`, a
+    scheduling `Gate`) and `testkit::sim` (§13.3). The simulator's workers drive `run_once` passes, which never
+    read wake events, so the `DropHint` and `Gap` actions of §13.3 have no observable effect there and are not
+    generated; wake-hint loss is covered by the worker-loop scenarios with all hints dropped and by the
+    integration tests of §10.8. The fast tier's 64 cases are split over four tests of 16 cases (per-test budget,
+    spec 11 §5.1).
+  - U+0000 (M1 review): PostgreSQL `JSONB` rejects `\u0000` (SQLSTATE 22P05) and `TEXT` the NUL byte (22021),
+    so a payload with it would be a deterministic store failure that the worker treats as a backend error (a
+    reclaim loop into `reclaim_limit`). zaamin-core therefore refuses it for every store alike:
+    `limits::check_payload` (and `check_storable`, used for labels and schedule input/labels) returns
+    `ZaaminError::NulCharacter { what }` (code `nul_character`) for a string or object key containing U+0000 in
+    run inputs and labels, child inputs, promise values, schedules, step outputs (`record_step_result`) and run
+    outputs (`complete`); a step output with it becomes the terminal step failure `output_encode`, a run output
+    fails the run `nul_character`. Lock keys, idempotency keys, schedule names and `by` labels with it are
+    `InvalidName`. Free text is cleaned instead: `limits::truncate_message` removes U+0000 from failure and
+    rejection messages, `StepFailure::storable` / `RunFailure::storable` also from codes (the worker applies
+    them to failures the body built, stores to every failure they write), and stores strip it from cancel
+    reasons. zaamin-pg maps SQLSTATE 22P05 / 22021 to `NulCharacter` as a backstop. Contract cases
+    `nul_in_payload_handled_identically` and `nul_outputs_fail_cleanly`.
+  - One payload limit (M1 review): `PgJournal::with_payload_max`, `MemJournal::new_with_payload_max`,
+    `RunAdmin::with_payload_max` and `PromiseResolver::with_payload_max` set the limit their checks use
+    (default `DEFAULT_PAYLOAD_MAX_BYTES`); the embedding application passes the worker's `payload_max_bytes`
+    (daromadar: `[zaamin] payload_max`) to all of them. Both stores check run inputs, promise values and
+    `complete` outputs against it. When `complete` is refused with an error other than `LeaseLost` or `Store`
+    (for example `PayloadTooLarge` because the store's limit is lower), the worker calls `fail` with the
+    refusal's code (`failure_for_fatal`, no locals) instead of leaving the run to lease expiry, since every
+    replay would be refused the same way (contract case `store_refused_output_fails_run`).
+  - `materialize_due_ticks` applies `limit` separately to schedules whose workflow is in `current` (fired in
+    `next_tick_ms` order) and to schedules left due (reported with `TickReport::left_due`, after the fired
+    ones). Left-due schedules are never advanced, so in one shared batch they would always sort first and starve
+    every registered schedule once `limit` of them exist (contract case
+    `left_due_schedules_do_not_starve_registered`).
+  - A child's terminal transition settles the parent's `child:{name}` promise with
+    `zaamin_core::child_settlement` in every store: `Resolved(output)`, `Rejected{code: "child_failed", message:
+    "child run failed: <child failure code>"}` (the child's free-text message is not copied) or
+    `Rejected{code: "child_cancelled", message: "child run cancelled"}`. The settlement is journaled and digested
+    by the parent, so it must be identical on every backend (`child_failure_rejects_parent_promise` pins it).
 
 ## Changes from the Gemini draft
 

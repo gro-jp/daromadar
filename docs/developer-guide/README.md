@@ -3,10 +3,11 @@
 This guide is for contributors and for people who want to use one of the four engines in their own Rust project.
 It explains the code base in plain language and points to the spec that owns each detail.
 
-> **Status: pre-alpha. Nothing is buildable yet.** Implementation starts with milestone M0 (workspace scaffold and
-> gates) and M1 (`zaamin`). This page is the table of contents written ahead of the code. Each chapter is written
-> when the milestone that ships its subject closes. All code and commands below are the **planned API** taken from
-> the specs; names can still change during implementation, and the spec of the milestone that implements them wins.
+> **Status: pre-alpha.** Milestones M0 (workspace scaffold and gates) and M1 (`zaamin`) are done: the zaamin
+> chapter, [zaamin.md](zaamin.md), describes working code. The rest of this page is the table of contents written
+> ahead of the code; each chapter is written when the milestone that ships its subject closes. Code and commands in
+> the sections still marked "planned" are the **planned API** taken from the specs; names can still change during
+> implementation, and the spec of the milestone that implements them wins.
 
 For the contribution process (pull requests, review, gates, development environment) read
 [CONTRIBUTING.md](../../CONTRIBUTING.md) first. For the big picture read [Architecture](../architecture.md).
@@ -20,12 +21,13 @@ For the contribution process (pull requests, review, gates, development environm
 | 3 | [Writing a provider adapter](#3-writing-a-provider-adapter) | `provider-adapter.md` | M2 (Claude), complete in M6 |
 | 4 | [Adding a tool](#4-adding-a-tool) | `adding-a-tool.md` | M2 |
 | 5 | [Writing policies](#5-writing-policies-cedar-and-policytoml) | `policies.md` | M2 (minimal), complete in M4 |
-| 6 | [Using the engines standalone](#6-using-the-engines-standalone) | one file per engine | M1 (zaamin), M3a/M3b (tijori, silsila, nuqta), M8 (Qdrant, Valkey, quantization) |
+| 6 | [Using the engines standalone](#6-using-the-engines-standalone) | one file per engine: [`zaamin.md`](zaamin.md) (**available**, M1); `tijori.md`, `silsila.md`, `nuqta.md` planned | M1 (zaamin, done), M3a/M3b (tijori, silsila, nuqta), M8 (Qdrant, Valkey, quantization) |
 | 7 | [Probes and fixtures](#7-probes-and-fixtures) | `probes-and-fixtures.md` | step P (after M0) |
 | 8 | [Release process](#8-release-process) | `release-process.md` | M0 (automatic releases), crates.io part in M8 |
 | 9 | [Docs conventions](#9-docs-conventions) | `docs-conventions.md` | now |
 
-The chapter files do not exist yet. The sections below describe what each one will cover.
+Apart from [`zaamin.md`](zaamin.md), the chapter files do not exist yet. The sections below describe what each one
+will cover.
 
 ### 1. Repository tour
 
@@ -209,7 +211,7 @@ memory and model output can never change policy.
 
 ### 6. Using the engines standalone
 
-Planned (zaamin from milestone M1; then M3a (the tijori, silsila and nuqta cores) and M3b (their storage adapters and `tijori-cli`; see
+zaamin is **available** (milestone M1): read [zaamin.md](zaamin.md). The other engines are planned: M3a (the tijori, silsila and nuqta cores) and M3b (their storage adapters and `tijori-cli`; see
 [spec 11 §2](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md#2-milestone-overview)); `nuqta-qdrant`, `zaamin-valkey`
 and f16/int8 quantization in M8).
 
@@ -221,12 +223,16 @@ runnable examples in each crate's README.
 
 #### zaamin (ضامن, "guarantor"): durable execution
 
+**Available (M1).** The full chapter is [zaamin.md](zaamin.md); the API references are the
+[zaamin-core](../../crates/zaamin-core/README.md) and [zaamin-pg](../../crates/zaamin-pg/README.md) READMEs, whose
+examples are doctests. The sketch below is kept as a short preview.
+
 Workflows are ordinary async Rust. Each context operation is journaled, so a run survives a crash and resumes by
 replay. A committed step never runs again; a named promise parks the run with no compute until something resolves it
 ([spec 01 §4–§5, §8](../../specs/01-ZAAMIN-DURABLE-ENGINE.md#5-workflowcontext-api)).
 
 ```rust
-// Planned API (spec 01). Crates: zaamin-core, plus zaamin-pg for PostgreSQL.
+// zaamin-core API (M1); a complete, runnable version is in crates/zaamin-core/README.md.
 use zaamin_core::{AttemptError, Deadline, Settlement, StepCtx, StepOptions, Workflow, WorkflowContext, WorkflowError};
 
 struct SendInvoice;

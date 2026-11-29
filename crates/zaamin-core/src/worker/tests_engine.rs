@@ -1,0 +1,1054 @@
+//! Worker tests over `MemJournal`: execute's outcome table, reclaims, version sweeping, maintenance periods, the
+//! `run` loop with shutdown, lease loss and takeover, and the `RunAdmin` / `PromiseResolver` wrappers.
+
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+
+use super::execute::{Action, action_for_interrupt, failure_for_fatal};
+use super::*;
+use crate::admin::StartOptions;
+use crate::context::WorkflowContext;
+use crate::context::test_support::{Harness, Script, T0, drive, failed, script};
+use crate::error::LeaseLostReason;
+use crate::ids::{RunId, WorkflowKey};
+use crate::interrupt::{Interrupt, SuspendReason};
+use crate::promise::{Deadline, Rejection, Settlement};
+use crate::state::RunStatus;
+use crate::step::{AmoOptions, AttemptError, StepOptions};
+use crate::store::{CancelOutcome, ResolveOutcome};
+use crate::workflow::{Workflow, WorkflowError};
+
+#[test]
+fn outcome_table() {
+    assert_eq!(
+        action_for_interrupt(&Interrupt::Suspended(SuspendReason::Timer {
+            wake_at_ms: 1
+        })),
+        Action::Nothing
+    );
+    assert_eq!(action_for_interrupt(&Interrupt::LeaseLost), Action::Nothing);
+    assert_eq!(
+        action_for_interrupt(&Interrupt::Store(crate::error::StoreError {
+            transient: true,
+            message: "down".into()
+        })),
+        Action::Nothing
+    );
+    assert_eq!(action_for_interrupt(&Interrupt::Cancelled), Action::Cancel);
+    let Action::Fail(f) = action_for_interrupt(&Interrupt::Fatal(ZaaminError::LockReentry)) else {
+        panic!("fatal fails the run");
+    };
+    assert_eq!(f.code, "lock_reentry");
+    let f = failure_for_fatal(&ZaaminError::Codec {
+        what: "promise_value",
+        category: "data",
+    });
+    assert_eq!(f.code, "promise_decode");
+    let f = failure_for_fatal(&ZaaminError::Codec {
+        what: "step_output",
+        category: "data",
+    });
+    assert_eq!(f.code, "codec");
+}
+
+fn sleeper_body() -> Script {
+    script(|ctx, input| {
+        Box::pin(async move {
+            ctx.sleep("t", 1_000).await?;
+            Ok(input)
+        })
+    })
+}
+
+#[tokio::test]
+async fn panic_input_decode_failure_and_interrupt_returns() {
+    struct Typed;
+    #[async_trait::async_trait]
+    impl Workflow for Typed {
+        type Input = u32;
+        type Output = u32;
+        const NAME: &'static str = "typed";
+        const VERSION: u32 = 1;
+        async fn run(&self, _ctx: &mut WorkflowContext, input: u32) -> Result<u32, WorkflowError> {
+            match input {
+                0 => panic!("body panic"),
+                1 => Err(WorkflowError::Interrupt(Interrupt::Cancelled)),
+                2 => Err(failed("own_code")),
+                3 => Ok(u32::MAX),
+                _ => Err(WorkflowError::Interrupt(Interrupt::LeaseLost)),
+            }
+        }
+    }
+    let h = Harness::with_config(|r| r.register(Typed).unwrap(), |c| c.payload_max_bytes = 8);
+    let ids = [
+        h.enqueue_raw("typed", 1, json!(0)).await,
+        h.enqueue_raw("typed", 1, json!(1)).await,
+        h.enqueue_raw("typed", 1, json!(2)).await,
+        h.enqueue_raw("typed", 1, json!(3)).await,
+        h.enqueue_raw("typed", 1, json!("x")).await,
+        h.enqueue_raw("typed", 1, json!(9)).await,
+    ];
+    h.pass().await;
+    let mut seen = Vec::new();
+    for id in ids {
+        let r = h.run(id).await;
+        seen.push((r.status, r.failure.map(|f| f.code)));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            (RunStatus::Failed, Some("panic".into())),
+            (RunStatus::Cancelled, None),
+            (RunStatus::Failed, Some("own_code".into())),
+            (RunStatus::Failed, Some("payload_too_large".into())),
+            (RunStatus::Failed, Some("input_decode".into())),
+            (RunStatus::Running, None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reclaim_limit_fails_the_run_and_cancel_finalizes_without_replay() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let c = Arc::clone(&calls);
+    let h = Harness::with_config(
+        |r| {
+            r.register(script(move |ctx, input| {
+                c.fetch_add(1, SeqCst);
+                Box::pin(async move {
+                    ctx.sleep("t", 1).await?;
+                    Ok(input)
+                })
+            }))
+            .unwrap();
+        },
+        |c| c.max_reclaims = 1,
+    );
+    let id = h.start::<Script>(&json!(1)).await;
+    let zombie = WorkerId("zombie".into());
+    for _ in 0..2 {
+        assert_eq!(
+            h.store
+                .claim(&zombie, &h.registry.keys(), 1, 1_000)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        h.clock.advance_ms(1_000);
+    }
+    h.pass().await;
+    let r = h.run(id).await;
+    assert_eq!((r.status, r.reclaim_count), (RunStatus::Failed, 2));
+    assert_eq!(r.failure.unwrap().code, "reclaim_limit");
+
+    let id = h.start::<Script>(&json!(2)).await;
+    h.store
+        .claim(&zombie, &h.registry.keys(), 1, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.store.cancel_run(&id, "stop").await.unwrap(),
+        CancelOutcome::Requested
+    );
+    h.clock.advance_ms(1_000);
+    h.pass().await;
+    assert_eq!(h.run(id).await.status, RunStatus::Cancelled);
+    assert_eq!(calls.load(SeqCst), 0, "neither body was replayed");
+}
+
+#[tokio::test]
+async fn unregistered_runs_park_version_missing_and_requeue_at_start() {
+    let h = Harness::new(|r| r.register(sleeper_body()).unwrap());
+    let ghost = h.enqueue_raw("ghost", 1, json!(null)).await;
+    let other_version = h.enqueue_raw("script", 2, json!(null)).await;
+    let report = h.pass().await;
+    assert_eq!((report.claimed, report.version_missing), (0, 2));
+    assert_eq!(h.run(ghost).await.status, RunStatus::VersionMissing);
+    assert_eq!(h.run(other_version).await.status, RunStatus::VersionMissing);
+
+    // A worker that registers script v2 requeues its run at startup and executes it.
+    struct ScriptV2;
+    #[async_trait::async_trait]
+    impl Workflow for ScriptV2 {
+        type Input = serde_json::Value;
+        type Output = serde_json::Value;
+        const NAME: &'static str = "script";
+        const VERSION: u32 = 2;
+        async fn run(
+            &self,
+            _ctx: &mut WorkflowContext,
+            _input: serde_json::Value,
+        ) -> Result<serde_json::Value, WorkflowError> {
+            Ok(json!("v2"))
+        }
+    }
+    let mut reg = Registry::new();
+    reg.register(ScriptV2).unwrap();
+    let reg = Arc::new(reg);
+    let mut cfg = crate::context::test_support::test_config();
+    cfg.worker_id = WorkerId("w2".into());
+    let w2 = Harness::worker_with(&h.clock, &h.store, &h.wake, &h.ids, &reg, cfg);
+    let (src, shutdown) = CancelSignal::pair();
+    let run = w2.run(shutdown);
+    let check = async {
+        for _ in 0..1_000 {
+            if h.run(other_version).await.status == RunStatus::Completed {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        src.fire();
+    };
+    let (r, ()) = tokio::join!(run, check);
+    r.unwrap();
+    assert_eq!(h.run(other_version).await.output, Some(json!("v2")));
+    assert_eq!(h.run(ghost).await.status, RunStatus::VersionMissing);
+    let row = h.mem.worker_row(&WorkerId("w2".into())).unwrap();
+    assert!(row.stopped_at_ms.is_some(), "stop_worker at shutdown");
+}
+
+#[tokio::test]
+async fn run_loop_wakes_on_hints_and_due_times_then_shuts_down() {
+    let h = Harness::new(|r| r.register(sleeper_body()).unwrap());
+    let (src, shutdown) = CancelSignal::pair();
+    let run = h.worker.run(shutdown);
+    let test = async {
+        let id = h.start::<Script>(&json!("x")).await;
+        h.wake.notify(Some(id));
+        for _ in 0..1_000 {
+            if h.run(id).await.status == RunStatus::Waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(h.run(id).await.status, RunStatus::Waiting);
+        h.wake.inject_gap();
+        // The timer is due at T0 + 1000; the loop waits at most poll_interval at a time.
+        for _ in 0..100 {
+            if h.run(id).await.status == RunStatus::Completed {
+                break;
+            }
+            h.clock.advance_ms(250);
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert_eq!(h.run(id).await.status, RunStatus::Completed);
+        src.fire();
+    };
+    let (r, ()) = tokio::join!(run, test);
+    r.unwrap();
+    let row = h.mem.worker_row(&WorkerId("w1".into())).unwrap();
+    assert!(row.stopped_at_ms.is_some());
+}
+
+#[tokio::test]
+async fn graceful_shutdown_releases_leases_after_grace() {
+    let started = Arc::new(AtomicU32::new(0));
+    let signal: Arc<Mutex<Option<CancelSignal>>> = Arc::new(Mutex::new(None));
+    let (s, c) = (Arc::clone(&started), Arc::clone(&signal));
+    let h = Harness::new(|r| {
+        r.register(script(move |ctx, _input| {
+            let (s, c) = (Arc::clone(&s), Arc::clone(&c));
+            Box::pin(async move {
+                let _ = ctx
+                    .step("long", &(), StepOptions::default(), |st| {
+                        s.fetch_add(1, SeqCst);
+                        *c.lock().unwrap() = Some(st.cancel.clone());
+                        std::future::pending::<Result<u8, AttemptError>>()
+                    })
+                    .await?;
+                Ok(json!(null))
+            })
+        }))
+        .unwrap();
+    });
+    let id = h.start::<Script>(&json!(null)).await;
+    let (src, shutdown) = CancelSignal::pair();
+    let run = h.worker.run(shutdown);
+    let test = async {
+        for _ in 0..1_000 {
+            if started.load(SeqCst) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(started.load(SeqCst), 1);
+        src.fire();
+        // The grace period passes on the simulated clock.
+        for _ in 0..1_000 {
+            if h.run(id).await.status == RunStatus::Queued {
+                break;
+            }
+            if let Some(d) = h.clock.next_sleeper_deadline() {
+                h.clock.set_ms(d.max(h.clock.now_ms())).unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let (r, ()) = tokio::join!(run, test);
+    r.unwrap();
+    assert_eq!(
+        h.run(id).await.status,
+        RunStatus::Queued,
+        "release_lease requeues the run"
+    );
+    let fired = signal
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(CancelSignal::is_cancelled);
+    assert!(fired, "StepCtx::cancel fired at shutdown");
+    assert!(
+        h.journal(id).await.is_empty(),
+        "no write from the dropped step"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_runs_that_finish_within_grace() {
+    let h = Harness::new(|r| {
+        r.register(script(|ctx, _input| {
+            Box::pin(async move {
+                let v = ctx
+                    .step(
+                        "s",
+                        &(),
+                        StepOptions {
+                            attempt_timeout_ms: None,
+                            ..StepOptions::default()
+                        },
+                        |st| async move {
+                            let _ = st.cancel.is_cancelled();
+                            Ok::<_, AttemptError>(1u8)
+                        },
+                    )
+                    .await?;
+                Ok(json!(v.unwrap()))
+            })
+        }))
+        .unwrap();
+    });
+    let (src, shutdown) = CancelSignal::pair();
+    src.fire();
+    h.worker.run(shutdown).await.unwrap();
+    let id = h.start::<Script>(&json!(null)).await;
+    assert_eq!(
+        h.run(id).await.status,
+        RunStatus::Queued,
+        "a shut-down worker claims nothing"
+    );
+}
+
+#[tokio::test]
+async fn lease_loss_drops_the_body_without_writes() {
+    let store_slot: Arc<Mutex<Option<Arc<dyn JournalStore>>>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&store_slot);
+    let h = Harness::with_config(
+        |r| {
+            r.register(script(move |ctx, input| {
+                let slot = Arc::clone(&slot);
+                Box::pin(async move {
+                    let store = slot.lock().unwrap().clone().unwrap();
+                    // Another worker takes the run over.
+                    let take_over = |store: Arc<dyn JournalStore>| async move {
+                        store
+                            .expire_worker_leases(&[WorkerId("w1".into())])
+                            .await
+                            .unwrap();
+                        let keys = [WorkflowKey::new("script", 1).unwrap()];
+                        let got = store
+                            .claim(&WorkerId("w9".into()), &keys, 1, 60_000)
+                            .await
+                            .unwrap();
+                        assert_eq!(got.len(), 1);
+                    };
+                    if input == json!("body") {
+                        take_over(store).await;
+                        return Ok(json!("complete is fenced"));
+                    }
+                    let mode = input.clone();
+                    let v = ctx
+                        .step("s", &(), StepOptions::default(), |st| {
+                            let store = Arc::clone(&store);
+                            let mode = mode.clone();
+                            async move {
+                                take_over(store).await;
+                                if mode == json!("renewal") {
+                                    st.cancel.cancelled().await;
+                                }
+                                if mode == json!("retry_park") {
+                                    return Err(AttemptError::retryable("busy", "m"));
+                                }
+                                Ok::<_, AttemptError>(1u8)
+                            }
+                        })
+                        .await?;
+                    Ok(json!(v.unwrap()))
+                })
+            }))
+            .unwrap();
+        },
+        |c| c.inline_backoff_max_ms = 0,
+    );
+    *store_slot.lock().unwrap() = Some(Arc::clone(&h.store));
+    for mode in ["fenced_write", "renewal", "retry_park", "body"] {
+        let id = h.start::<Script>(&json!(mode)).await;
+        h.pass().await;
+        let r = h.run(id).await;
+        assert_eq!(r.status, RunStatus::Running, "{mode}");
+        assert_eq!(r.lease_worker_id, Some(WorkerId("w9".into())));
+        assert!(h.journal(id).await.is_empty(), "{mode}: G6");
+        h.store.cancel_run(&id, "cleanup").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn maintenance_sweeps_retention_and_heartbeat_periods() {
+    let h = Harness::with_config(
+        |r| {
+            r.register(script(|ctx, input| {
+                Box::pin(async move {
+                    if input == json!("await") {
+                        let _: Settlement<u8> =
+                            ctx.await_promise("p", Deadline::At(T0 + 10)).await?;
+                    }
+                    Ok(input)
+                })
+            }))
+            .unwrap();
+        },
+        |c| {
+            c.retention_ms = Some(1_000);
+            c.retention_every_ms = 5_000;
+            c.heartbeat_every_ms = 5_000;
+        },
+    );
+    let done = h.start::<Script>(&json!("quick")).await;
+    let waiting = h.start::<Script>(&json!("await")).await;
+    let first = h.pass().await;
+    assert_eq!(
+        (first.claimed, first.full_batch, first.deleted),
+        (2, false, 0)
+    );
+    assert_eq!(h.run(waiting).await.status, RunStatus::Waiting);
+    let hb1 = h
+        .mem
+        .worker_row(&WorkerId("w1".into()))
+        .unwrap()
+        .last_seen_at_ms;
+    assert_eq!(hb1, T0);
+    // Deadline passed: the parked run is due and its replayed await times out. Retention is not due yet.
+    h.clock.advance_ms(1_500);
+    let second = h.pass().await;
+    assert_eq!((second.claimed, second.deleted), (1, 0));
+    assert_eq!(h.run(waiting).await.output, Some(json!("await")));
+    assert_eq!(
+        h.mem
+            .worker_row(&WorkerId("w1".into()))
+            .unwrap()
+            .last_seen_at_ms,
+        T0,
+        "heartbeat every 5 s"
+    );
+    // Both runs finished more than retention_ms ago and the retention period has passed.
+    h.clock.advance_ms(5_000);
+    let third = h.pass().await;
+    assert_eq!(third.deleted, 2);
+    assert!(h.store.get_run(&done).await.unwrap().is_none());
+    assert_eq!(
+        h.mem
+            .worker_row(&WorkerId("w1".into()))
+            .unwrap()
+            .last_seen_at_ms,
+        T0 + 6_500
+    );
+}
+
+#[tokio::test]
+async fn sweep_times_out_unparked_promises() {
+    let h = Harness::new(|r| {
+        r.register(script(|ctx, _input| {
+            Box::pin(async move {
+                let _h: crate::promise::PromiseHandle<u8> =
+                    ctx.promise("p", Deadline::At(T0 + 10)).await?;
+                ctx.sleep("t", 1_000).await?;
+                let s: Option<Settlement<u8>> = ctx.peek_promise("p").await?;
+                Ok(json!(matches!(s, Some(Settlement::TimedOut))))
+            })
+        }))
+        .unwrap();
+    });
+    let id = h.start::<Script>(&json!(null)).await;
+    h.pass().await;
+    h.clock.advance_ms(10);
+    let r = h.pass().await;
+    assert_eq!(r.promises_timed_out, 1);
+    assert!(r.loop_immediately());
+    h.clock.advance_ms(1_000);
+    h.pass().await;
+    assert_eq!(h.run(id).await.output, Some(json!(true)));
+}
+
+#[tokio::test]
+async fn full_batch_and_free_slots() {
+    let h = Harness::with_config(
+        |r| r.register(sleeper_body()).unwrap(),
+        |c| {
+            c.claim_batch = 2;
+            c.max_concurrent_runs = 3;
+        },
+    );
+    for i in 0..3 {
+        h.start::<Script>(&json!(i)).await;
+    }
+    let r = h.pass().await;
+    assert_eq!((r.claimed, r.full_batch), (2, true));
+    assert!(r.loop_immediately());
+    let r = h.pass().await;
+    assert_eq!((r.claimed, r.full_batch), (1, false));
+}
+
+#[tokio::test]
+async fn take_over_leases_ignores_own_id() {
+    let h = Harness::new(|r| r.register(sleeper_body()).unwrap());
+    assert_eq!(
+        h.worker
+            .take_over_leases(&[WorkerId("w1".into())])
+            .await
+            .unwrap(),
+        0
+    );
+    let id = h.start::<Script>(&json!(null)).await;
+    let old = WorkerId("old-1".into());
+    h.store
+        .claim(&old, &h.registry.keys(), 1, 30_000)
+        .await
+        .unwrap();
+    assert_eq!(h.pass().await.claimed, 0, "leased by the crashed process");
+    assert_eq!(
+        h.worker
+            .take_over_leases(&[old, WorkerId("w1".into())])
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(h.pass().await.claimed, 1);
+    assert_eq!(h.run(id).await.status, RunStatus::Waiting);
+    assert!(format!("{:?}", h.worker).contains("Worker"));
+    assert_eq!(h.worker.config().worker_id.as_str(), "w1");
+}
+
+#[tokio::test]
+async fn new_rejects_invalid_config() {
+    let h = Harness::new(|_| {});
+    let mut cfg = crate::context::test_support::test_config();
+    cfg.lease_ms = 0;
+    let c: Arc<dyn crate::inject::Clock> = h.clock.clone();
+    let s: Arc<dyn crate::inject::Sleeper> = h.clock.clone();
+    let e = Worker::new(
+        Arc::clone(&h.store),
+        Arc::new(h.wake.clone()),
+        Arc::clone(&h.registry),
+        c,
+        Arc::new(crate::testkit::SeqIdGen::new()),
+        Arc::new(crate::testkit::SeqEntropy::new(1)),
+        s,
+        cfg,
+    )
+    .unwrap_err();
+    assert_eq!(e, ZaaminError::InvalidConfig { field: "lease_ms" });
+}
+
+// ---- RunAdmin / PromiseResolver over MemJournal (admin.rs) ----
+
+#[tokio::test]
+async fn admin_and_resolver_wrappers() {
+    let h = Harness::new(|r| {
+        r.register(script(|ctx, _input| {
+            Box::pin(async move {
+                let s: Settlement<String> = ctx.await_promise("approval", Deadline::None).await?;
+                Ok(json!(matches!(s, Settlement::Resolved(_))))
+            })
+        }))
+        .unwrap();
+    });
+    let admin = crate::admin::RunAdmin::new(
+        Arc::clone(&h.store),
+        Arc::clone(&h.registry),
+        Some(Arc::new(h.wake.clone())),
+    );
+    let resolver =
+        crate::admin::PromiseResolver::new(Arc::clone(&h.store), Some(Arc::new(h.wake.clone())));
+    let chosen = RunId(uuid::Uuid::from_u128(0xabc));
+    let opts = StartOptions {
+        run_id: Some(chosen),
+        ..StartOptions::default()
+    };
+    let out = admin
+        .start::<Script>(&json!({"a": 1}), opts.clone())
+        .await
+        .unwrap();
+    assert_eq!(out.run_id(), chosen);
+    let again = admin.start::<Script>(&json!({"a": 1}), opts).await.unwrap();
+    assert!(matches!(
+        again,
+        crate::store::EnqueueOutcome::Existing { .. }
+    ));
+    assert!(h.wake.hints_published() > 0);
+    h.pass().await;
+    assert_eq!(
+        admin.get(&chosen).await.unwrap().unwrap().status,
+        RunStatus::Waiting
+    );
+    assert_eq!(admin.journal(&chosen).await.unwrap().len(), 1);
+    let counts = admin.count_runs_by_version().await.unwrap();
+    assert_eq!(
+        counts,
+        vec![(
+            WorkflowKey::new("script", 1).unwrap(),
+            RunStatus::Waiting,
+            1
+        )]
+    );
+
+    assert_eq!(
+        resolver.resolve(&chosen, "zaamin:x", &"v", "t").await,
+        Err(ZaaminError::ReservedName)
+    );
+    let bad = Rejection {
+        code: "Bad".into(),
+        message: "m".into(),
+    };
+    assert_eq!(
+        resolver.reject(&chosen, "approval", bad, "t").await,
+        Err(ZaaminError::InvalidFailureCode)
+    );
+    assert_eq!(
+        resolver
+            .resolve(&chosen, "approval", &"yes", "t")
+            .await
+            .unwrap(),
+        ResolveOutcome::Settled
+    );
+    assert_eq!(
+        resolver
+            .resolve(&chosen, "approval", &"yes", "t")
+            .await
+            .unwrap(),
+        ResolveOutcome::Duplicate
+    );
+    let ok = Rejection {
+        code: "denied".into(),
+        message: "m".into(),
+    };
+    assert!(matches!(
+        resolver.reject(&chosen, "approval", ok, "t").await.unwrap(),
+        ResolveOutcome::Conflict(_)
+    ));
+    assert!(resolver.get(&chosen, "approval").await.unwrap().is_some());
+    h.pass().await;
+    assert_eq!(
+        admin.get(&chosen).await.unwrap().unwrap().output,
+        Some(json!(true))
+    );
+    assert!(matches!(
+        admin.cancel(&chosen, "late").await.unwrap(),
+        CancelOutcome::AlreadyTerminal(RunStatus::Completed)
+    ));
+    assert!(admin.requeue(&chosen).await.is_err());
+    assert!(matches!(
+        h.store
+            .renew(
+                &crate::ids::LeaseToken {
+                    run_id: chosen,
+                    worker_id: WorkerId("w1".into()),
+                    epoch: 1
+                },
+                1
+            )
+            .await,
+        Err(ZaaminError::LeaseLost {
+            reason: LeaseLostReason::NotRunning
+        })
+    ));
+}
+
+/// One `payload_max_bytes` for the store, the worker and the wrappers: above the default (an input, a promise
+/// value and an output over 1 MiB pass everywhere) and below it (each layer refuses with the configured limit).
+#[tokio::test]
+async fn one_payload_limit_for_store_worker_and_wrappers() {
+    let setup = |max: u32| {
+        let clock = crate::testkit::SimulatedClock::new(T0);
+        let ids: Arc<dyn crate::inject::IdGen> = Arc::new(crate::testkit::SeqIdGen::new());
+        let mem =
+            crate::mem::MemJournal::new_with_payload_max(clock.clone(), Arc::clone(&ids), max);
+        let store: Arc<dyn crate::store::JournalStore> = mem.clone();
+        let mut reg = crate::workflow::Registry::new();
+        reg.register(script(|_ctx, input| {
+            Box::pin(async move {
+                let n = input.as_u64().unwrap_or(0);
+                Ok(json!("x".repeat(usize::try_from(n).unwrap())))
+            })
+        }))
+        .unwrap();
+        let registry = Arc::new(reg);
+        let mut cfg = crate::context::test_support::test_config();
+        cfg.payload_max_bytes = max;
+        let worker = Harness::worker_with(&clock, &store, &mem.wake(), &ids, &registry, cfg);
+        let admin =
+            crate::admin::RunAdmin::new(Arc::clone(&store), registry, None).with_payload_max(max);
+        let resolver =
+            crate::admin::PromiseResolver::new(Arc::clone(&store), None).with_payload_max(max);
+        (clock, store, worker, admin, resolver)
+    };
+    // Just over the default limit (the quotes add two bytes), under the configured 2 MiB.
+    let over_default = crate::limits::DEFAULT_PAYLOAD_MAX_BYTES;
+    let (clock, store, worker, admin, resolver) = setup(2 * over_default);
+    assert!(format!("{admin:?} {resolver:?}").contains("payload_max_bytes: 2097152"));
+    let big = json!("y".repeat(over_default as usize));
+    let input_run = admin
+        .start::<Script>(&big, StartOptions::default())
+        .await
+        .unwrap()
+        .run_id();
+    assert_eq!(
+        resolver.resolve(&input_run, "p", &big, "t").await.unwrap(),
+        ResolveOutcome::Settled
+    );
+    store.cancel_run(&input_run, "done").await.unwrap();
+    let id = admin
+        .start::<Script>(&json!(over_default), StartOptions::default())
+        .await
+        .unwrap()
+        .run_id();
+    drive(&clock, worker.run_once()).await.unwrap();
+    let r = store.get_run(&id).await.unwrap().unwrap();
+    assert_eq!(r.status, RunStatus::Completed, "{:?}", r.failure);
+
+    let (_, store, _, admin, resolver) = setup(64);
+    let too_large = |what| ZaaminError::PayloadTooLarge {
+        what,
+        size: 102,
+        max: 64,
+    };
+    let input = json!("z".repeat(100));
+    assert_eq!(
+        admin
+            .start::<Script>(&input, StartOptions::default())
+            .await
+            .unwrap_err(),
+        too_large("input")
+    );
+    let labels = StartOptions {
+        labels: json!({"l": "a\u{0}"}),
+        ..StartOptions::default()
+    };
+    assert_eq!(
+        admin.start::<Script>(&json!(1), labels).await.unwrap_err(),
+        ZaaminError::NulCharacter { what: "labels" }
+    );
+    let id = admin
+        .start::<Script>(&json!(1), StartOptions::default())
+        .await
+        .unwrap()
+        .run_id();
+    assert_eq!(
+        resolver.resolve(&id, "p", &input, "t").await.unwrap_err(),
+        too_large("promise_value")
+    );
+    assert_eq!(
+        resolver.resolve(&id, "p", &"\u{0}", "t").await.unwrap_err(),
+        ZaaminError::NulCharacter {
+            what: "promise_value"
+        }
+    );
+    assert_eq!(
+        store
+            .resolve_promise(&id, "p", input.clone(), "t")
+            .await
+            .unwrap_err(),
+        too_large("promise_value")
+    );
+    let mut req = crate::store::EnqueueRequest {
+        workflow: WorkflowKey::new("script", 1).unwrap(),
+        input,
+        run_id: None,
+        idempotency_key: None,
+        priority: 0,
+        not_before_ms: None,
+        labels: json!({}),
+        parent: None,
+        schedule: None,
+    };
+    assert_eq!(
+        store.enqueue(req.clone()).await.unwrap_err(),
+        too_large("input")
+    );
+    req.input = json!(1);
+    req.labels = json!({"\u{0}": 1});
+    assert_eq!(
+        store.enqueue(req).await.unwrap_err(),
+        ZaaminError::NulCharacter { what: "labels" }
+    );
+}
+
+#[tokio::test]
+async fn amo_cancel_then_crash_finalizes_indeterminate() {
+    let h = Harness::new(|r| {
+        r.register(script(|ctx, _input| {
+            Box::pin(async move {
+                let _ = ctx
+                    .step_at_most_once("x", &(), AmoOptions::default(), |_s| async { Ok(1u8) })
+                    .await?;
+                Ok(json!(null))
+            })
+        }))
+        .unwrap();
+    });
+    let id = h.start::<Script>(&json!(null)).await;
+    let zombie = WorkerId("zombie".into());
+    let c = h
+        .store
+        .claim(&zombie, &h.registry.keys(), 1, 1_000)
+        .await
+        .unwrap()
+        .remove(0);
+    let marker = crate::store::NewEntry {
+        seq: 0,
+        kind: crate::state::EntryKind::StepAmo,
+        name: "x".into(),
+        input_hash: crate::context::test_support::step_hash(
+            crate::state::EntryKind::StepAmo,
+            "x",
+            &json!(null),
+        ),
+        state: crate::state::EntryState::Started,
+        output: None,
+        attempt: 0,
+    };
+    h.store
+        .record_step_started(&c.lease, &[], marker)
+        .await
+        .unwrap();
+    h.store.cancel_run(&id, "stop").await.unwrap();
+    h.clock.advance_ms(1_000);
+    drive(&h.clock, h.worker.run_once()).await.unwrap();
+    assert_eq!(h.run(id).await.status, RunStatus::Cancelled);
+    assert_eq!(
+        h.journal(id).await[0].state,
+        crate::state::EntryState::Indeterminate
+    );
+}
+
+// ---- error paths through a fault-injecting store ----
+
+fn waits_for_cancel(slot: Arc<Mutex<Option<CancelSignal>>>) -> Script {
+    script(move |ctx, _input| {
+        let slot = Arc::clone(&slot);
+        Box::pin(async move {
+            let v = ctx
+                .step("s", &(), StepOptions::default(), |st| {
+                    *slot.lock().unwrap() = Some(st.cancel.clone());
+                    async move {
+                        st.cancel.cancelled().await;
+                        Ok::<_, AttemptError>(1u8)
+                    }
+                })
+                .await?;
+            Ok(json!(v.unwrap()))
+        })
+    })
+}
+
+#[tokio::test]
+async fn renewal_failures_presume_the_lease_lost() {
+    let slot = Arc::new(Mutex::new(None));
+    let (h, flaky) = Harness::flaky(
+        |r| r.register(waits_for_cancel(Arc::clone(&slot))).unwrap(),
+        |_| {},
+    );
+    flaky.fail_next("renew", u32::MAX);
+    let id = h.start::<Script>(&json!(null)).await;
+    h.pass().await;
+    assert_eq!(
+        h.clock.now_ms(),
+        T0 + 20_000,
+        "two failed renewals = lease_ms - renew_every_ms"
+    );
+    assert!(
+        slot.lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(CancelSignal::is_cancelled)
+    );
+    let r = h.run(id).await;
+    assert_eq!(
+        r.status,
+        RunStatus::Running,
+        "no write after the lease is presumed lost"
+    );
+    assert!(h.journal(id).await.is_empty());
+}
+
+#[tokio::test]
+async fn renewal_reports_cancel_to_the_closure() {
+    let slot = Arc::new(Mutex::new(None));
+    let h = Harness::new(|r| r.register(waits_for_cancel(Arc::clone(&slot))).unwrap());
+    let id = h.start::<Script>(&json!(null)).await;
+    let pass = h.worker.run_once();
+    let cancel = async {
+        for _ in 0..100 {
+            if slot.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            h.store.cancel_run(&id, "stop").await.unwrap(),
+            CancelOutcome::Requested
+        );
+    };
+    let (r, ()) = tokio::join!(drive(&h.clock, pass), cancel);
+    r.unwrap();
+    // The closure returned only because the renewal fired its cancel signal. No context operation follows the
+    // step, so `complete` commits even though a cancel was requested (spec 01 §5.6).
+    assert_eq!(h.run(id).await.status, RunStatus::Completed);
+    assert_eq!(
+        h.journal(id).await[0].output,
+        Some(json!(1)),
+        "the closure's result is recorded"
+    );
+}
+
+#[tokio::test]
+async fn run_loop_survives_pass_errors_and_repasses_full_batches() {
+    let (h, flaky) = Harness::flaky(
+        |r| {
+            r.register(script(|_ctx, input| Box::pin(async move { Ok(input) })))
+                .unwrap();
+        },
+        |c| c.claim_batch = 1,
+    );
+    flaky.fail_next("claim", 1);
+    flaky.fail_next("next_due_at", 1);
+    let a = h.start::<Script>(&json!("a")).await;
+    let b = h.start::<Script>(&json!("b")).await;
+    let (src, shutdown) = CancelSignal::pair();
+    let run = h.worker.run(shutdown);
+    let test = async {
+        for _ in 0..200 {
+            if h.run(a).await.status == RunStatus::Completed
+                && h.run(b).await.status == RunStatus::Completed
+            {
+                break;
+            }
+            h.clock.advance_ms(1_000);
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        }
+        src.fire();
+    };
+    let (r, ()) = tokio::join!(run, test);
+    r.unwrap();
+    assert_eq!(h.run(a).await.status, RunStatus::Completed);
+    assert_eq!(h.run(b).await.status, RunStatus::Completed);
+}
+
+#[tokio::test]
+async fn startup_errors_are_returned_and_shutdown_release_errors_logged() {
+    let slot = Arc::new(Mutex::new(None));
+    let (h, flaky) = Harness::flaky(
+        |r| r.register(waits_for_cancel(Arc::clone(&slot))).unwrap(),
+        |_| {},
+    );
+    flaky.fail_next("heartbeat_worker", 1);
+    assert!(
+        h.worker
+            .run(CancelSignal::never())
+            .await
+            .unwrap_err()
+            .is_transient()
+    );
+    flaky.fail_next("claim", 1);
+    assert!(h.worker.run_once().await.unwrap_err().is_transient());
+
+    let id = h.start::<Script>(&json!(null)).await;
+    flaky.fail_next("release_lease", u32::MAX);
+    let (src, shutdown) = CancelSignal::pair();
+    let run = h.worker.run(shutdown);
+    let test = async {
+        for _ in 0..1_000 {
+            if slot.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        src.fire();
+        for _ in 0..1_000 {
+            if let Some(d) = h.clock.next_sleeper_deadline() {
+                h.clock.set_ms(d.max(h.clock.now_ms())).unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let (r, ()) = tokio::join!(run, test);
+    r.unwrap();
+    assert_eq!(
+        h.run(id).await.status,
+        RunStatus::Running,
+        "release failed; lease expiry reclaims"
+    );
+}
+
+#[tokio::test]
+async fn cron_ticks_are_materialized_by_the_pass() {
+    let h = Harness::new(|r| {
+        r.register(script(|ctx, input| {
+            Box::pin(async move {
+                let tick = ctx.scheduled_tick().map(|t| t.tick_ms);
+                Ok(json!([input, tick.is_some()]))
+            })
+        }))
+        .unwrap();
+    });
+    h.admin
+        .schedule(crate::cron::ScheduleSpec::new(
+            "every-minute",
+            "* * * * *",
+            "UTC",
+            "script",
+            json!("tick"),
+        ))
+        .await
+        .unwrap();
+    h.store
+        .upsert_schedule(crate::cron::ScheduleSpec::new(
+            "ghost",
+            "* * * * *",
+            "UTC",
+            "ghost",
+            json!(null),
+        ))
+        .await
+        .unwrap();
+    h.clock.advance_ms(60_000);
+    let r = h.pass().await;
+    assert_eq!(r.ticks_fired, 1);
+    assert!(r.loop_immediately());
+    h.pass().await;
+    let runs = h
+        .store
+        .list_runs(&crate::store::RunFilter {
+            workflow_name: Some("script".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].output, Some(json!(["tick", true])));
+}

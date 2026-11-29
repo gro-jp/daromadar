@@ -30,13 +30,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_daromadar_types_is_gated_and_active_in_m0() {
+    fn the_gated_active_crates_are_those_of_closed_milestones() {
         let active: Vec<&str> = CRATES
             .iter()
             .filter(|e| e.active && e.gate != Gate::None)
             .map(|e| e.name)
             .collect();
-        assert_eq!(active, ["daromadar-types"]);
+        assert_eq!(active, ["zaamin-core", "zaamin-pg", "daromadar-types"]);
         assert_eq!(find("xtask").map(|e| e.gate), Some(Gate::None));
         assert_eq!(find("nope"), None);
     }

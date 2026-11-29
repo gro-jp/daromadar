@@ -11,3 +11,30 @@ publish = true
 
 [lints]
 workspace = true
+
+[features]
+default = ["system"]
+# Production adapters for the injected traits: SystemClock, UuidV7Gen, OsEntropy, TokioSleeper (spec 01 §3).
+system = ["dep:getrandom"]
+# SimulatedClock, SeqIdGen, SeqEntropy, contract macro, FaultyStore, simulator (spec 01 §13). Only dev edges may
+# enable it (spec 00 R8).
+testkit = []
+
+# Spec 00 §2 row 1 and spec 01 §1. No sqlx, redis, tokio net/process/fs (spec 00 R2, R3).
+[dependencies]
+async-trait = { workspace = true }
+croner      = { workspace = true }
+futures     = { workspace = true }
+getrandom   = { workspace = true, optional = true }   # system::OsEntropy only
+jiff        = { workspace = true }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+sha2        = { workspace = true }
+thiserror   = { workspace = true }
+tokio       = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+tracing     = { workspace = true }
+uuid        = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tokio    = { workspace = true, features = ["sync", "time", "rt", "macros", "test-util"] }

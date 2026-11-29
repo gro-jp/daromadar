@@ -11,3 +11,19 @@ publish = true
 
 [lints]
 workspace = true
+
+# Spec 00 §2 row 2 and spec 01 §1: zaamin-core, sqlx, tokio, tracing (+ the general-purpose crates).
+[dependencies]
+async-trait = { workspace = true }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+sqlx        = { workspace = true }
+thiserror   = { workspace = true }
+tokio       = { workspace = true, features = ["time"] }
+tracing     = { workspace = true }
+uuid        = { workspace = true }
+zaamin-core = { workspace = true }
+
+[dev-dependencies]
+tokio       = { workspace = true, features = ["time", "macros", "rt", "rt-multi-thread", "sync"] }
+zaamin-core = { workspace = true, features = ["testkit"] }
