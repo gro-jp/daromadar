@@ -16,7 +16,8 @@
 //!
 //! Rules:
 //! - `cargo xtask coverage ratchet` raises a floor to `round_down(measured − 0.3, 0.1)` when that is
-//!   higher, and never lowers one;
+//!   higher, and never lowers one; a floor that `--lower` took below 80.0 keeps its `reason` while
+//!   a raise leaves it below 80.0, and loses it once a raise brings it to 80.0 or more;
 //! - a missing floor of an active entry is written the same way, and that first floor must be at
 //!   least 80.0, otherwise nothing is written;
 //! - `cargo xtask coverage ratchet --lower <entry>=<value> --reason "<text>"` is the only way down
@@ -269,6 +270,8 @@ pub enum Change {
 
 /// Applies the raise rule to every active entry. Returns the new floors and the changes, or an
 /// error (and no changes) when an active entry would get a first floor below 80.0 or has no data.
+/// A raised floor keeps the old `reason` while it is still below [`FIRST_FLOOR_MIN_TENTHS`], so the
+/// written file always passes [`parse_floors`].
 ///
 /// # Errors
 ///
@@ -320,7 +323,20 @@ pub fn raise(
                     from: old.tenths,
                     to: earned,
                 });
-                next.insert(entry.key.clone(), new_floor);
+                // A floor below 80.0 is valid only with the reason `--lower` recorded
+                // (`parse_floors`), so the reason stays until the floor is back at 80.0.
+                let reason = if earned < FIRST_FLOOR_MIN_TENTHS {
+                    old.reason.clone()
+                } else {
+                    None
+                };
+                next.insert(
+                    entry.key.clone(),
+                    Floor {
+                        reason,
+                        ..new_floor
+                    },
+                );
             }
             Some(_) => {}
         }
@@ -634,6 +650,43 @@ mod tests {
         floors.insert("zaamin-pg".to_owned(), lowered);
         let (next, _) = raise(&floors, &[entry("zaamin-pg", lines(100, 95))], "c", "d").unwrap();
         assert_eq!(next["zaamin-pg"].reason, None);
+    }
+
+    /// A raise that leaves a lowered floor below 80.0 must keep its reason: without it the written
+    /// file fails `parse_floors` and every later coverage run with it.
+    #[test]
+    fn raise_keeps_the_lowering_reason_while_the_floor_stays_below_80() {
+        let mut floors = Floors::new();
+        let mut lowered = floor(500);
+        lowered.reason = Some("flaky service".to_owned());
+        floors.insert("zaamin-pg".to_owned(), lowered);
+        // 60.4 % earns 60.1, still below 80.0.
+        let (next, changes) = raise(
+            &floors,
+            &[entry("zaamin-pg", lines(1_000, 604))],
+            "def5678",
+            "2026-12-02",
+        )
+        .unwrap();
+        assert_eq!(
+            changes,
+            vec![Change::Raised {
+                key: "zaamin-pg".to_owned(),
+                from: 500,
+                to: 601
+            }]
+        );
+        assert_eq!(next["zaamin-pg"].tenths, 601);
+        assert_eq!(next["zaamin-pg"].reason.as_deref(), Some("flaky service"));
+        assert_eq!(next["zaamin-pg"].commit, "def5678");
+        let text = render_floors(EMPTY, &next).unwrap();
+        assert_eq!(parse_floors(&text).unwrap(), next);
+        // Exactly 80.0 drops the reason, and that file parses too.
+        let (back, _) = raise(&next, &[entry("zaamin-pg", lines(1_000, 803))], "c", "d").unwrap();
+        assert_eq!(back["zaamin-pg"].tenths, 800);
+        assert_eq!(back["zaamin-pg"].reason, None);
+        let text = render_floors(EMPTY, &back).unwrap();
+        assert_eq!(parse_floors(&text).unwrap(), back);
     }
 
     #[test]

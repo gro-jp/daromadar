@@ -25,12 +25,15 @@
 //! as protected alternatives, then the host names, longest first. A host name such as `user`,
 //! `example`, `token`, `home` or `7000` therefore never rewrites a placeholder of an earlier rule
 //! (`user@example.invalid`, `REDACTED-TOKEN-1`, `/HOME`, a placeholder UUID), and `host.local` and
-//! `host` are replaced in one pass, so the output never holds `HOST-2-1`.
+//! `host` are replaced in one pass, so the output never holds `HOST-2-1`. When that regex cannot be
+//! built (it is over [`HOST_PATTERN_SIZE_LIMIT`]), scrubbing fails: a fixture is never written with
+//! the dev machine's host names left in it.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use regex::{Captures, Regex};
+use anyhow::Context as _;
+use regex::{Captures, Regex, RegexBuilder};
 
 /// Bumped whenever a rule changes; written into each fixture's `meta.toml` as `scrub_version`.
 pub const SCRUB_VERSION: i64 = 1;
@@ -269,6 +272,11 @@ fn is_numbered(value: &str, prefix: &str) -> bool {
 /// names; `REDACTED-TOKEN-<n>` before `REDACTED`).
 const PROTECTED_PLACEHOLDERS: &str = r"HOST-[0-9]+|REDACTED-TOKEN-[0-9]+|REDACTED|ACCOUNT-[0-9]+|00000000-0000-7000-8000-[0-9]{12}|dmcp_A{43}|user@example\.invalid|/HOME\b|/TMP\b";
 
+/// The compiled-size limit of rule 9's regex, in bytes. Two host names of the longest form
+/// `hostname` prints (255 and 63 characters) compile to about 85 KB, so real names fit with room
+/// to spare; the limit is explicit so that the failure it causes is deterministic.
+pub const HOST_PATTERN_SIZE_LIMIT: usize = 256 * 1024;
+
 /// Rule 9's single regex for one [`ScrubContext`]: protected placeholders (group `keep`) first,
 /// then the host names longest first (group `host`), all case-insensitive.
 #[derive(Debug, Clone)]
@@ -279,7 +287,13 @@ pub struct HostMatcher {
 impl HostMatcher {
     /// Builds the matcher; names shorter than two characters are ignored, and with no name left the
     /// rule does nothing.
-    pub fn new(ctx: &ScrubContext) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// When the regex cannot be built, for example because the host names make it larger than
+    /// [`HOST_PATTERN_SIZE_LIMIT`]. Scrubbing without the rule would leave the host names in the
+    /// fixture, so the caller must not write anything.
+    pub fn new(ctx: &ScrubContext) -> anyhow::Result<Self> {
         let mut names: Vec<&str> = ctx
             .host_names
             .iter()
@@ -289,16 +303,26 @@ impl HostMatcher {
         names.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
         names.dedup();
         if names.is_empty() {
-            return Self { re: None };
+            return Ok(Self { re: None });
         }
         let hosts: Vec<String> = names.iter().map(|n| regex::escape(n)).collect();
         let pattern = format!(
             r"(?i)(?P<keep>{PROTECTED_PLACEHOLDERS})|\b(?P<host>{})\b",
             hosts.join("|")
         );
-        Self {
-            re: Regex::new(&pattern).ok(),
-        }
+        // The names themselves stay out of the message: they are what this rule hides.
+        let re = RegexBuilder::new(&pattern)
+            .size_limit(HOST_PATTERN_SIZE_LIMIT)
+            .build()
+            .with_context(|| {
+                format!(
+                    "cannot build the host-name scrub rule (rule 9) for {} host name(s) of up to {} \
+                     characters; refusing to scrub without it, so nothing is written",
+                    names.len(),
+                    names.iter().map(|n| n.chars().count()).max().unwrap_or(0)
+                )
+            })?;
+        Ok(Self { re: Some(re) })
     }
 
     /// Replaces every host name of `text` that is not part of a placeholder.
@@ -317,20 +341,35 @@ impl HostMatcher {
 
 /// Scrubs every file of one fixture. `files` are `(relative path, text)` pairs; the result keeps the
 /// paths and is sorted by path.
-pub fn scrub_fixture(files: &[(String, String)], ctx: &ScrubContext) -> Vec<(String, String)> {
+///
+/// # Errors
+///
+/// When rule 9's matcher cannot be built ([`HostMatcher::new`]); no text is scrubbed then.
+pub fn scrub_fixture(
+    files: &[(String, String)],
+    ctx: &ScrubContext,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let hosts = HostMatcher::new(ctx)?;
     let mut sorted: Vec<&(String, String)> = files.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut state = ScrubState::for_fixture(sorted.iter().map(|(_, text)| text.as_str()));
-    let hosts = HostMatcher::new(ctx);
-    sorted
+    Ok(sorted
         .into_iter()
         .map(|(path, text)| (path.clone(), scrub_with_hosts(text, &mut state, &hosts)))
-        .collect()
+        .collect())
 }
 
 /// Applies every rule to one text.
-pub fn scrub_text(text: &str, state: &mut ScrubState, ctx: &ScrubContext) -> String {
-    scrub_with_hosts(text, state, &HostMatcher::new(ctx))
+///
+/// # Errors
+///
+/// When rule 9's matcher cannot be built ([`HostMatcher::new`]).
+pub fn scrub_text(
+    text: &str,
+    state: &mut ScrubState,
+    ctx: &ScrubContext,
+) -> anyhow::Result<String> {
+    Ok(scrub_with_hosts(text, state, &HostMatcher::new(ctx)?))
 }
 
 /// [`scrub_text`] with rule 9's matcher built once per fixture.
@@ -568,7 +607,43 @@ mod tests {
 
     fn scrub_with(text: &str, ctx: &ScrubContext) -> String {
         let files = vec![("capture.jsonl".to_string(), text.to_string())];
-        scrub_fixture(&files, ctx).remove(0).1
+        scrub_fixture(&files, ctx).unwrap().remove(0).1
+    }
+
+    /// A host name long enough to push rule 9's regex over [`HOST_PATTERN_SIZE_LIMIT`]: each
+    /// literal character costs about 80 compiled bytes, so 4096 of them need about 330 KB.
+    fn oversized_host_context() -> ScrubContext {
+        ScrubContext {
+            host_names: vec!["devbox".to_string(), "a".repeat(4_096)],
+        }
+    }
+
+    /// The matcher used to turn a build failure into "no host scrubbing" (`Regex::new(..).ok()`),
+    /// which kept the host names in the fixture. It fails closed now, without naming the hosts.
+    #[test]
+    fn an_unbuildable_host_rule_fails_instead_of_skipping_host_scrubbing() {
+        let ctx = oversized_host_context();
+        let err = format!("{:#}", HostMatcher::new(&ctx).unwrap_err());
+        assert!(
+            err.contains("cannot build the host-name scrub rule")
+                && err.contains("2 host name(s) of up to 4096 characters")
+                && err.contains("size limit"),
+            "{err}"
+        );
+        assert!(!err.contains("devbox"), "{err}");
+        let files = vec![("capture.jsonl".to_string(), "on devbox\n".to_string())];
+        assert!(scrub_fixture(&files, &ctx).is_err());
+        let mut state = ScrubState::for_fixture(["on devbox\n"]);
+        assert!(scrub_text("on devbox\n", &mut state, &ctx).is_err());
+        // The same names under the limit scrub normally.
+        let ok = ScrubContext {
+            host_names: vec!["devbox".to_string(), "a".repeat(255)],
+        };
+        let mut state = ScrubState::for_fixture(["on devbox\n"]);
+        assert_eq!(
+            scrub_text("on devbox\n", &mut state, &ok).unwrap(),
+            "on HOST-1\n"
+        );
     }
 
     const RAW: &str = concat!(
@@ -645,7 +720,7 @@ mod tests {
             ("b.jsonl".to_string(), format!("{other} {id}")),
             ("a.jsonl".to_string(), id.to_string()),
         ];
-        let out = scrub_fixture(&files, &ScrubContext::default());
+        let out = scrub_fixture(&files, &ScrubContext::default()).unwrap();
         assert_eq!(out[0].0, "a.jsonl");
         assert_eq!(out[0].1, "00000000-0000-7000-8000-000000000001");
         assert_eq!(

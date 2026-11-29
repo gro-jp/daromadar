@@ -400,7 +400,10 @@ mod tests {
             "{\n  \"password\":\n    \"hunter2-real-pass\"\n}\n",
         ] {
             let files = vec![("f.jsonl".to_string(), raw.to_string())];
-            let scrubbed = scrub_fixture(&files, &ScrubContext::default()).remove(0).1;
+            let scrubbed = scrub_fixture(&files, &ScrubContext::default())
+                .unwrap()
+                .remove(0)
+                .1;
             let found = check_text("f", &scrubbed, None);
             assert!(found.is_empty(), "{scrubbed:?}: {found:?}");
             for finding in check_text("f", raw, None) {

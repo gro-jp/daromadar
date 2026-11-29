@@ -15,7 +15,8 @@
 //! path, and the `LF` (lines found) and `LH` (lines hit) values are summed per crate, split into the
 //! crate's ordinary files, its `system` module files and the exempt files of
 //! [`super::gates::COVERAGE_EXEMPT_FILES`]. Files outside any `crates/<name>/src/` (xtask, tests,
-//! dependencies) are not attributed. A record without `LF`/`LH` counts its `DA` lines instead.
+//! dependencies) are not attributed. A record without `LF`/`LH` counts its `DA` lines instead. A
+//! record with more lines hit than found is malformed and fails the parse.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -60,9 +61,10 @@ impl Lines {
     }
 
     /// True when coverage is at least `tenths` tenths of a percent, computed exactly in integers
-    /// (`hit / found >= tenths / 1000`). False without lines.
+    /// (`hit / found >= tenths / 1000`). False without lines. Like [`Self::tenths`], it counts at
+    /// most `found` hit lines, so the two always agree ([`parse`] rejects `LH` above `LF`).
     pub fn at_least(self, tenths: u64) -> bool {
-        self.found > 0 && self.hit * 1_000 >= tenths * self.found
+        self.found > 0 && self.hit.min(self.found) * 1_000 >= tenths * self.found
     }
 
     /// Coverage as `97.24%` (two decimals, rounded down), or `-` without lines.
@@ -87,7 +89,9 @@ pub struct FileRecord {
 ///
 /// # Errors
 ///
-/// A record that is not terminated, a data line outside a record, or an unparsable number.
+/// A record that is not terminated, a data line outside a record, an unparsable number, or a
+/// record that claims more lines hit than found (`LH` above `LF`), which would otherwise count as
+/// more than 100 % covered.
 pub fn parse(text: &str) -> anyhow::Result<Vec<FileRecord>> {
     let mut records = Vec::new();
     let mut open: Option<OpenRecord> = None;
@@ -108,7 +112,7 @@ pub fn parse(text: &str) -> anyhow::Result<Vec<FileRecord>> {
             let record = open
                 .take()
                 .with_context(|| format!("{}: end_of_record without SF", at()))?;
-            records.push(record.finish());
+            records.push(record.finish().with_context(at)?);
             continue;
         }
         let Some(record) = open.as_mut() else {
@@ -156,14 +160,28 @@ impl OpenRecord {
         }
     }
 
-    fn finish(self) -> FileRecord {
-        FileRecord {
-            path: self.path,
-            lines: Lines {
-                found: self.lf.unwrap_or(self.da.found),
-                hit: self.lh.unwrap_or(self.da.hit),
-            },
+    /// The finished record.
+    ///
+    /// # Errors
+    ///
+    /// When more lines are hit than found: a malformed report must fail the gate, not pass it.
+    fn finish(self) -> anyhow::Result<FileRecord> {
+        let lines = Lines {
+            found: self.lf.unwrap_or(self.da.found),
+            hit: self.lh.unwrap_or(self.da.hit),
+        };
+        if lines.hit > lines.found {
+            bail!(
+                "LCOV record for {} has {} lines hit (LH) but only {} found (LF)",
+                self.path,
+                lines.hit,
+                lines.found
+            );
         }
+        Ok(FileRecord {
+            path: self.path,
+            lines,
+        })
     }
 }
 
@@ -310,6 +328,36 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad:?} must not parse");
         }
+    }
+
+    /// `LH` above `LF` would pass any gate (`at_least` used to compare the raw values); the record
+    /// is rejected instead, naming the file, wherever the two counts come from.
+    #[test]
+    fn more_lines_hit_than_found_is_rejected() {
+        for bad in [
+            "SF:/a.rs\nLF:10\nLH:11\nend_of_record\n",
+            "SF:/a.rs\nLF:0\nLH:1\nend_of_record\n",
+            // LF given, LH counted from DA lines.
+            "SF:/a.rs\nDA:1,1\nDA:2,1\nLF:1\nend_of_record\n",
+            // LH given, LF counted from DA lines.
+            "SF:/a.rs\nDA:1,0\nLH:2\nend_of_record\n",
+        ] {
+            let err = format!("{:#}", parse(bad).unwrap_err());
+            assert!(
+                err.contains("/a.rs") && err.contains("lines hit (LH)"),
+                "{bad:?}: {err}"
+            );
+        }
+        // Exactly all lines hit is fine.
+        assert_eq!(
+            parse("SF:/a.rs\nLF:3\nLH:3\nend_of_record\n").unwrap()[0].lines,
+            Lines { found: 3, hit: 3 }
+        );
+        // Every coverage method of `Lines` counts at most `found` hit lines.
+        let over = Lines { found: 10, hit: 20 };
+        assert_eq!(over.tenths(), Some(1_000));
+        assert!(over.at_least(1_000));
+        assert!(!over.at_least(1_001));
     }
 
     #[test]

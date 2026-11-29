@@ -210,8 +210,9 @@ fn is_hidden(path: &Path, base: &Path) -> bool {
 ///
 /// # Errors
 ///
-/// Fails when `meta.toml` is not valid UTF-8 TOML, or a file is neither UTF-8 nor an image: such a
-/// file cannot be scrubbed, and copying it would copy every secret in it.
+/// Fails when `meta.toml` is not valid UTF-8 TOML, a file is neither UTF-8 nor an image (such a
+/// file cannot be scrubbed, and copying it would copy every secret in it), or the host-name rule
+/// cannot be built for `ctx` ([`scrub::HostMatcher::new`]).
 fn scrub_files(files: &[FixtureFile], ctx: &ScrubContext) -> anyhow::Result<Vec<FixtureFile>> {
     let paths: BTreeMap<&str, &Path> = files
         .iter()
@@ -239,7 +240,7 @@ fn scrub_files(files: &[FixtureFile], ctx: &ScrubContext) -> anyhow::Result<Vec<
             }
         }
     }
-    for (rel, text) in scrub_fixture(&texts, ctx) {
+    for (rel, text) in scrub_fixture(&texts, ctx)? {
         let rel_path = paths
             .get(rel.as_str())
             .map(|p| p.to_path_buf())
@@ -293,7 +294,8 @@ fn stamp_scrub_version(meta: &str) -> anyhow::Result<String> {
 ///
 /// # Errors
 ///
-/// Fails when `out` exists and is not empty, equals `raw`, or a file cannot be read or written.
+/// Fails when `out` exists and is not empty, equals `raw`, a file cannot be read, scrubbed (see
+/// [`scrub_files`]) or written. Every file is scrubbed before the first one is written.
 pub fn scrub_into(raw: &Path, out: &Path, ctx: &ScrubContext) -> anyhow::Result<usize> {
     if raw == out {
         bail!(
@@ -326,7 +328,8 @@ pub fn scrub_into(raw: &Path, out: &Path, ctx: &ScrubContext) -> anyhow::Result<
 ///
 /// # Errors
 ///
-/// Fails when a file cannot be read or written.
+/// Fails when a file cannot be read, scrubbed (see [`scrub_files`]) or written. Every file is
+/// scrubbed before the first one is rewritten.
 pub fn scrub_in_place(dir: &Path, ctx: &ScrubContext) -> anyhow::Result<usize> {
     let files = read_tree(dir)?;
     let scrubbed = scrub_files(&files, ctx)?;
@@ -639,6 +642,29 @@ mod tests {
         let empty = base.join("empty");
         fs::create_dir_all(&empty).unwrap();
         assert!(scrub_into(&empty, &base.join("out2"), &ScrubContext::default()).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// `fixtures scrub` fails with a clear message, and writes nothing, when the host-name rule
+    /// cannot be built: a 4096-character host name pushes its regex over the size limit.
+    #[test]
+    fn scrub_fails_closed_when_the_host_rule_cannot_be_built() {
+        let base = temp("host-rule");
+        let (raw, out) = (base.join("raw"), base.join("out"));
+        fs::create_dir_all(&raw).unwrap();
+        raw_capture(&raw);
+        let ctx = ScrubContext {
+            host_names: vec!["a".repeat(4_096)],
+        };
+        let err = format!("{:#}", scrub_into(&raw, &out, &ctx).unwrap_err());
+        assert!(
+            err.contains("cannot build the host-name scrub rule") && err.contains("size limit"),
+            "{err}"
+        );
+        assert!(!out.exists());
+        let before = read_tree(&raw).unwrap();
+        assert!(scrub_in_place(&raw, &ctx).is_err());
+        assert_eq!(read_tree(&raw).unwrap(), before);
         let _ = fs::remove_dir_all(&base);
     }
 

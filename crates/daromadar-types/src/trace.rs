@@ -5,43 +5,73 @@
 //! sandbox). Spec 08 §12.2 fixes `trace_id = run_id` (16 bytes), so one run is one trace.
 //! Stored and logged as lowercase hex (spec 13: `^[0-9a-f]{32}$` / `^[0-9a-f]{16}$`).
 //!
+//! W3C trace context treats an all-zero trace id or span id as invalid, so [`TraceId`] and
+//! [`SpanId`] cannot hold one: their constructors reject it, exactly as parsing and
+//! deserialization do. Every value that exists therefore serializes to a form that parses back.
+//!
 //! ```
-//! use daromadar_types::trace::{SpanId, TraceContext, TraceId};
-//! let ctx = TraceContext::new(TraceId::from_bytes([1; 16]), SpanId::from_bytes([2; 8]), true);
+//! use daromadar_types::trace::{ParseTraceError, SpanId, TraceContext, TraceId};
+//! let ctx = TraceContext::new(TraceId::try_from([1; 16])?, SpanId::try_from([2; 8])?, true);
 //! let header = ctx.to_traceparent();
 //! assert_eq!(header, "00-01010101010101010101010101010101-0202020202020202-01");
-//! assert_eq!(TraceContext::parse_traceparent(&header).unwrap(), ctx);
+//! assert_eq!(TraceContext::parse_traceparent(&header)?, ctx);
+//! assert_eq!(TraceId::try_from([0; 16]), Err(ParseTraceError));
+//! # Ok::<(), ParseTraceError>(())
 //! ```
 
 use crate::hex;
 use std::fmt;
 use std::str::FromStr;
 
-/// A text that is not a valid trace id, span id or `traceparent` header.
+/// A text or byte array that is not a valid trace id, span id or `traceparent` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("invalid trace context: expected lowercase hex ids that are not all zero")]
 pub struct ParseTraceError;
 
+/// `true` when some byte is non-zero (W3C: an all-zero id is invalid).
+const fn any_non_zero(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 macro_rules! hex_id {
     ($(#[$meta:meta])* $name:ident, $len:literal) => {
         $(#[$meta])*
+        ///
+        /// Never all zero: [`Self::from_bytes`], [`TryFrom`], [`FromStr`] and deserialization all
+        /// reject the all-zero id.
         #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub struct $name([u8; $len]);
 
         impl $name {
-            /// Wraps raw bytes.
-            pub const fn from_bytes(bytes: [u8; $len]) -> Self {
-                Self(bytes)
+            /// Wraps raw bytes; `None` for the all-zero id, which W3C trace context treats as
+            /// invalid.
+            pub const fn from_bytes(bytes: [u8; $len]) -> Option<Self> {
+                if any_non_zero(&bytes) {
+                    Some(Self(bytes))
+                } else {
+                    None
+                }
             }
 
-            /// The raw bytes.
+            /// The raw bytes (never all zero).
             pub const fn to_bytes(self) -> [u8; $len] {
                 self.0
             }
+        }
 
-            /// `false` for the all-zero id, which W3C trace context treats as invalid.
-            pub fn is_valid(&self) -> bool {
-                self.0.iter().any(|b| *b != 0)
+        impl TryFrom<[u8; $len]> for $name {
+            type Error = ParseTraceError;
+
+            /// Like [`Self::from_bytes`], with an error for the all-zero id.
+            fn try_from(bytes: [u8; $len]) -> Result<Self, Self::Error> {
+                Self::from_bytes(bytes).ok_or(ParseTraceError)
             }
         }
 
@@ -63,8 +93,7 @@ macro_rules! hex_id {
             /// Strict: exactly the lowercase hex form, not all zero.
             fn from_str(s: &str) -> Result<Self, Self::Err> {
                 hex::decode_lower::<$len>(s)
-                    .map(Self)
-                    .filter(Self::is_valid)
+                    .and_then(Self::from_bytes)
                     .ok_or(ParseTraceError)
             }
         }
@@ -96,13 +125,17 @@ hex_id!(
 );
 
 impl TraceId {
-    /// The trace id of a run: the run id's 16 bytes (spec 08 §12.2).
-    pub const fn from_uuid(uuid: uuid::Uuid) -> Self {
-        Self(uuid.into_bytes())
+    /// The trace id of a run: the run id's 16 bytes (spec 08 §12.2); `None` for the nil UUID,
+    /// whose bytes are all zero.
+    pub const fn from_uuid(uuid: uuid::Uuid) -> Option<Self> {
+        Self::from_bytes(uuid.into_bytes())
     }
 }
 
 /// The W3C trace-context triple: which trace, which parent span, and whether it is sampled.
+///
+/// Always valid: its ids cannot be all zero, so it serializes, deserializes and goes through
+/// `traceparent` without loss.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct TraceContext {
     /// The trace (for daromadar: the run id's bytes).
@@ -121,11 +154,6 @@ impl TraceContext {
             span_id,
             sampled,
         }
-    }
-
-    /// `true` when both ids are non-zero.
-    pub fn is_valid(&self) -> bool {
-        self.trace_id.is_valid() && self.span_id.is_valid()
     }
 
     /// The W3C `traceparent` header value: `00-<trace id>-<span id>-<flags>`.
@@ -158,18 +186,19 @@ impl TraceContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn ctx(sampled: bool) -> TraceContext {
         TraceContext::new(
-            TraceId::from_bytes([0xab; 16]),
-            SpanId::from_bytes([0x0c; 8]),
+            TraceId::try_from([0xab; 16]).unwrap(),
+            SpanId::try_from([0x0c; 8]).unwrap(),
             sampled,
         )
     }
 
     #[test]
     fn hex_forms() {
-        let t = TraceId::from_bytes([0xab; 16]);
+        let t = TraceId::try_from([0xab; 16]).unwrap();
         assert_eq!(t.to_string(), "ab".repeat(16));
         assert_eq!(format!("{t:?}"), format!("TraceId({})", "ab".repeat(16)));
         assert_eq!("ab".repeat(16).parse::<TraceId>().unwrap(), t);
@@ -183,11 +212,31 @@ mod tests {
         assert_eq!("ab".parse::<SpanId>(), Err(ParseTraceError));
     }
 
+    /// An all-zero id serialized fine but failed to deserialize; now it cannot be built at all.
+    #[test]
+    fn zero_ids_are_rejected_at_construction() {
+        assert_eq!(TraceId::from_bytes([0; 16]), None);
+        assert_eq!(SpanId::from_bytes([0; 8]), None);
+        assert_eq!(TraceId::try_from([0; 16]), Err(ParseTraceError));
+        assert_eq!(SpanId::try_from([0; 8]), Err(ParseTraceError));
+        assert_eq!(TraceId::from_uuid(uuid::Uuid::nil()), None);
+        // One non-zero byte anywhere is enough.
+        let mut last = [0; 16];
+        last[15] = 1;
+        assert_eq!(TraceId::from_bytes(last).map(TraceId::to_bytes), Some(last));
+        assert!(SpanId::from_bytes([0, 0, 0, 0, 0, 0, 0, 1]).is_some());
+        // The serde form of an all-zero id is refused too.
+        let zeros = serde_json::json!({"trace_id": "0".repeat(32), "span_id": "0c".repeat(8), "sampled": true});
+        assert!(serde_json::from_value::<TraceContext>(zeros).is_err());
+        let zeros = serde_json::json!({"trace_id": "ab".repeat(16), "span_id": "0".repeat(16), "sampled": true});
+        assert!(serde_json::from_value::<TraceContext>(zeros).is_err());
+    }
+
     #[test]
     fn trace_id_of_run() {
         let uuid = uuid::Uuid::from_u128(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
         assert_eq!(
-            TraceId::from_uuid(uuid).to_string(),
+            TraceId::from_uuid(uuid).unwrap().to_string(),
             "0102030405060708090a0b0c0d0e0f10"
         );
     }
@@ -196,7 +245,6 @@ mod tests {
     fn traceparent_round_trip() {
         for sampled in [true, false] {
             let c = ctx(sampled);
-            assert!(c.is_valid());
             assert_eq!(
                 TraceContext::parse_traceparent(&c.to_traceparent()).unwrap(),
                 c
@@ -227,12 +275,6 @@ mod tests {
                 "{bad}"
             );
         }
-        let invalid = TraceContext::new(
-            TraceId::from_bytes([0; 16]),
-            SpanId::from_bytes([1; 8]),
-            true,
-        );
-        assert!(!invalid.is_valid());
         assert!(ParseTraceError.to_string().contains("lowercase hex"));
     }
 
@@ -246,5 +288,30 @@ mod tests {
         );
         assert_eq!(serde_json::from_value::<TraceContext>(json).unwrap(), c);
         assert!(serde_json::from_str::<SpanId>("\"zz\"").is_err());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+        /// Construction and parsing agree, and every context that can be built round-trips
+        /// through serde_json and `traceparent`. Zero ids are drawn often enough to be covered.
+        #[test]
+        fn every_constructible_context_round_trips(
+            trace in prop_oneof![Just([0u8; 16]), any::<[u8; 16]>()],
+            span in prop_oneof![Just([0u8; 8]), any::<[u8; 8]>()],
+            sampled in any::<bool>(),
+        ) {
+            let trace_id = TraceId::from_bytes(trace);
+            let span_id = SpanId::from_bytes(span);
+            prop_assert_eq!(trace_id.is_some(), trace.iter().any(|b| *b != 0));
+            prop_assert_eq!(span_id.is_some(), span.iter().any(|b| *b != 0));
+            prop_assert_eq!(hex::encode(&trace).parse::<TraceId>().ok(), trace_id);
+            prop_assert_eq!(hex::encode(&span).parse::<SpanId>().ok(), span_id);
+            if let (Some(trace_id), Some(span_id)) = (trace_id, span_id) {
+                let c = TraceContext::new(trace_id, span_id, sampled);
+                let json = serde_json::to_string(&c).unwrap();
+                prop_assert_eq!(serde_json::from_str::<TraceContext>(&json).unwrap(), c);
+                prop_assert_eq!(TraceContext::parse_traceparent(&c.to_traceparent()).unwrap(), c);
+            }
+        }
     }
 }

@@ -65,9 +65,21 @@ impl<T: Entropy + ?Sized> Entropy for Arc<T> {
     }
 }
 
-/// An [`IdGen`] that builds UUIDv7 from an injected [`Clock`] and [`Entropy`]: the 48-bit
-/// timestamp from `clock.now_ms()` (clamped to 0 before the epoch) and 74 random bits from
-/// `entropy`. Deterministic whenever its sources are.
+/// An [`IdGen`] that builds monotonic UUIDv7 from an injected [`Clock`] and [`Entropy`], following
+/// RFC 9562 §6.2 method 1 (a fixed-length counter). Deterministic whenever its sources are.
+///
+/// Layout after the version and variant bits: the 48-bit `unix_ts_ms`, a 42-bit counter (the 12
+/// bits of `rand_a` and the top 30 bits of `rand_b`), and 32 random bits. Every id is strictly
+/// greater than the one before it from the same generator (clones share the state):
+///
+/// - the timestamp is `clock.now_ms()`, clamped to 0 before the epoch and to the 48-bit maximum;
+/// - when it is later than the last id's, the counter is reseeded with 41 random bits (its top bit
+///   stays 0, so at least 2⁴¹ ids fit in that millisecond before it overflows);
+/// - when it is the same or earlier (the clock went backwards), the last id's timestamp is kept
+///   and the counter is incremented;
+/// - when the counter overflows, the timestamp runs one millisecond ahead of the last one and the
+///   counter is reseeded (RFC 9562 §6.2, counter rollover handling). At the 48-bit maximum
+///   timestamp (the year 10889) the timestamp cannot run ahead, so order is no longer guaranteed.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -78,19 +90,84 @@ impl<T: Entropy + ?Sized> Entropy for Arc<T> {
 /// impl Entropy for Zeros { fn fill(&self, buf: &mut [u8]) { buf.fill(0) } }
 ///
 /// let ids = V7IdGen::new(Arc::new(Fixed), Arc::new(Zeros));
-/// let id = ids.new_id();
-/// assert_eq!(id.get_version_num(), 7);
+/// let (a, b) = (ids.new_id(), ids.new_id());
+/// assert_eq!(a.get_version_num(), 7);
+/// assert!(a < b, "ids of the same millisecond are ordered");
 /// ```
 #[derive(Clone)]
 pub struct V7IdGen {
     clock: Arc<dyn Clock>,
     entropy: Arc<dyn Entropy>,
+    /// The last id's timestamp and counter; `None` before the first id.
+    last: Arc<std::sync::Mutex<Option<V7State>>>,
 }
+
+/// The timestamp and counter of one id, shared by a [`V7IdGen`] and its clones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct V7State {
+    /// `unix_ts_ms`.
+    ms: u64,
+    /// The 42-bit counter.
+    counter: u64,
+}
+
+/// The largest 48-bit `unix_ts_ms`.
+const V7_MAX_MS: u64 = (1 << 48) - 1;
+/// Bits of `rand_a`, the counter's high part.
+const V7_RAND_A_BITS: u32 = 12;
+/// Bits of the counter in `rand_b`, below `rand_a`'s part.
+const V7_COUNTER_LOW_BITS: u32 = 30;
+/// The largest counter value; one more overflows.
+const V7_COUNTER_MAX: u64 = (1 << (V7_RAND_A_BITS + V7_COUNTER_LOW_BITS)) - 1;
+/// A reseeded counter takes 41 random bits, so its top bit is 0 (RFC 9562 §6.2 rollover guard).
+const V7_SEED_MASK: u64 = V7_COUNTER_MAX >> 1;
+/// The random bits of `rand_b` below the counter, fresh in every id.
+const V7_TAIL_BITS: u32 = 32;
 
 impl V7IdGen {
     /// An id generator over the given clock and entropy source.
     pub fn new(clock: Arc<dyn Clock>, entropy: Arc<dyn Entropy>) -> Self {
-        Self { clock, entropy }
+        Self {
+            clock,
+            entropy,
+            last: Arc::default(),
+        }
+    }
+
+    /// The timestamp and counter of the id after `last` at clock reading `now_ms`; `seed` becomes
+    /// the counter whenever it starts over.
+    fn advance(last: Option<V7State>, now_ms: u64, seed: u64) -> V7State {
+        match last {
+            // Same millisecond, or the clock went backwards: keep the timestamp, count up.
+            Some(last) if now_ms <= last.ms && last.counter < V7_COUNTER_MAX => V7State {
+                ms: last.ms,
+                counter: last.counter + 1,
+            },
+            // The counter overflowed: run one millisecond ahead of the last id.
+            Some(last) if now_ms <= last.ms => V7State {
+                ms: last.ms.saturating_add(1).min(V7_MAX_MS),
+                counter: seed,
+            },
+            // The first id, or a later millisecond.
+            _ => V7State {
+                ms: now_ms,
+                counter: seed,
+            },
+        }
+    }
+
+    /// The UUIDv7 with these fields (RFC 9562 §5.7: version `0b0111`, variant `0b10`).
+    fn encode(state: V7State, tail: u32) -> uuid::Uuid {
+        let rand_a = u128::from(state.counter >> V7_COUNTER_LOW_BITS);
+        let counter_low = u128::from(state.counter & ((1 << V7_COUNTER_LOW_BITS) - 1));
+        uuid::Uuid::from_u128(
+            (u128::from(state.ms) << 80)
+                | (0x7_u128 << 76)
+                | (rand_a << 64)
+                | (0b10_u128 << 62)
+                | (counter_low << V7_TAIL_BITS)
+                | u128::from(tail),
+        )
     }
 }
 
@@ -102,10 +179,23 @@ impl std::fmt::Debug for V7IdGen {
 
 impl IdGen for V7IdGen {
     fn new_id(&self) -> uuid::Uuid {
-        let ms = u64::try_from(self.clock.now_ms()).unwrap_or(0);
+        let now_ms = u64::try_from(self.clock.now_ms())
+            .unwrap_or(0)
+            .min(V7_MAX_MS);
+        // Six bytes for a counter seed (used only when the counter starts over), four for the tail.
         let mut random = [0u8; 10];
         self.entropy.fill(&mut random);
-        uuid::Builder::from_unix_timestamp_millis(ms, &random).into_uuid()
+        let [s0, s1, s2, s3, s4, s5, t0, t1, t2, t3] = random;
+        let seed = u64::from_be_bytes([0, 0, s0, s1, s2, s3, s4, s5]) & V7_SEED_MASK;
+        let tail = u32::from_be_bytes([t0, t1, t2, t3]);
+        // The state is two integers that are always consistent, so a poisoned lock is still usable.
+        let mut last = self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = Self::advance(*last, now_ms, seed);
+        *last = Some(next);
+        Self::encode(next, tail)
     }
 }
 
@@ -347,13 +437,147 @@ mod tests {
         clock.advance_ms(1);
         let b = ids.new_id();
         assert_eq!(a.get_version_num(), 7);
+        assert_eq!(a.get_variant(), uuid::Variant::RFC4122);
         assert!(a < b);
         let (secs, _) = a.get_timestamp().unwrap().to_unix();
         assert_eq!(secs, 1_767_225_600);
-        // before the epoch the timestamp is clamped to 0
-        clock.set_ms(-5);
-        let (secs, nanos) = ids.new_id().get_timestamp().unwrap().to_unix();
+        assert_eq!(ms_of(b), 1_767_225_600_001);
+        // Before the epoch the timestamp is clamped to 0, beyond 48 bits to the maximum (fresh
+        // generators: after an earlier id, a smaller reading keeps that id's timestamp).
+        let before = V7IdGen::new(
+            Arc::new(SimulatedClock::new(-5)),
+            Arc::new(SeededEntropy::new(5)),
+        );
+        let (secs, nanos) = before.new_id().get_timestamp().unwrap().to_unix();
         assert_eq!((secs, nanos), (0, 0));
+        let beyond = V7IdGen::new(
+            Arc::new(SimulatedClock::new(i64::MAX)),
+            Arc::new(SeededEntropy::new(5)),
+        );
+        assert_eq!(ms_of(beyond.new_id()), V7_MAX_MS);
         assert_eq!(format!("{:?}", ids.clone()), "V7IdGen { .. }");
+    }
+
+    /// `unix_ts_ms` of a UUIDv7.
+    fn ms_of(id: uuid::Uuid) -> u64 {
+        u64::try_from(id.as_u128() >> 80).unwrap()
+    }
+
+    /// The 42-bit counter of an id from [`V7IdGen`]: `rand_a`, then the top 30 bits of `rand_b`.
+    fn counter_of(id: uuid::Uuid) -> u64 {
+        let value = id.as_u128();
+        let rand_a = u64::try_from((value >> 64) & 0xfff).unwrap();
+        let low = u64::try_from((value >> 32) & 0x3fff_ffff).unwrap();
+        (rand_a << 30) | low
+    }
+
+    /// Entropy whose bytes go down with every call (all `0xff`, then all `0xfe`, …): fresh random
+    /// bits per id would order the second id of a millisecond before the first.
+    #[derive(Debug)]
+    struct Descending(std::sync::atomic::AtomicU8);
+
+    impl Entropy for Descending {
+        fn fill(&self, buf: &mut [u8]) {
+            let byte = self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            buf.fill(byte);
+        }
+    }
+
+    #[test]
+    fn v7_ids_of_one_millisecond_strictly_increase() {
+        const T: i64 = 1_767_225_600_000;
+        let ids = V7IdGen::new(
+            Arc::new(SimulatedClock::new(T)),
+            Arc::new(Descending(0xff.into())),
+        );
+        let first = ids.new_id();
+        let second = ids.new_id();
+        assert!(first < second, "{first} must sort before {second}");
+        // The seed keeps the counter's top bit 0; the tail is the call's own random bits.
+        assert_eq!(counter_of(first), V7_SEED_MASK);
+        assert_eq!(counter_of(second), V7_SEED_MASK + 1);
+        assert_eq!(first.as_u128() & 0xffff_ffff, 0xffff_ffff);
+        assert_eq!(second.as_u128() & 0xffff_ffff, 0xfefe_fefe);
+        // Many ids of one millisecond: one timestamp, counter + 1 each, strictly increasing.
+        let ids = V7IdGen::new(
+            Arc::new(SimulatedClock::new(T)),
+            Arc::new(SeededEntropy::new(11)),
+        );
+        let all: Vec<uuid::Uuid> = (0..1_000).map(|_| ids.new_id()).collect();
+        for pair in all.windows(2) {
+            assert!(pair[0] < pair[1]);
+            assert_eq!(ms_of(pair[1]), u64::try_from(T).unwrap());
+            assert_eq!(counter_of(pair[1]), counter_of(pair[0]) + 1);
+            assert_eq!(pair[1].get_version_num(), 7);
+            assert_eq!(pair[1].get_variant(), uuid::Variant::RFC4122);
+        }
+        // Deterministic: the same sources give the same ids; clones share the sequence.
+        let again = V7IdGen::new(
+            Arc::new(SimulatedClock::new(T)),
+            Arc::new(SeededEntropy::new(11)),
+        );
+        assert_eq!(again.new_id(), all[0]);
+        let clone = again.clone();
+        assert_eq!(clone.new_id(), all[1]);
+        assert_eq!(again.new_id(), all[2]);
+    }
+
+    #[test]
+    fn v7_ids_increase_when_the_clock_goes_backwards() {
+        const T: u64 = 1_767_225_600_000;
+        let clock = Arc::new(SimulatedClock::new(i64::try_from(T).unwrap()));
+        let ids = V7IdGen::new(clock.clone(), Arc::new(Descending(0xff.into())));
+        let a = ids.new_id();
+        clock.set_ms(i64::try_from(T).unwrap() - 1_000);
+        let b = ids.new_id();
+        clock.set_ms(-1);
+        let c = ids.new_id();
+        assert!(a < b && b < c, "{a} {b} {c}");
+        assert_eq!((ms_of(b), ms_of(c)), (T, T));
+        assert_eq!(counter_of(c), counter_of(a) + 2);
+        // Once the clock passes the last timestamp, its reading is used again.
+        clock.set_ms(i64::try_from(T).unwrap() + 1);
+        let d = ids.new_id();
+        assert!(c < d);
+        assert_eq!(ms_of(d), T + 1);
+    }
+
+    #[test]
+    fn v7_counter_overflow_runs_the_timestamp_one_millisecond_ahead() {
+        const T: u64 = 1_767_225_600_000;
+        let clock = Arc::new(SimulatedClock::new(i64::try_from(T).unwrap()));
+        let ids = V7IdGen::new(clock.clone(), Arc::new(SeededEntropy::new(3)));
+        *ids.last.lock().unwrap() = Some(V7State {
+            ms: T,
+            counter: V7_COUNTER_MAX - 1,
+        });
+        let at_max = ids.new_id();
+        assert_eq!((ms_of(at_max), counter_of(at_max)), (T, V7_COUNTER_MAX));
+        // The next id of the same millisecond overflows: one ms ahead, counter reseeded.
+        let ahead = ids.new_id();
+        assert!(at_max < ahead);
+        assert_eq!(ms_of(ahead), T + 1);
+        assert!(counter_of(ahead) <= V7_SEED_MASK);
+        // The clock has not caught up yet, so the ids stay on the timestamp ahead.
+        let next = ids.new_id();
+        assert!(ahead < next);
+        assert_eq!(ms_of(next), T + 1);
+        assert_eq!(counter_of(next), counter_of(ahead) + 1);
+        clock.set_ms(i64::try_from(T).unwrap() + 2);
+        let later = ids.new_id();
+        assert!(next < later);
+        assert_eq!(ms_of(later), T + 2);
+        // At the largest 48-bit timestamp there is nowhere ahead to go: the timestamp saturates.
+        let full = Some(V7State {
+            ms: V7_MAX_MS,
+            counter: V7_COUNTER_MAX,
+        });
+        assert_eq!(
+            V7IdGen::advance(full, V7_MAX_MS, 7),
+            V7State {
+                ms: V7_MAX_MS,
+                counter: 7
+            }
+        );
     }
 }
