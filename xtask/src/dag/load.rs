@@ -22,16 +22,14 @@ use super::model::{
 };
 use super::rules::text::REGISTRY_CALL;
 
-/// The repository root: the parent of the `xtask` crate directory.
+/// The repository root: the parent of the `xtask` crate directory of the workspace xtask was
+/// started in ([`crate::root::workspace_root`]).
 ///
 /// # Errors
 ///
-/// Fails if the compile-time manifest directory has no parent (never for this repository layout).
+/// Never; the `Result` keeps the callers' signature.
 pub fn workspace_root() -> anyhow::Result<PathBuf> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(Path::to_path_buf)
-        .context("xtask's manifest directory has no parent")
+    Ok(crate::root::workspace_root())
 }
 
 /// The `cargo` to run: the one that started xtask (`$CARGO`), else `cargo` from `PATH`.

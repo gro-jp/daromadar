@@ -33,6 +33,7 @@ pub mod it;
 pub mod lint_deploy;
 pub mod output;
 pub mod probes;
+pub mod root;
 pub mod schema_snapshot;
 pub mod test_budget;
 pub mod tools;

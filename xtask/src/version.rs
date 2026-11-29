@@ -789,12 +789,9 @@ fn cargo_program() -> OsString {
     std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"))
 }
 
-/// The repository root: the parent of this crate's directory.
+/// The repository root ([`crate::root::workspace_root`]).
 fn workspace_root() -> anyhow::Result<PathBuf> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(Path::to_path_buf)
-        .context("xtask's manifest directory has no parent")
+    Ok(crate::root::workspace_root())
 }
 
 /// Whether `set-version` writes the real checkout. Unit-test builds never do: the lib.rs command

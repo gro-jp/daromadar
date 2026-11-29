@@ -158,12 +158,9 @@ pub fn list_lines(registry: &Registry) -> Vec<String> {
     lines
 }
 
-/// The repository root: the parent of this crate's directory.
+/// The repository root ([`crate::root::workspace_root`]).
 fn workspace_root() -> anyhow::Result<PathBuf> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(Path::to_path_buf)
-        .context("xtask's manifest directory has no parent")
+    Ok(crate::root::workspace_root())
 }
 
 /// Runs a probe action.
