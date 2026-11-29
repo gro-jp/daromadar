@@ -1,0 +1,170 @@
+{
+  "rule": "R8: test and dev features (test-util, testkit, mock, dev-tools, scripted-cli) stay off shipped builds: (a) not on [dependencies]/[build-dependencies] entries, (b) dep/<test feature> only from a test feature, (c) never reached from default, (d) tijori-core/reveal enabled only by tijori-cli and absent from every daromadar-* closure",
+  "cases": [
+    {
+      "name": "(a) test-util on a normal edge fails",
+      "expect": ["R8"],
+      "members": [
+        { "name": "daromadar-runtime", "deps": [{ "name": "daromadar-memory", "features": ["test-util"] }] },
+        { "name": "daromadar-memory", "features": { "test-util": [] } }
+      ]
+    },
+    {
+      "name": "(a) testkit on a normal edge fails",
+      "expect": ["R8"],
+      "members": [
+        { "name": "daromadar-memory", "deps": [{ "name": "silsila-core", "features": ["testkit"] }] },
+        { "name": "silsila-core", "features": { "testkit": [] } }
+      ]
+    },
+    {
+      "name": "(a) a test feature of an external crate on a build edge fails",
+      "expect": ["R8"],
+      "members": [{ "name": "zaamin-core", "deps": [{ "name": "tokio", "kind": "build", "features": ["test-util"] }] }]
+    },
+    {
+      "name": "(a) test features on dev edges pass",
+      "expect": [],
+      "members": [
+        { "name": "zaamin-core", "deps": [{ "name": "tokio", "kind": "dev", "features": ["test-util"] }] }
+      ]
+    },
+    {
+      "name": "(c) a default feature reaching dev-tools fails",
+      "expect": ["R8"],
+      "members": [
+        {
+          "name": "daromadar-daemon",
+          "deps": [{ "name": "daromadar-tools" }],
+          "features": { "default": ["extras"], "extras": ["dev-tools"], "dev-tools": ["daromadar-tools/dev-tools"] }
+        },
+        { "name": "daromadar-tools", "features": { "dev-tools": [] } }
+      ]
+    },
+    {
+      "name": "(c) a default feature of daromadar-cli reaching scripted-cli fails",
+      "expect": ["R8"],
+      "members": [{ "name": "daromadar-cli", "features": { "default": ["scripted-cli"], "scripted-cli": [] } }]
+    },
+    {
+      "name": "(b) foo = [daromadar-sandbox/mock] fails",
+      "expect": ["R8"],
+      "members": [
+        { "name": "daromadar-tools", "deps": [{ "name": "daromadar-sandbox" }], "features": { "foo": ["daromadar-sandbox/mock"] } },
+        { "name": "daromadar-sandbox", "features": { "mock": [] } }
+      ]
+    },
+    {
+      "name": "(b) bar = [daromadar-console?/test-util] fails",
+      "expect": ["R8"],
+      "members": [
+        {
+          "name": "daromadar-daemon",
+          "deps": [{ "name": "daromadar-console" }],
+          "features": { "bar": ["daromadar-console?/test-util"] }
+        },
+        { "name": "daromadar-console", "features": { "test-util": [] } }
+      ]
+    },
+    {
+      "name": "(b) a test feature forwarding a test feature passes",
+      "expect": [],
+      "members": [
+        {
+          "name": "daromadar-daemon",
+          "deps": [{ "name": "daromadar-tools" }, { "name": "daromadar-policy" }],
+          "features": { "dev-tools": ["daromadar-tools/dev-tools", "daromadar-policy/dev-tools"], "age": ["tijori-core/age"] }
+        },
+        { "name": "daromadar-tools", "features": { "dev-tools": [] } },
+        { "name": "daromadar-policy", "features": { "dev-tools": [] } }
+      ]
+    },
+    {
+      "name": "(a) tijori-cli enabling tijori-core/testkit on a normal edge fails",
+      "expect": ["R8"],
+      "members": [
+        { "name": "tijori-cli", "deps": [{ "name": "tijori-core", "features": ["age", "testkit"] }] },
+        { "name": "tijori-core", "features": { "age": [], "testkit": [], "reveal": [] } }
+      ]
+    },
+    {
+      "name": "tijori-cli enabling tijori-core/age passes",
+      "expect": [],
+      "members": [
+        { "name": "tijori-cli", "deps": [{ "name": "tijori-core", "features": ["age", "fs"] }] },
+        { "name": "tijori-core", "features": { "age": [], "fs": [], "reveal": [] } }
+      ]
+    },
+    {
+      "name": "(d) tijori-cli enabling tijori-core/reveal passes",
+      "expect": [],
+      "members": [
+        { "name": "tijori-cli", "deps": [{ "name": "tijori-core", "features": ["age", "fs", "reveal"] }], "features": { "default": ["vault-reveal"], "vault-reveal": ["tijori-core/reveal"] } },
+        { "name": "tijori-core", "features": { "age": [], "fs": [], "reveal": [] } }
+      ]
+    },
+    {
+      "name": "(d) a daromadar crate enabling tijori-core?/reveal from a feature fails",
+      "expect": ["R8"],
+      "members": [
+        {
+          "name": "daromadar-egress",
+          "deps": [{ "name": "tijori-core", "optional": true }],
+          "features": { "vault": ["dep:tijori-core"], "peek": ["tijori-core?/reveal"] }
+        },
+        { "name": "tijori-core", "features": { "reveal": [] } }
+      ]
+    },
+    {
+      "name": "(d) a renamed tijori-core dependency enabling reveal on a dev edge fails",
+      "expect": ["R8"],
+      "members": [
+        { "name": "daromadar-tools", "deps": [{ "name": "tijori-core", "rename": "vault", "kind": "dev", "features": ["reveal"] }] },
+        { "name": "tijori-core", "features": { "reveal": [] } }
+      ]
+    },
+    {
+      "name": "(d) reveal in the resolved dev closure of a daromadar crate (recorded cargo tree) fails",
+      "expect": ["R8"],
+      "contains": ["DAG-R8 daromadar-egress [x86_64-apple-darwin] dev: `tijori-core 0.0.0` resolved with feature(s) `reveal` via daromadar-egress -> tijori-core 0.0.0"],
+      "members": [
+        { "name": "daromadar-egress", "deps": [{ "name": "tijori-core", "kind": "dev" }] },
+        { "name": "tijori-core", "features": { "reveal": [] } }
+      ],
+      "graphs": [
+        {
+          "packages": [{ "name": "tijori-core", "version": "0.0.0", "features": ["reveal"] }],
+          "edges": [["daromadar-egress", "tijori-core", "dev"]]
+        }
+      ],
+      "trees": [
+        {
+          "crate": "daromadar-egress",
+          "edges": "normal,dev",
+          "output": "daromadar-egress v0.0.0 (/ws/crates/daromadar-egress)|\ntijori-core v0.0.0 (/ws/crates/tijori-core)|reveal\n"
+        }
+      ]
+    },
+    {
+      "name": "(d) reveal only in the unified graph (tijori-cli enables it) passes",
+      "expect": [],
+      "members": [
+        { "name": "daromadar-egress", "deps": [{ "name": "tijori-core" }] },
+        { "name": "tijori-core", "features": { "reveal": [] } }
+      ],
+      "graphs": [
+        {
+          "packages": [{ "name": "tijori-core", "version": "0.0.0", "features": ["reveal"] }],
+          "edges": [["daromadar-egress", "tijori-core", "normal"]]
+        }
+      ],
+      "trees": [
+        {
+          "crate": "daromadar-egress",
+          "edges": "normal,dev",
+          "output": "daromadar-egress v0.0.0 (/ws/crates/daromadar-egress)|\ntijori-core v0.0.0 (/ws/crates/tijori-core)|\n"
+        }
+      ]
+    }
+  ]
+}

@@ -75,7 +75,8 @@ serde, serde_json, thiserror, async-trait, tokio = { workspace = true }
   not depend on `ring`; in spec 00 `ring` is the workspace's rustls crypto provider only (brief §1). API used:
   `SigningKey::from_bytes(&[u8; 32])`, `Signer::sign`, `SigningKey::verifying_key()`,
   `VerifyingKey::from_bytes(&[u8; 32])`, `VerifyingKey::verify_strict(msg, &Signature)`. **Probe:** these names on
-  the version pinned in spec 00's verified lines, with features `std` and `zeroize` only.
+  the version pinned in spec 00's verified lines, with feature `zeroize` only (settled `changed`: 3.0.0 has these
+  names and no `std` feature, spec 00 §12).
 
 ## 2. Guarantees and non-guarantees
 
@@ -2615,6 +2616,9 @@ and by `daromadar-store-pg` on PostgreSQL in its integration tier; spec 14 SEC-A
 - Ed25519 comes from `ed25519-dalek`, as spec 00 row 18 and its verified-lines row (`tijori-core, daromadar-audit`)
   list and as tijori-core already uses. `daromadar-audit` has no `ring` dependency; `ring` stays the rustls provider
   only (spec 00). SHA-256 comes from `sha2`. No new crypto crate.
+- `ed25519-dalek` is used with feature `zeroize` only. §1 first said `std` and `zeroize`, but the pinned 3.0.0 has no
+  `std` feature; probe PZ-08-2 is recorded as `changed` together with spec 00's PZ-00-6, and the API names of §1
+  are unchanged.
 - Every hashed or signed encoding is spec 00's `canon`: domain in tag 0, fields from tag 1, `None` omitted via
   `opt_field`, payload as one `Value::Json` (`jv`) field, `u16` widened to `U32`. Floats are rejected by payload
   validation before encoding, not by a separate encoding. The earlier own `cvalue` format is deleted. Test vectors

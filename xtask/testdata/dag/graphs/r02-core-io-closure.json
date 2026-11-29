@@ -1,0 +1,89 @@
+{
+  "rule": "R2: the normal and dev closure of every core, core-ish and pure crate contains no I/O crate (sqlx, sqlx-core, redis, redb, qdrant-client, tonic, bollard, reqwest, hyper, axum, rmcp); a unified hit is confirmed by per-package resolution, else it is a warning",
+  "cases": [
+    {
+      "name": "core with an I/O-free closure passes",
+      "expect": [],
+      "members": [{ "name": "zaamin-core" }],
+      "graphs": [{ "edges": [["zaamin-core", "tokio", "normal"], ["tokio", "pin-project-lite", "normal"]] }]
+    },
+    {
+      "name": "reqwest in a core's normal closure fails, with the shortest path",
+      "expect": ["R2"],
+      "contains": ["DAG-R2 zaamin-core [x86_64-apple-darwin] normal: forbidden crate `reqwest` via zaamin-core -> foo 1.2.0 -> reqwest 0.13.5"],
+      "members": [{ "name": "zaamin-core" }],
+      "graphs": [
+        {
+          "packages": [{ "name": "foo", "version": "1.2.0" }, { "name": "reqwest", "version": "0.13.5" }],
+          "edges": [["zaamin-core", "foo", "normal"], ["foo", "reqwest", "normal"], ["zaamin-core", "bar", "normal"], ["bar", "foo", "normal"]]
+        }
+      ],
+      "trees": [
+        {
+          "crate": "zaamin-core",
+          "edges": "normal",
+          "output": "zaamin-core v0.0.0 (/ws/crates/zaamin-core)|\nfoo v1.2.0|default\nreqwest v0.13.5|json\nbar v1.0.0|\nfoo v1.2.0|default (*)\n"
+        }
+      ]
+    },
+    {
+      "name": "unified-only hit not confirmed by per-package resolution is a warning and passes",
+      "expect": [],
+      "warnings": ["R2"],
+      "contains": ["warning (unified-only) DAG-R2 zaamin-core [x86_64-apple-darwin] normal: forbidden crate `reqwest`"],
+      "members": [{ "name": "zaamin-core" }],
+      "graphs": [
+        {
+          "packages": [{ "name": "foo", "version": "1.2.0" }, { "name": "reqwest", "version": "0.13.5" }],
+          "edges": [["zaamin-core", "foo", "normal"], ["foo", "reqwest", "normal"]]
+        }
+      ],
+      "trees": [
+        { "crate": "zaamin-core", "edges": "normal", "output": "zaamin-core v0.0.0 (/ws/crates/zaamin-core)|\nfoo v1.2.0|\n" }
+      ]
+    },
+    {
+      "name": "hyper in a pure crate's dev closure fails",
+      "expect": ["R2"],
+      "contains": ["DAG-R2 daromadar-types [x86_64-apple-darwin] dev: forbidden crate `hyper` via daromadar-types -> wiremock 1.0.0 -> hyper 1.0.0"],
+      "members": [{ "name": "daromadar-types" }],
+      "graphs": [{ "edges": [["daromadar-types", "wiremock", "dev"], ["wiremock", "hyper", "normal"]] }],
+      "trees": [
+        {
+          "crate": "daromadar-types",
+          "edges": "normal,dev",
+          "output": "daromadar-types v0.0.0 (/ws/crates/daromadar-types)|\nwiremock v1.0.0|\nhyper v1.0.0|http1\n"
+        }
+      ]
+    },
+    {
+      "name": "dev edges of a dependency are not part of a core's dev closure",
+      "expect": [],
+      "members": [{ "name": "nuqta-core" }],
+      "graphs": [{ "edges": [["nuqta-core", "half", "normal"], ["half", "axum", "dev"]] }]
+    },
+    {
+      "name": "the same crate is checked on every target given",
+      "expect": ["R2"],
+      "members": [{ "name": "silsila-core" }],
+      "graphs": [
+        { "target": "x86_64-apple-darwin", "edges": [["silsila-core", "tokio", "normal"]] },
+        { "target": "aarch64-unknown-linux-gnu", "edges": [["silsila-core", "redb", "normal"]] }
+      ],
+      "trees": [
+        {
+          "crate": "silsila-core",
+          "target": "aarch64-unknown-linux-gnu",
+          "edges": "normal",
+          "output": "silsila-core v0.0.0 (/ws/crates/silsila-core)|\nredb v1.0.0|\n"
+        }
+      ]
+    },
+    {
+      "name": "a non-core crate may reach I/O crates",
+      "expect": [],
+      "members": [{ "name": "daromadar-otel", "deps": [{ "name": "daromadar-types" }] }, { "name": "daromadar-types" }],
+      "graphs": [{ "edges": [["daromadar-otel", "reqwest", "normal"], ["daromadar-otel", "daromadar-types", "normal"]] }]
+    }
+  ]
+}

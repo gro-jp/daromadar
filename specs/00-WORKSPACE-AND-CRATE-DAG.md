@@ -483,7 +483,7 @@ hkdf             = { version = "<pin at scaffold>" }
 hmac             = { version = "<pin at scaffold>" }      # tijori-core; daromadar-daemon control MAC (§15.5)
 sha2             = { version = "<pin at scaffold>" }
 sha1             = { version = "<pin at scaffold>" }      # TOTP SHA-1 only; Probe: line
-ed25519-dalek    = { version = "<pin at scaffold>", default-features = false, features = ["std", "zeroize"] }  # tijori-core, daromadar-audit; Probe
+ed25519-dalek    = { version = "3", default-features = false, features = ["zeroize"] }  # tijori-core, daromadar-audit; 3.x has no "std" feature (PZ-00-6)
 zeroize          = { version = "<pin at scaffold>", features = ["derive"] }
 subtle           = { version = "<pin at scaffold>" }      # direct in daromadar-mcp (constant-time token compare)
 getrandom        = { version = "<pin at scaffold>" }      # called only in `system` modules
@@ -1302,7 +1302,7 @@ Taken from the research record; "line to use" is the caret line written into `Ca
 | cargo_metadata | 0.23 | MIT | 1.86 | 0.23.1 |
 | proptest | 1 | MIT OR Apache-2.0 | 1.88 | 1.12.0 |
 | insta | 1 | Apache-2.0 | — | 1.49.0 |
-| ed25519-dalek (tijori-core, daromadar-audit) | **Probe** | **Probe** | — | not in research; curve25519-dalek is BSD-3-Clause [research: deps Q2-license-sweep]; check which sha2 line it uses; **Probe:** `SigningKey::from_bytes`, `VerifyingKey::verify_strict` with features `std`, `zeroize` only (spec 08 §1) |
+| ed25519-dalek (tijori-core, daromadar-audit) | 3 | BSD-3-Clause | 1.85 | 3.0.0; `default-features = false, features = ["zeroize"]` (3.x has no `std` feature; it is no_std + alloc); deps curve25519-dalek 5 (BSD-3-Clause), ed25519 3 and signature 3 (Apache-2.0 OR MIT), sha2 0.11, optional rand_core 0.10; **Probe:** `SigningKey::from_bytes`, `VerifyingKey::verify_strict` with features `std`, `zeroize` only (spec 08 §1) — settled `changed` 2026-11-29: the names exist, the feature list is `zeroize` only |
 | sha1, base64, hyper-util, http, tempfile | **Probe** | **Probe** | — | not in research |
 | tokio-util | **Probe** | **Probe** | — | not in research; `CancellationToken` in daromadar-types and daromadar-mcp (spec 16 §7.1); confirm no default feature pulls tokio `net`/`fs` (R3) |
 | image | **Probe** | **Probe** | — | not in research; `default-features = false`, features `png`, `jpeg` (spec 16 §6.5); check the licences of its codec dependencies and that none builds C (R7) |
@@ -1917,6 +1917,10 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
 - `[advisories] ignore` holds `RUSTSEC-2024-0436` (`paste`, unmaintained, via `gemm`/candle-core and `tokenizers`)
   with a reason and a 2027-06-01 review date.
 - No new crates beyond brief §2.
+- `ed25519-dalek` is pinned to the 3 line (3.0.0, BSD-3-Clause, MSRV 1.85) with `default-features = false,
+  features = ["zeroize"]`. §4 first listed `features = ["std", "zeroize"]`, but 3.x has no `std` feature (the crate
+  is no_std + alloc), so probe PZ-00-6 (and spec 08's PZ-08-2) is recorded as `changed` in `xtask/probes.toml`; the
+  API names spec 08 §1 uses exist in 3.0.0. §4 and the §12 row now carry the resolved line.
 
 ## Changes from the Gemini draft
 

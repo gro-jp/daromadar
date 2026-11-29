@@ -1,0 +1,18 @@
+[package]
+name = "tijori-cli"
+description = "Standalone tijori command-line vault over redb or PostgreSQL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = true
+autobins = false               # the shipped binary is named below, not after the package (spec 00 §4)
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tijori"                # integration tests use CARGO_BIN_EXE_tijori
+path = "src/main.rs"

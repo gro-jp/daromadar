@@ -1,0 +1,3 @@
+# Cargo aliases (spec 00 §1). `cargo xtask <subcommand>` runs the repository tooling in xtask/.
+[alias]
+xtask = "run --package xtask --locked --"

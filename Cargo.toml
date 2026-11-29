@@ -1,0 +1,209 @@
+# Workspace manifest. Spec 00 §4 owns this file; dependency lines come only from spec 00 §12.
+# Members add features to the entries below; an entry a member must use without default features
+# sets `default-features = false` here, because a member cannot turn defaults off again.
+
+[workspace]
+resolver = "3"
+members = [                      # explicit list, the only definition (resolution A11); no "crates/*" glob
+    "crates/zaamin-core", "crates/zaamin-pg", "crates/zaamin-valkey",
+    "crates/nuqta-core", "crates/nuqta-hnsw", "crates/nuqta-embed",
+    "crates/nuqta-pg", "crates/nuqta-redb", "crates/nuqta-qdrant",
+    "crates/silsila-core", "crates/silsila-pg", "crates/silsila-redb",
+    "crates/tijori-core", "crates/tijori-pg", "crates/tijori-redb", "crates/tijori-cli",
+    "crates/daromadar-types", "crates/daromadar-audit", "crates/daromadar-otel",
+    "crates/daromadar-policy", "crates/daromadar-memory", "crates/daromadar-egress",
+    "crates/daromadar-sandbox", "crates/daromadar-relay", "crates/daromadar-tools",
+    "crates/daromadar-mcp", "crates/daromadar-providers", "crates/daromadar-runtime",
+    "crates/daromadar-store-pg", "crates/daromadar-console", "crates/daromadar-daemon",
+    "crates/daromadar-cli",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.0.0"                # never bumped in the repository; stamped at release build time (spec 00 §4.1)
+edition = "2024"
+rust-version = "1.94"            # sqlx 0.9 floor [research: deps Q0-msrv]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/gro-jp/daromadar"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+missing_debug_implementations = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(coverage_nightly)'] }  # [research: deps Q5-llvm-cov-nextest]
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }      # CI runs clippy with -D warnings
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+print_stdout = "deny"                        # binaries allow it in their output module only
+print_stderr = "deny"
+disallowed_methods = "deny"
+await_holding_lock = "deny"
+mem_forget = "deny"                          # would skip zeroize-on-drop
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+
+[workspace.lints.cargo]
+# Cargo 1.100 warns about `[workspace.dependencies]` entries that no member uses yet. This table lists
+# the full spec 00 §12 set from M0 on, while most crates are still skeletons, so that warning is
+# silenced. Unused dependencies declared by a member (`cargo::unused_dependencies`) still warn.
+unused_workspace_dependencies = "allow"
+
+[workspace.dependencies]
+# ---- internal (path + version; `cargo xtask set-version` rewrites the version with the workspace version, §4.1) ----
+zaamin-core        = { path = "crates/zaamin-core",          version = "0.0.0" }
+zaamin-pg          = { path = "crates/zaamin-pg",            version = "0.0.0" }
+zaamin-valkey      = { path = "crates/zaamin-valkey",        version = "0.0.0" }
+nuqta-core         = { path = "crates/nuqta-core",           version = "0.0.0" }
+nuqta-hnsw         = { path = "crates/nuqta-hnsw",           version = "0.0.0" }
+nuqta-embed        = { path = "crates/nuqta-embed",          version = "0.0.0" }
+nuqta-pg           = { path = "crates/nuqta-pg",             version = "0.0.0" }
+nuqta-redb         = { path = "crates/nuqta-redb",           version = "0.0.0" }
+nuqta-qdrant       = { path = "crates/nuqta-qdrant",         version = "0.0.0" }
+silsila-core       = { path = "crates/silsila-core",         version = "0.0.0" }
+silsila-pg         = { path = "crates/silsila-pg",           version = "0.0.0" }
+silsila-redb       = { path = "crates/silsila-redb",         version = "0.0.0" }
+tijori-core        = { path = "crates/tijori-core",          version = "0.0.0" }
+tijori-pg          = { path = "crates/tijori-pg",            version = "0.0.0" }
+tijori-redb        = { path = "crates/tijori-redb",          version = "0.0.0" }
+daromadar-types    = { path = "crates/daromadar-types",      version = "0.0.0" }
+daromadar-audit    = { path = "crates/daromadar-audit",      version = "0.0.0" }
+daromadar-otel     = { path = "crates/daromadar-otel",       version = "0.0.0" }
+daromadar-policy   = { path = "crates/daromadar-policy",     version = "0.0.0" }
+daromadar-memory   = { path = "crates/daromadar-memory",     version = "0.0.0" }
+daromadar-egress   = { path = "crates/daromadar-egress",     version = "0.0.0" }
+daromadar-sandbox  = { path = "crates/daromadar-sandbox",    version = "0.0.0" }
+daromadar-tools    = { path = "crates/daromadar-tools",      version = "0.0.0" }
+daromadar-mcp      = { path = "crates/daromadar-mcp",        version = "0.0.0" }
+daromadar-providers = { path = "crates/daromadar-providers",  version = "0.0.0" }
+daromadar-runtime  = { path = "crates/daromadar-runtime",    version = "0.0.0" }
+daromadar-store-pg = { path = "crates/daromadar-store-pg",   version = "0.0.0" }
+daromadar-console  = { path = "crates/daromadar-console",    version = "0.0.0" }
+daromadar-daemon   = { path = "crates/daromadar-daemon",     version = "0.0.0" }
+
+# ---- async / general ----
+tokio        = { version = "1.54.1", default-features = false }   # members add features; cores never net/process/fs
+futures      = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+async-trait  = { version = "0.1" }
+bytes        = { version = "1" }
+serde        = { version = "1.0", features = ["derive"] }
+serde_json   = { version = "1.0" }                             # never "arbitrary_precision" (R9)
+toml         = { version = "1" }
+thiserror    = { version = "2" }
+tracing      = { version = "0.1" }
+
+# ---- ids / time ----
+uuid   = { version = "1", default-features = false, features = ["std", "v7", "serde"] }
+jiff   = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }  # Probe: feature names
+croner = { version = "5", default-features = false, features = ["std", "jiff"] }               # [research: deps Q7-support-crates]
+
+# ---- data structures / sync ----
+arc-swap    = { version = "1" }     # tijori-core, daromadar-policy (active snapshot, spec 07)
+roaring     = { version = "0.12" }
+half        = { version = "2" }
+wide        = { version = "1.7" }   # optional nuqta-core kernel backend (feature simd-wide), off by default
+parking_lot = { version = "0.12" }  # daromadar-audit MemAuditLog (spec 08); Probe: line (0.13 needs rustc 1.95 > MSRV)
+tokio-util  = { version = "0.7", default-features = false }  # CancellationToken (types, mcp); Probe: no extra features needed
+hex         = { version = "0.4" }   # daromadar-audit digests as lowercase hex (spec 08); Probe: line
+image       = { version = "0.25", default-features = false, features = ["png", "jpeg"] }  # daromadar-tools screenshots (spec 16 §6.5); Probe: feature names
+# petgraph and slotmap are not used (spec 03 D-03-1)
+
+# ---- vault crypto (RustCrypto 0.11 line, pure Rust) ----
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }  # Probe: no OS-rng feature in core
+argon2           = { version = "0.6", default-features = false, features = ["alloc"] }   # Probe: raw hash_password_into only
+hkdf             = { version = "0.13" }
+hmac             = { version = "0.13" }      # tijori-core; daromadar-daemon control MAC (§15.5)
+sha2             = { version = "0.11" }
+sha1             = { version = "0.11" }      # TOTP SHA-1 only; Probe: line
+ed25519-dalek    = { version = "3", default-features = false, features = ["zeroize"] }  # tijori-core, daromadar-audit; 3.x has no "std" feature (PZ-00-6, changed)
+zeroize          = { version = "1", features = ["derive"] }
+subtle           = { version = "2" }         # direct in daromadar-mcp (constant-time token compare)
+getrandom        = { version = "0.4" }       # called only in `system` modules
+base64           = { version = "0.23" }      # daromadar-types (hash_presented), daromadar-audit, daromadar-mcp, daromadar-runtime; not tijori-core (spec 04); Probe: line
+ring             = { version = "0.17.12" }   # rustls provider only; Probe: default features
+aho-corasick     = { version = "1" }
+age              = { version = "0.12", default-features = false }  # tijori-core feature "age"; never the plugin feature (Probe: name)
+url              = { version = "2.5.9" }     # >= 2.5.9 (RUSTSEC-2026-0592)
+
+# ---- storage ----
+sqlx = { version = "0.9", default-features = false, features = [
+    "runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "uuid", "json", "migrate",
+] }                                                      # no "macros" (no compile-time queries), no chrono/time [research: deps Q1-sqlx]
+redis         = { version = "1", default-features = false, features = ["tokio-comp"] }  # Probe: feature name
+redb          = { version = "5" }
+qdrant-client = { version = "1.20", default-features = false }  # Probe: which features gRPC-over-plaintext needs
+
+# ---- embeddings (pure Rust; no MKL/Accelerate/ORT) ----
+candle-core         = { version = "0.11", default-features = false }
+candle-nn           = { version = "0.11", default-features = false }
+candle-transformers = { version = "0.11", default-features = false }
+tokenizers          = { version = "0.23", default-features = false, features = ["fancy-regex"] }  # [research: vector Q4f]
+# model2vec-rs is NOT a dependency: both its regex features force tokenizers/esaxx_fast (C++) [research: vector Q4f];
+# nuqta-embed's StaticEmbedder re-implements the inference with its own safetensors reader (spec 02 §20.4).
+
+# ---- policy ----
+cedar-policy = { version = "4.15" }   # default features (ipaddr, decimal, datetime); never partial-eval/tpe/protobufs
+
+# ---- http / web / tls ----
+rustls      = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }  # Probe: line + features
+reqwest     = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "json", "stream"] }
+hyper       = { version = "1", features = ["http1", "server", "client"] }
+hyper-util  = { version = "0.1", features = ["tokio"] }          # Probe: line
+http        = { version = "1" }                                   # Probe: line
+axum        = { version = "0.8" }                                 # no "ws": SSE needs none
+tower       = { version = "0.5", features = ["util"] }
+tower-http  = { version = "0.6", features = ["trace", "set-header", "limit"] }  # stay on the 0.6 line
+maud        = { version = "0.27", features = ["axum"] }
+
+# ---- MCP / containers ----
+rmcp    = { version = "=3.12.0", default-features = false, features = [
+    "server", "transport-streamable-http-server",
+] }                                                 # server only (daromadar-mcp); default features pull chrono; Probe: feature names [research: mcp Q6a]
+bollard = { version = "0.21" }                      # defaults http + pipe, no TLS [research: deps Q1-other-majors]
+
+# ---- telemetry ----
+tracing-subscriber    = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "json", "registry"] }
+opentelemetry         = { version = "0.33", default-features = false, features = ["trace", "logs"] }
+opentelemetry_sdk     = { version = "0.33", default-features = false, features = ["trace", "logs"] }
+opentelemetry-otlp    = { version = "0.33", default-features = false, features = [
+    "http-proto", "reqwest-blocking-client", "trace", "logs",
+] }                                                 # no grpc-tonic, no TLS (collector on loopback) [research: clickstack Q4b]; no metrics in v1 (spec 08 §1)
+tracing-opentelemetry = { version = "0.34" }
+opentelemetry-appender-tracing = { version = "0.33" }   # daromadar-otel log bridge (spec 08); Probe: line in the 0.33 family
+# opentelemetry-semantic-conventions is NOT used: GenAI names are own constants [research: clickstack Q4c]
+
+# ---- CLI / OS ----
+clap      = { version = "4", features = ["derive", "env"] }
+rpassword = { version = "7.5" }
+keyring   = { version = "4" }
+rustix    = { version = "1", default-features = false, features = ["std", "process"] }  # daromadar-providers process-group signals (spec 05); daromadar-daemon setrlimit(RLIMIT_CORE) (spec 10 §7); Probe: feature names
+
+# ---- tooling / tests ----
+cargo_metadata = { version = "0.23" }
+proptest       = { version = "1" }
+insta          = { version = "1", features = ["json"] }
+tempfile       = { version = "3" }   # dev-only; Probe: line
+# xtask-only tooling crates (not in spec 00 §12 yet; latest lines on crates.io at scaffold, 2026-11-29)
+anyhow    = { version = "1" }
+regex     = { version = "1" }
+semver    = { version = "1" }
+toml_edit = { version = "0.25" }
+walkdir   = { version = "2" }
+
+[profile.dev.package."*"]
+opt-level = 2                    # dependencies (argon2, candle, sha2) optimised in dev/test builds [consult: agy Q17]
+
+[profile.dev.package.nuqta-core]
+opt-level = 2                    # slow-tier recall matrix (spec 02 §22); "*" above does not cover workspace members
+
+[profile.dev.package.nuqta-hnsw]
+opt-level = 2
+
+[profile.release]
+lto = "thin"

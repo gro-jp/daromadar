@@ -1,0 +1,72 @@
+{
+  "rule": "R7: in any member's normal closure, a build edge to cc, cmake, bindgen, pkg-config or vcpkg comes only from a NATIVE_ALLOW package (ring); confirmed with cargo tree -i, else a warning",
+  "cases": [
+    {
+      "name": "cc build edge under ring passes",
+      "expect": [],
+      "members": [{ "name": "daromadar-cli" }],
+      "graphs": [
+        {
+          "packages": [{ "name": "ring", "version": "0.17.14" }, { "name": "cc", "version": "1.2.0" }],
+          "edges": [["daromadar-cli", "rustls", "normal"], ["rustls", "ring", "normal"], ["ring", "cc", "build"], ["cc", "shlex", "normal"]]
+        }
+      ]
+    },
+    {
+      "name": "cc build edge under esaxx-rs fails",
+      "expect": ["R7"],
+      "contains": ["DAG-R7 nuqta-embed [x86_64-apple-darwin] build: native build edge esaxx-rs 0.1.10 -> `cc` (only ring may build native code) via nuqta-embed -> tokenizers 0.23.2 -> esaxx-rs 0.1.10 -> cc 1.2.0"],
+      "members": [{ "name": "nuqta-embed" }],
+      "graphs": [
+        {
+          "packages": [{ "name": "tokenizers", "version": "0.23.2" }, { "name": "esaxx-rs", "version": "0.1.10" }, { "name": "cc", "version": "1.2.0" }],
+          "edges": [["nuqta-embed", "tokenizers", "normal"], ["tokenizers", "esaxx-rs", "normal"], ["esaxx-rs", "cc", "build"]]
+        }
+      ],
+      "parents": [
+        {
+          "crate": "nuqta-embed",
+          "of": "cc@1.2.0",
+          "output": "0cc v1.2.0\n1esaxx-rs v0.1.10\n2tokenizers v0.23.2\n3nuqta-embed v0.0.0 (/ws/crates/nuqta-embed)\n"
+        }
+      ]
+    },
+    {
+      "name": "a native edge the per-package resolution does not build is a warning",
+      "expect": [],
+      "warnings": ["R7"],
+      "members": [{ "name": "nuqta-embed" }],
+      "graphs": [
+        {
+          "packages": [{ "name": "esaxx-rs", "version": "0.1.10" }, { "name": "cc", "version": "1.2.0" }],
+          "edges": [["nuqta-embed", "esaxx-rs", "normal"], ["esaxx-rs", "cc", "build"]]
+        }
+      ],
+      "parents": [{ "crate": "nuqta-embed", "of": "cc@1.2.0", "output": "" }]
+    },
+    {
+      "name": "a native helper used by a build dependency's own code fails",
+      "expect": ["R7"],
+      "members": [{ "name": "xtask" }],
+      "graphs": [
+        {
+          "packages": [{ "name": "cmake", "version": "0.1.54" }],
+          "edges": [["xtask", "codegen", "build"], ["codegen", "cmake", "normal"]]
+        }
+      ],
+      "parents": [
+        {
+          "crate": "xtask",
+          "of": "cmake@0.1.54",
+          "output": "0cmake v0.1.54\n1codegen v1.0.0\n2xtask v0.0.0 (/ws/xtask)\n"
+        }
+      ]
+    },
+    {
+      "name": "native helpers outside build edges are not R7's concern",
+      "expect": [],
+      "members": [{ "name": "daromadar-otel" }],
+      "graphs": [{ "edges": [["daromadar-otel", "pkg-config", "normal"], ["daromadar-otel", "helper", "dev"], ["helper", "cc", "build"]] }]
+    }
+  ]
+}

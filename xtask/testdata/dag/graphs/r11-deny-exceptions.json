@@ -1,0 +1,47 @@
+{
+  "rule": "R11: no [[licenses.exceptions]] entry allows a GPL/LGPL/AGPL, BUSL-1.1 or SSPL-1.0 identifier; an MPL-2.0 exception names one crate and has a reason comment on the preceding line",
+  "cases": [
+    {
+      "name": "the repository deny.toml passes",
+      "expect": [],
+      "members": [{ "name": "zaamin-core" }]
+    },
+    {
+      "name": "a CDLA exception with a reason passes",
+      "expect": [],
+      "members": [{ "name": "zaamin-core" }],
+      "deny_toml": "[licenses]\nallow = [\"MIT\"]\n\n# reason: CA bundle data\n[[licenses.exceptions]]\ncrate = \"webpki-roots\"\nallow = [\"CDLA-Permissive-2.0\"]\n"
+    },
+    {
+      "name": "GPL-3.0 in a licence exception fails",
+      "expect": ["R11"],
+      "members": [{ "name": "zaamin-core" }],
+      "deny_toml": "[licenses]\nallow = [\"MIT\"]\n\n# reason: needed\n[[licenses.exceptions]]\ncrate = \"some-gpl-crate\"\nallow = [\"GPL-3.0\"]\n"
+    },
+    {
+      "name": "AGPL, LGPL, BUSL and SSPL exceptions fail",
+      "expect": ["R11"],
+      "contains": ["`AGPL-3.0-only`", "`LGPL-2.1-or-later`", "`BUSL-1.1`", "`SSPL-1.0`"],
+      "members": [{ "name": "zaamin-core" }],
+      "deny_toml": "[licenses]\nexceptions = [\n  { crate = \"a\", allow = [\"AGPL-3.0-only\"] },\n  { crate = \"b\", allow = [\"LGPL-2.1-or-later\"] },\n  { crate = \"c\", allow = [\"BUSL-1.1\"] },\n  { crate = \"d\", allow = [\"SSPL-1.0\"] },\n]\n"
+    },
+    {
+      "name": "an MPL-2.0 exception naming one crate with a reason comment passes",
+      "expect": [],
+      "members": [{ "name": "zaamin-core" }],
+      "deny_toml": "[licenses]\nallow = [\"MIT\"]\n# reason: option-ext is MPL-2.0 and only used by a build tool\n[[licenses.exceptions]]\ncrate = \"option-ext\"\nallow = [\"MPL-2.0\"]\n"
+    },
+    {
+      "name": "an MPL-2.0 exception without a reason comment fails",
+      "expect": ["R11"],
+      "members": [{ "name": "zaamin-core" }],
+      "deny_toml": "[licenses]\nallow = [\"MIT\"]\n\n[[licenses.exceptions]]\ncrate = \"option-ext\"\nallow = [\"MPL-2.0\"]\n"
+    },
+    {
+      "name": "a missing deny.toml fails",
+      "expect": ["R11"],
+      "members": [{ "name": "zaamin-core" }],
+      "deny_toml": null
+    }
+  ]
+}

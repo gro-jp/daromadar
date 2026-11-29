@@ -1,0 +1,13 @@
+[package]
+name = "nuqta-core"
+description = "Vector types, filters, distance kernels, quantizers and the exact reference store for nuqta"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = true
+
+[lints]
+workspace = true

@@ -1,0 +1,397 @@
+# CI: the pull-request gate (spec 11 §8.1, owner decision D11).
+#
+# Runs on every pull request and on every push to `main`. Four jobs:
+#   lint         the 0.0.0 version check, fmt, clippy, cargo-deny and the static xtask checks of spec 11 §7.1,
+#                plus the MSRV check
+#   test         the fast tier (nextest), the per-test time budget, the doctests and the release check,
+#                on Linux x86_64 and macOS arm64
+#   coverage     the per-crate Fast95 line-coverage gate (spec 11 §6)
+#   integration  the integration tier against PostgreSQL 16 and 18, Valkey, Qdrant and ClickHouse service
+#                containers, merged coverage and the ratchet check (real work from M1 on; green and cheap in M0)
+#
+# Reproduce locally: `cargo xtask verify --ci` runs the same commands as lint, test and coverage in one
+# process, except the 0.0.0 version check (verify --ci also runs on the release's stamped checkout). `cargo xtask verify --full` (spec 11 §7.2) is the full local gate and also covers what CI cannot:
+# the Intel Mac build, the slow tier and the integration tier with your own services. Live vendor-CLI tests
+# never run in CI.
+#
+# Conventions used in every workflow of this repository (see README.md in this directory):
+#   - Every third-party action is pinned by full commit SHA, with its release tag as a trailing comment.
+#   - The Rust toolchain comes from rust-toolchain.toml; `rustup toolchain install` installs it.
+#   - Every cargo command passes --locked (the alias `cargo xtask` already does).
+#   - Each job caches ~/.cargo/registry, ~/.cargo/git and target/, keyed by OS, architecture, job and
+#     hashFiles('Cargo.lock'), and caches the three cargo tools keyed by xtask/src/tools.rs.
+#   - Runner labels are explicit (probe CI-1, checked 2026-11-29: `ubuntu-latest` is Ubuntu 26.04 x64,
+#     `macos-latest` is macOS 26 arm64). `ubuntu-24.04` matches the arm64 release runner `ubuntu-24.04-arm`.
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: "ci-${{ github.ref }}"
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    # GitHub runs `bash --noprofile --norc -eo pipefail {0}` for `shell: bash`; multi-line scripts add `set -u`.
+    shell: bash
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the toolchain of rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup show
+
+      - name: Cache cargo registry, git sources and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
+
+      - name: Cache cargo tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cargo-llvm-cov
+            ~/.cargo/bin/cargo-nextest
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+          key: cargo-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('xtask/src/tools.rs') }}
+
+      - name: Install cargo-deny, cargo-llvm-cov, cargo-nextest and the 1.94 toolchain
+        run: cargo xtask install-tools
+
+      - name: The repository holds version 0.0.0 (spec 00 §4.1; only release jobs stamp a version)
+        run: |
+          set -euo pipefail
+          versions="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[].version' | sort -u)"
+          if [ "$versions" != "0.0.0" ]; then
+            echo "::error::workspace members carry version(s) $(echo $versions), expected only 0.0.0; never commit a stamped version"
+            exit 1
+          fi
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: cargo-deny (licences, bans, sources, advisories)
+        run: cargo deny check
+
+      - name: Vendored front-end asset licences
+        run: cargo xtask asset-licences
+
+      - name: Crate DAG rules
+        run: cargo xtask dag
+
+      - name: Deployment file rules
+        run: cargo xtask lint-deploy
+
+      - name: Security invariants vs red-team tests
+        run: cargo xtask invariants
+
+      - name: MSRV check (Rust 1.94)
+        run: cargo +1.94 check --workspace --all-targets --all-features --locked
+
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: macos-26
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Confirm the runner architecture (probe CI-1)
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          actual="$(uname -m)"
+          if [ "$actual" != "$EXPECTED_ARCH" ]; then
+            echo "::error::runner ${RUNNER_NAME:-?} is $actual, expected $EXPECTED_ARCH; update the runner label"
+            exit 1
+          fi
+          echo "runner architecture: $actual"
+
+      - name: Install the toolchain of rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup show
+
+      - name: Cache cargo registry, git sources and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
+
+      - name: Cache cargo tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cargo-llvm-cov
+            ~/.cargo/bin/cargo-nextest
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+          key: cargo-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('xtask/src/tools.rs') }}
+
+      - name: Install cargo-deny, cargo-llvm-cov, cargo-nextest and the 1.94 toolchain
+        run: cargo xtask install-tools
+
+      - name: Fast tier
+        run: cargo nextest run --workspace --lib --locked
+
+      - name: Per-test time budget (CI flags absorb shared-runner noise)
+        run: cargo xtask test-budget --max-ms 300 --total-s 0
+
+      - name: Doctests (two commands, so tijori-core/reveal is not unified into tijori-core's own doctests)
+        run: cargo test --workspace --doc --exclude tijori-cli --locked && cargo test -p tijori-cli --doc --locked
+
+      - name: Release check (shipped binaries carry no test or dev features; a stub before M2)
+        run: cargo xtask verify --release
+
+      - name: Upload the fast-tier JUnit report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-fast-${{ matrix.os }}
+          path: target/nextest/default/junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the toolchain of rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup show
+
+      - name: Cache cargo registry, git sources and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
+
+      - name: Cache cargo tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cargo-llvm-cov
+            ~/.cargo/bin/cargo-nextest
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+          key: cargo-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('xtask/src/tools.rs') }}
+
+      - name: Install cargo-deny, cargo-llvm-cov, cargo-nextest and the 1.94 toolchain
+        run: cargo xtask install-tools
+
+      - name: Fast95 per-crate coverage gate (runs the llvm-cov commands of spec 11 §6.3)
+        run: cargo xtask coverage fast
+
+      - name: Upload the fast-tier LCOV report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fast-lcov
+          path: target/coverage/fast.lcov
+          if-no-files-found: warn
+          retention-days: 14
+
+  integration:
+    # Linux only: service containers plus the runner's own Docker Engine for `::containers::` tests.
+    # Service images are the tags of spec 10's compose file; `cargo xtask ci-images --check` compares them
+    # with deploy/compose.yaml once that file exists (m7-ops). Qdrant is pinned at step P in spec 10; until
+    # then CI uses the release that matches the qdrant-client 1.20 line.
+    name: integration (PostgreSQL ${{ matrix.pg }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["16", "18"]
+        include:
+          - pg: "16"
+            pg_image: "postgres:16.16-trixie"
+          - pg: "18"
+            pg_image: "postgres:18.7-trixie"
+    services:
+      postgres:
+        image: ${{ matrix.pg_image }}
+        env:
+          POSTGRES_PASSWORD: it
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+      valkey:
+        image: "valkey/valkey:9.2.1-alpine"
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+      qdrant:
+        image: "qdrant/qdrant:v1.20.2"
+        ports: ["6333:6333", "6334:6334"]
+      clickhouse:
+        image: "clickhouse/clickhouse-server:26.8.50.9"
+        ports: ["8123:8123"]
+        options: >-
+          --ulimit nofile=262144:262144
+          --health-cmd "wget -qO- http://127.0.0.1:8123/ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      DAROMADAR_IT_REQUIRED: "1"
+      DAROMADAR_IT_PG_URL: postgres://postgres:it@127.0.0.1:5432/postgres
+      DAROMADAR_IT_VALKEY_URL: redis://127.0.0.1:6379
+      DAROMADAR_IT_CLICKHOUSE_URL: http://127.0.0.1:8123
+      DAROMADAR_IT_DOCKER_HOST: unix:///var/run/docker.sock
+      # DAROMADAR_IT_MODELS_DIR and DAROMADAR_IT_QDRANT_URL are exported by the steps below (the `runner`
+      # context is not available in job-level env). DAROMADAR_IT_OTLP_URL and DAROMADAR_IT_OTLP_CAPTURE are
+      # added with the collector start in `cargo xtask it-setup` (m4-telemetry).
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the toolchain of rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup show
+
+      - name: Cache cargo registry, git sources and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-pg${{ matrix.pg }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-pg${{ matrix.pg }}-
+
+      - name: Cache cargo tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cargo-llvm-cov
+            ~/.cargo/bin/cargo-nextest
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+          key: cargo-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('xtask/src/tools.rs') }}
+
+      - name: Install cargo-deny, cargo-llvm-cov, cargo-nextest and the 1.94 toolchain
+        run: cargo xtask install-tools
+
+      - name: Cache the pinned embedding models
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/it-models
+          key: it-models-${{ hashFiles('crates/nuqta-embed/src/manifest.rs') }}
+
+      - name: Export the models directory and wait for Qdrant
+        run: |
+          set -euo pipefail
+          models_dir="${RUNNER_TEMP}/it-models"
+          mkdir -p "$models_dir"
+          echo "DAROMADAR_IT_MODELS_DIR=${models_dir}" >> "$GITHUB_ENV"
+          # The Qdrant image has no health check of its own; poll its readiness endpoint from the host.
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:6333/readyz > /dev/null; then
+              echo "DAROMADAR_IT_QDRANT_URL=http://127.0.0.1:6334" >> "$GITHUB_ENV"
+              echo "Qdrant is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::Qdrant did not become ready within 120 s"
+          exit 1
+
+      - name: Integration roles, databases and model cache
+        # Roles (M0), databases (M1), the models directory (pinned, digest-verified; m3-nuqta-core) and the
+        # collector (m4-telemetry).
+        run: cargo xtask it-setup
+
+      - name: Workspace, browser, relay and fixture-site images (a stub until M5)
+        run: cargo xtask images build
+
+      - name: Merged coverage and ratchet check (skips the integration run while no integration target exists)
+        run: cargo xtask coverage-merged-ci
+
+      - name: Upload the merged LCOV report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: merged-lcov-pg${{ matrix.pg }}
+          path: target/coverage/merged.lcov
+          # M0 has no integration target, so no merged report exists yet.
+          if-no-files-found: warn
+          retention-days: 14

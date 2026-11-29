@@ -1,0 +1,2 @@
+# Maintained by `cargo xtask coverage ratchet`. A Ratchet crate fails when measured < floor.
+[floors]

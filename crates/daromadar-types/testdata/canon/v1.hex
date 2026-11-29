@@ -1,0 +1,4 @@
+# V1: Encoder::new("test.empty"), no fields (20 bytes)
+# Source: spec 00 §10.6 (v1). Hex of the complete encoding below; checked byte-exact by canon::tests.
+# sha256 00d6c30266ca7e9d7458b841b87b726d383743183711c01e0d46f0d70326cd99
+4452434E01000000000A746573742E656D707479

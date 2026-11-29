@@ -1,0 +1,13 @@
+[package]
+name = "tijori-core"
+description = "LLM-blind secret vault for tijori: envelope encryption, origin pins, typed sinks, TOTP and an output scrubber"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = true
+
+[lints]
+workspace = true

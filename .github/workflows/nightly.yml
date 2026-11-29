@@ -1,0 +1,248 @@
+# Nightly: the slow tier and a full integration run (spec 11 §8.1 (e)).
+#
+# Runs every day at 04:23 UTC on `main` and on demand (Actions tab → nightly → "Run workflow"). Two jobs:
+#   slow              `cargo nextest run --workspace --lib --profile slow` on Linux x86_64 and macOS arm64:
+#                     recall matrices, big proptest cases, real Argon2id parameters, crash fuzzing and the
+#                     other tests in `::slow::` modules that the fast tier skips
+#   integration-full  the same job as ci.yml's `integration` (PostgreSQL 16 and 18 with Valkey, Qdrant and
+#                     ClickHouse), plus `cargo deny check advisories` against a freshly fetched advisory
+#                     database, so a new RUSTSEC advisory shows up within a day even when nobody pushes
+#
+# JUnit and LCOV reports are uploaded as artifacts of each run. Reproduce locally with
+# `cargo nextest run --workspace --lib --profile slow --locked` and `cargo xtask verify --full`.
+# The service images below must stay identical to ci.yml's (and to spec 10's compose file).
+# Conventions (action pins, toolchain, caches, runner labels) are described at the top of ci.yml.
+
+name: nightly
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: "nightly-${{ github.ref }}"
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  slow:
+    name: slow (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: macos-26
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Confirm the runner architecture (probe CI-1)
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          actual="$(uname -m)"
+          if [ "$actual" != "$EXPECTED_ARCH" ]; then
+            echo "::error::runner is $actual, expected $EXPECTED_ARCH; update the runner label"
+            exit 1
+          fi
+          echo "runner architecture: $actual"
+
+      - name: Install the toolchain of rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup show
+
+      - name: Cache cargo registry, git sources and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
+
+      - name: Cache cargo tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cargo-llvm-cov
+            ~/.cargo/bin/cargo-nextest
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+          key: cargo-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('xtask/src/tools.rs') }}
+
+      - name: Install cargo-deny, cargo-llvm-cov, cargo-nextest and the 1.94 toolchain
+        run: cargo xtask install-tools
+
+      - name: Slow tier
+        run: cargo nextest run --workspace --lib --profile slow --locked
+
+      - name: Upload the slow-tier JUnit report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-slow-${{ matrix.os }}
+          path: target/nextest/slow/junit.xml
+          if-no-files-found: warn
+          retention-days: 30
+
+  integration-full:
+    name: integration-full (PostgreSQL ${{ matrix.pg }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["16", "18"]
+        include:
+          - pg: "16"
+            pg_image: "postgres:16.16-trixie"
+          - pg: "18"
+            pg_image: "postgres:18.7-trixie"
+    services:
+      postgres:
+        image: ${{ matrix.pg_image }}
+        env:
+          POSTGRES_PASSWORD: it
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+      valkey:
+        image: "valkey/valkey:9.2.1-alpine"
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+      qdrant:
+        image: "qdrant/qdrant:v1.20.2"
+        ports: ["6333:6333", "6334:6334"]
+      clickhouse:
+        image: "clickhouse/clickhouse-server:26.8.50.9"
+        ports: ["8123:8123"]
+        options: >-
+          --ulimit nofile=262144:262144
+          --health-cmd "wget -qO- http://127.0.0.1:8123/ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      DAROMADAR_IT_REQUIRED: "1"
+      DAROMADAR_IT_PG_URL: postgres://postgres:it@127.0.0.1:5432/postgres
+      DAROMADAR_IT_VALKEY_URL: redis://127.0.0.1:6379
+      DAROMADAR_IT_CLICKHOUSE_URL: http://127.0.0.1:8123
+      DAROMADAR_IT_DOCKER_HOST: unix:///var/run/docker.sock
+      # DAROMADAR_IT_MODELS_DIR and DAROMADAR_IT_QDRANT_URL are exported by the steps below; the OTLP
+      # variables arrive with the collector start in `cargo xtask it-setup` (m4-telemetry), as in ci.yml.
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the toolchain of rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup show
+
+      - name: Cache cargo registry, git sources and target
+        # The advisory database ($CARGO_HOME/advisory-dbs) is deliberately not cached: cargo-deny fetches
+        # a fresh copy on every run.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-pg${{ matrix.pg }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-pg${{ matrix.pg }}-
+
+      - name: Cache cargo tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cargo-llvm-cov
+            ~/.cargo/bin/cargo-nextest
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+          key: cargo-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('xtask/src/tools.rs') }}
+
+      - name: Install cargo-deny, cargo-llvm-cov, cargo-nextest and the 1.94 toolchain
+        run: cargo xtask install-tools
+
+      - name: Advisories against a fresh advisory database
+        run: cargo deny check advisories
+
+      - name: Cache the pinned embedding models
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/it-models
+          key: it-models-${{ hashFiles('crates/nuqta-embed/src/manifest.rs') }}
+
+      - name: Export the models directory and wait for Qdrant
+        run: |
+          set -euo pipefail
+          models_dir="${RUNNER_TEMP}/it-models"
+          mkdir -p "$models_dir"
+          echo "DAROMADAR_IT_MODELS_DIR=${models_dir}" >> "$GITHUB_ENV"
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:6333/readyz > /dev/null; then
+              echo "DAROMADAR_IT_QDRANT_URL=http://127.0.0.1:6334" >> "$GITHUB_ENV"
+              echo "Qdrant is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::Qdrant did not become ready within 120 s"
+          exit 1
+
+      - name: Integration roles, databases and model cache
+        run: cargo xtask it-setup
+
+      - name: Workspace, browser, relay and fixture-site images (a stub until M5)
+        run: cargo xtask images build
+
+      - name: Merged coverage and ratchet check
+        run: cargo xtask coverage-merged-ci
+
+      - name: Upload the merged LCOV and integration JUnit reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-integration-pg${{ matrix.pg }}
+          path: |
+            target/coverage/merged.lcov
+            target/nextest/integration/junit.xml
+          if-no-files-found: warn
+          retention-days: 30

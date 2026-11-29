@@ -1,0 +1,773 @@
+//! The deterministic, idempotent fixture scrubber of spec 11 §9.
+//!
+//! All files of one fixture directory are scrubbed together with one [`ScrubState`], so a value that
+//! appears in several files gets the same replacement everywhere. Files are processed in path order.
+//! The rules, applied in this order to each file:
+//!
+//! | # | finds | replaced by |
+//! |---|---|---|
+//! | 1 | `Bearer <token>` | `dmcp_` + 43 `A` for a `dmcp_` token, else `REDACTED-TOKEN-<n>` |
+//! | 2 | values of the secret keys of [`SECRET_KEYS`] (`authorization`, `x-api-key`, `token`, `password`, `secret`, `access_token`, `refresh_token`, `client_id`, `code_verifier`, `cookie`, …) in JSON (`"key": "v"`), in JSON embedded as an escaped string (`\"key\":\"v\"`, as stream-json output carries tool input) and in header lines (`key: v`) | `REDACTED-TOKEN-<n>`; a `dmcp_…` value becomes the MCP placeholder (a `Bearer …` value was already handled by rule 1) |
+//! | 3 | API keys `sk-…`, JWTs `eyJ…`, Google OAuth access tokens `ya29.…`, Google API keys `AIza…`, Google refresh tokens `1//0…`, GitHub tokens `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_…` and `github_pat_…`, bare `dmcp_…` tokens | `REDACTED-TOKEN-<n>`; the MCP placeholder |
+//! | 4 | values of account, organisation, user and plan id keys (plain and escaped JSON) | `ACCOUNT-<n>` |
+//! | 5 | values of session, conversation, thread and request id keys (plain and escaped JSON, and `Mcp-Session-Id` headers) | a placeholder UUID |
+//! | 6 | every other UUID | `00000000-0000-7000-8000-<12-digit counter>` |
+//! | 7 | home and temp paths (`/Users/<name>`, `/home/<name>`, `/var/folders/…/T`, `/tmp`) | `/HOME`, `/TMP` |
+//! | 8 | e-mail addresses outside `example.invalid` | `user@example.invalid` |
+//! | 9 | the dev machine's host names | `HOST-<n>` |
+//! | 10 | RFC 3339 timestamps with a zone, and 10/13-digit epoch values of timestamp keys | rebased so the earliest becomes `2026-01-01T00:00:00Z`, deltas kept |
+//!
+//! Model names, token counts, utilisation values, status strings and field names are kept: they are
+//! what the replay tests check. Every replacement is itself left alone by every rule, and the counters
+//! continue after the highest placeholder already present, so scrubbing twice equals scrubbing once.
+
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use regex::{Captures, Regex};
+
+/// Bumped whenever a rule changes; written into each fixture's `meta.toml` as `scrub_version`.
+pub const SCRUB_VERSION: i64 = 1;
+
+/// The fixed MCP bearer placeholder: `dmcp_` followed by 43 `A` (well-formed for spec 16's
+/// `hash_presented`; it decodes to 32 zero bytes).
+pub const MCP_PLACEHOLDER: &str = "dmcp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+/// The replacement for every e-mail address.
+pub const EMAIL_PLACEHOLDER: &str = "user@example.invalid";
+
+/// The instant the earliest timestamp of a fixture is moved to: 2026-01-01T00:00:00Z, in seconds.
+pub const REBASE_EPOCH_SECONDS: i64 = 1_767_225_600;
+
+/// Keys whose string values are secrets (rule 2), as a regex alternation matched case-insensitively
+/// against the whole key (so `accessToken` matches `accesstoken`, and `input_tokens` matches nothing).
+/// `fixtures check` uses the same list to find a secret value that escaped the scrubber.
+pub const SECRET_KEYS: &str = "authorization|proxy-authorization|x-api-key|api-key|api_key|apikey|\
+     x-auth-token|auth_token|authtoken|token|access_token|accesstoken|refresh_token|refreshtoken|\
+     id_token|idtoken|client_id|clientid|client_secret|clientsecret|session_token|sessiontoken|\
+     oauth_token|oauthtoken|code_verifier|codeverifier|password|passwd|secret|private_key|privatekey|\
+     cookie|set-cookie|x-goog-api-key";
+
+/// Credential shapes recognised anywhere in the text (rule 3, after `sk-` and `eyJ`): Google OAuth
+/// access tokens, Google API keys, Google OAuth refresh tokens, GitHub tokens. Group 1 is the
+/// boundary before the token, group 2 the token. `fixtures check` reports the same shapes.
+pub const VENDOR_TOKEN_PATTERN: &str = r"(^|[^A-Za-z0-9_])(ya29\.[A-Za-z0-9_-]+|AIza[0-9A-Za-z_-]{35}|1//0[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]+)";
+
+/// Keys whose values identify an account, organisation, user or plan (rule 4).
+const ACCOUNT_KEYS: &str = "account_id|accountid|account_uuid|accountuuid|org_id|orgid|\
+     organization_id|organizationid|organization_uuid|organizationuuid|user_id|userid|plan_id|planid|\
+     chatgpt_account_id|chatgptaccountid|chatgpt_user_id|chatgptuserid";
+
+/// Keys whose values are session-like ids (rule 5).
+const SESSION_KEYS: &str = "session_id|sessionid|conversation_id|conversationid|thread_id|threadid|\
+     request_id|requestid|mcp-session-id";
+
+/// Keys whose 10-digit (seconds) or 13-digit (milliseconds) integer values are timestamps (rule 10).
+const TIME_KEYS: &str = "timestamp|ts|time|created|created_at|createdat|updated_at|updatedat|\
+     started_at|startedat|ended_at|endedat|resetsat|resets_at|resetat|reset_at|expires_at|expiresat|\
+     captured_at|capturedat";
+
+/// A JSON string value: `"…"` with backslash escapes.
+const JSON_STRING: &str = r#""((?:[^"\\]|\\.)*)""#;
+
+/// `"key": "value"` for one of `keys`; group 1 is everything before the value's opening quote, group 2
+/// the value.
+pub fn json_pair(keys: &str) -> String {
+    format!(r#"("(?i:{keys})"\s*:\s*){JSON_STRING}"#)
+}
+
+/// The same pair inside a JSON document that is itself embedded as a string (`\"key\":\"value\"`,
+/// as stream-json output carries tool input): group 1 is everything before the value's escaped
+/// opening quote, group 2 the value (escape sequences of the inner document, `\\x`, included).
+pub fn escaped_json_pair(keys: &str) -> String {
+    format!(r#"(\\"(?i:{keys})\\"\s*:\s*)\\"((?:[^"\\]|\\\\.)*)\\""#)
+}
+
+/// A UUID in any case.
+pub const UUID_PATTERN: &str =
+    r"\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b";
+
+/// A placeholder UUID produced by the scrubber.
+pub const UUID_PLACEHOLDER_PATTERN: &str = r"^00000000-0000-7000-8000-[0-9]{12}$";
+
+#[allow(clippy::expect_used)] // constant patterns; every one is exercised by the unit tests
+fn re(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("scrub patterns are valid regexes")
+}
+
+static BEARER: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(bearer)(\s+)([A-Za-z0-9._~+/=-]+)"));
+static SECRET_JSON: LazyLock<Regex> = LazyLock::new(|| re(&json_pair(SECRET_KEYS)));
+static SECRET_JSON_ESCAPED: LazyLock<Regex> = LazyLock::new(|| re(&escaped_json_pair(SECRET_KEYS)));
+static SECRET_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r"(?m)^([ \t]*(?i:{SECRET_KEYS})[ \t]*:[ \t]*)([^\r\n]*[^\s])"
+    ))
+});
+static SK_KEY: LazyLock<Regex> = LazyLock::new(|| re(r"(^|[^A-Za-z0-9])(sk-[A-Za-z0-9_-]*)"));
+static JWT: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(^|[^A-Za-z0-9+/=_-])(eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+){0,2})"));
+static VENDOR_TOKEN: LazyLock<Regex> = LazyLock::new(|| re(VENDOR_TOKEN_PATTERN));
+static DMCP: LazyLock<Regex> = LazyLock::new(|| re(r"\bdmcp_[A-Za-z0-9_-]+"));
+static ACCOUNT_JSON: LazyLock<Regex> = LazyLock::new(|| re(&json_pair(ACCOUNT_KEYS)));
+static ACCOUNT_JSON_ESCAPED: LazyLock<Regex> =
+    LazyLock::new(|| re(&escaped_json_pair(ACCOUNT_KEYS)));
+static SESSION_JSON: LazyLock<Regex> = LazyLock::new(|| re(&json_pair(SESSION_KEYS)));
+static SESSION_JSON_ESCAPED: LazyLock<Regex> =
+    LazyLock::new(|| re(&escaped_json_pair(SESSION_KEYS)));
+static SESSION_HEADER: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?m)^([ \t]*(?i:mcp-session-id)[ \t]*:[ \t]*)([^\r\n]*[^\s])"));
+static UUID: LazyLock<Regex> = LazyLock::new(|| re(UUID_PATTERN));
+static UUID_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| re(UUID_PLACEHOLDER_PATTERN));
+static HOME_PATH: LazyLock<Regex> = LazyLock::new(|| re(r#"/(?:Users|home)/[^/\s"'<>`]+"#));
+static TEMP_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"(?:/private)?/var/folders/[^/\s"'<>`]+/[^/\s"'<>`]+/T\b|(?:/private)?/tmp\b"#)
+});
+static EMAIL: LazyLock<Regex> =
+    LazyLock::new(|| re(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})"));
+static RFC3339: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"\b([0-9]{4})-([0-9]{2})-([0-9]{2})([Tt ])([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]{1,9})?(Z|z|[+-][0-9]{2}:[0-9]{2})",
+    )
+});
+static EPOCH_JSON: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r#"("(?i:{TIME_KEYS})"\s*:\s*)([0-9]{{13}}|[0-9]{{10}})\b"#
+    ))
+});
+static TOKEN_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| re(r"REDACTED-TOKEN-([0-9]+)"));
+static ACCOUNT_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| re(r"ACCOUNT-([0-9]+)"));
+static HOST_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| re(r"HOST-([0-9]+)"));
+static UUID_COUNTER: LazyLock<Regex> = LazyLock::new(|| re(r"00000000-0000-7000-8000-([0-9]{12})"));
+
+/// What the scrubber knows about the machine the capture was made on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScrubContext {
+    /// Host names of the dev machine (for example the output of `hostname`), replaced by `HOST-<n>`.
+    pub host_names: Vec<String>,
+}
+
+/// One numbered placeholder family: a counter and the value → placeholder map.
+#[derive(Debug, Clone, Default)]
+struct Family {
+    next: u64,
+    map: HashMap<String, String>,
+}
+
+impl Family {
+    fn get(&mut self, raw: &str, make: impl Fn(u64) -> String) -> String {
+        if let Some(found) = self.map.get(raw) {
+            return found.clone();
+        }
+        self.next += 1;
+        let placeholder = make(self.next);
+        self.map.insert(raw.to_string(), placeholder.clone());
+        placeholder
+    }
+}
+
+/// Per-fixture scrub state: placeholder numbering and the timestamp rebase offset.
+#[derive(Debug, Clone, Default)]
+pub struct ScrubState {
+    uuids: Family,
+    tokens: Family,
+    accounts: Family,
+    hosts: Family,
+    /// Nanoseconds to add to every timestamp, or `None` when the fixture has none.
+    shift_ns: Option<i128>,
+}
+
+impl ScrubState {
+    /// Prepares the state for one fixture: counters continue after the highest placeholder present
+    /// in `texts`, and the rebase offset moves their earliest timestamp to 2026-01-01T00:00:00Z.
+    pub fn for_fixture<'a>(texts: impl IntoIterator<Item = &'a str> + Clone) -> Self {
+        let max = |re: &Regex| {
+            texts
+                .clone()
+                .into_iter()
+                .flat_map(|t| re.captures_iter(t).filter_map(|c| c[1].parse::<u64>().ok()))
+                .max()
+                .unwrap_or(0)
+        };
+        let earliest = texts.clone().into_iter().flat_map(timestamps_ns).min();
+        Self {
+            uuids: Family {
+                next: max(&UUID_COUNTER),
+                ..Family::default()
+            },
+            tokens: Family {
+                next: max(&TOKEN_PLACEHOLDER),
+                ..Family::default()
+            },
+            accounts: Family {
+                next: max(&ACCOUNT_PLACEHOLDER),
+                ..Family::default()
+            },
+            hosts: Family {
+                next: max(&HOST_PLACEHOLDER),
+                ..Family::default()
+            },
+            shift_ns: earliest.map(|t| i128::from(REBASE_EPOCH_SECONDS) * NANOS - t),
+        }
+    }
+
+    fn token(&mut self, raw: &str) -> String {
+        if is_token_placeholder(raw) || raw == "REDACTED" {
+            return raw.to_string();
+        }
+        self.tokens.get(raw, |n| format!("REDACTED-TOKEN-{n}"))
+    }
+
+    fn uuid(&mut self, raw: &str) -> String {
+        if UUID_PLACEHOLDER.is_match(raw) {
+            return raw.to_string();
+        }
+        let key = if UUID.is_match(raw) {
+            raw.to_ascii_lowercase()
+        } else {
+            raw.to_string()
+        };
+        self.uuids
+            .get(&key, |n| format!("00000000-0000-7000-8000-{n:012}"))
+    }
+
+    fn account(&mut self, raw: &str) -> String {
+        if is_numbered(raw, "ACCOUNT-") {
+            return raw.to_string();
+        }
+        self.accounts.get(raw, |n| format!("ACCOUNT-{n}"))
+    }
+
+    fn host(&mut self, raw: &str) -> String {
+        self.hosts
+            .get(&raw.to_ascii_lowercase(), |n| format!("HOST-{n}"))
+    }
+}
+
+/// Whether `value` is `REDACTED-TOKEN-<n>`.
+pub fn is_token_placeholder(value: &str) -> bool {
+    is_numbered(value, "REDACTED-TOKEN-")
+}
+
+fn is_numbered(value: &str, prefix: &str) -> bool {
+    value
+        .strip_prefix(prefix)
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Scrubs every file of one fixture. `files` are `(relative path, text)` pairs; the result keeps the
+/// paths and is sorted by path.
+pub fn scrub_fixture(files: &[(String, String)], ctx: &ScrubContext) -> Vec<(String, String)> {
+    let mut sorted: Vec<&(String, String)> = files.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut state = ScrubState::for_fixture(sorted.iter().map(|(_, text)| text.as_str()));
+    sorted
+        .into_iter()
+        .map(|(path, text)| (path.clone(), scrub_text(text, &mut state, ctx)))
+        .collect()
+}
+
+/// Applies every rule to one text.
+pub fn scrub_text(text: &str, state: &mut ScrubState, ctx: &ScrubContext) -> String {
+    // 1. Bearer tokens.
+    let text = BEARER.replace_all(text, |c: &Captures<'_>| {
+        let token = &c[3];
+        let new = if token.starts_with("dmcp_") {
+            MCP_PLACEHOLDER.to_string()
+        } else {
+            state.token(token)
+        };
+        format!("{}{}{new}", &c[1], &c[2])
+    });
+    // 2. Secret keys (JSON values, escaped-JSON values and header lines).
+    let secret = |state: &mut ScrubState, value: &str| {
+        let starts_with_bearer = value
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("bearer "));
+        if starts_with_bearer {
+            value.to_string()
+        } else if value.starts_with("dmcp_") {
+            MCP_PLACEHOLDER.to_string()
+        } else {
+            state.token(value)
+        }
+    };
+    let text = SECRET_JSON.replace_all(&text, |c: &Captures<'_>| {
+        format!("{}\"{}\"", &c[1], secret(state, &c[2]))
+    });
+    let text = SECRET_JSON_ESCAPED.replace_all(&text, |c: &Captures<'_>| {
+        format!(r#"{}\"{}\""#, &c[1], secret(state, &c[2]))
+    });
+    let text = SECRET_HEADER.replace_all(&text, |c: &Captures<'_>| {
+        format!("{}{}", &c[1], secret(state, &c[2]))
+    });
+    // 3. API keys, JWTs, Google and GitHub tokens, bare MCP tokens.
+    let text = SK_KEY.replace_all(&text, |c: &Captures<'_>| {
+        format!("{}{}", &c[1], state.token(&c[2]))
+    });
+    let text = JWT.replace_all(&text, |c: &Captures<'_>| {
+        format!("{}{}", &c[1], state.token(&c[2]))
+    });
+    let text = VENDOR_TOKEN.replace_all(&text, |c: &Captures<'_>| {
+        format!("{}{}", &c[1], state.token(&c[2]))
+    });
+    let text = DMCP.replace_all(&text, MCP_PLACEHOLDER);
+    // 4. Account, organisation, user and plan ids.
+    let text = ACCOUNT_JSON.replace_all(&text, |c: &Captures<'_>| {
+        format!("{}\"{}\"", &c[1], state.account(&c[2]))
+    });
+    let text = ACCOUNT_JSON_ESCAPED.replace_all(&text, |c: &Captures<'_>| {
+        format!(r#"{}\"{}\""#, &c[1], state.account(&c[2]))
+    });
+    // 5. Session-like ids.
+    let text = SESSION_JSON.replace_all(&text, |c: &Captures<'_>| {
+        format!("{}\"{}\"", &c[1], state.uuid(&c[2]))
+    });
+    let text = SESSION_JSON_ESCAPED.replace_all(&text, |c: &Captures<'_>| {
+        format!(r#"{}\"{}\""#, &c[1], state.uuid(&c[2]))
+    });
+    let text = SESSION_HEADER.replace_all(&text, |c: &Captures<'_>| {
+        format!("{}{}", &c[1], state.uuid(&c[2]))
+    });
+    // 6. Every other UUID.
+    let text = UUID.replace_all(&text, |c: &Captures<'_>| state.uuid(&c[0]));
+    // 7. Home and temp paths.
+    let text = HOME_PATH.replace_all(&text, "/HOME");
+    let text = TEMP_PATH.replace_all(&text, "/TMP");
+    // 8. E-mail addresses.
+    let text = EMAIL.replace_all(&text, |c: &Captures<'_>| {
+        if is_example_invalid(&c[1]) {
+            c[0].to_string()
+        } else {
+            EMAIL_PLACEHOLDER.to_string()
+        }
+    });
+    // 9. Host names of the dev machine.
+    let mut text = text.into_owned();
+    for name in ctx.host_names.iter().filter(|n| n.len() >= 2) {
+        let pattern = format!(r"(?i)\b{}\b", regex::escape(name));
+        let Ok(host_re) = Regex::new(&pattern) else {
+            continue;
+        };
+        text = host_re
+            .replace_all(&text, |c: &Captures<'_>| state.host(&c[0]))
+            .into_owned();
+    }
+    // 10. Timestamps.
+    match state.shift_ns {
+        Some(shift) => rebase_timestamps(&text, shift),
+        None => text,
+    }
+}
+
+/// Whether an e-mail domain is `example.invalid` or one of its subdomains.
+pub fn is_example_invalid(domain: &str) -> bool {
+    let domain = domain.to_ascii_lowercase();
+    domain == "example.invalid" || domain.ends_with(".example.invalid")
+}
+
+// ---- timestamps ----
+
+const NANOS: i128 = 1_000_000_000;
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The date of a day number (inverse of [`days_from_civil`]).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// A parsed RFC 3339 timestamp: its instant and how it was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rfc3339 {
+    ns: i128,
+    separator: char,
+    fraction_digits: usize,
+}
+
+fn parse_rfc3339(c: &Captures<'_>) -> Option<Rfc3339> {
+    let num = |i: usize| c[i].parse::<i64>().ok();
+    let (year, month, day) = (num(1)?, num(2)?, num(3)?);
+    let (hour, minute, second) = (num(5)?, num(6)?, num(7)?);
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month, day) {
+        return None; // for example February 30
+    }
+    let fraction = c.get(8).map_or("", |m| &m.as_str()[1..]);
+    let mut frac_ns: i128 = 0;
+    for (i, digit) in fraction.bytes().enumerate() {
+        let exp = u32::try_from(8 - i).ok()?;
+        frac_ns += i128::from(digit - b'0') * 10_i128.pow(exp);
+    }
+    let zone = &c[9];
+    let offset_s: i64 = if zone.eq_ignore_ascii_case("z") {
+        0
+    } else {
+        let sign = if zone.starts_with('-') { -1 } else { 1 };
+        let h: i64 = zone[1..3].parse().ok()?;
+        let m: i64 = zone[4..6].parse().ok()?;
+        sign * (h * 3600 + m * 60)
+    };
+    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset_s;
+    Some(Rfc3339 {
+        ns: i128::from(seconds) * NANOS + frac_ns,
+        separator: c[4].chars().next().unwrap_or('T'),
+        fraction_digits: fraction.len(),
+    })
+}
+
+/// Formats an instant as RFC 3339 in UTC (`Z`), with the given separator and fraction digits
+/// (truncated).
+fn format_rfc3339(ns: i128, separator: char, fraction_digits: usize) -> String {
+    let seconds = ns.div_euclid(NANOS);
+    let frac = ns.rem_euclid(NANOS);
+    let Ok(seconds) = i64::try_from(seconds) else {
+        return String::new();
+    };
+    let (days, secs) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    let (year, month, day) = civil_from_days(days);
+    let mut out = format!(
+        "{year:04}-{month:02}-{day:02}{separator}{:02}:{:02}:{:02}",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    );
+    if fraction_digits > 0 {
+        let digits = format!("{frac:09}");
+        out.push('.');
+        out.push_str(&digits[..fraction_digits.min(9)]);
+    }
+    out.push('Z');
+    out
+}
+
+/// An epoch value of a timestamp key: 10 digits are seconds, 13 digits milliseconds.
+fn epoch_ns(digits: &str) -> Option<i128> {
+    let value: i128 = digits.parse().ok()?;
+    match digits.len() {
+        10 => Some(value * NANOS),
+        13 => Some(value * 1_000_000),
+        _ => None,
+    }
+}
+
+/// Every timestamp instant (nanoseconds since the epoch) in `text`.
+fn timestamps_ns(text: &str) -> impl Iterator<Item = i128> + '_ {
+    let rfc = RFC3339
+        .captures_iter(text)
+        .filter_map(|c| parse_rfc3339(&c).map(|t| t.ns));
+    let epoch = EPOCH_JSON
+        .captures_iter(text)
+        .filter_map(|c| epoch_ns(&c[2]));
+    rfc.chain(epoch)
+}
+
+/// Adds `shift` nanoseconds to every timestamp of `text`, keeping each one's written form.
+fn rebase_timestamps(text: &str, shift: i128) -> String {
+    let text = RFC3339.replace_all(text, |c: &Captures<'_>| match parse_rfc3339(c) {
+        Some(t) => format_rfc3339(t.ns + shift, t.separator, t.fraction_digits),
+        None => c[0].to_string(),
+    });
+    EPOCH_JSON
+        .replace_all(&text, |c: &Captures<'_>| {
+            let digits = &c[2];
+            let unit: i128 = if digits.len() == 10 { NANOS } else { 1_000_000 };
+            match epoch_ns(digits) {
+                Some(ns) => format!("{}{}", &c[1], (ns + shift).div_euclid(unit)),
+                None => c[0].to_string(),
+            }
+        })
+        .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scrub_one(text: &str) -> String {
+        scrub_with(text, &ScrubContext::default())
+    }
+
+    fn scrub_with(text: &str, ctx: &ScrubContext) -> String {
+        let files = vec![("capture.jsonl".to_string(), text.to_string())];
+        scrub_fixture(&files, ctx).remove(0).1
+    }
+
+    const RAW: &str = concat!(
+        r#"{"type":"system","subtype":"init","session_id":"9F1C2D3E-4B5A-4C6D-8E7F-0A1B2C3D4E5F","model":"claude-sonnet-4","cwd":"/Users/someone/work/turn-1","usage":{"input_tokens":1234}}"#,
+        "\n",
+        r#"{"headers":{"Authorization":"Bearer dmcp_Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmE","x-api-key":"sk-ant-api03-abcdefghijklmnop","Mcp-Session-Id":"sess-1"},"ts":"2026-11-29T10:00:00.500Z"}"#,
+        "\n",
+        r#"{"account_id":"acct_12345","email":"someone@corp.example.com","thread_id":"9f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f","resetsAt":1795946400,"created_at":"2026-11-29T10:00:05Z"}"#,
+        "\n",
+        "Authorization: Basic dXNlcjpwYXNz\n",
+        "tmp file /private/var/folders/ab/cdef123/T/xyz and /tmp/run-7 and /home/runner/x\n",
+        "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl end\n",
+        "other bearer: Bearer abcdefghijklmnopqrstuvwxyz0123\n",
+    );
+
+    #[test]
+    fn every_rule_applies_to_a_synthetic_capture() {
+        let out = scrub_one(RAW);
+        // UUIDs and session ids: one consistent mapping (the two spellings are the same UUID).
+        assert!(out.contains(r#""session_id":"00000000-0000-7000-8000-000000000001""#));
+        assert!(out.contains(r#""thread_id":"00000000-0000-7000-8000-000000000001""#));
+        assert!(out.contains(r#""Mcp-Session-Id":"00000000-0000-7000-8000-000000000002""#));
+        // MCP bearer → fixed placeholder; other secrets → numbered tokens.
+        assert!(out.contains(&format!(r#""Authorization":"Bearer {MCP_PLACEHOLDER}""#)));
+        // Rules run in order over the whole text, so the plain bearer token (rule 1) is numbered first.
+        assert!(out.contains("Bearer REDACTED-TOKEN-1"));
+        assert!(out.contains(r#""x-api-key":"REDACTED-TOKEN-2""#));
+        assert!(out.contains("Authorization: REDACTED-TOKEN-3"));
+        assert!(out.contains("token REDACTED-TOKEN-4 end"));
+        // Accounts, e-mail, paths.
+        assert!(out.contains(r#""account_id":"ACCOUNT-1""#));
+        assert!(out.contains(r#""email":"user@example.invalid""#));
+        assert!(out.contains(r#""cwd":"/HOME/work/turn-1""#));
+        assert!(out.contains("tmp file /TMP/xyz and /TMP/run-7 and /HOME/x"));
+        // Timestamps rebased, deltas kept. `resetsAt` 1795946400 is 2026-11-29T10:00:00Z, the
+        // earliest instant, so it becomes exactly the rebase epoch; the others keep their offsets.
+        assert!(out.contains(&format!(r#""resetsAt":{REBASE_EPOCH_SECONDS}"#)));
+        assert!(out.contains(r#""ts":"2026-01-01T00:00:00.500Z""#));
+        assert!(out.contains(r#""created_at":"2026-01-01T00:00:05Z""#));
+        // Kept: model names, token counts, field names.
+        assert!(out.contains(r#""model":"claude-sonnet-4""#));
+        assert!(out.contains(r#""input_tokens":1234"#));
+        for leaked in [
+            "someone",
+            "acct_12345",
+            "sk-ant",
+            "eyJ",
+            "dXNlcjpwYXNz",
+            "9f1c2d3e",
+            "9F1C2D3E",
+        ] {
+            assert!(!out.contains(leaked), "{leaked} survived:\n{out}");
+        }
+    }
+
+    #[test]
+    fn scrubbing_twice_equals_scrubbing_once() {
+        let once = scrub_one(RAW);
+        assert_eq!(scrub_one(&once), once);
+        let ctx = ScrubContext {
+            host_names: vec!["devbox".to_string()],
+        };
+        let raw =
+            "host devbox.local and DEVBOX; 2026-11-29T10:00:00+09:00 and 2026-11-29T02:00:01Z\n";
+        let once = scrub_with(raw, &ctx);
+        assert_eq!(scrub_with(&once, &ctx), once);
+    }
+
+    #[test]
+    fn uuid_mapping_is_consistent_across_files_of_one_fixture() {
+        let id = "0190c3a1-2b3c-7d4e-8f50-123456789abc";
+        let other = "0190c3a1-2b3c-7d4e-8f50-cccccccccccc";
+        let files = vec![
+            ("b.jsonl".to_string(), format!("{other} {id}")),
+            ("a.jsonl".to_string(), id.to_string()),
+        ];
+        let out = scrub_fixture(&files, &ScrubContext::default());
+        assert_eq!(out[0].0, "a.jsonl");
+        assert_eq!(out[0].1, "00000000-0000-7000-8000-000000000001");
+        assert_eq!(
+            out[1].1,
+            "00000000-0000-7000-8000-000000000002 00000000-0000-7000-8000-000000000001"
+        );
+    }
+
+    #[test]
+    fn counters_continue_after_existing_placeholders() {
+        let text = "00000000-0000-7000-8000-000000000007 REDACTED-TOKEN-3 \
+                    0190c3a1-2b3c-7d4e-8f50-123456789abc Bearer abcdefghijklmnopqrstu";
+        let out = scrub_one(text);
+        assert_eq!(
+            out,
+            "00000000-0000-7000-8000-000000000007 REDACTED-TOKEN-3 \
+             00000000-0000-7000-8000-000000000008 Bearer REDACTED-TOKEN-4"
+        );
+    }
+
+    #[test]
+    fn mcp_bearer_rule() {
+        let any_dmcp = "Bearer dmcp_shorttoken";
+        assert_eq!(scrub_one(any_dmcp), format!("Bearer {MCP_PLACEHOLDER}"));
+        assert_eq!(
+            scrub_one(&format!("bearer {MCP_PLACEHOLDER}")),
+            format!("bearer {MCP_PLACEHOLDER}")
+        );
+        assert_eq!(scrub_one("Bearer ghp_xyz"), "Bearer REDACTED-TOKEN-1");
+        assert_eq!(MCP_PLACEHOLDER.len(), 48);
+        // A bare MCP token in a config file, but not the `dmcp_***` Debug form.
+        assert_eq!(
+            scrub_one(r#"{"token":"dmcp_abc"} dmcp_***"#),
+            format!(r#"{{"token":"{MCP_PLACEHOLDER}"}} dmcp_***"#)
+        );
+    }
+
+    #[test]
+    fn redacted_and_bearer_header_values_are_kept() {
+        let text = r#"{"authorization":"REDACTED","Cookie":"a=b"}"#;
+        assert_eq!(
+            scrub_one(text),
+            r#"{"authorization":"REDACTED","Cookie":"REDACTED-TOKEN-1"}"#
+        );
+    }
+
+    #[test]
+    fn words_containing_sk_and_base64_runs_are_not_tokens() {
+        let text = "task-17 disk-free iVBORw0+eyJhbGciOi status";
+        assert_eq!(scrub_one(text), text);
+    }
+
+    #[test]
+    fn example_invalid_addresses_are_kept() {
+        assert_eq!(
+            scrub_one("a@example.invalid b@sub.example.invalid c@example.com"),
+            "a@example.invalid b@sub.example.invalid user@example.invalid"
+        );
+        assert!(is_example_invalid("EXAMPLE.invalid"));
+        assert!(!is_example_invalid("example.invalid.com"));
+    }
+
+    #[test]
+    fn host_names_are_numbered_case_insensitively() {
+        let ctx = ScrubContext {
+            host_names: vec!["devbox".to_string(), "x".to_string(), "lab-mac".to_string()],
+        };
+        assert_eq!(
+            scrub_with("devbox.local DEVBOX lab-mac x", &ctx),
+            "HOST-1.local HOST-1 HOST-2 x"
+        );
+    }
+
+    #[test]
+    fn timestamps_keep_offsets_precision_and_separator() {
+        let text = "2026-11-29T10:00:00+09:00 2026-11-29 01:00:00.25Z 2026-02-30T00:00:00Z";
+        // 10:00+09:00 = 01:00Z is the earliest; the invalid date is left alone.
+        assert_eq!(
+            scrub_one(text),
+            "2026-01-01T00:00:00Z 2026-01-01 00:00:00.25Z 2026-02-30T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn epoch_milliseconds_keep_their_unit() {
+        let text = r#"{"timestamp":1795946400000,"resetsAt":1795946460000,"count":1764410400}"#;
+        assert_eq!(
+            scrub_one(text),
+            r#"{"timestamp":1767225600000,"resetsAt":1767225660000,"count":1764410400}"#
+        );
+    }
+
+    #[test]
+    fn calendar_round_trip() {
+        for days in [-719_468, -1, 0, 1, 10_957, 20_454, 2_932_896] {
+            let (y, m, d) = civil_from_days(days);
+            assert_eq!(days_from_civil(y, m, d), days);
+        }
+        assert_eq!(days_from_civil(2026, 1, 1) * 86_400, REBASE_EPOCH_SECONDS);
+        assert_eq!(
+            format_rfc3339(
+                i128::from(REBASE_EPOCH_SECONDS) * NANOS + 123_456_789,
+                'T',
+                3
+            ),
+            "2026-01-01T00:00:00.123Z"
+        );
+        assert_eq!(epoch_ns("12345"), None);
+    }
+
+    #[test]
+    fn common_secret_keys_are_redacted() {
+        let raw = concat!(
+            r#"{"token":"t0ken-value","password":"hunter2","passwd":"pw2","secret":"s3cr3t","#,
+            r#""private_key":"-----BEGIN KEY-----","clientId":"1234.apps.example","#,
+            r#""client_secret":"cs-1","x-auth-token":"xa-1","code_verifier":"cv-1","#,
+            r#""refreshToken":"rt-1","input_tokens":"kept"}"#,
+            "\n",
+            "X-Auth-Token: xa-2\n",
+        );
+        let out = scrub_one(raw);
+        for leaked in [
+            "t0ken-value",
+            "hunter2",
+            "pw2",
+            "s3cr3t",
+            "BEGIN KEY",
+            "1234.apps",
+            "cs-1",
+            "xa-1",
+            "xa-2",
+            "cv-1",
+            "rt-1",
+        ] {
+            assert!(!out.contains(leaked), "{leaked} survived:\n{out}");
+        }
+        assert!(out.contains(r#""password":"REDACTED-TOKEN-2""#), "{out}");
+        assert!(out.contains("X-Auth-Token: REDACTED-TOKEN-"), "{out}");
+        // Only whole keys match: a count field named like a secret is kept.
+        assert!(out.contains(r#""input_tokens":"kept""#), "{out}");
+        assert_eq!(scrub_one(&out), out);
+    }
+
+    #[test]
+    fn google_and_github_token_shapes_are_redacted() {
+        let api_key = format!("AIza{}", "B".repeat(35));
+        let ghp = format!("ghp_{}", "a1".repeat(18));
+        let gho = format!("gho_{}", "Z9".repeat(20));
+        let raw = format!(
+            "access ya29.a0AfH6SMB-xyz_0123 key {api_key}, refresh \"1//0gAbCdEfGhIjKlMnOpQr\"\n\
+             github {ghp} {gho} github_pat_11ABCDEFG0123456789_abcdefXYZ\n"
+        );
+        let out = scrub_one(&raw);
+        assert_eq!(
+            out,
+            "access REDACTED-TOKEN-1 key REDACTED-TOKEN-2, refresh \"REDACTED-TOKEN-3\"\n\
+             github REDACTED-TOKEN-4 REDACTED-TOKEN-5 REDACTED-TOKEN-6\n"
+        );
+        assert_eq!(scrub_one(&out), out);
+        // Look-alikes are kept: too short, or glued to a word.
+        let kept = "ratio 1//0 ghp_short myya29.x";
+        assert_eq!(scrub_one(kept), kept);
+    }
+
+    #[test]
+    fn secrets_and_ids_inside_escaped_json_are_redacted() {
+        let raw = r#"{"type":"tool_use","input":"{\"authorization\":\"Basic dXNlcjpwYXNz\",\"api_key\":\"abc\\/def\",\"account_id\":\"acct_9\",\"session_id\":\"sess-7\",\"token\":\"dmcp_x\"}"}"#;
+        let out = scrub_one(raw);
+        assert_eq!(
+            out,
+            format!(
+                r#"{{"type":"tool_use","input":"{{\"authorization\":\"REDACTED-TOKEN-1\",\"api_key\":\"REDACTED-TOKEN-2\",\"account_id\":\"ACCOUNT-1\",\"session_id\":\"00000000-0000-7000-8000-000000000001\",\"token\":\"{MCP_PLACEHOLDER}\"}}"}}"#
+            )
+        );
+        assert_eq!(scrub_one(&out), out);
+    }
+
+    #[test]
+    fn text_without_findings_is_unchanged() {
+        let text = "{\"type\":\"result\",\"usage\":{\"output_tokens\":5}}\n";
+        assert_eq!(scrub_one(text), text);
+    }
+}

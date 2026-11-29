@@ -1,0 +1,4 @@
+# V2: "test.fields": 1 U64(1), 2 Str("a"), 3 Bool(true), 4 Bytes(&[]) (51 bytes)
+# Source: spec 00 §10.6 (v2). Hex of the complete encoding below; checked byte-exact by canon::tests.
+# sha256 dd54802addcac2463e43b7b190f40a87185ec55ea190c30bcef757a1324de61a
+4452434E01000000000B746573742E6669656C6473010000000800000000000000010200000001610300000001010400000000

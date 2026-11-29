@@ -1,0 +1,32 @@
+# Clippy configuration (spec 00 §5). Determinism rule: only a module named `system` may call these methods,
+# with `#[allow(clippy::disallowed_methods)]` on the item and a `// SYSTEM:` comment saying why.
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+
+disallowed-methods = [
+  { path = "std::time::SystemTime::now",   reason = "inject a Clock (now_ms) so time is deterministic in tests" },
+  { path = "std::time::Instant::now",      reason = "inject a Clock; monotonic reads only in `system` modules" },
+  { path = "jiff::Timestamp::now",         reason = "inject a Clock" },
+  { path = "jiff::Zoned::now",             reason = "inject a Clock" },
+  { path = "uuid::Uuid::new_v4",           reason = "ids are UUIDv7 from an injected IdGen", allow-invalid = true },  # workspace uuid has no `v4` feature
+  { path = "uuid::Uuid::now_v7",           reason = "use the injected IdGen so ids replay deterministically" },
+  { path = "uuid::Uuid::new_v7",           reason = "use the injected IdGen (new_v7 draws OS randomness)" },
+  { path = "uuid::Timestamp::now",         reason = "inject a Clock" },
+  { path = "rand::thread_rng",             reason = "inject Entropy; deterministic in tests, OS CSPRNG in production", allow-invalid = true },  # rand 0.8 line only (age); gone in 0.10
+  { path = "rand::rng",                    reason = "inject Entropy", allow-invalid = true },  # rand 0.10 feature `thread_rng`; off in the tree
+  { path = "getrandom::fill",              reason = "only system::OsEntropy may read the OS CSPRNG" },
+  { path = "getrandom::fill_uninit",       reason = "only system::OsEntropy may read the OS CSPRNG" },
+  { path = "getrandom::u32",               reason = "only system::OsEntropy" },
+  { path = "getrandom::u64",               reason = "only system::OsEntropy" },
+  { path = "std::process::Command::new",   reason = "spawn through the injected process-spawner trait (golden transcripts)" },
+  { path = "tokio::process::Command::new", reason = "spawn through the injected process-spawner trait", allow-invalid = true },  # tokio feature `process`; off in most crates
+  { path = "std::env::var",                reason = "read the environment only in system::env (config loading)" },
+  { path = "std::env::var_os",             reason = "read the environment only in system::env" },
+  { path = "std::env::vars",               reason = "read the environment only in system::env" },
+  { path = "std::env::vars_os",            reason = "read the environment only in system::env" },
+  { path = "std::env::home_dir",           reason = "directories are resolved from injected env (§11.6)" },
+  { path = "std::thread::sleep",           reason = "use the injected clock/timer; blocking sleeps stall the runtime" },
+  { path = "daromadar_tools::ToolRegistry::new", reason = "only the daemon wiring module builds the registry and its PermitMint (R12, spec 14 INV-05)" },
+]

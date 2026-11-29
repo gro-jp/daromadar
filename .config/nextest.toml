@@ -1,0 +1,60 @@
+[store]
+dir = "target/nextest"
+
+[profile.default]
+default-filter = "not test(/::slow::/)"
+fail-fast = false
+retries = 0
+slow-timeout = { period = "2s", terminate-after = 3 }   # hang guard only; the 100 ms budget is `xtask test-budget`
+status-level = "fail"
+final-status-level = "slow"
+
+[profile.default.junit]
+path = "junit.xml"                                     # target/nextest/default/junit.xml, read by xtask test-budget
+
+[profile.slow]
+default-filter = "test(/::slow::/)"
+fail-fast = false
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+[profile.slow.junit]
+path = "junit.xml"
+
+[profile.integration]
+default-filter = "not test(/(^|::)live::/)"            # -E intersects with this set; the live gate uses --ignore-default-filter (below)
+fail-fast = false
+test-threads = 4
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[profile.integration.junit]
+path = "junit.xml"
+
+[profile.redteam]                                       # cargo nextest run --workspace --all-features --profile redteam
+inherits = "integration"
+default-filter = "test(/(^|::)redteam::/) & not test(/(^|::)live::/)"
+
+[profile.redteam.junit]
+path = "junit.xml"
+
+[test-groups]
+containers = { max-threads = 1 }
+live = { max-threads = 1 }
+
+[[profile.integration.overrides]]
+filter = "test(/(^|::)containers::/)"
+test-group = "containers"
+
+[[profile.integration.overrides]]
+filter = "test(/(^|::)live::/)"
+test-group = "live"
+slow-timeout = { period = "300s", terminate-after = 2 }
+
+[[profile.redteam.overrides]]
+filter = "test(/(^|::)containers::/)"
+test-group = "containers"
+
+[[profile.redteam.overrides]]
+filter = "test(/(^|::)live::/)"
+test-group = "live"
+slow-timeout = { period = "300s", terminate-after = 2 }

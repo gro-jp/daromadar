@@ -1,0 +1,13 @@
+[package]
+name = "daromadar-egress"
+description = "Egress proxy and HTTP client for daromadar: DNS and IP policy, per-container credentials, vault header injection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false                # daromadar-* crates are not published (spec 00 R10)
+
+[lints]
+workspace = true

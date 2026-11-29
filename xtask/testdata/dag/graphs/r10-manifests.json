@@ -1,0 +1,83 @@
+{
+  "rule": "R10: every member declares license = MIT OR Apache-2.0; rust-version, edition and license come from the workspace; [lints] workspace = true; every lib/bin crate root has #![forbid(unsafe_code)] before any item; publish = false on daromadar-* and xtask",
+  "cases": [
+    {
+      "name": "conforming engine, daromadar crate and binary pass",
+      "expect": [],
+      "members": [
+        { "name": "nuqta-core" },
+        { "name": "daromadar-types" },
+        {
+          "name": "daromadar-relay",
+          "roots": [
+            { "path": "crates/daromadar-relay/src/lib.rs", "text": "//! Relay.\n//!\n//! Forwards one TCP stream.\n#![forbid(unsafe_code)]\n\npub fn run() {}\n" },
+            { "path": "crates/daromadar-relay/src/main.rs", "text": "//! Thin main.\n#![forbid(unsafe_code)]\n#![allow(clippy::print_stdout)]\nfn main() {}\n" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "missing #![forbid(unsafe_code)] fails",
+      "expect": ["R10"],
+      "members": [{ "name": "zaamin-core", "roots": [{ "path": "crates/zaamin-core/src/lib.rs", "text": "//! Durable execution.\n#![deny(unsafe_code)]\n" }] }]
+    },
+    {
+      "name": "#![forbid(unsafe_code)] after an item fails",
+      "expect": ["R10"],
+      "members": [{ "name": "zaamin-core", "roots": [{ "path": "crates/zaamin-core/src/lib.rs", "text": "//! Docs.\nmod journal;\n#![forbid(unsafe_code)]\n" }] }]
+    },
+    {
+      "name": "a bin root without #![forbid(unsafe_code)] fails",
+      "expect": ["R10"],
+      "members": [
+        {
+          "name": "tijori-cli",
+          "roots": [
+            { "path": "crates/tijori-cli/src/lib.rs", "text": "#![forbid(unsafe_code)]\n" },
+            { "path": "crates/tijori-cli/src/main.rs", "text": "fn main() {}\n" }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "missing [lints] workspace = true fails",
+      "expect": ["R10"],
+      "members": [
+        {
+          "name": "silsila-core",
+          "manifest": "[package]\nname = \"silsila-core\"\nversion.workspace = true\nedition.workspace = true\nrust-version.workspace = true\nlicense.workspace = true\n"
+        }
+      ]
+    },
+    {
+      "name": "an edition not taken from the workspace fails",
+      "expect": ["R10"],
+      "members": [
+        {
+          "name": "silsila-core",
+          "manifest": "[package]\nname = \"silsila-core\"\nversion.workspace = true\nedition = \"2024\"\nrust-version.workspace = true\nlicense.workspace = true\n\n[lints]\nworkspace = true\n"
+        }
+      ]
+    },
+    {
+      "name": "a manifest that does not parse fails",
+      "expect": ["R10"],
+      "members": [{ "name": "silsila-core", "manifest": "[package\nname = " }]
+    },
+    {
+      "name": "a licence other than MIT OR Apache-2.0 fails",
+      "expect": ["R10"],
+      "members": [{ "name": "nuqta-core", "license": "MIT" }]
+    },
+    {
+      "name": "a publishable daromadar crate fails",
+      "expect": ["R10"],
+      "members": [{ "name": "daromadar-audit", "publishable": true }]
+    },
+    {
+      "name": "a publishable xtask fails",
+      "expect": ["R10"],
+      "members": [{ "name": "xtask", "publishable": true }]
+    }
+  ]
+}

@@ -1,0 +1,456 @@
+{
+ "build_directory": "/ws/target",
+ "metadata": null,
+ "packages": [
+  {
+   "authors": [],
+   "categories": [],
+   "default_run": null,
+   "dependencies": [
+    {
+     "features": [],
+     "kind": null,
+     "name": "beta",
+     "optional": false,
+     "path": "/ws/beta",
+     "registry": null,
+     "rename": null,
+     "req": "*",
+     "source": null,
+     "target": null,
+     "uses_default_features": true
+    },
+    {
+     "features": [],
+     "kind": null,
+     "name": "delta",
+     "optional": true,
+     "path": "/ws/delta",
+     "registry": null,
+     "rename": null,
+     "req": "*",
+     "source": null,
+     "target": null,
+     "uses_default_features": false
+    },
+    {
+     "features": [
+      "extra"
+     ],
+     "kind": "dev",
+     "name": "gamma",
+     "optional": false,
+     "path": "/ws/gamma",
+     "registry": null,
+     "rename": null,
+     "req": "*",
+     "source": null,
+     "target": null,
+     "uses_default_features": true
+    },
+    {
+     "features": [],
+     "kind": "build",
+     "name": "cfg-if",
+     "optional": false,
+     "registry": null,
+     "rename": null,
+     "req": "^1",
+     "source": "registry+https://github.com/rust-lang/crates.io-index",
+     "target": null,
+     "uses_default_features": true
+    },
+    {
+     "features": [],
+     "kind": null,
+     "name": "gamma",
+     "optional": false,
+     "path": "/ws/gamma",
+     "registry": null,
+     "rename": null,
+     "req": "*",
+     "source": null,
+     "target": "cfg(windows)",
+     "uses_default_features": true
+    }
+   ],
+   "description": null,
+   "documentation": null,
+   "edition": "2024",
+   "features": {
+    "delta": [
+     "dep:delta"
+    ]
+   },
+   "homepage": null,
+   "id": "path+file:///ws/alpha#0.1.0",
+   "keywords": [],
+   "license": "MIT OR Apache-2.0",
+   "license_file": null,
+   "links": null,
+   "manifest_path": "/ws/alpha/Cargo.toml",
+   "metadata": null,
+   "name": "alpha",
+   "publish": [],
+   "readme": null,
+   "repository": null,
+   "rust_version": null,
+   "source": null,
+   "targets": [
+    {
+     "crate_types": [
+      "lib"
+     ],
+     "doc": true,
+     "doctest": true,
+     "edition": "2024",
+     "kind": [
+      "lib"
+     ],
+     "name": "alpha",
+     "src_path": "/ws/alpha/src/lib.rs",
+     "test": true
+    },
+    {
+     "crate_types": [
+      "bin"
+     ],
+     "doc": true,
+     "doctest": false,
+     "edition": "2024",
+     "kind": [
+      "bin"
+     ],
+     "name": "alpha",
+     "src_path": "/ws/alpha/src/main.rs",
+     "test": true
+    },
+    {
+     "crate_types": [
+      "bin"
+     ],
+     "doc": false,
+     "doctest": false,
+     "edition": "2024",
+     "kind": [
+      "custom-build"
+     ],
+     "name": "build-script-build",
+     "src_path": "/ws/alpha/build.rs",
+     "test": false
+    }
+   ],
+   "version": "0.1.0"
+  },
+  {
+   "authors": [],
+   "categories": [],
+   "default_run": null,
+   "dependencies": [],
+   "description": null,
+   "documentation": null,
+   "edition": "2024",
+   "features": {},
+   "homepage": null,
+   "id": "path+file:///ws/beta#0.1.0",
+   "keywords": [],
+   "license": "MIT OR Apache-2.0",
+   "license_file": null,
+   "links": null,
+   "manifest_path": "/ws/beta/Cargo.toml",
+   "metadata": null,
+   "name": "beta",
+   "publish": null,
+   "readme": null,
+   "repository": null,
+   "rust_version": null,
+   "source": null,
+   "targets": [
+    {
+     "crate_types": [
+      "lib"
+     ],
+     "doc": true,
+     "doctest": true,
+     "edition": "2024",
+     "kind": [
+      "lib"
+     ],
+     "name": "beta",
+     "src_path": "/ws/beta/src/lib.rs",
+     "test": true
+    }
+   ],
+   "version": "0.1.0"
+  },
+  {
+   "authors": [
+    "Alex Crichton <alex@alexcrichton.com>"
+   ],
+   "categories": [],
+   "default_run": null,
+   "dependencies": [
+    {
+     "features": [],
+     "kind": null,
+     "name": "rustc-std-workspace-core",
+     "optional": true,
+     "registry": null,
+     "rename": "core",
+     "req": "^1.0.0",
+     "source": "registry+https://github.com/rust-lang/crates.io-index",
+     "target": null,
+     "uses_default_features": true
+    }
+   ],
+   "description": "A macro to ergonomically define an item depending on a large number of #[cfg]\nparameters. Structured like an if-else chain, the first matching branch is the\nitem that gets emitted.\n",
+   "documentation": null,
+   "edition": "2018",
+   "features": {
+    "core": [
+     "dep:core"
+    ],
+    "rustc-dep-of-std": [
+     "core"
+    ]
+   },
+   "homepage": null,
+   "id": "registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5",
+   "keywords": [],
+   "license": "MIT OR Apache-2.0",
+   "license_file": null,
+   "links": null,
+   "manifest_path": "/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cfg-if-1.0.5/Cargo.toml",
+   "metadata": null,
+   "name": "cfg-if",
+   "publish": null,
+   "readme": "README.md",
+   "repository": "https://github.com/rust-lang/cfg-if",
+   "rust_version": "1.32",
+   "source": "registry+https://github.com/rust-lang/crates.io-index",
+   "targets": [
+    {
+     "crate_types": [
+      "lib"
+     ],
+     "doc": true,
+     "doctest": true,
+     "edition": "2018",
+     "kind": [
+      "lib"
+     ],
+     "name": "cfg_if",
+     "src_path": "/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cfg-if-1.0.5/src/lib.rs",
+     "test": true
+    },
+    {
+     "crate_types": [
+      "bin"
+     ],
+     "doc": false,
+     "doctest": false,
+     "edition": "2018",
+     "kind": [
+      "test"
+     ],
+     "name": "xcrate",
+     "src_path": "/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cfg-if-1.0.5/tests/xcrate.rs",
+     "test": true
+    }
+   ],
+   "version": "1.0.5"
+  },
+  {
+   "authors": [],
+   "categories": [],
+   "default_run": null,
+   "dependencies": [],
+   "description": null,
+   "documentation": null,
+   "edition": "2024",
+   "features": {
+    "default": []
+   },
+   "homepage": null,
+   "id": "path+file:///ws/delta#0.1.0",
+   "keywords": [],
+   "license": "MIT OR Apache-2.0",
+   "license_file": null,
+   "links": null,
+   "manifest_path": "/ws/delta/Cargo.toml",
+   "metadata": null,
+   "name": "delta",
+   "publish": null,
+   "readme": null,
+   "repository": null,
+   "rust_version": null,
+   "source": null,
+   "targets": [
+    {
+     "crate_types": [
+      "lib"
+     ],
+     "doc": true,
+     "doctest": true,
+     "edition": "2024",
+     "kind": [
+      "lib"
+     ],
+     "name": "delta",
+     "src_path": "/ws/delta/src/lib.rs",
+     "test": true
+    }
+   ],
+   "version": "0.1.0"
+  },
+  {
+   "authors": [],
+   "categories": [],
+   "default_run": null,
+   "dependencies": [],
+   "description": null,
+   "documentation": null,
+   "edition": "2024",
+   "features": {
+    "extra": []
+   },
+   "homepage": null,
+   "id": "path+file:///ws/gamma#0.1.0",
+   "keywords": [],
+   "license": "MIT OR Apache-2.0",
+   "license_file": null,
+   "links": null,
+   "manifest_path": "/ws/gamma/Cargo.toml",
+   "metadata": null,
+   "name": "gamma",
+   "publish": null,
+   "readme": null,
+   "repository": null,
+   "rust_version": null,
+   "source": null,
+   "targets": [
+    {
+     "crate_types": [
+      "lib"
+     ],
+     "doc": true,
+     "doctest": true,
+     "edition": "2024",
+     "kind": [
+      "lib"
+     ],
+     "name": "gamma",
+     "src_path": "/ws/gamma/src/lib.rs",
+     "test": true
+    }
+   ],
+   "version": "0.1.0"
+  }
+ ],
+ "resolve": {
+  "nodes": [
+   {
+    "dependencies": [
+     "path+file:///ws/beta#0.1.0",
+     "registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5",
+     "path+file:///ws/delta#0.1.0",
+     "path+file:///ws/gamma#0.1.0"
+    ],
+    "deps": [
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "beta",
+      "pkg": "path+file:///ws/beta#0.1.0"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": "build",
+        "target": null
+       }
+      ],
+      "name": "cfg_if",
+      "pkg": "registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": null
+       }
+      ],
+      "name": "delta",
+      "pkg": "path+file:///ws/delta#0.1.0"
+     },
+     {
+      "dep_kinds": [
+       {
+        "kind": null,
+        "target": "cfg(windows)"
+       },
+       {
+        "kind": "dev",
+        "target": null
+       }
+      ],
+      "name": "gamma",
+      "pkg": "path+file:///ws/gamma#0.1.0"
+     }
+    ],
+    "features": [
+     "delta"
+    ],
+    "id": "path+file:///ws/alpha#0.1.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "path+file:///ws/beta#0.1.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [],
+    "id": "registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [
+     "default"
+    ],
+    "id": "path+file:///ws/delta#0.1.0"
+   },
+   {
+    "dependencies": [],
+    "deps": [],
+    "features": [
+     "extra"
+    ],
+    "id": "path+file:///ws/gamma#0.1.0"
+   }
+  ],
+  "root": null
+ },
+ "target_directory": "/ws/target",
+ "version": 1,
+ "workspace_default_members": [
+  "path+file:///ws/alpha#0.1.0",
+  "path+file:///ws/beta#0.1.0",
+  "path+file:///ws/delta#0.1.0",
+  "path+file:///ws/gamma#0.1.0"
+ ],
+ "workspace_members": [
+  "path+file:///ws/alpha#0.1.0",
+  "path+file:///ws/beta#0.1.0",
+  "path+file:///ws/delta#0.1.0",
+  "path+file:///ws/gamma#0.1.0"
+ ],
+ "workspace_root": "/ws"
+}

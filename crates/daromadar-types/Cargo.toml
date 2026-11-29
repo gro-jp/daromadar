@@ -1,0 +1,31 @@
+[package]
+name = "daromadar-types"
+description = "Shared vocabulary of the daromadar crates: ids, clock, taint, canonical encoding, paths, dispatch types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false                # daromadar-* crates are not published (spec 00 R10)
+
+[lints]
+workspace = true
+
+[features]
+test-util = []                 # SimulatedClock, SeededIdGen, SeededEntropy (spec 00 §11.1, §11.2), FakeControlMacKey; only dev edges enable it (R8)
+
+[dependencies]
+# spec 00 §2 row 17: sha2, base64, tokio-util, zeroize, plus the general-purpose crates allowed everywhere
+async-trait = { workspace = true }
+base64      = { workspace = true }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+sha2        = { workspace = true }
+thiserror   = { workspace = true }
+tokio-util  = { workspace = true }   # CancellationToken only (dispatch::CancelSignal)
+uuid        = { workspace = true }
+zeroize     = { workspace = true }   # McpToken
+
+[dev-dependencies]
+proptest = { workspace = true }

@@ -76,7 +76,7 @@ Deliverables:
   `target/<profile>/daromadar` and `target/<profile>/tijori` and tests get `CARGO_BIN_EXE_daromadar` and
   `CARGO_BIN_EXE_tijori` (never `daromadar-cli`/`tijori-cli`). Their skeleton `main` uses std only: a first argument
   `--version` prints `<bin> <CARGO_PKG_VERSION>` (`daromadar 0.0.1`, `tijori 0.0.1`) and exits 0; any other
-  invocation prints a one-line "not implemented yet" notice to stderr and exits 64 (USAGE). So every release from
+  invocation prints a one-line "not implemented yet" notice to stderr and exits 2 (USAGE, spec 09 §9.2). So every release from
   `v0.0.1` on answers `--version` (§8.2 step 3). `daromadar-relay` keeps the inferred binary named after its package
   and a skeleton `fn main() {}`. When the crate's milestone implements it, `main.rs` stays a thin caller of the
   library (the clap `--version` line is the same), and the logic and its unit tests live in `src/lib.rs` (spec 00
@@ -1217,6 +1217,9 @@ jobs:
       - run: rustup show
       - <cache>
       - run: cargo xtask install-tools          # versions from spec 00's verified lines table
+      - run: test "$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[].version' | sort -u)" = 0.0.0
+                                                # the repository holds 0.0.0 (spec 00 §4.1); not in verify --ci,
+                                                # which also runs on release.yml's stamped checkout
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo deny check
@@ -1297,8 +1300,10 @@ probes.
 
 ### 8.2 `.github/workflows/release.yml`
 
-On `push` to `main`, with `concurrency: { group: release, cancel-in-progress: false }` and
-`permissions: { contents: write, pull-requests: read }`. The concurrency group means a running release is never
+On `push` to `main`, with `concurrency: { group: release, cancel-in-progress: false }` and workflow-level
+`permissions: { contents: read }`; only job `publish-release` gets `permissions: { contents: write, pull-requests:
+read }`, because `version`, `gates` and `build` run dependency code (build scripts, proc macros, tests) and must not
+hold a token that can push. The concurrency group means a running release is never
 cancelled and two releases never run at once. GitHub keeps at most one running and one pending run per group, though,
 and a newer pending run replaces an older one. So when several pull requests merge in quick succession, some pushes
 get no run of their own. That is accepted: a release covers every merge since the previous version tag. Each release
@@ -1343,7 +1348,9 @@ README states that the project is pre-alpha). Steps:
    succeeds (ring compiles C for that target).
 6. Publish (job `publish-release`, after `build`): download the four archives, write `SHA256SUMS` over them, create
    the annotated tag `v<version>` on the pushed commit (`git tag -a v<version> -m v<version> <sha>`, pushed as
-   `refs/tags/v<version>`; the `main` ruleset does not cover tags; skipped in case 2(c), where the tag exists), then
+   `refs/tags/v<version>`; the `main` ruleset does not cover tags). The step reads the tag from the remote first: a
+   tag that already points at the pushed commit (case 2(c), or a "Re-run failed jobs" after an earlier attempt of
+   this job pushed it) is kept, and a tag on another commit fails the job without moving it. Then
    delete any draft Release for that tag left by an earlier failed run (`gh release delete v<version> --yes`, which
    keeps the tag), then `gh release create v<version> --verify-tag --title v<version> --notes-file <notes>` with the
    archives and `SHA256SUMS`. The notes cover every merge since the previous version tag (the highest tag below
@@ -1353,7 +1360,8 @@ README states that the project is pre-alpha). Steps:
    `v0.0.1` there is no previous tag, and the notes hold only the pushed commit's pull request (M0's), because the
    specs-only commits before it are not released. The artifact list and their checksums follow. A failure in any job
    before the tag push leaves no tag, so the next push computes the same version again and its notes include the
-   failed run's merges. A failure after the tag push is repaired by re-running the workflow (step 2(c)).
+   failed run's merges. A failure after the tag push is repaired by re-running the workflow, either all jobs
+   (step 2(c)) or only the failed ones (the idempotent tag step).
 7. crates.io publishing is not part of this workflow until crates are functional and the owner provides a token
    (D10). It is a later, separate `publish` job gated on a `CARGO_REGISTRY_TOKEN` secret and an explicit per-crate
    allowlist, using the same computed version (spec 00 §4.1).
@@ -1388,15 +1396,20 @@ Scrub rules (`cargo xtask fixtures scrub`, deterministic, idempotent):
 |---|---|
 | UUIDs, session/conversation/thread/request ids | `00000000-0000-7000-8000-<12-digit counter>`, consistent within one fixture |
 | `Authorization: Bearer` values matching spec 16 §4.1's `dmcp_` format | the fixed placeholder `dmcp_` followed by 43 `A` (well-formed for `hash_presented`; decodes to 32 zero bytes, which replay tests register in `FakeCredentials`) |
-| other bearer tokens, API keys, OAuth tokens, `Authorization` values | `REDACTED-TOKEN-<n>` |
+| other bearer tokens, API keys, OAuth tokens, `Authorization` values, values of secret keys (`token`, `password`, `secret`, `client_id`, `client_secret`, `refresh_token`, `code_verifier`, `x-auth-token`, `cookie`, …, also inside escaped JSON strings), and the credential shapes `sk-…`, `eyJ…`, `ya29.…`, `AIza…`, `1//0…`, `gh[pousr]_…`, `github_pat_…` | `REDACTED-TOKEN-<n>` |
 | absolute paths under the user's home or temp dirs | `/HOME/…`, `/TMP/…` |
 | e-mail addresses, account/org/plan identifiers, hostnames of the dev machine | `user@example.invalid`, `ACCOUNT-<n>`, `HOST-<n>` |
 | absolute timestamps | rebased to 2026-01-01T00:00:00Z keeping deltas |
 | model names, token counts, utilization, status strings, field names | kept (they are what the tests check) |
 
 `cargo xtask fixtures check` (in `verify --full`) fails when any fixture contains: `/Users/`, `/home/<name>`, an
-e-mail address outside `example.invalid`, `sk-`, `eyJ` (JWT prefix), `Bearer ` followed by ≥ 16 token characters
-other than exactly the MCP placeholder `dmcp_` + 43 `A`, a UUID that is not a placeholder, the local `$USER` value (local runs only), or a `meta.toml` missing any key above.
+e-mail address outside `example.invalid`, `sk-`, `eyJ` (JWT prefix), a Google or GitHub credential shape (`ya29.`,
+`AIza`, `1//0`, `gh[pousr]_`, `github_pat_`), `Bearer ` followed by ≥ 16 token characters
+other than exactly the MCP placeholder `dmcp_` + 43 `A`, a secret key's JSON value that is not a placeholder, a UUID
+that is not a placeholder, the local `$USER` value (local runs only), or a `meta.toml` missing any key above. It
+also fails on any hidden file under `testdata/{probes,golden}/` (vendor profile captures such as `.claude.json` are
+dotfiles; only `.gitkeep` and the git-ignored `.DS_Store` are skipped) and on a file that is neither UTF-8 nor a
+PNG/JPEG image; `fixtures scrub` refuses such a file instead of copying it unscrubbed.
 Fixtures are refreshed only by re-running the probe or golden capture; hand edits to captured files are not allowed
 (a needed variant becomes a new synthetic fixture).
 
@@ -1611,7 +1624,7 @@ Integration tier:
    (§6.4). Every skeleton has `src/lib.rs` (binary kinds and `xtask` included, so the `--lib` gates run their unit
    tests); binary kinds add a `src/main.rs` that later becomes a thin caller of the library. The two CLIs declare
    `[[bin]] name = "daromadar"` and `[[bin]] name = "tijori"` (`autobins = false`, spec 00 §4), and their skeleton
-   `main` answers `--version` with `<bin> <CARGO_PKG_VERSION>` (exit 0; anything else exit 64), so release `v0.0.1`
+   `main` answers `--version` with `<bin> <CARGO_PKG_VERSION>` (exit 0; anything else exit 2, USAGE of spec 09 §9.2), so release `v0.0.1`
    already reports its version; `daromadar-relay`'s skeleton is `fn main() {}`. No extra binary target exists before
    its milestone; the skeleton `main` is exempt from spec 00 §13's `install_ring_provider()` rule.
 3. P is split by group; container (S) and ClickHouse (H) probes run at M5/M4 entry, API probes (group API) before
@@ -1801,13 +1814,28 @@ Integration tier:
     every other exit test stands.
 41. The CLI binaries are the explicit `[[bin]]` targets `daromadar` (in `daromadar-cli`) and `tijori` (in
     `tijori-cli`), with `autobins = false` (spec 00 §4). Their M0 skeleton `main` answers `--version` (std only,
-    `<bin> <CARGO_PKG_VERSION>`, exit 0; anything else exit 64), so `v0.0.1` and every later release packages
+    `<bin> <CARGO_PKG_VERSION>`, exit 0; anything else exit 2, USAGE of spec 09 §9.2), so `v0.0.1` and every later release packages
     `daromadar` and `tijori` binaries that report the stamped version (§8.2 steps 3 and 5).
 42. Crash-matrix placement follows spec 12 §10.2's round-2 numbering: the auxiliary-reservation rows are C15
     (compaction, `m4-runtime`) and C26/C27 (tribunal, `m6-router`), and the hard-budget assertions of §3.4 apply to
     C15 and C26. C22–C25 (finished-turn replay, cancel before `Executing`, undelivered cancel, paged orphan scan)
     run from M2, and §3.4's seam table lists their points `AfterEndTurnCommit`, `DispatchBeforeMarker` and
     `AfterCancelCommit`.
+43. The skeleton CLIs' usage exit status is 2, not 64. This spec's §3.1 and decisions 2 and 41 said 64 while spec 00
+    §4 said 2 (USAGE, spec 09 §9.2); the conflict was found in the M0 review. 2 is kept: spec 09 §9.2 defines USAGE
+    as 2 for every `daromadar` command, spec 04 §18's `tijori` exit codes use 2 for usage too, the clap parser that
+    replaces each skeleton exits 2 on bad arguments, and 64 (BSD `EX_USAGE`) is in no exit-code table of these
+    specs. §3.1, decision 2 and decision 41 now say 2.
+44. `release.yml` holds a write-scoped token in `publish-release` only (workflow level `contents: read`), and its
+    tag step is idempotent against the remote tag instead of trusting `version`'s view, so "Re-run failed jobs"
+    repairs a run that failed after the tag push (found in the M0 review; §8.2 updated).
+45. Unit tests do not assume the workspace version is `0.0.0`: `release.yml`'s `gates` job runs the fast tier on
+    the stamped checkout. The `0.0.0` invariant of spec 00 §4.1 is checked by a step of `ci.yml`'s `lint` job
+    (§8.1) instead.
+46. The fixture scrubber and `fixtures check` (§9) cover the credentials the first rule set missed: the common secret
+    keys (`token`, `password`, `secret`, `client_id`, `code_verifier`, …), secrets inside escaped JSON strings, Google
+    (`ya29.`, `AIza`, `1//0`) and GitHub token shapes, hidden files (vendor profile captures) and non-UTF-8 files
+    (found in the M0 review). `scrub_version` stays 1: no fixture had been produced with the earlier rules.
 
 ## Changes from the Gemini draft
 

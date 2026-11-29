@@ -1,0 +1,82 @@
+{
+  "rule": "SEC-VLT-09 (spec 14): tijori-core's reveal feature never reaches a daromadar-* crate; cargo xtask dag fails a fixture workspace where it does, on the manifest check (R8(d)) and on the resolved-feature check",
+  "cases": [
+    {
+      "name": "daemon declares tijori-core with features = [reveal]",
+      "expect": ["R8"],
+      "members": [
+        { "name": "daromadar-daemon", "deps": [{ "name": "tijori-core", "features": ["fs", "reveal"] }] },
+        { "name": "tijori-core", "features": { "fs": [], "reveal": [] } }
+      ],
+      "graphs": [
+        {
+          "packages": [{ "name": "tijori-core", "version": "0.0.0", "features": ["fs", "reveal"] }],
+          "edges": [["daromadar-daemon", "tijori-core", "normal"]]
+        }
+      ],
+      "trees": [
+        {
+          "crate": "daromadar-daemon",
+          "edges": "normal,dev",
+          "output": "daromadar-daemon v0.0.0 (/ws/crates/daromadar-daemon)|\ntijori-core v0.0.0 (/ws/crates/tijori-core)|fs,reveal\n"
+        }
+      ]
+    },
+    {
+      "name": "daemon has a default-off feature reveal = [tijori-core/reveal] that daromadar-cli enables",
+      "expect": ["R8"],
+      "members": [
+        {
+          "name": "daromadar-cli",
+          "deps": [{ "name": "daromadar-daemon", "features": ["reveal"] }]
+        },
+        {
+          "name": "daromadar-daemon",
+          "deps": [{ "name": "tijori-core", "features": ["fs"] }],
+          "features": { "reveal": ["tijori-core/reveal"] }
+        },
+        { "name": "tijori-core", "features": { "fs": [], "reveal": [] } }
+      ],
+      "graphs": [
+        {
+          "packages": [{ "name": "tijori-core", "version": "0.0.0", "features": ["fs", "reveal"] }],
+          "edges": [["daromadar-cli", "daromadar-daemon", "normal"], ["daromadar-daemon", "tijori-core", "normal"]]
+        }
+      ],
+      "trees": [
+        {
+          "crate": "daromadar-cli",
+          "edges": "normal,dev",
+          "output": "daromadar-cli v0.0.0 (/ws/crates/daromadar-cli)|\ndaromadar-daemon v0.0.0 (/ws/crates/daromadar-daemon)|reveal\ntijori-core v0.0.0 (/ws/crates/tijori-core)|fs,reveal\n"
+        },
+        {
+          "crate": "daromadar-daemon",
+          "edges": "normal,dev",
+          "output": "daromadar-daemon v0.0.0 (/ws/crates/daromadar-daemon)|reveal\ntijori-core v0.0.0 (/ws/crates/tijori-core)|fs,reveal\n"
+        }
+      ]
+    },
+    {
+      "name": "tijori-cli alone enabling reveal passes",
+      "expect": [],
+      "members": [
+        { "name": "tijori-cli", "deps": [{ "name": "tijori-core", "features": ["age", "fs", "reveal"] }] },
+        { "name": "daromadar-daemon", "deps": [{ "name": "tijori-core", "features": ["fs"] }] },
+        { "name": "tijori-core", "features": { "age": [], "fs": [], "reveal": [] } }
+      ],
+      "graphs": [
+        {
+          "packages": [{ "name": "tijori-core", "version": "0.0.0", "features": ["age", "fs", "reveal"] }],
+          "edges": [["tijori-cli", "tijori-core", "normal"], ["daromadar-daemon", "tijori-core", "normal"]]
+        }
+      ],
+      "trees": [
+        {
+          "crate": "daromadar-daemon",
+          "edges": "normal,dev",
+          "output": "daromadar-daemon v0.0.0 (/ws/crates/daromadar-daemon)|\ntijori-core v0.0.0 (/ws/crates/tijori-core)|fs\n"
+        }
+      ]
+    }
+  ]
+}

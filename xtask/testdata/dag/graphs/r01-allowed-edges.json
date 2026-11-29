@@ -1,0 +1,296 @@
+{
+  "rule": "R1: every workspace edge is in the crate's allowed set (spec 00 §2); dev edges follow the dev rule plus DEV_EXCEPTIONS; TEST_FEATURE_EDGES only as optional, default-features = false, test-feature-gated normal edges; engines never depend on another family or on daromadar-*",
+  "cases": [
+    {
+      "name": "adapter on its own core passes",
+      "expect": [],
+      "members": [
+        { "name": "zaamin-core" },
+        { "name": "zaamin-pg", "deps": [{ "name": "zaamin-core" }] }
+      ]
+    },
+    {
+      "name": "optional sibling-engine dep fails",
+      "expect": ["R1"],
+      "members": [
+        { "name": "zaamin-core", "deps": [{ "name": "silsila-core", "optional": true }] },
+        { "name": "silsila-core" }
+      ]
+    },
+    {
+      "name": "target-specific dev edge to another engine fails",
+      "expect": ["R1"],
+      "members": [
+        { "name": "nuqta-hnsw", "deps": [{ "name": "nuqta-core" }, { "name": "silsila-core", "kind": "dev", "target": "cfg(windows)" }] },
+        { "name": "nuqta-core" },
+        { "name": "silsila-core" }
+      ]
+    },
+    {
+      "name": "engine depending on daromadar-types fails",
+      "expect": ["R1"],
+      "members": [
+        { "name": "tijori-core", "deps": [{ "name": "daromadar-types" }] },
+        { "name": "daromadar-types" }
+      ]
+    },
+    {
+      "name": "memory -> nuqta-embed as a dev edge with default features off passes",
+      "expect": [],
+      "members": [
+        { "name": "daromadar-memory", "deps": [{ "name": "nuqta-embed", "kind": "dev", "uses_default_features": false }] },
+        { "name": "nuqta-embed" }
+      ]
+    },
+    {
+      "name": "memory -> nuqta-embed as a dev edge with default features on fails",
+      "expect": ["R1"],
+      "members": [
+        { "name": "daromadar-memory", "deps": [{ "name": "nuqta-embed", "kind": "dev" }] },
+        { "name": "nuqta-embed" }
+      ]
+    },
+    {
+      "name": "memory -> nuqta-embed as a non-optional normal edge fails",
+      "expect": ["R1"],
+      "members": [
+        { "name": "daromadar-memory", "deps": [{ "name": "nuqta-embed", "uses_default_features": false }] },
+        { "name": "nuqta-embed" }
+      ]
+    },
+    {
+      "name": "memory -> nuqta-embed optional, default features off, enabled only by test-util passes (R1 and R8)",
+      "expect": [],
+      "members": [
+        {
+          "name": "daromadar-memory",
+          "deps": [{ "name": "nuqta-embed", "optional": true, "uses_default_features": false }],
+          "features": { "test-util": ["dep:nuqta-embed"] }
+        },
+        { "name": "nuqta-embed" }
+      ]
+    },
+    {
+      "name": "memory -> nuqta-embed optional edge also enabled by a non-test feature fails",
+      "expect": ["R1"],
+      "members": [
+        {
+          "name": "daromadar-memory",
+          "deps": [{ "name": "nuqta-embed", "optional": true, "uses_default_features": false }],
+          "features": { "test-util": ["dep:nuqta-embed"], "search": ["nuqta-embed/candle"] }
+        },
+        { "name": "nuqta-embed" }
+      ]
+    },
+    {
+      "name": "memory -> nuqta-embed optional edge reached by a non-test feature through test-util fails",
+      "expect": ["R1"],
+      "members": [
+        {
+          "name": "daromadar-memory",
+          "deps": [{ "name": "nuqta-embed", "optional": true, "uses_default_features": false }],
+          "features": { "test-util": ["dep:nuqta-embed"], "extras": ["test-util"] }
+        },
+        { "name": "nuqta-embed" }
+      ]
+    },
+    {
+      "name": "memory -> nuqta-embed optional edge with default features on fails",
+      "expect": ["R1"],
+      "members": [
+        {
+          "name": "daromadar-memory",
+          "deps": [{ "name": "nuqta-embed", "optional": true }],
+          "features": { "test-util": ["dep:nuqta-embed"] }
+        },
+        { "name": "nuqta-embed" }
+      ]
+    },
+    {
+      "name": "memory -> nuqta-embed optional edge behind its implicit feature (no gate) fails",
+      "expect": ["R1"],
+      "members": [
+        {
+          "name": "daromadar-memory",
+          "deps": [{ "name": "nuqta-embed", "optional": true, "uses_default_features": false }],
+          "features": { "nuqta-embed": ["dep:nuqta-embed"] }
+        },
+        { "name": "nuqta-embed" }
+      ]
+    },
+    {
+      "name": "runtime with a dev edge to memory with features = [test-util] passes",
+      "expect": [],
+      "members": [
+        {
+          "name": "daromadar-runtime",
+          "deps": [
+            { "name": "daromadar-types" },
+            { "name": "daromadar-memory" },
+            { "name": "daromadar-memory", "kind": "dev", "features": ["test-util"] }
+          ]
+        },
+        { "name": "daromadar-memory", "deps": [{ "name": "daromadar-types" }], "features": { "test-util": [] } },
+        { "name": "daromadar-types" }
+      ]
+    },
+    {
+      "name": "xtask -> nuqta-embed with default features off passes",
+      "expect": [],
+      "members": [
+        { "name": "xtask", "deps": [{ "name": "nuqta-embed", "uses_default_features": false }] },
+        { "name": "nuqta-embed" }
+      ]
+    },
+    {
+      "name": "xtask -> nuqta-embed with default features on fails",
+      "expect": ["R1"],
+      "members": [
+        { "name": "xtask", "deps": [{ "name": "nuqta-embed" }] },
+        { "name": "nuqta-embed" }
+      ]
+    },
+    {
+      "name": "xtask -> daromadar-types fails",
+      "expect": ["R1"],
+      "members": [
+        { "name": "xtask", "deps": [{ "name": "daromadar-types" }] },
+        { "name": "daromadar-types" }
+      ]
+    },
+    {
+      "name": "providers -> egress fails",
+      "expect": ["R1"],
+      "members": [
+        { "name": "daromadar-providers", "deps": [{ "name": "daromadar-types" }, { "name": "daromadar-egress" }] },
+        { "name": "daromadar-egress", "deps": [{ "name": "daromadar-types" }] },
+        { "name": "daromadar-types" }
+      ]
+    },
+    {
+      "name": "cli declaring daemon, types, console and an optional providers enabled only by scripted-cli passes (R1, R8)",
+      "expect": [],
+      "members": [
+        {
+          "name": "daromadar-cli",
+          "deps": [
+            { "name": "daromadar-daemon" },
+            { "name": "daromadar-types" },
+            { "name": "daromadar-console" },
+            { "name": "daromadar-providers", "optional": true }
+          ],
+          "features": { "scripted-cli": ["dep:daromadar-providers", "daromadar-providers/scripted-cli"] }
+        },
+        { "name": "daromadar-daemon" },
+        { "name": "daromadar-types" },
+        { "name": "daromadar-console" },
+        { "name": "daromadar-providers", "features": { "scripted-cli": [] } }
+      ]
+    },
+    {
+      "name": "cli additionally declaring daromadar-audit fails",
+      "expect": ["R1"],
+      "members": [
+        { "name": "daromadar-cli", "deps": [{ "name": "daromadar-daemon" }, { "name": "daromadar-types" }, { "name": "daromadar-audit" }] },
+        { "name": "daromadar-daemon" },
+        { "name": "daromadar-types" },
+        { "name": "daromadar-audit" }
+      ]
+    },
+    {
+      "name": "cli additionally declaring daromadar-policy fails",
+      "expect": ["R1"],
+      "members": [
+        { "name": "daromadar-cli", "deps": [{ "name": "daromadar-daemon" }, { "name": "daromadar-policy" }] },
+        { "name": "daromadar-daemon" },
+        { "name": "daromadar-policy" }
+      ]
+    },
+    {
+      "name": "cli -> providers as a non-optional edge fails",
+      "expect": ["R1"],
+      "members": [
+        { "name": "daromadar-cli", "deps": [{ "name": "daromadar-providers" }] },
+        { "name": "daromadar-providers" }
+      ]
+    },
+    {
+      "name": "console declaring daromadar-types only passes",
+      "expect": [],
+      "members": [
+        { "name": "daromadar-console", "deps": [{ "name": "daromadar-types" }] },
+        { "name": "daromadar-types" }
+      ]
+    },
+    {
+      "name": "console additionally declaring daromadar-runtime fails",
+      "expect": ["R1"],
+      "members": [
+        { "name": "daromadar-console", "deps": [{ "name": "daromadar-types" }, { "name": "daromadar-runtime" }] },
+        { "name": "daromadar-types" },
+        { "name": "daromadar-runtime" }
+      ]
+    },
+    {
+      "name": "dev edge to a *-core contract crate passes",
+      "expect": [],
+      "members": [
+        { "name": "daromadar-tools", "deps": [{ "name": "zaamin-core", "kind": "dev", "features": ["testkit"] }] },
+        { "name": "zaamin-core", "features": { "testkit": [] } }
+      ]
+    },
+    {
+      "name": "engine dev edge inside its own family passes",
+      "expect": [],
+      "members": [
+        { "name": "nuqta-core", "deps": [{ "name": "nuqta-redb", "kind": "dev" }] },
+        { "name": "nuqta-redb", "deps": [{ "name": "nuqta-core" }] }
+      ]
+    },
+    {
+      "name": "dev edge to a crate outside the normal set fails",
+      "expect": ["R1"],
+      "members": [
+        { "name": "daromadar-console", "deps": [{ "name": "daromadar-runtime", "kind": "dev" }] },
+        { "name": "daromadar-runtime" }
+      ]
+    },
+    {
+      "name": "build edge outside the allowed set fails",
+      "expect": ["R1"],
+      "members": [
+        { "name": "daromadar-mcp", "deps": [{ "name": "daromadar-memory", "kind": "build" }] },
+        { "name": "daromadar-memory" }
+      ]
+    },
+    {
+      "name": "daemon declaring libraries and adapters passes",
+      "expect": [],
+      "members": [
+        {
+          "name": "daromadar-daemon",
+          "deps": [{ "name": "daromadar-runtime" }, { "name": "daromadar-tools" }, { "name": "daromadar-store-pg" }, { "name": "zaamin-pg" }]
+        },
+        { "name": "daromadar-runtime" },
+        { "name": "daromadar-tools" },
+        { "name": "daromadar-store-pg" },
+        { "name": "zaamin-pg" }
+      ]
+    },
+    {
+      "name": "daemon declaring daromadar-cli fails",
+      "expect": ["R1"],
+      "members": [
+        { "name": "daromadar-daemon", "deps": [{ "name": "daromadar-cli" }] },
+        { "name": "daromadar-cli" }
+      ]
+    },
+    {
+      "name": "external dependencies are not workspace edges",
+      "expect": [],
+      "members": [
+        { "name": "zaamin-core", "deps": [{ "name": "tokio", "features": ["sync"] }, { "name": "proptest", "kind": "dev" }] }
+      ]
+    }
+  ]
+}

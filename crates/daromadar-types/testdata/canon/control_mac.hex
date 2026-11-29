@@ -1,0 +1,5 @@
+# control_mac::mac_input(ControlTable::Grants, &[0x00, 0x01, ..., 0x1f]) (82 bytes)
+# Domain "daromadar.control-mac.v1": 1 Str("grants"), 2 Digest(bytes 0x00..=0x1f) (spec 00 §15.5).
+# Computed independently of the Rust code; checked byte-exact by control_mac::tests.
+# sha256 d23a922ba1e784caed04a7630fa6c43e9219ee29097d0016fa2407c2a789114c
+4452434E0100000000186461726F6D616461722E636F6E74726F6C2D6D61632E763101000000066772616E74730200000020000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F
