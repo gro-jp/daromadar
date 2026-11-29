@@ -288,7 +288,7 @@ cargo xtask dag                # crate dependency rules R1–R12 of spec 00 §3
 cargo xtask lint-deploy        # a stub until deploy/compose.yaml exists (m7-ops)
 cargo xtask invariants         # spec 14 ids vs red-team tests; a stub before M2
 cargo nextest run --workspace --lib --locked
-cargo xtask test-budget        # every fast test within 100 ms, the whole tier within 5 s
+cargo xtask test-budget        # every fast test within 100 ms (slow ones re-run alone), the whole tier within 5 s
 cargo xtask coverage fast      # per-crate 95 % line gate (Fast95); runs the llvm-cov commands itself
 ```
 

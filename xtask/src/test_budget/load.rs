@@ -1,10 +1,12 @@
 //! The machine load when `cargo xtask test-budget` runs (spec 11 §5.2, decision 52).
 //!
 //! The fast tier's 5 s total is a wall-clock budget, so it only means something when the machine
-//! had CPU to spare. test-budget reads the 1-minute load average right after the run and compares
-//! it with the number of **physical** cores: hyperthreads share a core's execution units, so on the
-//! 8-core, 16-thread dev machine a load of 10 already queues work. Above that count the machine is
-//! saturated and the total is not judged.
+//! had CPU to spare. test-budget samples the 1-minute load average before anything is built
+//! (`cargo xtask verify` at its start, a standalone `test-budget` at its own start) and compares it
+//! with **half** the number of **physical** cores. Hyperthreads share a core's execution units, and
+//! once outside work holds about half the CPU the total measures the cores that are left, not the
+//! tests. Above half (more than 4 on the 8-core, 16-thread dev machine) the machine is busy and the
+//! total is not judged; at or below half it is.
 //!
 //! - macOS: `sysctl -n vm.loadavg` and `sysctl -n hw.physicalcpu`, both under `LC_ALL=C`;
 //! - Linux: `/proc/loadavg`, and the unique (`physical id`, `core id`) pairs of `/proc/cpuinfo`.
@@ -73,13 +75,16 @@ pub struct Load {
 }
 
 impl Load {
-    /// True when the 1-minute load average is above the core count: more runnable threads than
-    /// cores, so wall-clock times measure the queue, not the tests.
-    pub fn saturated(&self) -> bool {
+    /// True when the 1-minute load average is above half the core count (load > cores / 2): outside
+    /// work then holds about half the CPU or more, so a wall-clock total measures the cores that
+    /// are left, not the tests. Compared exactly as 2 × load > cores, in hundredths, with no
+    /// rounding: on 8 cores 4.00 is judged and 4.01 is busy; on 7 cores 3.50 is judged and 3.51 is
+    /// busy.
+    pub fn busy(&self) -> bool {
         let cores_hundredths = u64::try_from(self.cores.count)
             .unwrap_or(u64::MAX)
             .saturating_mul(100);
-        u64::from(self.one_minute.0) > cores_hundredths
+        u64::from(self.one_minute.0).saturating_mul(2) > cores_hundredths
     }
 }
 
@@ -398,17 +403,30 @@ processor\t: 1\nBogoMIPS\t: 48.00\nFeatures\t: fp asimd\nCPU implementer\t: 0x41
     }
 
     #[test]
-    fn saturated_means_load_strictly_above_the_core_count() {
+    fn busy_means_load_strictly_above_half_the_cores() {
         let at = |hundredths, count| Load {
             one_minute: LoadAverage(hundredths),
             cores: physical(count),
         };
-        assert!(!at(800, 8).saturated());
-        assert!(at(801, 8).saturated());
-        assert!(at(1011, 8).saturated(), "the verify run of decision 52");
-        assert!(!at(1011, 16).saturated());
-        assert!(at(25_000, 16).saturated());
-        assert!(at(1, 0).saturated());
+        // Exactly half is judged; one hundredth above is busy.
+        assert!(!at(400, 8).busy());
+        assert!(at(401, 8).busy());
+        // An odd core count: half is 3.5, no rounding either way.
+        assert!(!at(350, 7).busy());
+        assert!(at(351, 7).busy());
+        assert!(!at(0, 1).busy());
+        assert!(!at(50, 1).busy());
+        assert!(at(51, 1).busy());
+        // The verify runs of decision 52: 6.03 was judged under the old rule, busy under this one.
+        assert!(at(603, 8).busy());
+        assert!(at(1011, 8).busy());
+        assert!(!at(310, 8).busy());
+        assert!(!at(800, 16).busy());
+        assert!(at(801, 16).busy());
+        assert!(at(1, 0).busy());
+        // No overflow at the extremes.
+        assert!(at(u32::MAX, 8).busy());
+        assert!(!at(u32::MAX, usize::MAX).busy());
     }
 
     #[test]
