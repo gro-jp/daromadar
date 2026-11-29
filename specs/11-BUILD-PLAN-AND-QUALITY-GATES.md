@@ -830,11 +830,12 @@ The ruleset "main: pull requests only" blocks direct pushes, force pushes and de
 request (0 required approvals, squash merge only) and linear history. It also requires the six `ci.yml` checks
 reported by GitHub Actions (`lint`, `test (ubuntu-24.04)`, `test (macos-26)`, `coverage`,
 `integration (PostgreSQL 16)`, `integration (PostgreSQL 18)`) to pass on a head that is up to date with `main`
-(strict), so a pull request is rebased on a moved `main` before it can merge (step 8 of the flow). Renaming or
-removing one of these jobs blocks every pull request until the ruleset's list matches again, so the list is changed
-when that pull request merges. A second ruleset, "release tags: never deleted or moved", blocks deleting and
-updating `refs/tags/v*`; creating a tag stays allowed, so the release workflow (§8.2) is unaffected. The repository allows squash merges only, uses the PR title as
-the commit subject and the PR body as the commit message, and deletes head branches on merge. The local branch is
+(strict), so a pull request is rebased on a moved `main` before it can merge. Renaming or removing one of these
+jobs blocks every pull request until the ruleset's list matches again, so the list is changed when that pull
+request merges. A second ruleset, "release tags: never deleted or moved", blocks deleting and updating
+`refs/tags/v*`; creating a tag stays allowed, so the release workflow (§8.2) is unaffected. The repository allows
+squash merges only, uses the PR title as the commit subject and the PR body as the commit message, and deletes head
+branches on merge. The local branch is
 deleted with `-D` because a squash merge leaves it unmerged in git's view. `gh pr merge` runs without
 `--delete-branch`. That flag deletes the local branch as well, and in a worktree it fails after the merge has
 already happened, because `main` is checked out in the primary worktree. The cleanup would be left half done and the

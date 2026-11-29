@@ -382,9 +382,9 @@ How a change reaches a release (D10): the canonical repository is `gro-jp/daroma
 up-to-date `main`, pushed, opened as a pull request, self-reviewed, fixed, green in CI, squash-merged, and then its
 branch is deleted (GitHub deletes the head branch; delete the local one too). A ruleset blocks direct pushes, force
 pushes and deletion of `main`, and GitHub refuses the merge until the six CI checks pass on a branch that is up to
-date with `main`; version tags `v*` cannot be deleted or moved. Parallel milestone work may use git worktrees, but each worktree branch lands through
-its own pull request; rebase it on `main` before merging if `main` moved. The pull request that completes a
-milestone's exit criteria closes the milestone and is titled `M<n>: <summary>`.
+date with `main`; version tags `v*` cannot be deleted or moved. Parallel milestone work may use git worktrees, but
+each worktree branch lands through its own pull request; rebase it on `main` before merging if `main` moved. The
+pull request that completes a milestone's exit criteria closes the milestone and is titled `M<n>: <summary>`.
 
 Every merge to `main` starts `.github/workflows/release.yml` (D11). Release runs share one concurrency group and a
 running release is never cancelled, so releases happen one at a time and two releases never get the same number.
