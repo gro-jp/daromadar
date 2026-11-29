@@ -1,0 +1,474 @@
+# Contributing to daromadar
+
+Thank you for your interest in daromadar. This guide explains how to help, how to set up a development machine, how
+the code is built and tested, and how a change gets from your branch into `main`.
+
+## Status
+
+daromadar is **pre-alpha**. The specification suite (`specs/00` to `specs/16`) is complete and reviewed.
+Implementation starts with milestone M0 (workspace scaffold and quality gates), then M1 (the `zaamin` durable
+engine) and M2 (the first end-to-end slice). **Nothing is installable or runnable yet.**
+
+Every `cargo` and `cargo xtask` command in this guide is the planned interface from the specs. Each one is labelled
+with the milestone that makes it available. Before M0 lands, the repository contains no Rust code, so none of them
+work yet.
+
+### Where the specs came from
+
+The first draft of the specs came out of a design chat with another AI model. That draft was then:
+
+1. fact-checked against primary sources ([`docs/review/research/`](docs/review/research/)),
+2. reviewed by two independent AI reviewers ([`docs/review/consult/`](docs/review/consult/)),
+3. rewritten, with every change and owner decision recorded in
+   [`docs/review/REVIEW-2026-11-29.md`](docs/review/REVIEW-2026-11-29.md).
+
+If a spec statement looks odd, the review record usually says why it is there. The owner decisions D1 to D11 (scope,
+names, accepted risks) are in §3 of that file. Please do not reopen them in a pull request. If you think one is
+wrong, open an issue that explains why.
+
+## Ways to help now
+
+Until M0 lands there is no code, so the useful contributions are spec reviews, fact checks and documentation fixes.
+Open issues are at <https://github.com/gro-jp/daromadar/issues>. To ask a question, open an issue with the label
+`question`. Before you start on the M0 scaffold, search the issues for an M0 tracking issue and comment there, so
+that nobody builds the scaffold twice.
+
+| What | How |
+|---|---|
+| Review the specs | Read a spec against the ones it depends on. Report contradictions, gaps, unclear wording and claims without a source. Open an issue that names the file and section (for example "spec 07 §9.5"). Small wording fixes can go straight to a pull request. |
+| Check facts | Specs cite research findings as `[research: <track> <id>]`. If a vendor document, a crate version or a licence has changed since, say so and link the primary source. |
+| Run probes (from step P) | Facts nobody could verify from documentation are marked `**Probe:**` in the specs. Step P checks them against the real vendor CLIs (see [Probes](#probes)). Probes use your own subscription quota and logins, so this is strictly opt-in. |
+| Pick a milestone task (from M0) | [Spec 11 §3](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md) lists each milestone's deliverables and exit tests. Comment on the matching issue, or open one, before you start, so two people do not build the same thing. |
+| Test the setup notes | The platform notes below come from spec 10 and contain probe items (for example port forwarding through Colima). If a step fails on your machine, open an issue with your OS, architecture and the exact error. |
+
+## Development setup
+
+Start by forking <https://github.com/gro-jp/daromadar> on GitHub and cloning your fork (see
+[Pull-request process](#pull-request-process), step 0). Then install the tools below.
+
+You need:
+
+| Tool | Why | Available from |
+|---|---|---|
+| Rust via `rustup` | `rust-toolchain.toml` pins the toolchain (1.100.1). The declared MSRV (minimum supported Rust version) is 1.94. Edition 2024. | M0 |
+| C compiler | `ring`, the single TLS crypto provider, compiles C and assembly ([spec 00 §13](specs/00-WORKSPACE-AND-CRATE-DAG.md)) | M0 |
+| `cargo-deny`, `cargo-llvm-cov`, `cargo-nextest` | licence and dependency checks, coverage, test runner | M0 |
+| PostgreSQL 16 or later | integration tests of the `*-pg` adapters | M1 |
+| A container runtime | sandbox, egress and browser tests (tests in `containers` modules) | M5 |
+
+PostgreSQL and the container runtime are only needed for the integration tier. The fast tier needs neither.
+
+### macOS (Intel and Apple silicon)
+
+1. **Install the Xcode Command Line Tools** (they provide the C compiler):
+
+   ```bash
+   xcode-select --install
+   ```
+
+   If an old full Xcode is selected and builds fail, update Xcode or run `sudo xcode-select --reset`.
+
+2. **Install Rust with rustup** (see <https://rustup.rs>):
+
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   ```
+
+3. **Let the repository pick the toolchain.** From M0 on, `rust-toolchain.toml` selects the toolchain and lists the
+   components `rustfmt`, `clippy` and `llvm-tools-preview`. Inside the repository, run:
+
+   ```bash
+   rustup toolchain install                               # the toolchain named in rust-toolchain.toml
+   rustup component add clippy rustfmt llvm-tools-preview # no-op if already present
+   rustup show                                            # confirm the active toolchain
+   rustup toolchain install 1.94 --profile minimal        # for the MSRV check in `verify --full`
+   ```
+
+4. **Install the cargo tools:**
+
+   ```bash
+   cargo install --locked cargo-deny cargo-llvm-cov cargo-nextest
+   ```
+
+   From M0 on, `cargo xtask install-tools` does the same at the exact versions in
+   [spec 00 §12](specs/00-WORKSPACE-AND-CRATE-DAG.md), and also installs the 1.94 toolchain. Prefer it once it exists.
+
+5. **Install PostgreSQL 16 or later** (needed from M1 for integration tests).
+
+   - **Apple silicon:** `brew install postgresql@18`, then start it with `brew services start postgresql@18`.
+   - **Intel:** Homebrew places Intel macOS 26 in Tier 3, its lowest support level. On this platform it has no
+     prebuilt packages ("bottles") for `postgresql@18` or `postgresql@17`
+     ([spec 10 §3.2](specs/10-OPS-AND-DEPLOYMENT.md)). Use one of these instead:
+     - Postgres.app or the official macOS installer binaries (spec 10 route B; current Intel builds are a probe
+       item), or
+     - PostgreSQL in a container on Colima (spec 10 route A). The project's compose file arrives with milestone M7
+       (`m7-ops`). Until then, run a test container yourself, for example:
+
+       ```bash
+       docker run -d --name daromadar-it-pg -e POSTGRES_PASSWORD=it \
+         -p 127.0.0.1:5432:5432 postgres:18
+       ```
+
+       Spec 10 marks forwarding of loopback-published ports through Colima as a probe item. If it does not work for
+       you, please open an issue.
+   - Do not point tests at an older PostgreSQL that may already be installed (14 is end-of-life and below the
+     minimum).
+   - Whatever route you use, make sure PostgreSQL listens on loopback only (`listen_addresses = 'localhost'`).
+
+6. **Install a container runtime** (needed from M5). On macOS the supported runtime is Colima.
+
+   - **Apple silicon:** `brew install colima docker docker-compose`.
+   - **Intel:** Homebrew has only an older (sonoma) bottle for Colima and none for Lima or Docker. Use the Colima
+     and Lima release binaries from their GitHub releases, plus the static `docker` CLI and the compose plugin
+     (spec 10 §3.2 lists the routes and versions).
+   - Start the VM. Spec 10 gives this command; the flag names are a probe item:
+
+     ```bash
+     colima start --vm-type vz --cpu 4 --memory 8 --disk 60
+     ```
+
+   - The socket is `$HOME/.colima/default/docker.sock`.
+   - On Apple silicon, Docker Desktop and OrbStack are accepted only as "bring your own" runtimes, under the
+     conditions in spec 10 §3.3. They are not needed for development.
+
+### Linux (x86_64, aarch64)
+
+1. Install a C compiler (`gcc` or `clang`) and the usual build tools from your distribution.
+2. Install Rust with rustup, as in macOS steps 2 to 4.
+3. **PostgreSQL 16 or later:** use the distribution package, or the PostgreSQL project's apt or yum repository if your
+   distribution ships an older major. Check with `psql --version`. Set `listen_addresses = 'localhost'`
+   ([spec 10 §3.4](specs/10-OPS-AND-DEPLOYMENT.md)).
+
+   Examples for steps 1 and 3 (package names differ between distributions and releases; spec 10 lists them as a
+   probe item):
+
+   ```bash
+   # Debian or Ubuntu
+   sudo apt install build-essential postgresql
+
+   # Fedora (the server package needs a one-time initdb before its first start)
+   sudo dnf install gcc postgresql-server
+   sudo postgresql-setup --initdb
+   sudo systemctl start postgresql
+   ```
+
+4. **Container runtime:** Docker Engine 25.0.5 or later, or rootless Podman 5.8 or later with its user socket enabled.
+   Docker 25.0.5 is the minimum because internal networks stop forwarding external DNS from that release.
+
+### A database role for integration tests
+
+`DAROMADAR_IT_PG_URL` must point to a role that can create databases. `cargo xtask it-setup` (roles from M0, test
+databases from M1) creates the `daromadar_owner` and `daromadar_app` test roles. Some tests create roles, so on a
+development machine the simplest choice is a local superuser that exists only for tests. Never use a database that
+holds data you care about.
+
+1. **Create the test role.** Run the command as a user that is already a PostgreSQL superuser:
+
+   ```bash
+   # Homebrew: your macOS user is the superuser of the Homebrew cluster
+   psql -d postgres -c "CREATE ROLE daromadar_it LOGIN SUPERUSER PASSWORD 'it'"
+
+   # Linux distribution package: the superuser is the `postgres` system user
+   sudo -u postgres psql -c "CREATE ROLE daromadar_it LOGIN SUPERUSER PASSWORD 'it'"
+   ```
+
+2. **Point the tests at it:**
+
+   ```bash
+   export DAROMADAR_IT_PG_URL=postgres://daromadar_it:it@127.0.0.1:5432/postgres
+   ```
+
+The test container from macOS step 5 already has a superuser `postgres` with password `it`, so on that route you can
+skip step 1 and use `postgres://postgres:it@127.0.0.1:5432/postgres` instead. CI uses the same container URL.
+
+## Repository layout
+
+Today the repository holds the specs, the review record and the top-level documents. The tree below is the planned
+layout from [spec 00 §1](specs/00-WORKSPACE-AND-CRATE-DAG.md). M0 creates it, with a skeleton for every crate.
+
+```text
+daromadar/
+├── Cargo.toml, Cargo.lock      workspace manifest (explicit member list) and the committed lockfile
+├── rust-toolchain.toml         pinned toolchain and components
+├── clippy.toml, deny.toml      lint and licence/dependency rules
+├── .config/nextest.toml        test tiers (text owned by spec 11 §5.2)
+├── LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY
+├── specs/                      00–16, the specification suite
+├── docs/review/                review record, research and consultant answers
+├── config/                     example configs copied by `daromadar init`
+├── deploy/                     infrastructure compose file and templates (spec 10)
+├── containers/                 relay, workspace and browser images (spec 06)
+├── xtask/                      repository tooling (`cargo xtask …`)
+└── crates/
+    ├── zaamin-core  zaamin-pg  zaamin-valkey
+    ├── nuqta-core  nuqta-hnsw  nuqta-embed  nuqta-pg  nuqta-redb  nuqta-qdrant
+    ├── silsila-core  silsila-pg  silsila-redb
+    ├── tijori-core  tijori-pg  tijori-redb  tijori-cli
+    └── daromadar-*             types, audit, otel, policy, memory, egress, sandbox, relay, tools,
+                                mcp, providers, runtime, store-pg, console, daemon, cli
+```
+
+That is 32 crates under `crates/` plus `xtask`. The four engines (`zaamin`, `nuqta`, `silsila`, `tijori`) are
+standalone: they never depend on each other or on `daromadar-*`. Each engine has a `*-core` crate with no network,
+database, process or filesystem I/O, and thin adapter crates (`*-pg`, `*-redb`, …) that implement its traits.
+[Spec 00 §2](specs/00-WORKSPACE-AND-CRATE-DAG.md) lists every crate and the dependencies it is allowed to have.
+
+Inside each crate:
+
+```text
+crates/<crate>/
+├── Cargo.toml
+├── src/lib.rs | src/main.rs   #![forbid(unsafe_code)] right after the module docs
+├── src/system/ | system.rs    the only place allowed to touch the clock, OS randomness, env or processes
+├── migrations/NNNN_<name>.sql PostgreSQL adapters only; each adapter owns its own schema
+├── testdata/                  fixtures; testdata/probes/ holds scrubbed probe captures
+└── tests/integration.rs       the crate's single integration test target
+```
+
+## Building and testing
+
+All commands in this section are available from M0 unless marked otherwise.
+
+### Test tiers
+
+| Tier | Command | What runs | Not allowed | Budget |
+|---|---|---|---|---|
+| Fast | `cargo nextest run --workspace --lib` | unit tests, in-memory contract tests, bounded property tests, golden-transcript parsers, fast red-team rows | network, database servers or files, containers, model downloads, real sleeps, reading `$HOME` | 5 s warm in total on the reference dev machine; 100 ms per test |
+| Slow | `cargo nextest run --workspace --lib --profile slow` | recall matrices, large property tests, real Argon2id parameters, crash fuzzing | network, databases, containers | none per test; run nightly and before a milestone closes |
+| Integration | `cargo nextest run --workspace --all-features --profile integration --test integration` | each crate's `tests/integration.rs` against real PostgreSQL, redb files, Qdrant, Valkey, ClickHouse, the collector, the container runtime and model files | — | 60 s per test |
+
+Placement rules ([spec 11 §5.1](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)):
+
+- A slow test lives in a module named `slow` inside the crate's `#[cfg(test)]` tree. Never use `#[ignore]`.
+- Integration submodules are named per backend (`pg`, `redb`, `qdrant`, `valkey`, `clickhouse`). Tests that need
+  the container runtime go in a `containers` module. Tests that drive a real vendor CLI or a paid API go in a `live`
+  module.
+- Security tests from the [spec 14](specs/14-THREAT-MODEL.md) catalogue live in a `redteam` module, and their names
+  start with the lowercase id, for example `sec_apr_03_…`.
+- Proptest regression files are committed.
+
+The budgets are targets on the reference dev machine (an Intel Mac), not guarantees. A test over budget moves to a
+`slow` module or gets faster; there is no allowlist.
+
+### The verification loop
+
+Run this before every push. `cargo xtask verify` runs the same list, in this order, and stops at the first failure:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo deny check
+cargo xtask asset-licences     # no-op until vendored assets exist (m7-console)
+cargo xtask dag                # crate dependency rules R1–R12 of spec 00 §3
+cargo xtask lint-deploy        # no-op until deploy/compose.yaml exists (m7-ops)
+cargo xtask invariants         # spec 14 ids vs red-team tests; a stub before M2
+cargo nextest run --workspace --lib --locked
+cargo xtask test-budget        # checks every fast test stays within its time budget
+cargo xtask coverage fast      # per-crate 95 % line gate (Fast95)
+```
+
+`cargo xtask verify --full` adds doctests, the slow tier, the MSRV check (`cargo +1.94 check …`), a planted-violation
+check of the DAG tooling, the integration tier with merged coverage, and the fixture, probe and schema checks
+([spec 11 §7.2](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)). It is required before a milestone closes. From M2 on,
+`cargo xtask verify --release` also checks that shipped binaries contain no test or dev features.
+
+### Coverage
+
+Every crate that runs without external services must reach **at least 95 % line coverage from the fast tier
+alone** (gate `Fast95`). Adapters and binaries are measured in a merged fast + integration run and may never drop
+below their recorded floor (gate `Ratchet`). The gates are per crate, so one well-covered crate cannot hide another.
+`system` modules are excluded from the fast gate and measured in the merged run.
+
+```bash
+cargo llvm-cov clean --workspace
+cargo llvm-cov nextest --workspace --lib --no-report
+cargo llvm-cov report --lcov --output-path target/coverage/fast.lcov
+cargo xtask coverage fast --input target/coverage/fast.lcov
+```
+
+The merged commands and the ratchet rules are in [spec 11 §6](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md).
+
+### Running integration tests
+
+Integration tests skip themselves unless their service variable is set. A skipped test prints
+`SKIP <service>: <VAR> unset` and passes. The common variables:
+
+| Variable | Needed by | Example value |
+|---|---|---|
+| `DAROMADAR_IT_PG_URL` | every `*-pg` adapter, `daromadar-store-pg`, daemon and CLI tests | `postgres://daromadar_it:it@127.0.0.1:5432/postgres` (see [A database role for integration tests](#a-database-role-for-integration-tests)) |
+| `DAROMADAR_IT_DOCKER_HOST` | every test in a `containers` module | `unix://$HOME/.colima/default/docker.sock` |
+| `DAROMADAR_IT_CLICKHOUSE_URL` | `daromadar-otel`, daemon tests | `http://127.0.0.1:8123` |
+| `DAROMADAR_IT_QDRANT_URL`, `DAROMADAR_IT_VALKEY_URL` | `nuqta-qdrant`, `zaamin-valkey` | service URL |
+| `DAROMADAR_IT_MODELS_DIR` | `nuqta-embed` real-model tests | directory of pre-downloaded models |
+| `DAROMADAR_IT_REQUIRED` | all | `1` turns a skip into a failure |
+| `DAROMADAR_IT_KEEP` | debugging | `1` keeps test databases and containers |
+
+[Spec 11 §5.3](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md) is the single, complete list. A test that needs a new
+variable adds a row there first. redb tests need no variable; they always run, in a temporary directory.
+
+```bash
+export DAROMADAR_IT_PG_URL=postgres://daromadar_it:it@127.0.0.1:5432/postgres
+cargo xtask it-setup                                          # creates the test roles (idempotent)
+cargo nextest run --workspace --all-features --profile integration --test integration
+cargo nextest run -p zaamin-pg --all-features --profile integration --test integration   # one crate (from M1)
+cargo xtask it-clean                                          # drops leftover test databases
+```
+
+You can keep these values in `.config/it.env`, which is git-ignored and loaded by `cargo xtask verify --full`. If a
+variable is set but its service is unreachable, the test fails: a configured service that is down is an error.
+
+The engines are published standalone, so their tests first look for `<ENGINE>_IT_<SERVICE>_URL` (for example
+`ZAAMIN_IT_PG_URL`) and then fall back to the `DAROMADAR_IT_*` name.
+
+**Live tests** drive the real `claude`, `codex` or `agy` CLIs, or a paid API. They run only for the providers listed
+in `DAROMADAR_IT_LIVE_PROVIDERS` (for example `claude` or `api:ollama`), never in CI, and they spend your own
+subscription quota or API credit. A CLI provider also needs its profile logged in under `DAROMADAR_IT_DATA_DIR`
+(default: the platform data directory). Select them explicitly:
+
+```bash
+DAROMADAR_IT_LIVE_PROVIDERS=claude \
+  cargo nextest run --workspace --all-features --profile integration --test integration \
+  -E 'test(/(^|::)live::/)'
+```
+
+### Probes
+
+A probe checks one `**Probe:**` fact against the installed vendor CLIs and saves the scrubbed wire transcript as a
+test fixture. Probes are run with `cargo xtask probes run <group>` (available from step P). The rules:
+
+- You log the dedicated profile in yourself, through the vendor's own login flow. Tooling never reads, copies or
+  prints vendor credentials.
+- Every model turn counts against a cap (40 per milestone by default). Only you can raise it, explicitly, on the
+  command line.
+- Raw captures stay under `target/probes/raw/`. Only output of `cargo xtask fixtures scrub` is committed.
+  `cargo xtask fixtures check` rejects home paths, e-mail addresses, tokens and real ids.
+- Using a subscription CLI through tooling carries vendor-terms risk. [Spec 14 §9](specs/14-THREAT-MODEL.md) records
+  the vendors' text. Read it before you run probes on your own account.
+
+## Code rules in short
+
+The specs are the full rules. These are the ones that most often trip up a change:
+
+| Rule | Detail | Where |
+|---|---|---|
+| Licence | Every crate is `MIT OR Apache-2.0`. Dependencies must pass `deny.toml`. GPL, LGPL, AGPL, BUSL and SSPL are never allowed. MPL-2.0 only as a named per-crate exception with a reason. | [spec 00 §6](specs/00-WORKSPACE-AND-CRATE-DAG.md) |
+| Crate graph | Only the dependency edges listed in spec 00 §2 are allowed, and `cargo xtask dag` enforces them. Engines never depend on another engine or on `daromadar-*`. Core crates stay free of I/O. Adding an edge means changing spec 00 in the same pull request. | [spec 00 §2–§3](specs/00-WORKSPACE-AND-CRATE-DAG.md) |
+| No unsafe | `#![forbid(unsafe_code)]` in every crate root. | spec 00 §3 (R10) |
+| Determinism | No direct calls to the system clock, `Uuid::new_v4`, OS randomness, environment variables, process spawning or blocking sleeps. Inject `Clock`, `IdGen`, `Entropy` or the process spawner instead. Only `system` modules may call the real thing, with `#[allow(clippy::disallowed_methods)]` and a `// SYSTEM:` comment. | [spec 00 §5, §11](specs/00-WORKSPACE-AND-CRATE-DAG.md) |
+| Errors | One `thiserror` enum per crate, `#[non_exhaustive]`. Messages never contain secret material, prompt text or tool output. Secrets are named only by their `vault://` handle. No `unwrap` or `expect` outside tests. | [spec 00 §11.3](specs/00-WORKSPACE-AND-CRATE-DAG.md) |
+| Versions | Dependency and tool versions appear only in the verified-lines table of spec 00 §12 and in the workspace manifest that follows it. Crates use `workspace = true` dependencies. | [spec 00 §12](specs/00-WORKSPACE-AND-CRATE-DAG.md) |
+| No invented facts | Do not state vendor behaviour, version numbers, limits or performance figures without a source. Timing numbers are budgets or benchmark targets on a named machine, never guarantees. | [spec 11 §1](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md) (G6) |
+| Probe items | A fact you cannot verify from documentation is marked `**Probe:**` and gets an entry in `xtask/probes.toml`. Code must not depend on a probe that is still `pending`. A refuted or changed result updates the owning spec first. | [spec 11 §3.2](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md) |
+| Specs win | If your change departs from a spec, change the spec in the same pull request and add an entry under its "Decisions taken" heading. If two specs disagree, do not pick one silently: open an issue. | [spec 11 §11](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md) |
+
+Coding agents working in this repository follow [`CLAUDE.md`](CLAUDE.md) and the agent workflow in spec 11 §11. If
+you use an AI assistant, you are still responsible for every line you submit.
+
+## Documentation rule
+
+Documentation is part of the change, not a follow-up. A pull request that changes behaviour also updates:
+
+- the spec that owns the behaviour, if the behaviour is specified there;
+- the user-facing docs and `README.md`, if users or operators see the change;
+- the crate's `README.md`, with examples that actually compile and run. Doctests are the usual way to keep them
+  honest.
+
+Commands for features that do not exist yet are labelled "planned (available from milestone Mx)".
+
+## Pull-request process
+
+After `main` is published, every change goes through a pull request that is reviewed before it is merged.
+
+0. **Fork and clone** (once). Fork <https://github.com/gro-jp/daromadar> on GitHub, then:
+
+   ```bash
+   git clone https://github.com/<your-account>/daromadar.git
+   cd daromadar
+   git remote add upstream https://github.com/gro-jp/daromadar.git
+   ```
+
+   Maintainers may push branches to the main repository directly and skip the fork.
+1. **Open or find an issue** for anything larger than a small fix, so the approach can be agreed first.
+2. **Create a branch** from an up-to-date `main`. With a fork:
+
+   ```bash
+   git fetch upstream
+   git switch -c <branch> upstream/main
+   ```
+
+   Branch names:
+   - milestone work uses the branch name from spec 11 §3, for example `m1-zaamin` or `m4-policy`;
+   - other work uses `<kind>/<short-topic>`, with kind one of `fix`, `docs`, `spec` or `tooling` and a kebab-case
+     topic, for example `docs/linux-setup`.
+3. **Keep it small.** One deliverable per pull request, small enough to review in one sitting. A branch edits only
+   its own crates, their `testdata/` and their tests. Shared files (the root `Cargo.toml`, `deny.toml`,
+   `.config/nextest.toml`, the files in `xtask/` that list crates, probes or red-team rows) take additive,
+   one-line-per-entry, alphabetically sorted changes only.
+4. **Run the verification loop** (`cargo xtask verify`) and fix every failure. Never skip or weaken an exit test.
+   Changing one requires a spec change recorded under "Decisions taken".
+5. **Open the pull request.** The template has a checklist; fill in every line, or say why it does not apply. Link
+   the spec sections the change implements.
+6. **Review.** At least one review is required before merge. Answer every comment, either with a change or with a
+   reason.
+7. **Rebase on `main`** (`git fetch upstream && git rebase upstream/main` with a fork) before merging, so `main` stays green. Merge order matters in some places (for example an
+   engine core before its adapters); spec 11 §4 (W4) lists them.
+8. **Squash merge.** The pull request title becomes the commit subject on `main`.
+9. **Delete the branch** after the merge.
+
+From milestone M0 on, CI ([spec 11 §8](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)) runs the same checks on every pull
+request, on Linux x86_64 and macOS arm64. GitHub offers no free Intel macOS runners, so the Intel Mac is verified
+locally with `cargo xtask verify --full`.
+
+### Releases
+
+Every merge to `main` is built and released automatically as a GitHub Release with binaries and SHA-256 checksums.
+Versions count up one step per merge, starting at v0.0.1: v0.0.1, v0.0.2, … v0.0.99, then v0.1.0, and so on up to
+v99.99.99 (each part rolls over at 99). Nobody edits version numbers by hand: the release job stamps the version into
+the build, so there are no "bump version" commits. Releases are made one at a time, in merge order. The first
+release, v0.0.1, is the first buildable workspace (milestone M0).
+
+## Commit messages
+
+Because pull requests are squash-merged, the pull request title and description become the commit on `main`. Write
+them with that in mind.
+
+```text
+<area>: <imperative summary, at most 72 characters>
+
+Why the change is needed and what it does, wrapped at 72 columns.
+Spec sections: spec 01 §5.5, spec 11 §3.3.
+Fixes #<issue>
+```
+
+- `<area>` is a crate name (`zaamin-core`), or `specs`, `docs`, `xtask` or `ci`.
+- A commit that closes a milestone uses `M<n>: <summary>` (spec 11 §7.3).
+- Use the imperative mood: "add lease fencing", not "added lease fencing". No trailing period.
+- No secrets, tokens, personal data or local machine paths in messages.
+
+## Licensing of contributions
+
+daromadar is dual-licensed under the MIT licence ([`LICENSE-MIT`](LICENSE-MIT)) and the Apache License, Version 2.0
+([`LICENSE-APACHE`](LICENSE-APACHE)). Contributions are accepted under the same terms ("inbound = outbound"),
+following the Rust project's convention:
+
+> Licensed under either of
+>
+> - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+> - MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+>
+> at your option.
+>
+> Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you,
+> as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+
+Only submit work you have the right to license this way. Vendored non-Rust files (such as the htmx front-end
+assets) keep their own licences and are listed in the `THIRD-PARTY` notice.
+
+## Security issues
+
+Please do not report vulnerabilities in public issues. See [`SECURITY.md`](SECURITY.md).
+
+## Code of conduct
+
+Be respectful and constructive with everyone in this project. Maintainers may edit or remove comments, commits,
+issues and other contributions that do not meet this standard.

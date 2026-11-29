@@ -1,0 +1,387 @@
+# daromadar developer guide
+
+This guide is for contributors and for people who want to use one of the four engines in their own Rust project.
+It explains the code base in plain language and points to the spec that owns each detail.
+
+> **Status: pre-alpha. Nothing is buildable yet.** Implementation starts with milestone M0 (workspace scaffold and
+> gates) and M1 (`zaamin`). This page is the table of contents written ahead of the code. Each chapter is written
+> when the milestone that ships its subject closes. All code and commands below are the **planned API** taken from
+> the specs; names can still change during implementation, and the spec of the milestone that implements them wins.
+
+For the contribution process (pull requests, review, gates, development environment) read
+[CONTRIBUTING.md](../../CONTRIBUTING.md) first. For the big picture read [Architecture](../architecture.md).
+
+## Chapters
+
+| # | chapter | planned file | available from |
+|---|---|---|---|
+| 1 | [Repository tour](#1-repository-tour) | `repository-tour.md` | M0 |
+| 2 | [Building and testing](#2-building-and-testing) | `building-and-testing.md` | M0 |
+| 3 | [Writing a provider adapter](#3-writing-a-provider-adapter) | `provider-adapter.md` | M2 (Claude), complete in M6 |
+| 4 | [Adding a tool](#4-adding-a-tool) | `adding-a-tool.md` | M2 |
+| 5 | [Writing policies](#5-writing-policies-cedar-and-policytoml) | `policies.md` | M2 (minimal), complete in M4 |
+| 6 | [Using the engines standalone](#6-using-the-engines-standalone) | one file per engine | M1 (zaamin), M3a/M3b (tijori, silsila, nuqta), M8 (Qdrant, Valkey, quantization) |
+| 7 | [Probes and fixtures](#7-probes-and-fixtures) | `probes-and-fixtures.md` | step P (after M0) |
+| 8 | [Release process](#8-release-process) | `release-process.md` | M8 |
+| 9 | [Docs conventions](#9-docs-conventions) | `docs-conventions.md` | now |
+
+The chapter files do not exist yet. The sections below describe what each one will cover.
+
+### 1. Repository tour
+
+Planned (the tree exists from milestone M0).
+
+One Cargo workspace with 33 members: 32 crates plus the `xtask` tooling crate. The chapter will walk the tree of
+[spec 00 §1](../../specs/00-WORKSPACE-AND-CRATE-DAG.md#1-repository-tree) and explain the crate kinds and the one
+rule that shapes everything: the four engines never depend on each other or on any `daromadar-*` crate.
+
+```text
+crates/
+├── zaamin-core  zaamin-pg  zaamin-valkey                       durable execution
+├── nuqta-core  nuqta-hnsw  nuqta-embed  nuqta-pg  nuqta-redb  nuqta-qdrant    vectors
+├── silsila-core  silsila-pg  silsila-redb                      bi-temporal graph
+├── tijori-core  tijori-pg  tijori-redb  tijori-cli             vault
+└── daromadar-types  -audit  -otel  -policy  -memory  -egress  -sandbox  -relay
+    -tools  -mcp  -providers  -runtime  -store-pg  -console  -daemon  -cli     the application
+```
+
+| kind | rule (spec 00 §2) |
+|---|---|
+| core | pure domain logic; no network, database, process or file I/O in its normal dependencies |
+| core-ish | the same rule, with heavier compute dependencies (`nuqta-hnsw`, `nuqta-embed`) |
+| pure | a `daromadar-*` crate held to the core rule (for example `daromadar-policy`, `daromadar-memory`) |
+| lib, adapter, binary, root | may do I/O; an adapter implements one core trait over one I/O crate |
+
+It will also cover: the `system` module, the only place allowed to read the clock, generate random ids or spawn
+processes (everything else gets `Clock`, `IdGen` and `Entropy` injected, so tests are deterministic);
+`#![forbid(unsafe_code)]` in every crate; why `daromadar-memory` is the only crate that holds both the graph and
+the vector engine; and how `cargo xtask dag` enforces rules R1–R12 on the full resolved dependency graph.
+
+### 2. Building and testing
+
+Planned (available from milestone M0). The process and the commands live in
+[CONTRIBUTING.md](../../CONTRIBUTING.md); this chapter explains why the gates are shaped the way they are.
+
+Development environment: Rust stable through `rust-toolchain.toml` (1.100.1), MSRV 1.94, edition 2024;
+`cargo-deny`, `cargo-llvm-cov` and `cargo-nextest`; PostgreSQL 16 or newer for integration tests; a container
+runtime (Colima on macOS, Docker Engine or rootless Podman on Linux) for sandbox tests.
+
+Gates every change passes (spec 11 owns the details):
+
+| gate | command |
+|---|---|
+| formatting | `cargo fmt --all -- --check` |
+| lints | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` |
+| licences, bans, sources | `cargo deny check` |
+| crate DAG | `cargo xtask dag` |
+| fast-tier tests | `cargo nextest run --workspace --lib --locked` |
+| coverage | at least 95 % of lines on every crate that runs without external services (gate `Fast95`, spec 11 §6.1) |
+
+The full, ordered list that `cargo xtask verify` runs is in
+[CONTRIBUTING.md](../../CONTRIBUTING.md#the-verification-loop); this table is the short form.
+
+`cargo xtask verify` runs the per-task loop in a fixed order and stops at the first failure; `--full` adds the slow
+tier, the MSRV check, the integration tier with merged coverage and the fixture and probe checks; `--release`
+checks that the shipped binaries contain no test or dev code. The chapter will explain the test tiers:
+
+| tier | what runs | rule |
+|---|---|---|
+| fast | unit tests, in-memory contract runs, bounded property tests, golden transcripts | no network, databases, containers or real sleeps; budget about 5 s warm |
+| slow | large property tests, real Argon2id parameters, crash fuzzing, recall matrix | modules named `slow`; nightly and before a milestone closes |
+| integration | real PostgreSQL, redb files, Qdrant, Valkey, ClickHouse, containers; live vendor CLIs in `live` modules | skips cleanly when its service variable is unset |
+
+It will also explain the contract-test macro every engine core ships (for example
+`zaamin_core::assert_journal_contract!`), which runs the same cases against the in-memory store in the fast tier and
+against each real adapter in the integration tier.
+
+### 3. Writing a provider adapter
+
+Planned (the Claude adapter in milestone M2; Codex, Antigravity and API providers in M6).
+
+A provider adapter implements `ProviderHarness` from `daromadar-providers`
+([spec 05 §3.1](../../specs/05-PROVIDERS-AND-ROUTING.md#31-providerharness)):
+
+```rust
+// Planned API (spec 05 §3.1), shortened.
+#[async_trait::async_trait]
+pub trait ProviderHarness: Send + Sync {
+    fn id(&self) -> &ProviderId;
+    fn capabilities(&self) -> ProviderCapabilities;
+    async fn health(&self) -> HealthReport;                      // no model call, no quota use
+    async fn login_status(&self) -> Result<LoginStatus, ProviderError>;
+    async fn self_test(&self, mode: SelfTestMode) -> Result<SelfTestReport, ProviderError>;
+    fn resume_verdict(&self, prior: &VendorSessionRef, ctx: &ResumeContext) -> ResumeVerdict;
+    async fn execute_turn(&self, req: TurnRequest, sink: &dyn ProviderEventSink)
+        -> Result<TurnReceipt, ProviderError>;
+    async fn interrupt(&self, turn: TurnAttemptRef, kind: InterruptKind) -> Result<bool, ProviderError>;
+}
+```
+
+The chapter will cover the two tool paths (a CLI reaches daromadar's tools over the loopback MCP server; an API
+provider gets an in-process `ToolDispatcher`), the spawn recipe for a vendor CLI (dedicated profile directory,
+scrubbed environment, empty per-turn directory, per-turn bearer token), the lockdown gate that rejects a turn when the
+CLI exposes any built-in tool, parsing the stream into events and normalised usage, error and quota classification,
+and certification: a self-test re-runs whenever the vendor binary's version or hash changes. Rules that are not
+negotiable: use the unmodified official binary, never read, copy or store vendor credentials, and ship the vendor's
+terms quote set for the login screen (spec 05, spec 14 INV-06, INV-07).
+
+### 4. Adding a tool
+
+Planned (available from milestone M2, when the first tools ship).
+
+A tool is a `ToolSpec` entry in the `daromadar-tools` catalog plus a handler
+([spec 16 §5](../../specs/16-MCP-SERVER-AND-TOOLS.md#5-tool-catalog)). The chapter will go through the steps in order:
+
+1. Name it (`^[a-z][a-z0-9_]{0,40}$`) and write its JSON input schema in `schemas/<name>.json`.
+2. Choose its `ToolClass` (for example `Read`, `IdempotentWrite`, `Effect`) and its Cedar action, and add the action
+   and its per-tool mapping to spec 07.
+3. Set all four MCP annotations explicitly (read-only, destructive, idempotent, open-world).
+4. Write the handler and its `ApprovalSummary`, the text the owner sees on an approval card (handles, never values).
+5. Add the row to spec 16's catalog table and any security invariant it touches to spec 14.
+6. Update the golden test that pins the catalog digest.
+
+It will explain why a tool never runs on its own: every call goes through the dispatcher pipeline (schema check,
+call digest, ledger row, policy, approval, then execution), and every result passes the secret scrubber before it
+reaches a model (spec 12 §6, spec 14 INV-05).
+
+### 5. Writing policies: Cedar and `policy.toml`
+
+Planned (a minimal Cedar evaluator in milestone M2; `policy.toml` presets, grants, taint and budgets in M4).
+
+Most owners write `policy.toml`; daromadar compiles it to Cedar. A rule has an `id`, a list of Cedar `actions`, an
+`effect` (`allow`, `ask` or `forbid`), a `reason` shown on cards, and optional conditions such as `domains`,
+`methods`, `paths`, `handles`, `triggers` or `tainted` (spec 07 §6):
+
+```toml
+# Planned format (spec 07 §6.2)
+[[rules]]
+id = "linear-api"
+actions = ["http_mutate"]
+effect = "allow"
+reason = "Owner trusts Linear issue creation"
+domains = ["api.linear.app"]
+methods = ["POST"]
+```
+
+The chapter will cover the two presets (`balanced`, the default, and `strict`), the guardrails that no rule can
+disable or override, carving an exception out of an `ask` rule with `overrides`, raw `.cedar` files for advanced
+cases, and the commands for working safely: `daromadar policy check --file` (compile without activating),
+`policy reload --dry-run` (see the diff), `policy explain <call-id>` (why a past call was decided the way it was) and
+`policy suggest` (rules that would reduce approval friction, never applied automatically). It will also explain that
+memory and model output can never change policy.
+
+### 6. Using the engines standalone
+
+Planned (zaamin from milestone M1; then M3a (the tijori, silsila and nuqta cores) and M3b (their storage adapters and `tijori-cli`; see
+[spec 11 §2](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md#2-milestone-overview)); `nuqta-qdrant`, `zaamin-valkey`
+and f16/int8 quantization in M8).
+
+Each engine is a set of `MIT OR Apache-2.0` crates with no dependency on daromadar or on the other engines. The
+`*-core` crate holds the logic, an in-memory store and a contract-test macro; adapter crates add PostgreSQL, redb or
+Qdrant storage. One chapter file per engine will show setup, the main operations and testing your own code against
+the in-memory store. The examples below are **planned API sketches** from the specs, shortened, and will become
+runnable examples in each crate's README.
+
+#### zaamin (ضامن, "guarantor"): durable execution
+
+Workflows are ordinary async Rust. Each context operation is journaled, so a run survives a crash and resumes by
+replay. A committed step never runs again; a named promise parks the run with no compute until something resolves it
+([spec 01 §4–§5, §8](../../specs/01-ZAAMIN-DURABLE-ENGINE.md#5-workflowcontext-api)).
+
+```rust
+// Planned API (spec 01). Crates: zaamin-core, plus zaamin-pg for PostgreSQL.
+use zaamin_core::{AttemptError, Deadline, Settlement, StepCtx, StepOptions, Workflow, WorkflowContext, WorkflowError};
+
+struct SendInvoice;
+
+#[async_trait::async_trait]
+impl Workflow for SendInvoice {
+    type Input = String;   // invoice id
+    type Output = bool;    // sent?
+    const NAME: &'static str = "send_invoice";
+    const VERSION: u32 = 1;
+
+    async fn run(&self, ctx: &mut WorkflowContext, invoice: String) -> Result<bool, WorkflowError> {
+        // Park until a human answers, at most 12 hours. `?` passes on suspension, cancellation and crashes.
+        let approved = ctx.await_promise::<bool>("approval", Deadline::After(12 * 3_600_000)).await?;
+        if !matches!(approved, Settlement::Resolved(true)) {
+            return Ok(false);
+        }
+        // A step: retried until it commits, never re-run after its result is committed.
+        let sent = ctx
+            .step("send", &invoice, StepOptions::default(), |s: StepCtx| async move {
+                // call the mail API with s.idempotency_key, so a repeated attempt is deduplicated
+                Ok::<bool, AttemptError>(true)
+            })
+            .await?;
+        Ok(sent.is_ok())
+    }
+}
+
+// Elsewhere, for example in an HTTP handler, after authenticating the caller:
+// resolver.resolve(&run_id, "approval", &true, "console:owner").await?;
+```
+
+Runs are started with `RunAdmin::start::<SendInvoice>(…)` and executed by a `Worker` over any `JournalStore`:
+`MemJournal` in tests, `PgJournal` from `zaamin-pg` in production.
+
+#### nuqta (نقطہ, "point"): vector index
+
+A `VectorStore` with Cosine, Dot and Euclidean metrics, payload filters and an own HNSW index that is deterministic
+for the same seed and insert order ([spec 02 §3, §5, §16](../../specs/02-NUQTA-VECTOR-ENGINE.md#5-vectorstore-trait)).
+
+```rust
+// Planned API (spec 02). Crates: nuqta-core, nuqta-hnsw; nuqta-pg or nuqta-redb for persistence.
+use nuqta_core::{CollectionName, CollectionSpec, Condition, Filter, HnswParams, IndexKind, MemPointLog, Metric,
+                 PayloadValue, Point, PointId, Quantization, Query, ReadOptions, Scalar, Vector, VectorStore};
+use nuqta_hnsw::HnswStore;
+
+// `clock` is an Arc<dyn Clock>; `config` holds the HnswStoreConfig tuning defaults of spec 02 §11.
+let (store, _report) = HnswStore::open(MemPointLog::new(), clock, config).await?;
+
+let docs = CollectionName::parse("docs")?;
+store.ensure_collection(CollectionSpec {
+    name: docs.clone(), dimension: 3, metric: Metric::Cosine, quantization: Quantization::F32,
+    index: IndexKind::Hnsw(HnswParams::default()), embedder: None, indexed_keys: vec![],
+}).await?;
+
+let payload = [("lang".to_string(), PayloadValue::Str("en".into()))].into_iter().collect();
+store.upsert(&docs, vec![Point { id: PointId(id), vector: Vector(vec![0.1, 0.9, 0.0]), payload }]).await?;
+
+let hits = store.query(&docs, Query {
+    vector: Vector(vec![0.1, 0.8, 0.1]), k: 5,
+    filter: Some(Filter { must: vec![Condition::Eq { key: "lang".into(), value: Scalar::Str("en".into()) }],
+                          ..Default::default() }),
+    ef: None, score_threshold: None, exact: false,
+    read: ReadOptions { with_payload: true, with_vector: false },
+}).await?;   // sorted by score, then id
+```
+
+Local embedders (`nuqta-embed`: a candle BERT model, a static Model2Vec-format model, and a hash embedder for tests)
+implement the `nuqta_core::Embedder` trait and download models only through an injected `Fetcher` with SHA-256
+pinning.
+
+#### silsila (سلسلہ, "chain, lineage"): bi-temporal graph memory
+
+Facts about entities on two time axes: when a fact was true in the world (valid time) and which revision of the store
+believed it (transaction time). Old versions are closed, not edited (the one exception is a ticketed redaction of
+content), so any past view can be reproduced
+([spec 03 §4–§5](../../specs/03-SILSILA-BITEMPORAL-GRAPH.md#4-write-operations)).
+
+```rust
+// Planned API (spec 03). Crates: silsila-core; silsila-pg or silsila-redb for persistence.
+// `person`, `org`, `employer`, `sara`, `acme` and `people` are validated names (NodeKind, PredicateName, NodeKey,
+// NamespaceName); spec 03 §3 defines their checked constructors.
+let graph = Graph::new(Arc::new(MemGraphStore::new()), clock, ids, cfg);
+let space = graph.space(graph.create_namespace(&people, BTreeMap::new()).await?).await?;
+
+space.write(WriteBatch {
+    source_id: "example".into(), idempotency_key: None, attributes: BTreeMap::new(),
+    ops: vec![
+        Op::DefinePredicate { name: employer.clone(), cardinality: Cardinality::Functional,
+                              value_type: ValueType::Node { kind: None }, description: "works for".into() },
+        Op::Assert {
+            subject: NodeRef::Ensure { kind: person.clone(), key: sara.clone() },
+            predicate: employer.clone(),
+            value: NewValue {
+                object: FactObjectRef::Node(NodeRef::Ensure { kind: org.clone(), key: acme.clone() }),
+                confidence: Confidence::default(),   // 1.0
+                provenance: Provenance { source_id: "note-1".into(), attributes: BTreeMap::new() },
+            },
+            valid: Interval::since(EpochMs(t0)),
+        },
+    ],
+}).await?;
+
+// "What did the store believe at revision 1 about time t?"
+let page = space.facts(&FactQuery {
+    subject: Some(sara_id), predicate: Some(employer), object: None,
+    view: TemporalView::as_of_rev(Rev(1), ValidView::At(EpochMs(t))), limit: 10,
+})?;
+```
+
+`Space::ppr` runs Personalized PageRank (local forward push) over any such view; its timing figures in the spec are
+benchmark targets, not guarantees.
+
+#### tijori (تجوری, "strongbox"): LLM-blind secret vault
+
+Programs that act for a language model give it opaque handles (`vault://<namespace>/<key>`). Plaintext exists only
+inside a closure that receives a typed delivery, after the target has been checked against the secret's pins
+([spec 04 §5, §11, §12](../../specs/04-TIJORI-VAULT.md#11-typed-sinks-and-the-use-path)).
+
+```rust
+// Planned API (spec 04). Crates: tijori-core; tijori-pg or tijori-redb for storage.
+let vault = Vault::open(cfg, deps).await?;   // VaultConfig, VaultDeps { store, checkpoints, clock, entropy, … }
+vault.unseal(UnsealInput::Passphrase { slot: None, passphrase },
+             UnsealOptions { accept_rollback: false, accept_missing_checkpoint: false }).await?;
+
+let status = vault.use_secret(
+    HttpHeaderSink,
+    UseRequest {
+        scope: ScopeId::DEFAULT,
+        handle: Handle::parse("vault://github/api-token")?,
+        target: HttpTarget { url: "https://api.github.com/user".into(), method: "GET".into() },
+        correlation: None,
+    },
+    // `send_with_header` stands for your own HTTP client code; the value is wiped when the closure returns.
+    async |h: HeaderDelivery| send_with_header(&h.name, h.value.expose()).await,
+).await?;   // pins are checked before decryption: another origin fails with PinViolation
+
+// Anything that goes back to a model passes the stream scrubber first.
+let (safe_text, _hits) = vault.scrubber().scrub_str(&tool_output);
+```
+
+The standalone `tijori` binary (`tijori-cli`, milestone M3b) offers the same vault from a terminal, including
+`tijori exec --env NAME=<handle> -- <program>`, which injects secrets with a matching `env:NAME` pin as environment
+variables and scrubs the program's output.
+
+### 7. Probes and fixtures
+
+Planned (step P, which runs after M0 alongside M1).
+
+Facts about the vendor CLIs that the specs mark `**Probe:**` are confirmed against the installed binaries before code
+depends on them. The chapter will cover the registry `xtask/probes.toml` (one entry per probe, with status
+`pending`, `confirmed`, `refuted`, `changed` or `not-run`), `cargo xtask probes server` (a small MCP test server on
+loopback), `cargo xtask probes run` and its quota cap (default 40 model turns per milestone, raised only by the
+owner), the canary technique for proving a CLI loads no user configuration, and how a refuted probe updates the
+owning spec before any code relies on it. Fixtures: `cargo xtask fixtures scrub` turns a raw capture into a committed
+fixture with ids, tokens, paths, e-mail addresses and timestamps replaced; `cargo xtask fixtures check` fails on
+anything that looks personal; captured files are never edited by hand (spec 11 §3.2, §9).
+
+### 8. Release process
+
+Planned (prepared in milestone M8).
+
+Release automation (owner decision D11; spec 11 §8 is being updated to match): every merge to `main` runs the release
+workflow, which takes the latest `vA.B.C` tag, adds one to the last part (rolling over at 99, so v0.0.99 is followed
+by v0.1.0), stamps that version into the build, builds binaries for Linux and macOS (x86_64 and aarch64) with SHA-256
+checksums, and publishes a tag and a GitHub Release whose notes come from the merged pull request. Releases are
+serialised, so two merges never get the same number. The first release is v0.0.1 (milestone M0).
+
+The chapter will describe how a crate is published to crates.io, one crate at a time, once it is functional: no
+placeholder crates (crates.io does not allow name squatting), and only by the owner with the owner's token. The four
+engine families are kept publishable from the start (`publish = true`, path plus version dependencies, no
+`daromadar-*` dependencies); `daromadar-*` crates and `xtask` set `publish = false` (spec 00 R10). Versioning:
+every crate takes its version from the workspace (`version.workspace = true`). The rules for when that number
+changes, and the CHANGELOG format, will be written here before the first publish; spec 11 currently lists the
+publishing itself as prepared in M8 rather than performed. The chapter will also cover what release notes must
+state: database migrations are forward-only, a dropped workflow version must be named (runs that need it park as
+`VersionMissing`), and `config_version` changes ship with `daromadar config upgrade` (spec 10 §11).
+
+### 9. Docs conventions
+
+Available now; a separate file follows when the first chapter is written.
+
+- **Specs are normative.** Guides explain and link; they never restate a rule differently. If you change behaviour,
+  change the spec first, then the guide, in the same pull request.
+- **Every pull request that changes behaviour updates the docs.** Reviewers check for it before merge.
+- **Be honest about status.** A command or API that does not exist yet is labelled "planned (available from
+  milestone Mx)", with the milestone from spec 11. No invented version numbers, release dates or benchmark figures;
+  timing numbers from the specs are called targets.
+- **Plain, concrete language.** Short sentences. Explain a term on first use or link the
+  [glossary](../glossary.md). No marketing words, no emoji, no exclamation marks.
+- **Prefer structure.** Tables, numbered steps and small diagrams in fenced `text` blocks.
+- **Links are relative** inside the repository. No personal names, e-mail addresses or local machine paths.
+- **Cite evidence the way the specs do**: `[research: <track> <id>]`, `[consult: <reviewer> Q<n>]`.
+- **Security reports** go through GitHub private vulnerability reporting, never through an issue
+  ([SECURITY.md](../../SECURITY.md)).
