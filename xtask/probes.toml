@@ -1431,7 +1431,7 @@ fixture = ""
 turns = 0
 status = "confirmed"
 consumers = ["M1"]
-result = "2026-11-29, dev machine (Intel Mac, macOS 26.7.3, Rust 1.100.1, cargo-nextest 0.9.152): `cargo nextest list --workspace --all-features --profile <p> --locked` exits 0 with no warning for default (374 tests), slow (3), integration (377) and redteam (8, `inherits = \"integration\"`); `cargo nextest show-config test-groups` shows the `containers` and `live` groups under integration and redteam. Pass."
+result = "2026-11-29, dev machine (Intel Mac, macOS 26.7.3, Rust 1.100.1, cargo-nextest 0.9.152): `cargo nextest list --workspace --all-features --profile <p> --locked` exits 0 with no warning for default (374 tests), slow (3), integration (377) and redteam (8, `inherits = \"integration\"`); `cargo nextest show-config test-groups` shows the `containers` and `live` groups under integration and redteam. 2026-11-30, same machine and tools: the same command exits 0 with no warning for the new budget-recheck profile (492 tests, as many as default at that time; `test-threads = 1`, its own junit path). Pass."
 
 [[probe]]
 id = "T-2"

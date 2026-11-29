@@ -12,6 +12,18 @@ final-status-level = "slow"
 [profile.default.junit]
 path = "junit.xml"                                     # target/nextest/default/junit.xml, read by xtask test-budget
 
+[profile.budget-recheck]                                # xtask test-budget re-runs over-budget fast-tier tests one at a time
+default-filter = "not test(/::slow::/)"
+fail-fast = false
+retries = 0
+test-threads = 1
+slow-timeout = { period = "2s", terminate-after = 3 }
+status-level = "fail"
+final-status-level = "slow"
+
+[profile.budget-recheck.junit]
+path = "junit.xml"                                     # target/nextest/budget-recheck/junit.xml
+
 [profile.slow]
 default-filter = "test(/::slow::/)"
 fail-fast = false
