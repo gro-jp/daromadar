@@ -116,13 +116,14 @@ pub fn record_round(
     }
 }
 
-/// Every timed test above `max` in `report`, slowest first (ties in name order). Skipped tests
-/// did not run and are never candidates.
+/// Every timed test that passed in `report` above `max`, slowest first (ties in name order).
+/// Skipped tests did not run, and a failed test is the fast tier's own failure, not a budget
+/// question, so neither is ever a candidate.
 pub fn candidates(report: &junit::Report, max: Duration) -> Vec<Candidate> {
     let mut found: Vec<Candidate> = report
         .cases
         .iter()
-        .filter(|case| case.outcome != junit::Outcome::Skipped)
+        .filter(|case| case.outcome == junit::Outcome::Passed)
         .filter_map(|case| {
             case.time.filter(|t| *t > max).map(|parallel| Candidate {
                 binary: case.binary.clone(),
@@ -395,6 +396,30 @@ mod tests {
         assert_eq!(names, ["xtask c", "daromadar-types a", "xtask b"]);
         assert!(found.iter().all(|c| c.alone.is_empty()));
         assert!(candidates(&parallel, Duration::from_millis(500)).is_empty());
+    }
+
+    #[test]
+    fn a_test_that_failed_in_parallel_is_never_a_candidate() {
+        // Parsed as nextest writes it: a slow failure, a slow pass and a slow skip.
+        let parallel = junit::parse(
+            r#"<testsuites time="1.0"><testsuite name="xtask">
+               <testcase name="broken" classname="xtask" time="0.900"><failure message="boom"/></testcase>
+               <testcase name="errored" classname="xtask" time="0.800"><error message="panic"/></testcase>
+               <testcase name="slow_pass" classname="xtask" time="0.300"/>
+               <testcase name="skipped" classname="xtask" time="0.700"><skipped/></testcase>
+               </testsuite></testsuites>"#,
+        )
+        .unwrap();
+        let names: Vec<String> = candidates(&parallel, MAX)
+            .iter()
+            .map(Candidate::full_name)
+            .collect();
+        assert_eq!(names, ["xtask slow_pass"]);
+        // So the recheck never selects them either.
+        assert_eq!(
+            plan(&candidates(&parallel, MAX)),
+            [vec!["binary_id(=xtask) & (test(=slow_pass))".to_owned()]]
+        );
     }
 
     #[test]

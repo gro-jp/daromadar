@@ -988,7 +988,8 @@ Key acceptance by the installed nextest is check T-1 (§3.1).
 each test in its own process, so a JUnit time is process start-up plus the test, and machine load inflates both
 parts. The checks (decision 52):
 - Per test, flag then confirm with the best of two isolated runs: every test above `--max-ms` (default 100) in
-  that parallel run is a candidate (skipped tests never are). test-budget re-runs all candidates in the
+  that parallel run is a candidate. Only tests that passed there count: a skipped test did not run, and a failed
+  test is the fast tier's own failure, not a budget question. test-budget re-runs all candidates in the
   `budget-recheck` profile above
   (`test-threads = 1`, the `default` profile's filter, report `target/nextest/budget-recheck/junit.xml`):
   `cargo nextest run --workspace --lib --locked --profile budget-recheck --no-tests=fail -E '<filterset>' …`. Each
@@ -1005,13 +1006,24 @@ parts. The checks (decision 52):
   The output prints each candidate's parallel time and both isolated times, the number of candidates and of
   confirmed ones, and each round's and the whole recheck's nextest wall time (the `time` of its reports).
 - Total: the run's wall time (`time` of `<testsuites>`) above `--total-s` fails (default 5, measured warm, local
-  only; 0 = not checked). The exception is a saturated machine. The 1-minute load average is read when test-budget
-  runs (`sysctl -n vm.loadavg` on macOS, `/proc/loadavg` on Linux) and compared with the physical core count
+  only; 0 = not checked). The exception is a machine that was already busy. The 1-minute load average
+  (`sysctl -n vm.loadavg` on macOS, `/proc/loadavg` on Linux) is compared with half the physical core count
   (`sysctl -n hw.physicalcpu` on macOS; on Linux the unique (`physical id`, `core id`) pairs of `/proc/cpuinfo`).
-  When the physical count cannot be read, the logical CPU count stands in. When the load is above that count, the
-  total is reported as a warning, `NOT MEASURABLE (load X on N physical cores)`, instead of PASS or FAIL.
-  test-budget then passes or fails on the per-test check alone, so `verify` continues. A load that cannot be read
-  leaves the total judged. A report without a total fails whatever the load.
+  When the physical count cannot be read, the logical CPU count stands in. The comparison is exact: the machine is
+  busy when load > cores / 2, computed as 2 × load > cores in hundredths of a load point, with no rounding. On the
+  8-core dev machine 4.00 is judged and 4.01 is busy; on 7 cores 3.50 is judged and 3.51 is busy. Once outside
+  work holds about half the CPU, the total measures the cores that are left, not the tests (owner decision,
+  decision 52). `cargo xtask verify` samples the load once, when
+  it starts, before fmt, clippy or the fast tier build anything; it prints the sample (`verify: load at start, before
+  any build: …`) and hands it to its `test-budget` step. A standalone `cargo xtask test-budget` samples it when it
+  starts. So the exemption judges load that was already there before verify built anything, not verify's own
+  builds; a verify started right after a heavy build of another command can still be exempted, because that
+  build's load is still in the 1-minute average. When the sampled load is above half the cores, the total is
+  reported as a warning, `NOT MEASURABLE (load X on N physical cores)`, instead of PASS or FAIL; at or below half
+  it is judged. test-budget then
+  passes or fails on the per-test check alone, so `verify` continues. A load that cannot be read leaves the total
+  judged. A report without a total fails whatever the load. The recheck spawns through verify's own executor and
+  sees verify's environment.
 - CI: with `CI` set (GitHub Actions sets `CI=true`; any value except empty, `false` or `0`), none of this applies.
   Per-test times are raw, there is no recheck, the total is judged whatever the load, and the load is not read.
   CI passes `--max-ms 300 --total-s 0` (0 = not checked) to absorb shared-runner noise; those flags are unchanged.
@@ -1694,8 +1706,9 @@ Fast tier:
 - `deny.toml` content check (required denies, allowlist equals brief §11, each exception has a reason).
 - `coverage`: LCOV attribution to crates (fixtures with nested paths, `system` exclusion); Fast95 pass/fail at
   94.99 / 95.00; ratchet raise rule, never-lower rule, `--lower` requires `--reason`; first floor < 80 rejected.
-- `test-budget`, per test: candidates are the non-skipped tests above `--max-ms` in the parallel report (exactly
-  100 ms is none), slowest first; the filtersets group candidates by binary as `binary_id(=…) & (test(=…) | …)`,
+- `test-budget`, per test: candidates are the tests that passed in the parallel report above `--max-ms` (exactly
+  100 ms is none), slowest first; a test that failed (`<failure>` or `<error>`) or was skipped there is never a
+  candidate, even when slow, so the recheck never selects it; the filtersets group candidates by binary as `binary_id(=…) & (test(=…) | …)`,
   leave `::` unescaped and escape `\`, `,` and `)`, split a binary's tests so that no filterset exceeds the size
   limit (every candidate exactly once; an over-long test alone), and batch them so that one invocation's `-E`
   arguments stay under the argv limit; the command is `cargo nextest run --workspace --lib --locked --profile
@@ -1710,15 +1723,24 @@ Fast tier:
   confirms nothing; without a recheck every local candidate counts as confirmed; with `CI` set times are raw,
   nothing is re-run and recheck results are ignored; the output lists each candidate's parallel and isolated
   times, each round's selected, still-over and time, and the candidate and confirmed counts.
-- `test-budget`, total and load: total-time check; `--total-s 0` skips; a load above the physical core count gives
-  `NOT MEASURABLE` and passes (also with the total under budget), and the per-test check still fails a slow test; a
-  load at or below the core count, or a load that cannot be read, keeps the total judged; `CI=true` judges the
+- `test-budget`, total and load: total-time check; `--total-s 0` skips; a load above half the physical cores gives
+  `NOT MEASURABLE` and passes (also with the total under budget; 4.01 on 8 cores is enough), and the per-test check
+  still fails a slow test; a load at or below half the cores (exactly 4.00 on 8, 3.50 on 7), or a load that cannot
+  be read, keeps the total judged; the half-cores comparison is exact (2 × load > cores in hundredths: 3.50 judged
+  and 3.51 busy on 7 cores, 0.50 judged and 0.51 busy on 1 core, no overflow at the extremes); `CI=true` judges the
   total under any load and never reads the load; pure parsers over text for macOS `sysctl -n vm.loadavg` (`,`
   decimal separator accepted) and `sysctl -n hw.physicalcpu`, and for Linux `/proc/loadavg` and `/proc/cpuinfo`
   (unique (`physical id`, `core id`) pairs; no entry, an entry without either field, or fields outside an entry
   give no count, so the logical CPU count stands in); the macOS reader runs both `LC_ALL=C /usr/sbin/sysctl -n`
   commands through a fake executor and falls back to the logical count when `hw.physicalcpu` fails; the Linux
   reader reads both files through a fake file reader and spawns nothing.
+- `verify` and `test-budget`: with a fake load reader, `verify` samples the load once for a plan with a
+  `test-budget` step, never under `CI` or with `--ci` budgets (`--total-s 0`), and not at all for a plan without
+  the step; it prints the sample; its runner hands the start-time sample to `test-budget` (a 12 s total with a
+  busy start-time load of 9.50 on 8 cores passes, the same report with 3.10 fails, and the load is not read
+  again); with
+  a fake executor, the runner's `test-budget` step records the recheck invocation instead of spawning cargo, and
+  a runner whose environment sets `CI` applies CI's raw rule without spawning anything.
 - `fixtures scrub`: each rule of §9 on a synthetic raw capture; idempotence (scrub twice = once); consistent UUID
   mapping within a fixture.
 - `fixtures check`: each forbidden pattern detected; missing `meta.toml` key detected; the MCP placeholder `dmcp_` +
@@ -2075,18 +2097,36 @@ Integration tier:
       397 ms, so 345 of 477 tests were still over budget after the subtraction. The spread within one binary was
       larger than the budget itself, so no baseline, not even the median, made a parallel per-test check usable
       under load.
-    - Total: it is not judged while the 1-minute load average is above the physical core count. The wall time
-      then measures the run queue, so a PASS or FAIL would say nothing about the tests. test-budget prints the
-      warning `NOT MEASURABLE (load X on N physical cores)` and passes or fails on the per-test check alone.
-      Physical cores, not logical CPUs: hyperthreads share a core's execution units, and that run was already
-      several times slower than idle at a load of 10 on 16 logical CPUs. Without a readable core topology the
-      logical count stands in, which makes the exemption rarer, never more common. The load is read before the
-      recheck. The parallel run adds little to the 1-minute average (16 test processes for ~7 s add about 1.8),
-      so an otherwise idle machine stays measurable for a warm run; a long cold build just before can push it over.
+    - Total: it is not judged while the sampled 1-minute load average is above half the physical core count
+      (load > cores / 2, compared exactly as 2 × load > cores in hundredths of a load point; more than 4.00 on the
+      8-core dev machine). Once outside work holds about half the CPU, the total measures the cores that are left,
+      not the tests, so a PASS or FAIL would say nothing about them. test-budget then prints the warning
+      `NOT MEASURABLE (load X on N physical cores)` and passes or fails on the per-test check alone. At or below
+      half it is judged. Physical cores, not logical CPUs: hyperthreads share a core's execution units, and a run
+      was already several times slower than idle at a load of 10 on 16 logical CPUs. Without a readable core
+      topology the logical count stands in, which makes the exemption rarer, never more common. Half, not the full
+      count: the first threshold was the full physical core count. In the `verify` run of 2026-11-30 with a
+      start-time load of 6.03 on 8 physical cores, the total was judged and failed at 6.966 s. Outside work held
+      about 6 of the 8 cores, and the 437 tests that were re-run alone took 15.8 s one after another, so about 7 s
+      on the 2 free cores was expected; the failure measured the machine, not the tests.
+    - When the load is sampled: `cargo xtask verify` samples it once at its start, before fmt, clippy and the fast
+      tier, and passes it to its `test-budget` step; a standalone `test-budget` samples it at its own start. The
+      first version read the load after `cargo nextest run` had rebuilt the test binaries, and on the dev machine
+      that build alone lifts the 1-minute load above all 8 physical cores, so on the usual edit-then-verify path
+      the total was almost never judged (found in the review of pull request #4). Sampled at the start, the
+      exemption judges load that was already there before verify built anything. A verify started right after a
+      heavy build (another command's, or a previous verify's) can still be exempted, because that build is still
+      in the 1-minute average; the warning then says so, and a re-run on a quiet machine judges the total.
     - CI (`CI` set) keeps the pre-change rule: raw per-test times against `--max-ms 300`, no recheck, no load
       reading and no load exemption. CI's 300 ms already absorbs runner noise, and CI does not check the total
       (`--total-s 0`), so CI is not weakened. `verify --ci` run outside CI (no `CI` variable) uses CI's flags with
       the local rules.
+    - Owner answers (2026-11-30). Asked to "approve the change to the local fast-test timing gate" (the question
+      named it spec 11 exit item 9: the 100 ms per-test and 5 s total budgets of decision 9 and §5.2, now
+      enforced as above), the owner answered "Approve the change (Recommended)". Asked "when local verify skips
+      the 5 s total", the owner answered "Skip above half the cores (Recommended)". The reason given with that
+      question: once outside work holds about half the CPU, the total measures the cores that are left, not the
+      tests.
 
 ## Changes from the Gemini draft
 

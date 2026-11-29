@@ -11,17 +11,20 @@
 //! and machine load inflates both: under heavy unrelated load trivial tests measure several hundred
 //! milliseconds although they take well under 100 ms alone. Locally the checks therefore are:
 //!
-//! - **per test, flag then confirm**: every test above `--max-ms` (default 100) in the parallel
-//!   run is a candidate; test-budget re-runs all candidates one at a time in the nextest profile
-//!   `budget-recheck` (see [`recheck`]), re-runs the ones still above `--max-ms` once more, and
-//!   fails only those whose faster isolated run is above `--max-ms` (load only adds time, so the
-//!   minimum is the better estimate of a test's own cost). The output lists each candidate's
-//!   parallel and isolated times;
+//! - **per test, flag then confirm**: every test that passed in the parallel run above
+//!   `--max-ms` (default 100) is a candidate (failed and skipped tests never are); test-budget
+//!   re-runs all candidates one at a time in the nextest profile `budget-recheck` (see
+//!   [`recheck`]), re-runs the ones still above `--max-ms` once more, and fails only those whose
+//!   faster isolated run is above `--max-ms` (load only adds time, so the minimum is the better
+//!   estimate of a test's own cost). The output lists each candidate's parallel and isolated times;
 //! - **total**: the run's wall-clock total (the `time` of `<testsuites>`) above `--total-s`
-//!   (default 5) fails, and `--total-s 0` turns the check off. When the machine is saturated as
-//!   test-budget runs (the 1-minute load average above the number of physical cores, see [`load`]),
-//!   the total is reported `NOT MEASURABLE (load X on N physical cores)` as a warning and not
-//!   judged. A load that cannot be read leaves the total judged.
+//!   (default 5) fails, and `--total-s 0` turns the check off. When the machine was already busy
+//!   (the 1-minute load average above half the number of physical cores, see [`load`]), the total
+//!   is reported `NOT MEASURABLE (load X on N physical cores)` as a warning and not judged.
+//!   The load is sampled when test-budget starts; under `cargo xtask verify` it is sampled when
+//!   verify starts, before fmt, clippy or the fast tier build anything, so the exemption judges
+//!   outside load rather than verify's own builds ([`run_with`]). A load that cannot be read leaves
+//!   the total judged.
 //!
 //! With `CI` set (GitHub Actions sets `CI=true`) test-budget is the rule CI always had: raw
 //! per-test times, no recheck, the total judged whatever the load, and no load reading. CI passes
@@ -62,7 +65,7 @@ pub struct TestBudgetArgs {
     #[arg(long, default_value_t = 100, value_name = "MS")]
     pub max_ms: u64,
     /// Total budget in seconds, measured warm; 0 means not checked (CI passes 0). Not judged while
-    /// the 1-minute load average is above the physical core count, unless `CI` is set.
+    /// the 1-minute load average is above half the physical cores, unless `CI` is set.
     #[arg(long, default_value_t = 5, value_name = "S")]
     pub total_s: u64,
 }
@@ -128,10 +131,15 @@ impl Machine {
         Self { ci, load }
     }
 
-    /// The load when it exempts the total check: saturated, and not CI.
-    fn exempting_load(&self) -> Option<load::Load> {
+    /// `CI` from `env` and, when it can matter, the load right now, read through `exec`.
+    pub fn sample(env: &EnvView, args: &TestBudgetArgs, exec: &mut dyn Exec) -> Self {
+        Self::probe(env, args, || read_load(exec))
+    }
+
+    /// The load when it exempts the total check: busy (above half the cores), and not CI.
+    pub fn exempting_load(&self) -> Option<load::Load> {
         match &self.load {
-            LoadReading::Known(load) if !self.ci && load.saturated() => Some(*load),
+            LoadReading::Known(load) if !self.ci && load.busy() => Some(*load),
             _ => None,
         }
     }
@@ -148,7 +156,7 @@ pub enum TotalCheck {
     Pass,
     /// Above budget; fails.
     Fail,
-    /// The machine was saturated, so the wall-clock total says nothing; a warning, not a failure.
+    /// The machine was busy, so the wall-clock total says nothing; a warning, not a failure.
     NotMeasurable(load::Load),
 }
 
@@ -394,38 +402,64 @@ pub fn render(verdict: &Verdict, args: &TestBudgetArgs, source: &Path) -> Vec<St
         )),
         TotalCheck::NotMeasurable(load) => lines.push(format!(
             "  WARNING: total NOT MEASURABLE ({load}): the run took {total} against a budget of \
-             {} s, but the 1-minute load average is above the physical core count, so wall time \
-             measures the machine, not the tests; re-run on a quieter machine to check the total",
+             {} s, but the 1-minute load average was above half the physical cores, so the total \
+             measures the cores that were left, not the tests; re-run on a quieter machine to \
+             check the total",
             args.total_s
         )),
     }
     lines
 }
 
-/// Runs the budget check on `target/nextest/default/junit.xml`, reading `CI` and the machine load
-/// and re-running candidates through nextest.
+/// Reads the machine load now: the 1-minute average and the physical core count of this OS,
+/// through `exec` (macOS `sysctl`) and the file system (Linux `/proc`).
+///
+/// # Errors
+///
+/// When the logical CPUs cannot be counted or the load average cannot be read.
+pub fn read_load(exec: &mut dyn Exec) -> anyhow::Result<load::Load> {
+    let logical = std::thread::available_parallelism()
+        .context("counting logical CPUs")?
+        .get();
+    load::read(
+        std::env::consts::OS,
+        exec,
+        &|path: &Path| std::fs::read_to_string(path),
+        logical,
+    )
+}
+
+/// `cargo xtask test-budget` on its own: reads `CI` and the load at its start, then checks
+/// `target/nextest/default/junit.xml`, re-running candidates through nextest.
 ///
 /// # Errors
 ///
 /// When a report is missing or unreadable, the recheck fails, or a budget is exceeded.
 pub fn run(args: TestBudgetArgs) -> anyhow::Result<()> {
-    let machine = Machine::probe(&EnvView::process(), &args, || {
-        let logical = std::thread::available_parallelism()
-            .context("counting logical CPUs")?
-            .get();
-        load::read(
-            std::env::consts::OS,
-            &mut SystemExec::new(),
-            &|path: &Path| std::fs::read_to_string(path),
-            logical,
-        )
-    });
-    let mut report_file = recheck::FsReport(workspace_root().join(recheck::JUNIT));
+    let mut exec = SystemExec::new();
+    let machine = Machine::sample(&EnvView::process(), &args, &mut exec);
+    run_with(&mut exec, &machine, &workspace_root(), &args)
+}
+
+/// The check on the reports under the workspace at `root`, judged on `machine` (sampled by the
+/// caller; `cargo xtask verify` samples it when it starts, before it builds anything), re-running
+/// candidates through `exec`.
+///
+/// # Errors
+///
+/// As [`run`].
+pub fn run_with(
+    exec: &mut dyn Exec,
+    machine: &Machine,
+    root: &Path,
+    args: &TestBudgetArgs,
+) -> anyhow::Result<()> {
+    let mut report_file = recheck::FsReport(root.join(recheck::JUNIT));
     run_on(
-        &workspace_root().join(DEFAULT_JUNIT),
-        &args,
-        &machine,
-        &mut SystemExec::new(),
+        &root.join(DEFAULT_JUNIT),
+        args,
+        machine,
+        exec,
         &mut report_file,
     )
 }
@@ -738,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn a_saturated_machine_makes_the_total_not_measurable() {
+    fn a_busy_machine_makes_the_total_not_measurable() {
         let slow_run = report(&[("a", 10), ("b", 20)], Some(9_000));
         let machine = loaded(1_011, 8, false);
         let verdict = check(&slow_run, &args(100, 5), &machine, &[]);
@@ -746,6 +780,13 @@ mod tests {
             verdict.total_check,
             TotalCheck::NotMeasurable(load_of(1_011, 8))
         );
+        // Just above half the cores is enough: 4.01 on 8.
+        let just_above = check(&slow_run, &args(100, 5), &loaded(401, 8, false), &[]);
+        assert_eq!(
+            just_above.total_check,
+            TotalCheck::NotMeasurable(load_of(401, 8))
+        );
+        assert!(just_above.passed());
         assert!(verdict.passed(), "a NOT MEASURABLE total is a warning");
         let quick = check(
             &report(&[("a", 10)], Some(1_000)),
@@ -769,9 +810,14 @@ mod tests {
     }
 
     #[test]
-    fn load_at_or_below_the_core_count_keeps_the_total_judged() {
+    fn load_at_or_below_half_the_cores_keeps_the_total_judged() {
         let slow_run = report(&[("a", 10)], Some(9_000));
-        for machine in [loaded(800, 8, false), loaded(300, 8, false)] {
+        // Exactly half the cores (4.00 on 8, 3.50 on 7) is judged.
+        for machine in [
+            loaded(400, 8, false),
+            loaded(300, 8, false),
+            loaded(350, 7, false),
+        ] {
             let verdict = check(&slow_run, &args(100, 5), &machine, &[]);
             assert_eq!(verdict.total_check, TotalCheck::Fail, "{machine:?}");
         }
@@ -1115,7 +1161,7 @@ mod tests {
         assert!(run_on(&path, &args(300, 0), &Machine::CI, &mut exec, &mut file).is_ok());
         assert!(exec.seen.is_empty());
 
-        // No candidate: no recheck; a saturated machine turns an over-budget total into a warning.
+        // No candidate: no recheck; a busy machine turns an over-budget total into a warning.
         std::fs::write(&path, junit_xml("12.0", &[("ok", "0.010")])).unwrap();
         let mut exec = FakeExec::new();
         assert!(run(&mut exec, &[], &Machine::LOCAL).is_err());

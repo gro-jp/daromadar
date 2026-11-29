@@ -36,6 +36,12 @@
 //!
 //! The `cargo xtask <name>` steps run in this process (no second build of xtask). A summary table
 //! with each step's result and time is printed at the end, also after a failure.
+//!
+//! Before the first step, verify samples what `test-budget` judges the total against: `CI` and
+//! the 1-minute load on the physical cores (spec 11 §5.2). It prints the sample and hands it to
+//! the `test-budget` step, so the load exemption sees outside load, not the load of verify's own
+//! fmt, clippy and fast-tier builds. Every step, the recheck of `test-budget` included, spawns
+//! through the one executor of [`SystemRunner`] and sees its environment.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -45,13 +51,13 @@ use anyhow::Context as _;
 use clap::{Args, Parser as _};
 
 use crate::output;
-use crate::test_budget::TestBudgetArgs;
+use crate::test_budget::{LoadReading, Machine, TestBudgetArgs};
 
 pub mod exec;
 pub mod planted;
 pub mod release;
 
-use exec::{Cmd, EnvView, SystemExec, workspace_root};
+use exec::{Cmd, EnvView, Exec, SystemExec, workspace_root};
 
 /// Where `verify --full` reads local integration settings (git-ignored, spec 11 §5.3).
 pub const IT_ENV_FILE: &str = ".config/it.env";
@@ -402,22 +408,47 @@ fn format_elapsed(elapsed: Duration) -> String {
     format!("{:.1}s", elapsed.as_secs_f64())
 }
 
-/// The real [`StepRunner`].
+/// The real [`StepRunner`]: runs every step through one executor (a [`SystemExec`] carrying the
+/// env overlay, or a fake in tests) and the [`EnvView`] of this verify run.
 #[derive(Debug)]
-pub struct SystemRunner {
-    exec: SystemExec,
+pub struct SystemRunner<E: Exec = SystemExec> {
+    exec: E,
     env: EnvView,
     root: PathBuf,
+    /// What `test-budget` judges the total against: `CI` and the load sampled when verify
+    /// started, before any step built anything (spec 11 §5.2). `None` samples at the step.
+    machine: Option<Machine>,
 }
 
 impl SystemRunner {
     /// A runner for the workspace at `root`; children get the overlay of `env`.
     pub fn new(root: PathBuf, env: EnvView) -> Self {
+        let exec = SystemExec::with_env(&env);
+        SystemRunner::with_exec(root, env, exec)
+    }
+}
+
+impl<E: Exec> SystemRunner<E> {
+    /// A runner that spawns through `exec`.
+    pub fn with_exec(root: PathBuf, env: EnvView, exec: E) -> Self {
         Self {
-            exec: SystemExec::with_env(&env),
+            exec,
             env,
             root,
+            machine: None,
         }
+    }
+
+    /// Hands `test-budget` the machine sampled at verify's start.
+    #[must_use]
+    pub fn with_machine(mut self, machine: Option<Machine>) -> Self {
+        self.machine = machine;
+        self
+    }
+
+    /// The executor, for tests that inspect what was spawned.
+    pub fn exec(&self) -> &E {
+        &self.exec
     }
 
     fn target_dir(&self) -> anyhow::Result<PathBuf> {
@@ -431,7 +462,7 @@ impl SystemRunner {
     }
 }
 
-impl StepRunner for SystemRunner {
+impl<E: Exec> StepRunner for SystemRunner<E> {
     fn run(&mut self, action: &Action) -> anyhow::Result<()> {
         match action {
             Action::Command(cmd) => exec::run_checked(&mut self.exec, cmd),
@@ -440,7 +471,13 @@ impl StepRunner for SystemRunner {
                     .with_context(|| format!("parsing `cargo xtask {}`", args.join(" ")))?;
                 crate::run(cli)
             }
-            Action::TestBudget(budget) => crate::test_budget::run(budget.clone()),
+            Action::TestBudget(budget) => {
+                let machine = match &self.machine {
+                    Some(machine) => machine.clone(),
+                    None => Machine::sample(&self.env, budget, &mut self.exec),
+                };
+                crate::test_budget::run_with(&mut self.exec, &machine, &self.root, budget)
+            }
             Action::CoverageFast => crate::coverage::fast(&mut self.exec, &self.root, None),
             Action::CoverageMerged => crate::coverage::merged(&mut self.exec, &self.root, None),
             Action::ItSetup => crate::it::setup(&mut self.exec, &self.env),
@@ -452,6 +489,50 @@ impl StepRunner for SystemRunner {
                 release::serve_check(&mut self.exec, &target)
             }
             Action::Skip { .. } => Ok(()),
+        }
+    }
+}
+
+/// The budgets of the plan's `test-budget` step, if it has one.
+fn budget_of(steps: &[Step]) -> Option<&TestBudgetArgs> {
+    steps.iter().find_map(|step| match &step.action {
+        Action::TestBudget(budget) => Some(budget),
+        _ => None,
+    })
+}
+
+/// What the plan's `test-budget` step will judge the total against, sampled now (verify calls it
+/// before the first step): `CI` from `env` and, when it can matter, the load through `read_load`.
+/// `None` when the plan has no `test-budget` step; then nothing is read.
+pub fn sample_machine(
+    steps: &[Step],
+    env: &EnvView,
+    read_load: impl FnOnce() -> anyhow::Result<crate::test_budget::load::Load>,
+) -> Option<Machine> {
+    budget_of(steps).map(|budget| Machine::probe(env, budget, read_load))
+}
+
+/// The line verify prints about the sample.
+pub fn describe_machine(machine: &Machine) -> String {
+    if machine.ci {
+        return "verify: CI is set: test-budget keeps CI's rule (raw times, no recheck, load not \
+                read)"
+            .to_owned();
+    }
+    match &machine.load {
+        LoadReading::Known(load) => format!(
+            "verify: load at start, before any build: {load}; test-budget {}",
+            if machine.exempting_load().is_some() {
+                "will report the total NOT MEASURABLE"
+            } else {
+                "will judge the total"
+            }
+        ),
+        LoadReading::Unknown(reason) => {
+            format!("verify: load at start unknown ({reason}); test-budget will judge the total")
+        }
+        LoadReading::NotRead => {
+            "verify: load not read: test-budget does not check the total".to_owned()
         }
     }
 }
@@ -515,7 +596,15 @@ pub fn run(args: VerifyArgs) -> anyhow::Result<()> {
         EnvView::process()
     };
     let steps = plan(&args);
-    let mut runner = SystemRunner::new(root, env);
+    // Sample the load before the first step: fmt, clippy and the fast tier build, and on the dev
+    // machine a build alone lifts the 1-minute load above all 8 physical cores, far over the
+    // half-the-cores threshold (spec 11 §5.2).
+    let mut exec = SystemExec::with_env(&env);
+    let machine = sample_machine(&steps, &env, || crate::test_budget::read_load(&mut exec));
+    if let Some(machine) = &machine {
+        output::notice(&describe_machine(machine));
+    }
+    let mut runner = SystemRunner::with_exec(root, env, exec).with_machine(machine);
     let outcomes = execute(&steps, &mut runner);
     for line in render_summary(&outcomes) {
         output::notice(&line);
@@ -825,5 +914,177 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("no-such-subcommand"));
         assert!(runner.run(&Action::Skip { milestone: "M2" }).is_ok());
+    }
+
+    use crate::test_budget::load::{Cores, Load, LoadAverage};
+    use crate::test_budget::recheck;
+
+    fn load_of(hundredths: u32) -> Load {
+        Load {
+            one_minute: LoadAverage(hundredths),
+            cores: Cores {
+                count: 8,
+                physical: true,
+            },
+        }
+    }
+
+    fn sampled(hundredths: u32) -> Machine {
+        Machine {
+            ci: false,
+            load: LoadReading::Known(load_of(hundredths)),
+        }
+    }
+
+    #[test]
+    fn verify_samples_the_load_once_for_its_test_budget_step() {
+        let no_ci = EnvView::isolated([("HOME", "/nowhere")]);
+        let mut reads = 0;
+        let machine = sample_machine(&plan(&VerifyArgs::default()), &no_ci, || {
+            reads += 1;
+            Ok(load_of(950))
+        });
+        assert_eq!(reads, 1);
+        assert_eq!(machine, Some(sampled(950)));
+
+        let never = || -> anyhow::Result<Load> { panic!("the load must not be read") };
+        // CI: the load is never read.
+        let ci = EnvView::isolated([("CI", "true")]);
+        let machine = sample_machine(&plan(&VerifyArgs::default()), &ci, never);
+        assert_eq!(machine, Some(Machine::CI));
+        // `--ci` budgets do not check the total, so the load is not needed.
+        let ci_flags = plan(&VerifyArgs {
+            ci: true,
+            ..VerifyArgs::default()
+        });
+        assert_eq!(
+            sample_machine(&ci_flags, &no_ci, never),
+            Some(Machine::LOCAL)
+        );
+        // A plan without test-budget samples nothing.
+        let release = plan_with(
+            &VerifyArgs {
+                release: true,
+                ..VerifyArgs::default()
+            },
+            true,
+        );
+        assert_eq!(sample_machine(&release, &no_ci, never), None);
+    }
+
+    #[test]
+    fn verify_records_its_start_time_sample() {
+        assert_eq!(
+            describe_machine(&sampled(950)),
+            "verify: load at start, before any build: load 9.50 on 8 physical cores; test-budget \
+             will report the total NOT MEASURABLE"
+        );
+        assert!(describe_machine(&sampled(310)).ends_with("test-budget will judge the total"));
+        assert!(describe_machine(&Machine::CI).contains("CI is set"));
+        assert!(describe_machine(&Machine::LOCAL).contains("does not check the total"));
+        let unknown = Machine {
+            ci: false,
+            load: LoadReading::Unknown("no reader for `plan9`".to_owned()),
+        };
+        assert!(describe_machine(&unknown).contains("unknown (no reader for `plan9`)"));
+    }
+
+    /// Records every command; answers a `budget-recheck` nextest run by writing `report` as that
+    /// profile's JUnit file, the way nextest would.
+    #[derive(Debug)]
+    struct RecheckExec {
+        root: PathBuf,
+        report: String,
+        seen: Vec<String>,
+    }
+
+    impl Exec for RecheckExec {
+        fn status(&mut self, cmd: &Cmd) -> Result<exec::Status, exec::SpawnError> {
+            self.seen.push(cmd.display());
+            if cmd.args.iter().any(|arg| arg == recheck::PROFILE) {
+                let path = self.root.join(recheck::JUNIT);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, &self.report).unwrap();
+            }
+            Ok(exec::Status::code(0))
+        }
+
+        fn output(&mut self, cmd: &Cmd) -> Result<exec::Output, exec::SpawnError> {
+            self.seen.push(cmd.display());
+            Ok(exec::Output {
+                status: exec::Status::code(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    /// A scratch workspace whose fast tier wrote this JUnit report.
+    fn workspace_with_report(name: &str, xml: &str) -> PathBuf {
+        let root = exec::scratch_dir(name);
+        let path = root.join(crate::test_budget::DEFAULT_JUNIT);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, xml).unwrap();
+        root
+    }
+
+    fn runner(root: &Path, env: EnvView, report: &str) -> SystemRunner<RecheckExec> {
+        let exec = RecheckExec {
+            root: root.to_path_buf(),
+            report: report.to_owned(),
+            seen: Vec::new(),
+        };
+        SystemRunner::with_exec(root.to_path_buf(), env, exec)
+    }
+
+    #[test]
+    fn test_budget_judges_the_total_on_the_load_sampled_at_start() {
+        // No candidate, a 12 s total: only the start-time load decides.
+        let root = workspace_with_report(
+            "verify-budget-load",
+            r#"<testsuites time="12.0"><testcase name="ok" classname="xtask" time="0.010"/></testsuites>"#,
+        );
+        let budget = Action::TestBudget(TestBudgetArgs::default());
+        let env = || EnvView::isolated([("HOME", "/nowhere")]);
+        let mut busy = runner(&root, env(), "").with_machine(Some(sampled(950)));
+        assert!(busy.run(&budget).is_ok(), "NOT MEASURABLE is a warning");
+        assert!(busy.exec().seen.is_empty(), "the load is not read again");
+        let mut quiet = runner(&root, env(), "").with_machine(Some(sampled(310)));
+        let err = quiet.run(&budget).unwrap_err();
+        assert!(err.to_string().contains("over budget"), "{err:#}");
+        assert!(quiet.exec().seen.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn test_budget_rechecks_through_the_runner_executor_and_env() {
+        let root = workspace_with_report(
+            "verify-budget-recheck",
+            r#"<testsuites time="0.5"><testsuite name="xtask">
+               <testcase name="ok" classname="xtask" time="0.010"/>
+               <testcase name="m::slow" classname="xtask" time="0.300"/>
+               </testsuite></testsuites>"#,
+        );
+        let budget = Action::TestBudget(TestBudgetArgs::default());
+        let fast_alone = r#"<testsuites time="0.1"><testcase name="m::slow" classname="xtask" time="0.040"/></testsuites>"#;
+        let mut local = runner(&root, EnvView::isolated([("HOME", "/nowhere")]), fast_alone)
+            .with_machine(Some(sampled(310)));
+        assert!(local.run(&budget).is_ok());
+        assert_eq!(
+            local.exec().seen,
+            [
+                "cargo nextest run --workspace --lib --locked --profile budget-recheck \
+              --no-tests=fail -E 'binary_id(=xtask) & (test(=m::slow))'"
+            ]
+        );
+        // The runner's env says CI: sampled at the step, CI's raw rule applies and nothing runs.
+        let mut ci = runner(&root, EnvView::isolated([("CI", "true")]), fast_alone);
+        let err = ci.run(&budget).unwrap_err();
+        assert!(err.to_string().contains("over budget"), "{err:#}");
+        assert!(
+            ci.exec().seen.is_empty(),
+            "no recheck and no load reading under CI"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
