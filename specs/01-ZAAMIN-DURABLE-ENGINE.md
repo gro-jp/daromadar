@@ -39,7 +39,7 @@ The guarantees hold for any store that passes `assert_journal_contract!` (§13) 
 | G2 | **Step attempts are at-least-once.** A `step` closure may be invoked more than once for the same journal position (crash, lease loss, timeout or retry before commit). `StepCtx::idempotency_key` is stable across all attempts and workers so the callee can deduplicate. |
 | G3 | **At-most-once steps.** A `step_at_most_once` closure is invoked only after its start marker is committed under a valid lease; the marker is unique per (run, seq); so the closure runs at most once ever. If a replay finds the marker without a result, the step resolves to `StepError::Indeterminate` (committed, deterministic, never retried by the engine). |
 | G4 | **Promises: first write wins.** The first settlement of a promise (resolve, reject, deadline timeout, cancellation) is final. A later identical resolve returns `Duplicate`; a different one returns `Conflict` with the stored settlement. Settlements may arrive before the workflow creates or awaits the promise. |
-| G5 | **No lost wake-ups.** Settling a promise, granting a lock and parking a run on it are serialized on the run row; whichever commits second sees the first. A run parked on a timer or deadline becomes claimable by the store's due index without any wake signal. Wake signals are hints only. |
+| G5 | **No lost wake-ups.** Settling a promise, granting a lock and parking a run on it are serialized on the run row; whichever commits second sees the first. A cancel request and a park of the same run are serialized the same way, so a run whose cancel was requested is never left parked (§5.6). A run parked on a timer or deadline becomes claimable by the store's due index without any wake signal. Wake signals are hints only. |
 | G6 | **Fencing.** No write from a worker whose lease epoch is stale, or whose lease has expired by the database clock, is committed (`ZaaminError::LeaseLost`). |
 | G7 | **Timers are journaled once.** A timer's wake time is fixed on first entry and never recomputed on replay. A run is never resumed from a timer before its wake time by the store's clock. |
 | G8 | **Keyed locks.** At most one run holds a key. Waiters are granted in FIFO order of their enqueue. A lock is released when its holder releases it or reaches a terminal state. |
@@ -59,8 +59,10 @@ Non-guarantees (callers must design for these):
 - No multi-process scale-out or replica convergence. Several workers may share a store (fencing keeps that correct),
   but v1 runs one `daromadar serve` process per user (brief §1).
 - No detection of nondeterminism that produces the same (kind, name, input hash) sequence.
-- No preemption: cancellation and lease loss are observed at the next context operation or lease renewal; a running
-  closure is only asked to stop through `StepCtx::cancel`.
+- No preemption: cancellation is observed at the next fenced store write, at the next context operation after a claim
+  or lease renewal, or at lease renewal. A running closure is only asked to stop through `StepCtx::cancel`. A run
+  whose cancel was requested is never parked (§5.6 cancellation fence). Lease loss is observed the same way, at the
+  next fenced store write (G6) or at lease renewal.
 - No compensation/saga hooks; no automatic migration of runs between workflow versions.
 - No confidentiality: inputs, outputs, promise values and failure messages are stored in plaintext JSON. Callers must
   never put secret material in them (daromadar passes `vault://` handles only, CLAUDE.md 1.5).
@@ -215,18 +217,24 @@ pub struct CancelSignal { /* tokio::sync::watch::Receiver<bool> */ }
 impl CancelSignal { pub fn is_cancelled(&self) -> bool; pub async fn cancelled(&self); }
 ```
 
+`f` is called once per attempt (step 4, and again after each retry in step 6), so a closure must not move its
+captures into the returned future. It clones each owned capture inside the closure body before building an
+`async move` future. `step_at_most_once` takes `FnOnce` and calls `f` at most once.
+
 `step` algorithm (input hash `h = canon::digest("step", name, to_value(input))`):
-1. Determinism check at `seq` (§5.8).
+1. Check the in-memory cancel flag (§5.6) → `Interrupt::Cancelled`; then the determinism check at `seq` (§5.8).
 2. Recorded `completed` → decode and return `Ok(Ok(v))`; recorded `failed` → `Ok(Err(failure))`.
 3. Recorded `retry_wait{attempt, retry_at}`: if `retry_at > max(worker now, claim db_now)` → park via
-   `record_step_retry(park = true)` → `Interrupt::Suspended(Retry)`; else continue with `attempt + 1`.
+   `record_step_retry(park = true)` → `RetryOutcome::Parked` gives `Interrupt::Suspended(Retry)`,
+   `RetryOutcome::Cancelled` gives `Interrupt::Cancelled` (§5.6); else continue with `attempt + 1`.
 4. Flush buffered local entries (§5.4), then invoke `f(StepCtx)` with `catch_unwind`, and `attempt_timeout_ms` via
    the `Sleeper`. A panic becomes `Retryable{code: "panic"}`; a timeout becomes `Retryable{code: "timeout"}`.
 5. `Ok(v)` → `record_step_result(completed)` → return. `Terminal` → `record_step_result(failed)` → return
    `Ok(Err(..))`. `Retryable` with `attempt == retry.max_attempts` → `failed` with the last code/message.
 6. Otherwise compute the delay (§6). If the run holds a lock or `delay ≤ inline_backoff_max_ms`: record
-   `retry_wait` without parking, sleep inline (lease keeps renewing), go to 4. Else record with `park = true` →
-   `Interrupt::Suspended(Retry)`.
+   `retry_wait` without parking, sleep inline (lease keeps renewing), check the in-memory cancel flag
+   (→ `Interrupt::Cancelled`), go to 4. Else record with `park = true` → `Interrupt::Suspended(Retry)`, or
+   `Interrupt::Cancelled` when the store returns `RetryOutcome::Cancelled` (§5.6).
 
 An attempt interrupted by a crash leaves no row (or the previous `retry_wait` row) and is re-run with the same attempt
 number after reclaim; reclaims are bounded separately by `max_reclaims` (§9.3).
@@ -234,8 +242,9 @@ number after reclaim; reclaims are bounded separately by `max_reclaims` (§9.3).
 `step_at_most_once` (kind `step_amo`): no automatic retries.
 1. Determinism check. Recorded `completed`/`failed` → return it. Recorded `indeterminate` → `Ok(Err(Indeterminate))`.
 2. Recorded `started` (marker, no result) → `mark_indeterminate` (fenced) → `Ok(Err(Indeterminate))`.
-3. No record → `record_step_started` (fenced, flushes local entries in the same transaction). Only after it commits,
-   invoke `f`. `Ok(v)` → `record_step_result(completed)`; `Err(_)` (either variant) → `failed` (the closure asserts by
+3. No record → `record_step_started` (fenced, flushes local entries in the same transaction). `StartOutcome::Cancelled`
+   (a cancel was requested, §5.6) → only the locals were committed, no marker exists, `f` is never invoked, and the
+   operation returns `Interrupt::Cancelled`. Only after `StartOutcome::Started` commits, invoke `f`. `Ok(v)` → `record_step_result(completed)`; `Err(_)` (either variant) → `failed` (the closure asserts by
    returning an error that it knows the outcome; a closure that cannot know must return `Ok` with its own
    "unknown" payload or let the timeout fire). Only a timeout or a panic while the closure runs →
    `mark_indeterminate` without a result. A cancel request while the closure runs only fires `StepCtx::cancel`: the
@@ -279,6 +288,8 @@ Semantics (brief §6.3):
   for that name, stored on the row. A pending promise whose deadline has passed by the store clock is settled
   `TimedOut` by whichever comes first: the await, the deadline sweep (§9.4) or a resolver (which then gets
   `Conflict{TimedOut}`).
+- An `await_promise` that finds the promise pending on a run whose cancel was requested does not park: the store
+  returns `AwaitOutcome::Cancelled` and the context returns `Interrupt::Cancelled` (§5.6).
 - A resolve may arrive before `promise`/`await_promise`: the row is created `created_by_run = false` and settled.
 - While the run is not parked on that promise, a settlement only records the value (no requeue). If the run is
   parked on it, the same transaction requeues the run and emits a wake hint.
@@ -299,7 +310,9 @@ impl WorkflowContext {
 ```
 First entry: `wake_at = sleep_until arg` or `journaled now + duration`; the entry (kind `timer`, input hash over the
 name only) and `wake_at` are written by `park_timer`, which in the same transaction either returns `Elapsed` (store
-clock ≥ wake_at; entry state `fired`) or parks the run (`waiting/timer`, `next_wake_at_ms = wake_at`). Replay reads
+clock ≥ wake_at; entry state `fired`) or parks the run (`waiting/timer`, `next_wake_at_ms = wake_at`), except that a
+run whose cancel was requested is not parked: the entry stays `waiting` and the store returns `TimerOutcome::Cancelled`
+(→ `Interrupt::Cancelled`, §5.6). Replay reads
 `wake_at` from the entry and never recomputes it [consult: agy Part 1 specs/01]. Sleeping while holding a lock →
 `Fatal(LockHeldAcrossSuspend)`.
 
@@ -334,7 +347,9 @@ impl WorkflowContext {
 - Locks belong to runs, not workers: a reclaimed run still holds its locks. There is no `Drop` release (an async
   release cannot run in `Drop`, and a crashed process runs no destructors) [consult: codex Q1, agy Q1].
 - Free key → granted in the acquire transaction. Held by another run → waiter appended (FIFO), run parked
-  `waiting/lock`; the release transaction hands the lock to the oldest waiter and requeues it.
+  `waiting/lock`; the release transaction hands the lock to the oldest waiter and requeues it. Held by another run
+  and the run's cancel was requested → no waiter row, no park, `LockOutcome::Cancelled` (→ `Interrupt::Cancelled`,
+  §5.6).
 - Acquiring a key the run already holds → `Fatal(LockReentry)`. Releasing a key not held → `Fatal(LockNotHeld)`.
   Acquiring while holding other keys requires the new key to sort after all held keys (byte order), else
   `Fatal(LockOrderViolation)`; this rules out lock-order deadlocks between runs.
@@ -349,10 +364,32 @@ impl WorkflowContext {
     pub fn is_cancel_requested(&self) -> bool;
 }
 ```
-Every context operation also checks the flag first. The flag is set from `ClaimedRun::cancel_requested` and every
-lease renewal; renewal also fires `StepCtx::cancel` for an in-flight closure. Firing `StepCtx::cancel` never aborts
-the closure: the engine keeps awaiting it and records its result (`step` and `step_at_most_once` alike, §5.1); the
-closure decides whether and how to stop. A cancel of a run that is not `running` finalizes it directly (§7.1).
+Every context operation also checks the flag first. The flag is set from `ClaimedRun::cancel_requested`, every
+lease renewal and every store outcome that reports `Cancelled` (cancellation fence, below); renewal also fires
+`StepCtx::cancel` for an in-flight closure. Firing `StepCtx::cancel` never aborts the closure: the engine keeps
+awaiting it and records its result (`step` and `step_at_most_once` alike, §5.1); the closure decides whether and how
+to stop. A cancel of a run that is not `running` finalizes it directly (§7.1).
+
+Cancellation fence. `cancel_run` and every fenced write lock the same `zaamin.runs` row, so they serialize. The fence
+SELECT of every fenced write (§10.4) also returns `cancel_requested_at_ms IS NOT NULL`, and the context flag is set
+from it whenever the operation's outcome reports it (the `Cancelled` variants of §8).
+- A parking transition (`park_timer` not due, `promise_await` pending, `lock_acquire` contended,
+  `record_step_retry(park = true)`) that finds the flag set commits its locals and journal entry and inserts no
+  lock-waiter row. It leaves the run `running` under the same lease and returns `Cancelled`. The context then returns
+  `Interrupt::Cancelled` and the worker calls `finish_cancelled`.
+- If the worker dies before `finish_cancelled`, the lease expires and the reclaim finalizes the run at `execute`
+  step 2 (§9.2).
+- If the park commits first, `cancel_run` sees `waiting` and finalizes directly (§7.1).
+- `record_step_started` that finds the flag set commits only the locals and returns `Cancelled`. The closure is never
+  invoked.
+- A `step` invocation that makes no store write, and each inline-retry re-invocation (§5.1 step 6), checks the
+  in-memory flag first. Their observation latency is bounded by `renew_every_ms`.
+- `complete` and `fail` commit even when a cancel was requested. The first terminal transition wins, and
+  `CancelOutcome::Requested` does not promise final status `cancelled`.
+- The other fenced writes (`commit_entries`, `record_step_result`, `mark_indeterminate`, `promise_create`,
+  `promise_peek`, `lock_release`, `enqueue_child`, `block`) have no `Cancelled` outcome: they commit normally, and the
+  context observes the cancel at the next parking transition, `record_step_started`, operation-start flag check or
+  renewal.
 
 A run whose worker crashed after a cancel request is finalized by `execute` step 2 (§9.2) without replaying the
 body, so code that would have run after the interrupted step never runs; finalize marks its `started` at-most-once
@@ -436,6 +473,7 @@ deadline or NULL; waiting lock, blocked and terminal: NULL).
 | running | `promise_await` pending | waiting/promise | lease cleared; `next_wake_at = deadline` |
 | running | `lock_acquire` contended | waiting/lock | waiter row; lease cleared |
 | running | `record_step_retry(park)` | waiting/retry | `next_wake_at = retry_at`; lease cleared |
+| running with `cancel_requested_at_ms` set | `park_timer` not due / `promise_await` pending / `lock_acquire` contended / `record_step_retry(park)` / `record_step_started` | running | no park, no waiter row, lease kept; returns `Cancelled` |
 | waiting/promise | promise settled (resolve, reject, sweep timeout) | queued | `next_wake_at = now`; hint |
 | waiting/lock | lock handed to this run | queued | hint |
 | running | `release_lease` (graceful shutdown) | queued | lease cleared, `next_wake_at = now` |
@@ -443,7 +481,7 @@ deadline or NULL; waiting lock, blocked and terminal: NULL).
 | running | `fail` / reclaim limit / input decode / panic / Fatal | failed | failure; finalize |
 | running | `finish_cancelled` | cancelled | finalize |
 | queued / waiting / version_missing / nondeterministic | `cancel_run` | cancelled | finalize directly |
-| running | `cancel_run` | running | `cancel_requested_at` set; hint |
+| running | `cancel_run` | running | `cancel_requested_at_ms` set; hint; a later park of this run returns `Cancelled` (§5.6) |
 | queued / waiting / running(expired) with unregistered key, due | version sweep | version_missing | lease cleared |
 | version_missing | worker starts with key registered / `requeue` | queued | |
 | running | determinism violation | nondeterministic | `block_detail` |
@@ -511,9 +549,13 @@ pub struct RenewOutcome { pub lease_expires_at_ms: i64, pub cancel_requested: bo
 pub struct NewEntry { pub seq: u32, pub kind: EntryKind, pub name: String, pub input_hash: [u8; 32],
     pub state: EntryState, pub output: Option<serde_json::Value>, pub attempt: u32 }
 pub struct JournalEntry { /* NewEntry fields + failure, retry_at_ms, wake_at_ms, started_at_ms, recorded_at_ms, lease_epoch */ }
-pub enum TimerOutcome { Elapsed, Parked }
-pub enum AwaitOutcome { Settled(PromiseSettlement), Parked }
-pub enum LockOutcome { Granted, Parked }
+// `Cancelled`: the fence found `cancel_requested_at_ms` set; locals (and the entry, except for StartOutcome)
+// were committed, the run was not parked and keeps its lease (§5.6 cancellation fence).
+pub enum TimerOutcome { Elapsed, Parked, Cancelled }
+pub enum AwaitOutcome { Settled(PromiseSettlement), Parked, Cancelled }
+pub enum LockOutcome { Granted, Parked, Cancelled }
+pub enum RetryOutcome { Recorded, Parked, Cancelled }   // park = false → always Recorded; park = true → Parked or Cancelled
+pub enum StartOutcome { Started, Cancelled }
 pub enum PromiseSettlement { Resolved(serde_json::Value), Rejected(Rejection), TimedOut, Cancelled }
 pub enum ResolveOutcome { Settled, Duplicate, Conflict(PromiseSettlement) }
 pub enum CancelOutcome { Finalized, Requested, AlreadyTerminal(RunStatus) }
@@ -545,11 +587,11 @@ pub trait JournalStore: Send + Sync + 'static {
     // ---- worker: fenced journal writes; `locals` are buffered local entries flushed first ----
     async fn commit_entries(&self, lease: &LeaseToken, locals: &[NewEntry]) -> Result<(), ZaaminError>;
     async fn record_step_started(&self, lease: &LeaseToken, locals: &[NewEntry], entry: NewEntry)
-        -> Result<(), ZaaminError>;
+        -> Result<StartOutcome, ZaaminError>;
     async fn record_step_result(&self, lease: &LeaseToken, locals: &[NewEntry], entry: NewEntry,
         failure: Option<StepFailure>) -> Result<(), ZaaminError>;
     async fn record_step_retry(&self, lease: &LeaseToken, locals: &[NewEntry], entry: NewEntry,
-        last_error: StepFailure, retry_at_ms: i64, park: bool) -> Result<(), ZaaminError>;
+        last_error: StepFailure, retry_at_ms: i64, park: bool) -> Result<RetryOutcome, ZaaminError>;
     async fn mark_indeterminate(&self, lease: &LeaseToken, locals: &[NewEntry], seq: u32) -> Result<(), ZaaminError>;
     async fn park_timer(&self, lease: &LeaseToken, locals: &[NewEntry], entry: NewEntry, wake_at_ms: i64)
         -> Result<TimerOutcome, ZaaminError>;
@@ -616,6 +658,8 @@ Rules for every implementation:
 - Every method taking a `LeaseToken` verifies, inside its transaction and before any write, that the run row has
   `status = 'running'`, `lease_epoch = lease.epoch`, `lease_worker_id = lease.worker_id` and `lease_expires_at_ms >
   store now`; otherwise it writes nothing and returns `LeaseLost{reason: EpochMismatch | Expired | NotRunning}`.
+  The same check reads `cancel_requested_at_ms IS NOT NULL` under the run row lock; the parking methods and
+  `record_step_started` apply the cancellation fence of §5.6 with it.
 - `locals` are inserted in the same transaction before the main write. A conflicting existing row at the same seq →
   `JournalConflict` unless byte-identical (idempotent retry after an ambiguous commit).
 - `promise_await`, `park_timer`, `lock_acquire` on a run that holds locks (for promise/timer) → `LockHeldAcrossSuspend`.
@@ -1096,7 +1140,7 @@ Every `LeaseToken` method runs:
 ```sql
 BEGIN;
 -- (advisory locks first, if the operation involves lock keys)
-SELECT lease_epoch FROM zaamin.runs
+SELECT lease_epoch, (cancel_requested_at_ms IS NOT NULL) AS cancel_requested FROM zaamin.runs
  WHERE run_id = $run AND status = 'running' AND lease_epoch = $epoch AND lease_worker_id = $worker
    AND lease_expires_at_ms > zaamin.now_ms()
  FOR UPDATE;                                     -- 0 rows → ROLLBACK, LeaseLost
@@ -1115,6 +1159,11 @@ UPDATE zaamin.runs SET status = 'waiting', wait_kind = $kind, wait_ref = $ref, n
        lease_worker_id = NULL, lease_expires_at_ms = NULL, updated_at_ms = zaamin.now_ms()
  WHERE run_id = $run AND lease_epoch = $epoch;
 ```
+Parking statements run only when `cancel_requested` is false. Otherwise the operation commits its locals and entry,
+skips the parking UPDATE and returns `Cancelled` (§5.6 cancellation fence); `lock_acquire` also skips the
+`lock_waiters` insert. `record_step_started` with `cancel_requested` true commits only the locals (no `started` row)
+and returns `StartOutcome::Cancelled`. `cancel_run` locks the same run row (§10.7), so a cancel and a park of one run
+serialize: whichever commits second sees the first.
 
 ### 10.5 Promise await (fenced)
 
@@ -1138,7 +1187,8 @@ UPDATE zaamin.promises SET state = 'timed_out', settled_at_ms = zaamin.now_ms(),
        value_digest = $timed_out_digest
  WHERE run_id = $run AND name = $name AND state = 'pending';
 -- settled → UPDATE steps SET state='completed', output=<settlement json> …; COMMIT; return Settled
--- pending → park (wait_kind 'promise', wait_ref $name, next_wake_at_ms = deadline_at_ms); COMMIT; return Parked
+-- pending and cancel_requested → COMMIT (entry `waiting`, no park); return Cancelled.
+-- pending otherwise → park (wait_kind 'promise', wait_ref $name, next_wake_at_ms = deadline_at_ms); COMMIT; return Parked
 ```
 
 ### 10.6 Promise resolve / reject (unfenced)
@@ -1177,7 +1227,8 @@ settlement `timed_out` and `settled_by = 'zaamin:deadline'`.
 
 - `lock_acquire`: advisory lock on key → fence → `SELECT holder_run_id, acquire_seq FROM zaamin.locks WHERE lock_key
   = $k`. None → `INSERT INTO zaamin.locks` + entry `completed` → Granted. Holder = self with `acquire_seq = seq` →
-  (hand-off already happened) entry `completed` → Granted. Holder = self otherwise → `LockReentry`. Other holder →
+  (hand-off already happened) entry `completed` → Granted. Holder = self otherwise → `LockReentry`. Other holder and
+  `cancel_requested` → entry `waiting`, no `lock_waiters` insert, no park → Cancelled. Other holder otherwise →
   `INSERT INTO zaamin.lock_waiters (…, waiter_order = nextval('zaamin.lock_waiter_order'), …) ON CONFLICT DO
   NOTHING`, entry `waiting`, park (`wait_kind 'lock'`, `next_wake_at_ms NULL`) → Parked. `nextval` is called while
   the key's advisory lock is held until commit, so waiter order per key follows commit order (the out-of-order
@@ -1187,7 +1238,8 @@ settlement `timed_out` and `settled_by = 'zaamin:deadline'`.
   → if W: `INSERT INTO zaamin.locks (k, W, W.acquire_seq, now)`, `DELETE` W's waiter row, requeue W (`WHERE status =
   'waiting' AND wait_kind = 'lock' AND wait_ref = k`), `pg_notify`.
 - `cancel_run(R)`: read R's held keys and waited keys → advisory locks → lock R (+ waiters to hand off to, by
-  run_id) → if status `running`: set `cancel_requested_at_ms`, `cancel_reason`, notify → `Requested`; if terminal →
+  run_id) → if status `running`: set `cancel_requested_at_ms`, `cancel_reason`, notify → `Requested` (a later fenced
+  park of R sees the flag at its fence and does not park, §10.4); if terminal →
   `AlreadyTerminal`; else finalize as `cancelled` → `Finalized`.
 - Finalize (complete/fail/finish_cancelled/cancel): within the same transaction, the §7.1 finalize list, including
   hand-off of every held key, `UPDATE zaamin.promises SET state = 'cancelled', settled_at_ms = now, settled_by =
@@ -1196,7 +1248,8 @@ settlement `timed_out` and `settled_by = 'zaamin:deadline'`.
   run_id order with R), and for children `WHERE parent_run_id = R AND cancel_with_parent AND status NOT IN
   ('completed','failed','cancelled')`: set `cancel_requested_at_ms`; those `queued`/`waiting` also get `status =
   'queued'`, wait fields cleared, `next_wake_at_ms = now`, so a worker claims them and finalizes them as cancelled
-  (§9.2 `execute` step 2); `running` children observe the flag at renewal; `version_missing`/`nondeterministic`
+  (§9.2 `execute` step 2); `running` children observe the flag at renewal or at their next parking transition or
+  `record_step_started` (§5.6 cancellation fence); `version_missing`/`nondeterministic`
   children are finalized as cancelled in the same transaction.
 - `mark_version_missing`: `UPDATE zaamin.runs SET status = 'version_missing', next_wake_at_ms = NULL, wait_kind =
   NULL, wait_ref = NULL, lease_worker_id = NULL, lease_expires_at_ms = NULL, block_detail = jsonb_build_object(
@@ -1283,7 +1336,9 @@ pub struct CronExpr { /* croner::Cron + jiff::tz::TimeZone */ }
 impl CronExpr {
     pub fn parse(expr: &str, time_zone: &str) -> Result<Self, ZaaminError>;   // InvalidCron / InvalidTimeZone
     pub fn next_after(&self, after_ms: i64) -> Option<i64>;                  // strictly greater than after_ms
+    pub fn latest_at_or_before(&self, t_ms: i64) -> Option<i64>;   // greatest tick ≤ t_ms
 }
+pub const TICK_WALK_CAP: u64 = 100_000;
 pub struct TickPlan { pub fire: Vec<i64>, pub skipped: u64, pub next_tick_ms: Option<i64> }
 pub fn plan_ticks(expr: &CronExpr, next_tick_ms: i64, now_ms: i64, policy: MisfirePolicy,
                   grace_ms: u64, max_catchup: u32) -> TickPlan;
@@ -1295,18 +1350,29 @@ pub fn plan_ticks(expr: &CronExpr, next_tick_ms: i64, now_ms: i64, policy: Misfi
   behaviour, enforced by tests and by an adapter layer if croner differs: a local time that does not exist (spring
   gap) fires at the first instant after the gap; a repeated local time (autumn overlap) fires once, at its first
   occurrence.
-- `plan_ticks`: due ticks `D = [t0 = next_tick_ms, t1, …]` with `t ≤ now`, generated by `next_after`, capped at
-  `max_catchup + 1` generated values (the remainder is counted, not generated, by jumping with `next_after(now −
-  1)`). `Skip`: fire the latest `t ∈ D` only if `now − t ≤ grace`, skip the rest. `RunOnce`: fire the latest `t ∈ D`,
-  skip the rest. `RunAll`: fire the first `max_catchup` of `D`, skip the rest. `next_tick_ms = next_after(now)`.
+- **Probe:** croner 5 (features `std`,`jiff`): does it have a previous-occurrence or backward-iteration API for
+  finding the latest occurrence ≤ t? If so, back `CronExpr::latest_at_or_before` with it. If not, keep the bounded
+  forward walk (`TICK_WALK_CAP`) as the only implementation: `latest_at_or_before(t)` probes `c = next_after(t − w)`
+  for `w = 1_000 ms` doubling (at most 64 probes; none found → `None`) until `c ≤ t`, then walks `next_after` from `c`
+  while the value is `≤ t`, at most `TICK_WALK_CAP` values, and returns the last value `≤ t`.
+- `plan_ticks`: walk `t := next_tick_ms, next_after(t), …` while `t ≤ now`, keeping only the first `max_catchup` due
+  ticks (`head`), the last due tick seen, and the count `n_due`. The walk stops after `TICK_WALK_CAP = 100_000`
+  values. If it stops early, `t_latest := latest_at_or_before(now)` and `n_due` is a lower bound (logged once as
+  `cron_skip_count_saturated`). Otherwise `t_latest` is the last tick walked.
+  `Skip`: fire `[t_latest]` iff `now − t_latest ≤ grace`.
+  `RunOnce`: fire `[t_latest]`.
+  `RunAll`: fire `head`.
+  `skipped = n_due − fired.len()`. `next_tick_ms = next_after(now)`. A stale tick before `t_latest` is never fired by
+  Skip or RunOnce.
 - Materialization (one transaction per schedule): `SELECT … FROM zaamin.schedules WHERE enabled AND next_tick_ms <=
   zaamin.now_ms() ORDER BY next_tick_ms LIMIT $n FOR UPDATE SKIP LOCKED`; compute `plan_ticks` with the DB `now`;
   for each fired tick insert a run with `idempotency_key = 'cron:' || schedule_id || ':' || tick_ms`,
   `schedule_id`, `scheduled_for_ms = tick_ms`, input = the schedule input (the tick is visible to the workflow via
   `RunRecord::scheduled_for_ms` and `WorkflowContext::scheduled_tick()`), `ON CONFLICT (idempotency_key) DO
-  NOTHING`; then `UPDATE zaamin.schedules SET next_tick_ms = $next, last_tick_ms = $latest_fired, skipped_ticks =
-  skipped_ticks + $skipped`; `pg_notify`; `COMMIT`. Enqueue and tick advance are atomic (G9) [consult: codex Part 1
-  specs/01].
+  NOTHING`; then `UPDATE zaamin.schedules SET next_tick_ms = $next, last_tick_ms = COALESCE($latest_fired,
+  last_tick_ms), skipped_ticks = skipped_ticks + $skipped`, where `$latest_fired` is the maximum fired tick, or NULL
+  when none fired (Skip beyond grace keeps the previous `last_tick_ms`); `pg_notify`; `COMMIT`. Enqueue and tick
+  advance are atomic (G9) [consult: codex Part 1 specs/01].
 - A schedule whose workflow name is not in the worker's `current` keys is left due (not advanced) and logged; it
   fires according to its misfire policy once registered.
 - `upsert_schedule` (and `RunAdmin::schedule`) is keyed by `name`: a new name inserts a row with a fresh
@@ -1365,12 +1431,12 @@ version reading `zaamin_test.fake_clock`, so time-dependent cases run against Po
 | promises | `resolve_before_create`, `resolve_before_await`, `resolve_while_parked_wakes`, `resolve_while_running_does_not_requeue`, `reject_wins_over_later_resolve`, `identical_resolve_duplicate`, `different_resolve_conflict`, `await_returns_settled_immediately`, `deadline_shrinks_only`, `await_after_deadline_times_out`, `resolve_after_deadline_unswept_gets_timed_out`, `sweep_times_out_and_wakes`, `deadline_race_resolve_first`, `deadline_race_sweep_first`, `resolve_unknown_run_not_found`, `resolve_terminal_run_rejected`, `pending_promises_cancelled_on_terminal`, `peek_never_parks` |
 | timers | `timer_parks_until_wake_at`, `timer_due_by_store_clock`, `timer_wake_at_journaled_once`, `sleep_with_lock_rejected` |
 | locks | `lock_free_granted`, `lock_contended_parks`, `lock_fifo_three_waiters`, `release_hands_off_and_wakes`, `release_on_complete`, `release_on_fail`, `release_on_cancel`, `waiter_cancel_removed`, `reentry_rejected`, `release_not_held_rejected`, `await_with_lock_rejected`, `lock_survives_reclaim` |
-| cancellation | `cancel_queued_finalizes`, `cancel_waiting_finalizes_cancels_promises`, `cancel_running_sets_flag`, `cancel_terminal_noop`, `cancel_cascades_to_children` |
+| cancellation | `cancel_queued_finalizes`, `cancel_waiting_finalizes_cancels_promises`, `cancel_running_sets_flag`, `cancel_terminal_noop`, `cancel_cascades_to_children`, `cancel_then_promise_park_no_deadline_returns_cancelled`, `cancel_then_timer_park_returns_cancelled`, `cancel_then_lock_contended_returns_cancelled_no_waiter`, `cancel_then_retry_park_returns_cancelled`, `park_then_cancel_finalizes_directly`, `cancel_then_amo_start_not_started`, `complete_after_cancel_request_completes` |
 | versions | `unregistered_due_run_marked_version_missing`, `version_missing_not_replayed`, `requeue_version_missing_on_register`, `requeue_blocked_nondeterministic` |
 | children | `enqueue_child_idempotent_on_replay`, `child_completion_settles_parent_promise`, `child_failure_rejects_parent_promise` |
-| cron | `upsert_same_name_returns_same_id`, `set_enabled_false_stops_ticks`, `tick_materialized_once`, `concurrent_materializers_one_run_per_tick`, `misfire_skip_within_grace`, `misfire_skip_beyond_grace`, `misfire_run_once`, `misfire_run_all_capped`, `disabled_schedule_not_fired`, `unregistered_workflow_tick_left_due`, `dst_gap_and_overlap` (America/New_York, 2026-03-08 and 2026-11-01) |
+| cron | `upsert_same_name_returns_same_id`, `set_enabled_false_stops_ticks`, `tick_materialized_once`, `concurrent_materializers_one_run_per_tick`, `misfire_skip_within_grace`, `misfire_skip_beyond_grace`, `misfire_skip_beyond_grace_keeps_last_tick_ms`, `misfire_run_once`, `misfire_run_all_capped`, `disabled_schedule_not_fired`, `unregistered_workflow_tick_left_due`, `dst_gap_and_overlap` (America/New_York, 2026-03-08 and 2026-11-01) |
 | maintenance | `retention_deletes_only_old_terminal`, `retention_detaches_children`, `next_due_at_reports_min` |
-| worker scenarios (full `Worker` over the store, test workflows from `testkit`) | `replay_after_crash_between_steps`, `determinism_violation_by_name`, `determinism_violation_by_input_hash`, `determinism_violation_by_kind`, `trailing_entries_violation`, `at_most_once_crash_after_effect_indeterminate` (fake recipient counter = 1), `at_most_once_crash_before_marker_reexecutes_once`, `approval_flow_resolve_after_restart`, `quota_sleep_until_survives_restart`, `lock_held_across_await_fails_run`, `reclaim_limit_fails_run`, `panic_in_body_fails_run`, `panic_in_step_retried`, `cancel_signal_reaches_step_closure`, `amo_cancel_during_closure_records_result` (cancel requested while the closure runs; the closure returns `Ok` after the signal fires → entry `completed` with that value, then the run is `cancelled`), `amo_cancel_then_crash_finalizes_indeterminate` (cancel requested, worker killed before the closure returns → after restart the run is `cancelled` without replay and the entry is `indeterminate`), `graceful_shutdown_releases_leases` |
+| worker scenarios (full `Worker` over the store, test workflows from `testkit`) | `replay_after_crash_between_steps`, `determinism_violation_by_name`, `determinism_violation_by_input_hash`, `determinism_violation_by_kind`, `trailing_entries_violation`, `at_most_once_crash_after_effect_indeterminate` (fake recipient counter = 1), `at_most_once_crash_before_marker_reexecutes_once`, `approval_flow_resolve_after_restart`, `quota_sleep_until_survives_restart`, `lock_held_across_await_fails_run`, `reclaim_limit_fails_run`, `panic_in_body_fails_run`, `panic_in_step_retried`, `cancel_signal_reaches_step_closure`, `amo_cancel_during_closure_records_result` (cancel requested while the closure runs; the closure returns `Ok` after the signal fires → entry `completed` with that value, then the run is `cancelled`), `amo_cancel_then_crash_finalizes_indeterminate` (cancel requested, worker killed before the closure returns → after restart the run is `cancelled` without replay and the entry is `indeterminate`), `cancel_between_renewal_and_park_finalizes` (a `Deadline::None` promise that is never resolved, all hints dropped, `renew_every_ms` longer than the test; cancel requested after the claim and before the await → the run is `cancelled` after one claim pass with no Resolve), `graceful_shutdown_releases_leases` |
 
 ### 13.3 Crash fuzzer (proptest)
 
@@ -1383,8 +1449,9 @@ which worker's call proceeds next and injects faults. Generated inputs:
   `Stall(worker, ms)` (zombie: holds futures while the clock passes its lease), `CrashAfterEffect(worker)` (after a
   step closure's effect, before its commit), `AdvanceClock(ms)`, `Resolve(run, name)`, `Reject(run, name)`,
   `Cancel(run)`, `DropHint`, `Gap`.
-Invariants checked after every action and at quiescence (drain phase: resolve all promises, advance past all
-deadlines, run workers until idle):
+Invariants checked after every action and at quiescence (drain phase: resolve all promises of runs that received no
+`Cancel`, advance past all deadlines, run workers until idle; the drain never settles a promise of a run whose cancel
+was requested):
 1. Per (run, seq) of `step`: at most one committed result; every replay observed that result.
 2. Per (run, seq) of `step_amo`: the external effect counter ≤ 1, ever.
 3. Accepted writes per run carry non-decreasing epochs; no write accepted from an epoch lower than the current one.
@@ -1392,6 +1459,7 @@ deadlines, run workers until idle):
 5. A promise's settlement never changes after the first.
 6. Liveness: after the drain phase every run is terminal, and each output equals the model's expected output for
    the settlements and indeterminate outcomes that occurred.
+7. Every run that received `Cancel` becomes terminal in a drain phase that issues no `Resolve`/`Reject` for that run.
 Fast tier: 64 cases, ≤ 30 actions. Slow tier (`::slow::` module, brief §11): 2,000 cases, ≤ 300 actions, 5 workers.
 
 ## Tests
@@ -1401,7 +1469,11 @@ Fast tier (`cargo nextest run -p zaamin-core --lib`, no I/O, `SimulatedClock`):
 - Unit: `canon` (key order independence, distinct encodings for `"1"` vs `1`, array vs object), `RetryPolicy`
   (table of `delay_ms` for attempts 1–10 with defaults, saturation at `u64::MAX` initial, jitter bounds and
   determinism, `retry_after_ms` capping, `validate` rejects `max_attempts = 0` and `multiplier_x100 < 100`),
-  `plan_ticks` (every policy × {no misfire, inside grace, beyond grace, > max_catchup ticks}), `CronExpr` parse
+  `plan_ticks` (every policy × {no misfire, inside grace, beyond grace, > max_catchup ticks}; RunOnce and Skip after
+  250 missed minutely ticks fire the true latest tick ≤ now, not t_100; Skip with 250 missed ticks where only the
+  latest is within grace fires it; RunAll fires exactly the first `max_catchup`; `skipped = due − fired`; a walk that
+  hits `TICK_WALK_CAP` uses `latest_at_or_before(now)` and saturates `n_due`), `CronExpr::latest_at_or_before`
+  (greatest tick ≤ t, exact-tick input returns itself, DST gap and overlap zones), `CronExpr` parse
   errors and time-zone errors, `Registry` (duplicate, current version selection), `WorkerConfig` validation (each
   zero field, `renew_every_ms = lease_ms / 2 + 1`, `retention_ms = Some(0)` → `InvalidConfig` naming the field;
   the §9.1 defaults pass), context poisoning after an
@@ -1427,6 +1499,9 @@ Integration tier (`crates/zaamin-pg/tests/`, gated by `DAROMADAR_IT_PG_URL`; Pos
   no file under `crates/zaamin-pg/migrations/` contains `GRANT`, `REVOKE` or `SECURITY DEFINER`.
 - Lock-order stress: 8 tasks × 500 random acquire/release/cancel operations on 4 keys, no deadlock surviving the
   retry loop, invariants 3–5 of §13.3 checked from the tables.
+- Cancel racing park: `cancel_run` and a parking write (`promise_await` pending, `park_timer` not due,
+  `lock_acquire` contended, `record_step_retry(park)`) of the same run on two connections, in both commit orders →
+  the run ends `cancelled`, never `waiting` with `cancel_requested_at_ms` set.
 - LISTEN/NOTIFY: hint delivered after commit only; listener restart produces `Gap` and a rescan claims the run;
   worker liveness with notifications disabled (poll only).
 - Claim fairness: 1,000 due runs, all claimed in due order within ⌈1000 / claim_batch⌉ passes.
@@ -1469,7 +1544,18 @@ Integration tier (`crates/zaamin-pg/tests/`, gated by `DAROMADAR_IT_PG_URL`; Pos
   during the closure is recorded as `indeterminate`. A cancel request only fires `StepCtx::cancel`; the engine keeps
   awaiting the closure and records what it returns. Lease loss and shutdown past the grace period drop the future
   with no write; the `started` marker becomes `indeterminate` at replay or finalize. Applications reconcile their
-  own records of effects after a run is cancelled without replay (daromadar: spec 12 §10.3).
+  own records of effects after a run is cancelled without replay (daromadar: spec 12 §10.3). A cancel requested
+  before the marker commits means no marker is written and the closure is never invoked (`StartOutcome::Cancelled`).
+- Cancellation fence (§5.6): every fenced write's fence SELECT also reads `cancel_requested_at_ms` under the run row
+  lock that `cancel_run` takes. A parking transition (`park_timer`, `promise_await`, `lock_acquire`,
+  `record_step_retry(park = true)`) on a run whose cancel was requested commits its locals and entry, does not park,
+  inserts no lock waiter and returns `Cancelled` (`TimerOutcome`, `AwaitOutcome`, `LockOutcome`, `RetryOutcome`,
+  `StartOutcome` all carry a `Cancelled` variant); the worker then calls `finish_cancelled`. So a run whose cancel was
+  requested is never parked, including on a `Deadline::None` promise that is never resolved. `complete` and `fail`
+  still commit after a cancel request: the first terminal transition wins and `CancelOutcome::Requested` does not
+  promise final status `cancelled`.
+- `step` takes an `Fn` closure called once per attempt; closures clone owned captures inside the body before
+  building an `async move` future. `step_at_most_once` takes `FnOnce`. The signatures are unchanged.
 - Determinism violations park the run as `nondeterministic` (operator requeue or cancel) instead of failing it.
 - Statuses `version_missing` and `nondeterministic` are explicit run statuses; `waiting` carries a `wait_kind`.
 - `next_wake_at_ms` doubles as lease expiry for running rows, so one partial index serves claim and reclaim.
@@ -1482,6 +1568,12 @@ Integration tier (`crates/zaamin-pg/tests/`, gated by `DAROMADAR_IT_PG_URL`; Pos
   step closure.
 - Defaults: lease 30 s, renew 10 s, poll 1 s, max 8 concurrent runs, inline backoff ≤ 2 s, `max_reclaims` 20,
   payload ≤ 1 MiB, retention 30 days, misfire `RunOnce` with 60 s grace, `max_catchup` 100.
+- Cron catch-up (§12): `plan_ticks` walks due ticks forward, keeping only the first `max_catchup` (`head`), the last
+  due tick and a count, and stops after `TICK_WALK_CAP = 100_000` values; on early stop the latest due tick comes from
+  `CronExpr::latest_at_or_before(now)` and the skip count is a logged lower bound (`cron_skip_count_saturated`). Skip
+  and RunOnce always fire the true latest due tick, never a stale one. `latest_at_or_before` uses croner's backward
+  search if the probe finds one, else a doubling-window probe plus a bounded forward walk. Materialization writes
+  `last_tick_ms = COALESCE($latest_fired, last_tick_ms)`, so a Skip beyond grace keeps the previous value.
 - daromadar configures the worker through a `[zaamin]` table in `daromadar.toml` whose keys are the `WorkerConfig`
   field names without unit suffixes and whose durations and sizes are unit strings (`lease = "30s"`,
   `retention = "30d"`, `payload_max = "1MiB"`), per spec 10 §9.2's value rule; this spec owns their semantics and

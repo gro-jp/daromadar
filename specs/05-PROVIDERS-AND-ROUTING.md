@@ -19,6 +19,7 @@ crates/daromadar-providers/
   src/cli/claude.rs     §5
   src/cli/codex.rs      §6
   src/cli/agy.rs        §7
+  src/cli/agy/hook.rs   pure PreToolUse decision `hook::decide` (§7.3), re-exported as daromadar_providers::agy::hook
   src/api/anthropic.rs  §8.2
   src/api/openai.rs     §8.3
   src/usage.rs          per-vendor conversion into daromadar_types::usage::Usage (§9)
@@ -29,14 +30,14 @@ crates/daromadar-providers/
   src/login.rs          login/enrollment helpers shared with daromadar-cli (§14)
   src/scripted.rs       feature `scripted-cli` only: the fake Claude-compatible CLI logic behind spec 11 §3.4's
                         `daromadar-scripted-cli` binary (test feature, kept off shipped builds by spec 00 R8)
-  src/system.rs         TokioProcessSpawner, FsTurnDir, OsProcessInspector (the only module allowed to spawn,
-                        signal, read /proc or sysctl, or touch fs; §3.2)
+  src/system.rs         TokioProcessSpawner, FsTurnDir, FsProfileLocks, OsProcessInspector (the only module allowed
+                        to spawn, signal, read /proc or sysctl, lock files, or touch fs; §3.2)
   testdata/             golden/<cli>/<name>/ (§Tests) and probes/<cli>/<id>/ (§17); layout and meta.toml: spec 11 §9
 ```
 
 Dependencies (normal): the only workspace crate is `daromadar-types`. External: `tokio` (`process`, `io-util`,
 `time`, `sync`, `macros`), `async-trait`, `serde`, `serde_json`, `toml`, `thiserror`, `tracing`, `sha2`, `url`,
-`uuid`, `rustix` (feature `process`, safe signal wrappers for process-group SIGINT/SIGTERM/SIGKILL; spec 00 lists
+`uuid`, `bytes` and `futures-core` (the `ByteStream` body type, §3.3; no HTTP client), `rustix` (feature `process`, safe signal wrappers for process-group SIGINT/SIGTERM/SIGKILL; spec 00 lists
 it as a **Probe** row). No HTTP client, no `daromadar-egress`, no `daromadar-tools`, no `daromadar-otel`, no
 `tijori-core`, no `daromadar-runtime`, no database crate: HTTP goes through the injected `ModelHttpClient` (§3.3),
 state through the injected `ProviderStateStore` (§3.3), log scrubbing through the injected `LogScrubber` (§3.2),
@@ -80,10 +81,11 @@ pub struct TurnRequest {
     pub run_id: RunId,
     pub turn_id: TurnId,
     pub turn_no: u32,
-    pub attempt: u32,                     // 1-based; >1 = crash-recovery attempt (brief §6.2)
+    pub attempt: u32,                     // 1-based for turn attempts (>1 = crash-recovery attempt, brief §6.2);
+                                          // 0 for an auxiliary call, which has no `turns` row (§4.1, §13)
     pub trigger: TriggerOrigin,           // of the run
     pub role: String,                     // routing role that selected this provider
-    pub model: Option<String>,            // from routing; None = vendor default
+    pub model: Option<String>,            // from routing; None = vendor default (never None for codex, §6.5)
     pub effort: Option<Effort>,
     pub system_prompt: String,            // assembled by spec 12; stable within a vendor session
     pub input: TurnInput,
@@ -105,7 +107,8 @@ pub enum TurnInput {
 pub enum InputItem {
     UserText(String),
     AssistantText(String),                       // API providers only; CLIs get replay as rendered text
-    ToolCall { call_id: String, tool: String, arguments: serde_json::Value }, // API providers only
+    ToolCall { call_id: String, tool: String, arguments: serde_json::Value,   // API providers only
+               raw_arguments: Option<String> /* openai_chat: the streamed argument string, rendered verbatim (§8.1a) */ },
     ToolResult { call_id: String, text: String, images: Vec<ImagePart>, is_error: bool }, // API providers only
 }
 pub enum SessionDirective { Fresh { session_uuid: uuid::Uuid }, Resume { vendor_session_id: String } }
@@ -153,7 +156,10 @@ pub struct TurnReceipt {
     pub final_text: Option<String>,
     pub structured_output: Option<serde_json::Value>,
     pub usage: Usage,                      // this turn only (§9)
-    pub usage_snapshot: Option<UsageSnapshot>, // vendor cumulative counters, for the next delta
+    pub usage_snapshot: Option<UsageSnapshot>, // current cumulative raw counters whenever any usage field of the
+                                               // provider is CumulativeSession (§9.2), for the next delta
+    pub transcript_items: Vec<InputItem>,      // API providers: AssistantText / ToolCall / ToolResult of this turn in
+                                               // order (§8.1), so a later Replay renders the same messages; CLIs: empty
     pub rate_limits: Vec<RateLimitObservation>,
     pub timings: TurnTimings,                  // spawned_at_ms, first_output_at_ms, ended_at_ms
     pub exit: Option<ExitInfo>,                // CLI: code / signal
@@ -191,6 +197,8 @@ pub struct VendorSessionRef {
     pub last_turn_no: u32,
     pub last_used_at_ms: EpochMs,
     pub ended_cleanly: bool,                 // terminal success event + exit 0, not interrupted, not recovered
+    pub usage_snapshot: Option<UsageSnapshot>, // the session's cumulative vendor counters after last_turn_no; None when
+                                             // no field of this provider is CumulativeSession (§9.2)
 }
 ```
 
@@ -348,7 +356,20 @@ pub trait TurnDir: Send + Sync {
     async fn remove_all(&self, path: &Path) -> std::io::Result<()>;
     /// Boot reaper only (§4.4): every `child.pid` below `run_root` (= `<data>/run/`) with its bytes, each ≤ 4 KiB.
     async fn child_pid_files(&self, run_root: &Path) -> std::io::Result<Vec<(PathBuf, Vec<u8>)>>;
+    /// Codex self-test only (§6.1, §6.5): names and entry types (file | dir | symlink) of the direct entries of the
+    /// codex profile home (`CODEX_HOME`). Never opens, reads or follows an entry.
+    async fn codex_home_entries(&self, codex_home: &Path) -> std::io::Result<Vec<(OsString, EntryType)>>;
 }
+
+/// §4.4 step 1: the per-provider profile lock `<data>/run/provider-<name>.lock`, shared with `providers login` (§14).
+#[async_trait::async_trait]
+pub trait ProfileLocks: Send + Sync {
+    /// Creates the file 0600 if missing, opened O_CLOEXEC, then `std::fs::File::try_lock_shared` (Shared) or
+    /// `try_lock` (Exclusive); never blocks. Ok(None) = WouldBlock. Dropping the guard releases the lock.
+    async fn try_lock(&self, path: &Path, mode: LockMode) -> std::io::Result<Option<Box<dyn ProfileLockGuard>>>;
+}
+pub enum LockMode { Shared, Exclusive }
+pub trait ProfileLockGuard: Send {}
 
 /// Scrubs the raw vendor streams before they are written (§4.5). Implemented by the daemon over
 /// `tijori_core::Scrubber::stream()` (spec 04 §12.1), whose global set already holds the turn's MCP token as an
@@ -362,9 +383,12 @@ pub trait ChunkScrubber: Send {
 }
 ```
 
-`TurnDir` is the only filesystem trait of this crate and has no method that reads under `<data>/providers/`:
-daromadar creates profile roots (`ensure_dir`) but never reads, copies or lists a vendor profile (spec 14 decision
-5b). The only read is `child_pid_files`, restricted to `child.pid` files under `<data>/run/`.
+`TurnDir` and `ProfileLocks` are the only filesystem traits of this crate. Neither reads file contents under
+`<data>/providers/`: daromadar creates profile roots (`ensure_dir`) but never reads or copies a vendor profile file
+(spec 14 decision 5b). The reads are `child_pid_files`, restricted to `child.pid` files under `<data>/run/`, and
+`codex_home_entries`, which returns entry names and types of the codex home only, for the §6.1 drift check; it never
+returns contents, so no credential byte reaches this crate. Profile lock files live under `<data>/run/`, not in a
+profile.
 
 ```rust
 /// Identifies a live process so a recorded pid is never signalled after pid reuse (§4.4 boot reaper).
@@ -386,11 +410,12 @@ pub struct ProcessIdentity {
 ```
 
 `system::TokioProcessSpawner` (the only `tokio::process::Command::new` call, `#[allow(clippy::disallowed_methods)]`),
-`system::FsTurnDir` and `system::OsProcessInspector` are the real implementations. On macOS `OsProcessInspector`
+`system::FsTurnDir`, `system::FsProfileLocks` and `system::OsProcessInspector` are the real implementations. On macOS `OsProcessInspector`
 reads `kern.boottime` with `/usr/sbin/sysctl -n kern.boottime` and the process identity with `/bin/ps`, both spawned
 from the system module (no `unsafe`, no `libc` calls); the exact output formats of those two commands are
 **Probe:** P-SYS-01. Tests use `ScriptedSpawner` (replays a fixture's stdout/stderr with per-chunk delays on the
-simulated clock, records stdin, simulates exit codes and signals), `MemTurnDir`, `FakeProcessInspector` and
+simulated clock, records stdin, simulates exit codes and signals), `MemTurnDir`, `MemProfileLocks` (in-memory
+shared/exclusive table; a test can hold a lock "from another process"), `FakeProcessInspector` and
 `PatternLogScrubber` (replaces a configured list of byte strings, split-safe).
 
 ### 3.3 HTTP and state injection
@@ -403,22 +428,37 @@ pub trait ModelHttpClient: Send + Sync {
 pub struct ModelHttpRequest {
     pub provider: ProviderId,
     pub workspace_id: WorkspaceId,            // vault scope of the key (spec 06 SecretHeaderProvider::apply)
-    pub run_id: Option<RunId>,                // Some for turns: the egress connect check also runs ConnectAuthorizer
+    pub run: Option<RunAttemptRef>,           // Some for every turn request, filled from TurnRequest.{run_id, turn_id,
+                                              // attempt}; None only for non-turn calls. Some → the egress connect
+                                              // check also runs ConnectAuthorizer
     pub url: url::Url,                        // POST; origin must equal the provider's configured base_url origin
     pub headers: Vec<(String, String)>,       // non-secret only
     pub auth: Option<AuthInjection>,
     pub body: Vec<u8>,
     pub timeout_ms: u64,
+    pub max_response_bytes: u64,              // daromadar.toml [providers] max_response_size (default "32MiB"); over it
+                                              // → ProviderError{ProtocolError} detail "response too large", never a
+                                              // silent truncation
 }
-/// Mapped by the daemon 1:1 onto spec 06's `VaultAuth { handle, scheme }`; the egress client resolves the handle
-/// through tijori's header sink inside the closure, so plaintext never enters this crate.
+// daromadar_types (declared there; this crate uses it)
+pub struct RunAttemptRef { pub run_id: RunId, pub turn_id: TurnId, pub attempt: u32 }
+
+/// Mapped by the daemon onto spec 06's `VaultHeaderSpec { handle, header, scheme }`: `Bearer` →
+/// (`authorization`, `HeaderScheme::Bearer`); `Header{name}` → (`name`, `HeaderScheme::Raw`). The egress client
+/// resolves the handle through tijori's header sink inside the closure, so plaintext never enters this crate.
 pub struct AuthInjection { pub handle: VaultHandle, pub scheme: AuthScheme }
 pub enum AuthScheme {
     Bearer,                               // `authorization: Bearer …`; tijori kind BearerToken (openai_chat)
     Header { name: &'static str },        // e.g. "x-api-key"; tijori kind ApiKeyHeader { header } (anthropic_messages)
 }
+pub type ByteStream = std::pin::Pin<Box<dyn futures_core::Stream<Item = Result<bytes::Bytes, ModelHttpError>> + Send>>;
 pub struct ModelHttpResponse { pub status: u16, pub headers: Vec<(String, String)>, pub body: ByteStream }
-pub enum ModelHttpError { VaultSealed, PinMismatch, Connect(String), Timeout, Policy(String), ApprovalRequired(String) }
+pub enum ModelHttpError {
+    VaultSealed, PinMismatch, Connect(String), Timeout, Policy(String), ApprovalRequired(String),
+    /// Connection lost mid-stream. → ProviderError{Overloaded} retry path (§8.1) only when no tool call was already
+    /// parsed from that response; otherwise ProviderError{ProtocolError}.
+    StreamAborted { sent: bool },
+}
 
 #[async_trait::async_trait]
 pub trait ProviderStateStore: Send + Sync {
@@ -435,12 +475,15 @@ profile per vendor under `<data>/providers/<name>/` (brief §3, §7), so neither
 both are keyed by `provider_id` (status additionally by `quota_window`, §10.1). Audit events about them are `sys`-scoped
 (spec 08). `MemProviderStateStore` ships in this crate; `daromadar-store-pg` implements the trait over the two
 tables (spec 13; spec 00 allows the store-pg → providers edge). `daromadar-daemon` adapts
-`daromadar-egress`'s `HttpClient::execute` to `ModelHttpClient` with `EgressPurpose::Provider { provider, origins,
-run }` (spec 06 §7.1): `origins` is exactly the configured `base_url` origin of that `api:*` provider, `run` is set
-from `run_id` (then `ConnectAuthorizer` with `source = Provider` also runs), redirects are never followed (a 3xx is
-returned, §8.1; spec 06 §7.4). A loopback Ollama origin additionally needs the operator allowlist entry
-`[[egress.allow_cidrs]]` (spec 06 §6.5, spec 07 §7.1). This is the only path by which this crate reaches the
-network.
+`daromadar-egress`'s `HttpClient::execute_streaming` (spec 06) to `ModelHttpClient` with `EgressPurpose::Provider {
+provider, origins, run }` (spec 06 §7.1): `origins` is exactly the configured `base_url` origin of that `api:*`
+provider; `run = Some((workspace_id, RunHolder { run_id, turn_id, attempt }))` built from `ModelHttpRequest.run`
+(then `ConnectAuthorizer` with `source = Provider` also runs), `None` when `run` is `None`; redirects are never
+followed (a 3xx is returned, §8.1; spec 06 §7.4). A loopback Ollama origin additionally needs the operator allowlist
+entry `[[egress.allow_cidrs]]` (spec 06 §6.5, spec 07 §7.1). This is the only path by which this crate reaches the
+network. Each `send` is one `execute_streaming` call and therefore one fresh, individually authorised connection
+(spec 06 §7.1); the `ByteStream` body keeps that connection alive until it ends or is dropped, and it is never
+reused for another turn, run or provider.
 
 ### 3.4 ToolDispatcher (`daromadar-types::dispatch`)
 
@@ -502,8 +545,11 @@ passes the env var. A dedicated
 login through the official binary [research: claude, skeptic gap 1]. Copying `~/.codex/auth.json` is not used: one
 `auth.json` must have one consumer [research: codex Q3c, Q8b].
 
-Per-turn scratch directory: `<data>/run/<run_id>/<turn_no>-<attempt>/` created 0700, empty, not a git repository,
-nothing else in it except the generated files listed per provider. `TMPDIR=<turn-dir>/tmp`. After the attempt ends
+Per-call scratch directory: `<data>/run/<run_id>/<turn_no>-<attempt>-<turn_id>/` created 0700, empty, not a git
+repository, nothing else in it except the generated files listed per provider. `turn_id` is the attempt's
+`turns.turn_id`, or for an auxiliary call (tribunal reviewer, compaction; spec 12 D-10) the call's own fresh id with
+`attempt = 0`. The id makes every path unique, so `TurnDir::create` (must not exist) never collides between parallel
+reviewers or a re-run step. `TMPDIR=<turn-dir>/tmp`. After the attempt ends
 the directory is removed except `stream.jsonl` and `stderr.log` (both 0600, scrubbed, §4.5), which are kept for
 diagnosis and fixture capture until the turn dir itself is removed `retention.run_scratch` after the run ends
 (daromadar.toml, spec 10 §9.2, default `"7d"`). This crate deletes nothing: both removals are done by spec 12
@@ -547,7 +593,14 @@ version moves the provider to `uncertified` (§10) and triggers §4.10.
 1. `router` picked the provider; acquire the provider's concurrency slot (default 1; FIFO; wait ≤
    `defaults.slot_wait`, default `"10m"`, else `Busy`). Every `codex` process takes the codex slot, not only turns
    (`features list`, `login status`, the §6.8 quota probe), so at most one `codex` process uses the profile's
-   `auth.json` at a time (spec 14 decision 8).
+   `auth.json` at a time (spec 14 decision 8). Then take the provider's profile lock
+   `<data>/run/provider-<name>.lock` (created 0600; `std::fs::File` locks through `ProfileLocks`, §3.2; opened
+   O_CLOEXEC so the vendor child never inherits it): shared (`try_lock_shared`) for a claude or agy turn, self-test
+   command or status probe (including agy `/usage`), and exclusive (`try_lock`) for every codex process. Poll every
+   250 ms within the same `defaults.slot_wait` budget, else `Busy`. A lock held by another process (a `providers
+   login`) is not a routing skip; the turn waits like a slot wait. The lock serializes against processes outside
+   this daemon (a `providers login` in the owner's terminal, a second daemon instance, a restart); the in-memory
+   slot only orders this daemon's own callers.
 2. Check certification (§4.10) and login state from `provider_status` (cached; no spawn).
 3. Create the turn dir; write generated files (per provider) with `TurnDir::write_private`.
 4. Open one `ChunkScrubber` each for stdout and stderr from the injected `LogScrubber` (§3.2). The runtime has
@@ -560,7 +613,8 @@ version moves the provider to `uncertified` (§10) and triggers §4.10.
    §4.3).
 7. Run the provider's protocol (§5–§7): gate, write input, read stream until the terminal event.
 8. Close stdin; wait for exit ≤ 10 s; else the interrupt ladder (§4.7) with `Kill`.
-9. Build the receipt; release the slot; remove generated files (token-bearing files first).
+9. Build the receipt; release the profile lock and then the slot, both only after the child has been reaped (step 8
+   wait or §4.7 `Kill` returned); remove generated files (token-bearing files first).
 
 Boot reaper: at daemon start, for every `child.pid` left under `<data>/run/` (`TurnDir::child_pid_files`):
 
@@ -572,8 +626,10 @@ Boot reaper: at daemon start, for every `child.pid` left under `<data>/run/` (`T
 4. Only on a full match: SIGTERM to the recorded `pgid`, re-check the identity after 5 s, SIGKILL the group if the
    same process is still alive. Then delete the file.
 
-All reads happen in the system module (`FsTurnDir`, `OsProcessInspector`). This reaper is the only code that
-signals an orphan; spec 12 §10.1 step 4 relies on it and never signals a stored pid itself. The token hash survives a
+All reads happen in the system module (`FsTurnDir`, `OsProcessInspector`). The reaper completes before the router
+serves its first `route()` and before any profile lock is taken, so an orphan left by a crashed daemon (whose lock
+the kernel released when the daemon died) is signalled before a new vendor process can start. This reaper is the
+only code that signals an orphan; spec 12 §10.1 step 4 relies on it and never signals a stored pid itself. The token hash survives a
 restart, but the startup reconciler abandons every attempt left open (revoking its token) before the MCP listener
 starts (spec 16 §4.3, spec 12 §10.3), so a surviving child's tool calls fail with 401 even when the reaper could not
 signal it.
@@ -586,7 +642,8 @@ signal it.
   agy). Unknown discriminators and unknown fields are ignored and counted (`Warning{UnknownEvent}` once per type per
   turn) [research: claude Q2a, codex Q7]. Exceptions, which fail closed as §4.6 violations instead: a codex
   `item.started` / `item.updated` / `item.completed` whose item type is outside the §6.5 allowlist (including a
-  missing or unparseable item type), and an agy `step_update` whose `step_type` is outside the §7.5 allowlist.
+  missing or unparseable item type), and an agy `step_update` whose `step_type` is outside the §7.5 allowlist, that
+  carries `subagent_info`, or that lacks the nested `step_update` object (§7.5 parse path).
   Non-JSON lines are counted; more than 100 → `ProtocolError`.
 - The raw stream is appended to `<turn-dir>/stream.jsonl` after passing the stdout `ChunkScrubber` (§4.4 step 4;
   per-turn token plus active vault patterns, spec 04 §12).
@@ -698,7 +755,7 @@ vendor's terminal event; if the model keeps going, the harness interrupts with `
 | `certified_version` | text NULL | last version whose self-test passed (`daromadar doctor` reads this, spec 10) |
 | `certified_binary_sha256` | bytea NULL, 32 bytes | SHA-256 of that binary |
 | `certified_at_ms` | bigint NULL | NULL ⇔ `certified_version` NULL |
-| `init_baseline` | jsonb NULL | certified init snapshot (claude/agy) or certified feature list (codex), plus `confirmed_flags` (§5.1) |
+| `init_baseline` | jsonb NULL | certified init snapshot (claude/agy; agy also the `call_mcp_tool` server-name argument key, §7.3) or certified feature list plus per-model catalog record `models[]` and `codex_home_entries` (codex, §6.1, §6.5), plus `confirmed_flags` (§5.1) |
 | `login_status` | text NOT NULL CHECK in (`logged_in`, `logged_out`, `keyring_locked`, `api_key`, `unknown`) | `LoginStatus` variant (§14.4), snake_case |
 | `login_detail` | jsonb NOT NULL DEFAULT `{}` | `method`, `expires_at_ms` from `LoginStatus`; never credentials |
 | `terms_ack_at_ms` | bigint NULL | §14.4 |
@@ -707,11 +764,13 @@ vendor's terminal event; if the model keeps going, the harness interrupts with `
 | `context_window_tokens` | bigint NULL, > 0 | owner override of the context window used by spec 12 §11.4 |
 | `last_selftest_at_ms` | bigint NULL | last `self_test` of either kind |
 | `last_selftest_ok` | boolean NULL | NULL ⇔ `last_selftest_at_ms` NULL |
-| `last_selftest_report` | jsonb NULL | `SelfTestReport` (codes only, no stream content) |
+| `last_selftest_report` | jsonb NULL | `SelfTestReport` (codes only, no stream content), including `self_test_id` (string, the id returned by `ProviderService::self_test`; spec 09 `ProviderView.last_self_test.self_test_id` reads it and the CLI matches on it) |
 | `updated_at_ms` | bigint NOT NULL | |
 
 `self_test(Static)`: version + SHA-256; profile directory layout; login status (§14); provider-specific static checks
-(codex `features list`, §6.5). `self_test(Canary)`: one turn with the full lockdown recipe, the daromadar MCP endpoint
+(codex: `CODEX_HOME` entry check §6.1, `features list`, unknown-key check and per-model catalog record, §6.5).
+`SelfTestReport` carries `self_test_id` (above), `mode`, `passed` and `failures[]` codes (e.g. `config_drift`,
+`code_mode_active`); the column set of the table is unchanged. `self_test(Canary)`: one turn with the full lockdown recipe, the daromadar MCP endpoint
 bound to a canary token whose tool calls are refused with a fixed text, prompt `"Reply with the single word OK. Do
 not call any tool."`; passes if the gate passes, the turn ends successfully, no native tool event occurs and usage
 parses. A canary turn costs a small amount of subscription quota and is skipped for providers whose status is
@@ -740,7 +799,8 @@ stored.
 2. `prior.ended_cleanly`: the vendor process emitted its terminal success event and exited 0, and the attempt was
    not recovered from a crash, not interrupted and not ended by the interrupt ladder. The harness sets it in
    `TurnReceipt.vendor_session` from the process facts; the runtime clears it before storing `runs.vendor_session`
-   when the derived outcome is not `Completed`, `PausedForApproval` or `AskedUser` (spec 12 §13).
+   when the derived outcome is not `Completed`, `PausedForApproval` or `AskedUser` (spec 12 §13); the runtime stores
+   it via `AttemptEnd.run_vendor_session` (spec 13 §12).
 3. `ctx.attempt == 1` (crash-recovery attempts always replay with the receipts block, brief §6.2).
 4. `Some(prior.vendor_version) == ctx.certified_version`.
 5. Digests unchanged: `system_prompt_digest`, `catalog_digest`, `rules_digest` and `skill_digest` of `prior` equal
@@ -810,7 +870,13 @@ MCP_DISCOVERY_CACHE=0
 CLAUDE_CODE_OAUTH_TOKEN=<from tijori EnvVarSink>   # oauth_token mode only (§14.1)
 ```
 
-[research: claude Q1d, Q1f, Q6a]. Never set: `CLAUDE_AUTO_BACKGROUND_TASKS` (a moved call's result is lost when a
+[research: claude Q1d, Q1f, Q6a]. The child environment is built inside the `EnvVarSink` closure (§14.1). The
+vault's `UseGate` commits `vault.secret_used{sink: env_var}` (spec 08) before the delivery exists, so the closure
+only ever sees a delivery whose use is already durable. On `AuditUnavailable` (`VaultUseDenied{reason:
+audit_unavailable}`, spec 04, spec 08) the child is not spawned and `execute_turn` returns
+`Err(ProviderError{InvalidRequest})` with detail `vault_use_denied:audit_unavailable` (`VaultSealed` for a sealed
+vault); the harness never spawns without the variable and never falls back to another credential or auth mode for
+that turn. Never set: `CLAUDE_AUTO_BACKGROUND_TASKS` (a moved call's result is lost when a
 `-p` run ends [research: claude Q6c]), `CLAUDE_CODE_RETRY_WATCHDOG` (daromadar waits for quota durably instead,
 §10), `CLAUDE_CODE_RESUME_INTERRUPTED_TURN`.
 
@@ -904,7 +970,7 @@ Fresh:
 ```
 codex exec --json --skip-git-repo-check -C <turn-dir> -s read-only
   --ignore-user-config --ignore-rules --strict-config
-  <lockdown -c list>  <mcp -c list>  [-m <model>]  [--output-schema <turn-dir>/schema.json]
+  <lockdown -c list>  <mcp -c list>  -m <model>  [--output-schema <turn-dir>/schema.json]
   -
 ```
 
@@ -912,17 +978,30 @@ Resume (same exec-level options, then the subcommand):
 
 ```
 codex exec --json --skip-git-repo-check -C <turn-dir> -s read-only --ignore-user-config --ignore-rules
-  --strict-config <lockdown -c list> <mcp -c list> resume <vendor_session_id> -
+  --strict-config <lockdown -c list> <mcp -c list> resume -m <model> [--output-schema <turn-dir>/schema.json]
+  <vendor_session_id> -
 ```
 
-Flags from local `codex exec --help` / `codex exec resume --help` 0.172.0. `resume` lists `-c`, `--json`,
-`--skip-git-repo-check`, `--ignore-user-config`, `--ignore-rules`, `--strict-config`, `--ephemeral` but not `-s`/`-C`;
-whether exec-level `-s`/`-C` apply to `resume` is **Probe:** P-CX-04, which is why `sandbox_mode="read-only"` is
-also passed as `-c`. No `--ephemeral`: sessions are kept so `codex exec resume <id>` works (brief §7); the resume
+Flags from local `codex exec --help` / `codex exec resume --help` 0.172.0. `resume` lists `-c`, `-m`,
+`--output-schema`, `--json`, `--skip-git-repo-check`, `--ignore-user-config`, `--ignore-rules`, `--strict-config`,
+`--ephemeral` but not `-s`/`-C`; whether exec-level `-s`/`-C` apply to `resume` is **Probe:** P-CX-04, which is why
+`sandbox_mode="read-only"` is also passed as `-c`. `-m` and `--output-schema` are always passed on resume exactly as
+on a fresh turn; a resumed turn never inherits the session's earlier model or schema. `-m <model>` is required on
+every turn (§6.5 "Model catalog and tool mode"). No `--ephemeral`: sessions are kept so `codex exec resume <id>` works (brief §7); the resume
 form is used only when `[providers.codex] resume = true`, which the template leaves `false` until P-CX-04 and
 P-CX-05 pass (sheet B16). The prompt is
-read from stdin (`-`), then stdin is closed. `--ignore-user-config` means nothing on disk in `CODEX_HOME` other than
-the vendor's auth cache and sessions influences the run; every setting is on the argv.
+read from stdin (`-`), then stdin is closed. `--ignore-user-config` skips only `$CODEX_HOME/config.toml` (local
+help); it does not skip global AGENTS.md, skills, rules, the model cache or managed/system config. Two measures cover
+those inputs. First, the profile `CODEX_HOME` is created by daromadar and must contain no `config.toml`, `AGENTS.md`,
+`skills/`, `rules/` or `*.config.toml`; `self_test` lists the directory (`TurnDir::codex_home_entries`, names and
+types only, §3.2) and fails with `ConfigDrift` on any entry outside the vendor-written allowlist (`auth.json`,
+`sessions/`, logs, caches), recorded in `init_baseline.codex_home_entries`. Second, the empty per-turn cwd (§4.1) and
+the `-c` settings on argv cover the rest. The vendor's managed/system config is outside daromadar's control and is a
+spec 14 R-02 residual.
+
+Every `codex` process daromadar spawns or tells the owner to run (exec turns, resume, `features list`, `login`,
+`login --device-auth`, `login --with-api-key`, `login status`, `app-server`) carries
+`-c cli_auth_credentials_store="file"` and `CODEX_HOME=<data>/providers/codex/home`.
 
 Lockdown `-c` list (brief §7, [research: codex Q3a, recommendations]):
 
@@ -930,15 +1009,19 @@ Lockdown `-c` list (brief §7, [research: codex Q3a, recommendations]):
 -c sandbox_mode="read-only"            -c approval_policy="never"          -c approvals_reviewer="user"
 -c features.shell_tool=false           -c web_search="disabled"            -c features.view_image=false
 -c features.image_generation=false     -c features.apps=false              -c features.plugins=false
--c features.multi_agent=false          -c agents.enabled=false             -c features.memories=false
--c features.hooks=false                -c features.goals=false             -c features.sleep_tool=false
+-c features.multi_agent=false          -c features.multi_agent_v2=false    -c agents.enabled=false
+-c features.memories=false             -c features.hooks=false             -c features.goals=false
+-c features.sleep_tool=false
 -c features.tool_suggest=false         -c features.browser_use=false       -c features.computer_use=false
 -c features.in_app_browser=false       -c skills.bundled.enabled=false     -c skills.include_instructions=false
 -c project_doc_max_bytes=0             -c history.persistence="none"       -c cli_auth_credentials_store="file"
 ```
 
-`apply_patch` cannot be removed by a flag (registered from the model catalog); the read-only sandbox blocks its
-writes [research: codex Q3a]. MCP resource helper tools are registered whenever an MCP server is configured; the
+`features.multi_agent` is Deprecated at 0.172.0 but kept; `features.multi_agent_v2=false` is added beside it, and
+`agents.enabled=false` stays. `apply_patch` and the code-mode `exec`/`wait` executors cannot be removed by a flag:
+both are selected by the model catalog (`apply_patch_tool_type`, `tool_mode`), not by `features.*`. The read-only
+sandbox blocks `apply_patch` writes [research: codex Q3a]; code mode is handled by the §6.5 "Model catalog and tool
+mode" rule. MCP resource helper tools are registered whenever an MCP server is configured; the
 daromadar server exposes no resources. `approval_policy="never"` sends no approval requests at all
 [research: codex Q2b, Q2c].
 
@@ -969,9 +1052,12 @@ DAROMADAR_MCP_TOKEN=<per-turn token>
 
 No documented `codex exec` flag carries a system prompt. v1 sends `TurnRequest.system_prompt` as a delimited preamble
 at the top of the stdin prompt (`<daromadar-instructions>…</daromadar-instructions>` followed by the rendered input).
-A config key that replaces or appends developer instructions, and the reasoning-effort key, are **Probe:** P-CX-09;
-if confirmed they replace the preamble and `effort` is passed as `-c <key>=<value>`. Until then `effort` is ignored
-for codex and the router records `effort_applied = false`.
+The keys are `developer_instructions` ("Developer instructions inserted as a `developer` role message",
+config.schema.json @0.172.0) and `model_reasoning_effort`; whether they take effect in `exec` is **Probe:** P-CX-09.
+Until it passes, the stdin preamble stays, `effort` is ignored for codex and the router records
+`effort_applied = false`. When it passes, `system_prompt` goes as `-c developer_instructions=<TOML string>` only if
+it carries no secret (argv is visible to same-user processes), otherwise the preamble stays; `effort` is checked
+against the pinned model before it is passed as `-c model_reasoning_effort=<value>`.
 
 ### 6.4 Input
 
@@ -981,12 +1067,48 @@ for codex and the router records `effort_applied = false`.
 
 `codex exec` reports no tool inventory, so the gate is a static pre-flight plus a stream watch:
 
-- Static (self-test, not per turn): `codex features list` with the same `--ignore-user-config` and lockdown `-c`
-  list under the profile's `CODEX_HOME`; every feature in the deny set must report disabled, and any feature name not
-  in the certified `init_baseline.features` fails the self-test as `ConfigDrift` so new features after an upgrade
-  are reviewed (output format **Probe:** P-CX-03). `--strict-config` must reject an unknown `-c` key (**Probe:**
-  P-CX-03); if it does not, the self-test also asserts that a deliberately misspelled key produces no error and
-  flags the configuration as unverifiable.
+- Static (self-test, not per turn): `codex --strict-config features list <lockdown -c list>` (no
+  `--ignore-user-config`: `features list` accepts only `-c`/`--enable`/`--disable`, and `--ignore-user-config` and
+  `--ignore-rules` are `codex exec`-only; `features list` rejects them and exits 2 on 0.172.0, local `--help`).
+  `--strict-config` is a top-level `codex` option and goes before the subcommand. It runs with the §6.2 `CODEX_HOME`
+  and the process cwd set to a fresh, empty 0700 per-self-test directory under `<data>/run/selftest-<id>/`, removed
+  afterwards, and it takes the codex slot and the exclusive profile lock (§4.4 step 1). `features list` loads
+  `$CODEX_HOME/config.toml`, so before spawning the self-test asserts (from the §6.1 entry check) that `CODEX_HOME`
+  contains no `config.toml` and no `*.config.toml` profile layer; otherwise it fails as `ConfigDrift`. That absence is
+  what makes this run equivalent to a turn's `--ignore-user-config`. Parse name, stage and effective boolean for each
+  feature. Every feature in the deny set must report disabled, and any feature name not in the certified
+  `init_baseline.features` fails the self-test as `ConfigDrift`, so new features after an upgrade get reviewed
+  (output format **Probe:** P-CX-03). `features list` reports only `features.*`; the non-feature lockdown keys are
+  verified only by the Canary turn and the stream watch.
+- Unknown-key rejection (self-test): `codex --strict-config -c daromadar_selftest_unknown_key=1 features list`
+  under the same `CODEX_HOME` and cwd must exit non-zero. If P-CX-03 shows that `--strict-config` does not reject
+  unknown `-c` keys, that check is dropped and daromadar never relies on `--strict-config` for `-c` keys: the adapter
+  instead checks every lockdown and MCP key against a compiled-in allowlist of exact key spellings certified for the
+  pinned version, and refuses to spawn (`ConfigDrift`) on any mismatch. The self-test never asserts that a
+  misspelled key "produces no error", and `--strict-config` is never probed through a `config.toml` file (turns
+  ignore `config.toml`).
+- Model catalog and tool mode (self-test and every turn): `features list` does not report tool mode. The model
+  catalog's `tool_mode` overrides `features.code_mode` / `features.code_mode_only` (pinned `core/src/tools/mod.rs`
+  `requested_tool_mode`). The 0.172.0 bundled catalog sets `tool_mode = "code_mode_only"` for nearly every model,
+  `gpt-6.2-sol` and `gpt-6.2-astra` included. That registers native `exec`/`wait` code-mode executors (plus MCP
+  resource helpers) that are independent of `features.shell_tool` and emit no exec JSONL item type. Two rules follow.
+  First, every codex turn passes `-m <model>`, and `<model>` must be in `init_baseline.models`; `[providers.codex]
+  models.default` must be non-empty (validation error otherwise, §11), and a codex `Use` with no model, or with an
+  uncertified one, is skipped as `Uncertified` (§12.2). Second, for each certified model the self-test records
+  `{slug, tool_mode, apply_patch_tool_type, shell_type, multi_agent_version, catalog_sha256}` from the catalog the
+  process will actually use (method **Probe:** P-CX-14) into `init_baseline.models[]`. A model whose effective
+  `tool_mode` is `code_mode` or `code_mode_only` is not certifiable, and the self-test fails with code
+  `code_mode_active`, unless P-CX-14 shows that a daromadar-owned `-c model_catalog_json=<profile>/catalog.json` with
+  `tool_mode` removed takes effect for that model. Until then a codex profile whose only available models use code
+  mode stays `uncertified`.
+- Refuted P-CX-14 (spec 11 entry PX-9; branch defined in spec 11 §3.8 and §3.10 and recorded in spec 11 "Decisions
+  taken"): if no daromadar-owned catalog override takes effect, and no certifiable model without code mode exists for
+  the plan, codex ships `uncertified`, and the shipped `routing.toml` template sets `[providers.codex] enabled = false`
+  (decision 15). The adapter code, the self-test and the stream watch stay as specified. The self-test keeps failing
+  with `code_mode_active`. The router skips codex (`Disabled`, or `Uncertified` if the owner sets `enabled = true`,
+  §12.2). Tribunal eligibility skips it too (§13). Spec 11 replaces codex's live M6/M8 rows with these
+  uncertified-gate tests. Neither this spec nor spec 11 picks a workaround: the owner is asked at that point (spec 11
+  G4). The same branch applies if a later codex version brings code mode back for the certified model.
 - Stream watch (per turn), an allowlist that fails closed (spec 14 decision 18, R-02, SEC-LOCK-04): on every
   `item.started`, `item.updated` and `item.completed`, the item's `type` must be one of
 
@@ -1002,10 +1124,13 @@ for codex and the router records `effort_applied = false`.
   `uncertified`, audit `provider.lockdown_violation` with `phase = mid_stream` and violation
   `native_item:<type>` (`unexpected_tool:<server>/<tool>` for a foreign MCP server's call). This covers the known native types
   `command_execution`, `file_change`, `web_search` and `collab_tool_call` [research: codex Q6] and also any item
-  type a later Codex release adds, a missing `type`, and an item that does not parse. The §4.5 "unknown → ignored"
-  rule does not apply to codex items; it still applies to unknown top-level event types, which carry no item.
-- Residual risk, documented in spec 14: a native tool that runs without emitting any item, and effects that happen
-  between the item's emission and the SIGTERM (**Probe:** P-CX-01, P-CX-02).
+  type the 0.172 JSONL mapper emits that is not allowlisted, a missing `type`, and an item that does not parse. The
+  mapper drops item kinds it does not represent (`_ => None`), so a new native tool can be invisible to this watch.
+  The §4.5 "unknown → ignored" rule does not apply to codex items; it still applies to unknown top-level event types,
+  which carry no item.
+- Residual risk, documented in spec 14: a native tool that runs without emitting any item (including item kinds the
+  mapper drops), a catalog-selected code-mode executor whose cells emit no JSONL item, and effects that happen
+  between the item's emission and the SIGTERM (**Probe:** P-CX-01, P-CX-02, P-CX-14).
 
 ### 6.6 Stream mapping
 
@@ -1047,12 +1172,17 @@ Turns never use app-server (brief §1).
   `[providers.codex] usage_poll_max_age` (default `"10m"`), after the previous codex process released the slot.
   Only with `auth = "subscription"` (plan limits); `quota_probe = "app_server"` with `auth = "api_key"` is a
   validation error (§11).
-- Process: `codex app-server` with the codex env of §6.2 minus `DAROMADAR_MCP_TOKEN`, cwd = an empty per-probe dir
-  under `<data>/run/`, spawned through `ProcessSpawner` while holding the codex slot (§4.4 step 1). The client sends
-  the JSON-RPC handshake the app-server requires (**Probe:** P-CX-13), then exactly one request
-  `account/rateLimits/read`, then closes stdin and waits ≤ `defaults.kill_grace` before the §4.7 `Kill` ladder. It
-  sends no thread, turn, login or `account/rateLimitResetCredit/consume` request: the probe client's request type
-  is a closed enum with the one variant `RateLimitsRead`.
+- Process: argv `codex app-server --listen stdio:// -c cli_auth_credentials_store="file"` with the codex env of
+  §6.2 minus `DAROMADAR_MCP_TOKEN`, cwd = an empty per-probe dir under `<data>/run/`, spawned through
+  `ProcessSpawner` while holding the codex slot and the exclusive profile lock (§4.4 step 1). The client sends
+  `initialize {clientInfo:{name:"daromadar", version:<crate version>}}` (clientInfo only, no
+  `capabilities.experimentalApi`), waits for its result, and checks that `result.codexHome` equals the profile's
+  `CODEX_HOME` (otherwise it is a handshake error). It then sends the notification `initialized` and exactly one
+  request `account/rateLimits/read` [research: codex Q1a, Q1b], waits ≤ `defaults.kill_grace` for the response with
+  the same id, and only then closes stdin and waits ≤ `defaults.kill_grace` before the §4.7 `Kill` ladder. Messages
+  carry no `jsonrpc` field and the codec does not require one on input. It sends no thread, turn, login or
+  `account/rateLimitResetCredit/consume` request: the probe client's outbound message type is a closed enum with
+  exactly `Initialize`, `Initialized` (notification) and `RateLimitsRead`.
 - Mapping [research: codex Q5a]: the response `{rateLimits, rateLimitsByLimitId, rateLimitResetCredits}`; for each
   `RateLimitWindow` (`primary`, `secondary`): `windowDurationMins` 300 → `FiveHour`, 10080 → `SevenDay`, other →
   `Unknown`; `usedPercent / 100` → `utilization`; `resetsAt` (Unix seconds) × 1000 → `resets_at_ms`. A non-null
@@ -1079,8 +1209,8 @@ agy -p --input-format stream-json --output-format stream-json
 
 cwd = the turn dir. Flags from local `agy --help` 1.5.18 and [research: agy Q3, Q4b]. `--mode` is not passed: in
 1.5.18 its choices are `accept-edits, auto, plan` and `plan` only prepends a prompt prefix [research: agy Q4b]; the
-mode is pinned through `agentMode` in settings instead (§7.3). `--sandbox` confines terminal commands only and is
-defence in depth [research: agy Q4b]. Never used: `--dangerously-skip-permissions`, `--override_user_agent_name`,
+mode is pinned through `agentMode: ""` (Default) in settings instead (§7.3). `--sandbox` confines terminal commands
+only and is defence in depth [research: agy Q4b]. Never used: `--dangerously-skip-permissions`, `--override_user_agent_name`,
 `--cloud_code_endpoint` (client spoofing under the Terms [research: agy, skeptic gap 6]), `agy acp` (brief §1).
 Whether `-p` needs a prompt argument with stream-json input: **Probe:** P-AG-13.
 
@@ -1091,6 +1221,11 @@ HOME=<data>/providers/agy/home        # profile isolation, Probe P-AG-01
 AGY_CLI_DISABLE_AUTO_UPDATE=true      [research: agy Q7e]
 GEMINI_API_KEY=<from tijori EnvVarSink>  # auth = "api_key" only, together with settings modelProvider (§7.3)
 ```
+
+`GEMINI_API_KEY` follows the §5.2 `EnvVarSink` rule: the vault's `UseGate` commits `vault.secret_used{sink:
+env_var}` before the delivery exists; on `AuditUnavailable` the child is not spawned and the turn fails with the
+vault error (`Err(ProviderError{InvalidRequest})`, detail `vault_use_denied:audit_unavailable`), never with a
+fallback to the subscription login.
 
 Profile isolation stays **Probe:** P-AG-01 (sheet B5). If it shows that overriding `HOME` breaks the keyring login
 (macOS Keychain item `Antigravity CLI` [research: agy Q1c]), agy stays unroutable (`uncertified`) and the owner is
@@ -1104,7 +1239,7 @@ to other servers out) and `auth = "api_key"`.
 
 ```json
 {
-  "agentMode": "default",
+  "agentMode": "",
   "toolPermission": "strict",
   "allowNonWorkspaceAccess": false,
   "useG1Credits": false,
@@ -1117,11 +1252,21 @@ to other servers out) and `auth = "api_key"`.
 
 plus `"modelProvider": "gemini"` when `auth = "api_key"` ("Only setting a `GEMINI_API_KEY` environment variable on
 its own has no effect" [research: agy Q1c]). Keys from the published settings schema [research: agy Q4a, Q4c, Q1b].
-Deny overrides allow ("Deny > Ask > Allow"), so `mcp(*)` is never in `deny`. Open points: `toolPermission: "strict"`
-"asks before every tool action ... even if an allow rule matches", which in headless mode may soft-deny daromadar's
-own calls (**Probe:** P-AG-05; if so, drop `toolPermission` and rely on deny rules, hook and gate);
-`agentMode: "default"` accepted and reported as `init.permission_mode == "request-review"` (**Probe:** P-AG-06).
-When P-AG-04 confirms eager tools work, `read_file(*)` is added to `deny`.
+Deny overrides allow ("Deny > Ask > Allow"), so `mcp(*)` is never in `deny`.
+
+`agentMode` is the empty string, the schema's value for default mode ("set "" to always start in default mode");
+`"default"` is not in the enum (`""`, `accept-edits`, `auto`, `plan`), and since v1.5.7 an unset mode means Auto
+[local: agy 1.5.18 CHANGELOG, settings schema]. `""` is the value the 1.5.18 `/config` writes for the Default mode;
+it must be reported as `init.permission_mode == "request-review"`, and any other value fails the init gate
+(**Probe:** P-AG-06).
+
+`toolPermission` stays `"strict"` (brief §7) until P-AG-05 answers. The schema says `strict` "asks before every
+tool action ... even if an allow rule matches", which headless would soft-deny daromadar's own calls. If P-AG-05
+confirms that (expected), the recipe switches to `"toolPermission": "request-review"`: that value asks before write,
+bash, web and MCP tools unless an allow rule covers them, so `mcp(daromadar/*)` proceeds and everything else is
+soft-denied headless; the expected `init.permission_mode` stays `"request-review"`. The switch is recorded in
+`init_baseline.confirmed_flags` like a Claude probe-gated flag. When P-AG-04 confirms eager tools work,
+`read_file(*)` is added to `deny`.
 
 `.agents/mcp_config.json` (0600, literal token — env expansion in headers is not documented [research: mcp Q2b]):
 
@@ -1136,14 +1281,33 @@ declared `eager`, so it is presented as `mcp_daromadar_<tool>` and no schema-fil
 `call_mcp_tool` indirection is needed [research: agy Q5, skeptic gap 3] (**Probe:** P-AG-03, P-AG-04). Whether the
 workspace file in the turn dir is picked up: **Probe:** P-AG-09.
 
-`.agents/hooks.json`: one `PreToolUse` entry with `"decision": "deny"` whose regex `matcher` matches every tool name
-in the certified `init_baseline.tools` except `mcp_daromadar_*` and `call_mcp_tool` (agy matchers are regexes over
-tool names [research: agy Q4a]). Both forms of a daromadar call stay allowed, because the lockdown must keep the lazy
-`call_mcp_tool` path working (brief §7; spec 16 §4.4); since a name matcher cannot see the target server, the step
-watch (§7.5) requires every observed `call_mcp_tool` to name `ServerName == "daromadar"` and treats any other server
-as a §4.6 violation. Hooks in
-`~/.gemini/antigravity-cli/settings.json` are not loaded; workspace `.agents/hooks.json` is [research: agy, skeptic
-gap 4]. Exact hooks.json schema: **Probe:** P-AG-07.
+`.agents/hooks.json` (0600) is exactly:
+
+```json
+{"daromadar-lockdown":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command",
+  "command":"<absolute path of the running daromadar executable> provider-hook agy-pre-tool-use","timeout":10}]}]}}
+```
+
+If the executable path contains a space or a shell metacharacter, the adapter refuses to certify agy
+(`ConfigDrift`). `"type":"command"` is the only hook type. `decision` is never a config key: the command prints it.
+The matcher matches every tool, and the allow/deny choice is made in Rust, not in the regex (agy matchers are Go RE2
+regexes over tool names [research: agy Q4a], and RE2 has no lookahead). The command (hidden subcommand, spec 09)
+reads one JSON object from stdin and takes `toolCall.name` and `toolCall.args`. Using a pure function
+`daromadar_providers::agy::hook::decide(&[u8]) -> HookDecision` (no I/O, no network, no vault, no DB), it prints
+exactly one line:
+
+- `{"decision":"allow"}` when `toolCall.name` matches `^mcp_daromadar_[a-z0-9_]+$`;
+- `{"decision":"allow"}` when `toolCall.name == "call_mcp_tool"` and the server-name argument in `toolCall.args`
+  equals `"daromadar"` (the argument key is recorded from the P-AG-07 fixture in `init_baseline`; while it is
+  unknown, or if the key is absent or not a string, deny);
+- otherwise `{"decision":"deny","reason":"disabled by daromadar"}`.
+
+Unparseable stdin, a missing `toolCall.name`, or any internal error prints the deny line. The command always exits
+0. Both forms of a daromadar call stay allowed, because the lockdown must keep the lazy `call_mcp_tool` path working
+(brief §7; spec 16 §4.4). The step watch (§7.5) stays the backstop for a hook that fails open, and it still requires
+every observed `call_mcp_tool` to name `ServerName == "daromadar"`, treating any other server as a §4.6 violation
+(**Probe:** P-AG-07). Hooks in `~/.gemini/antigravity-cli/settings.json` are not loaded; workspace
+`.agents/hooks.json` is [research: agy, skeptic gap 4].
 
 The model can read files in its workspace by default [research: agy Q4c]; the turn dir holds the per-turn token in
 `.agents/mcp_config.json`. The token authorises only this turn attempt against daromadar's own server and is revoked
@@ -1162,6 +1326,11 @@ Evidence: the `init` event (`conversation_id`, `init.cwd`, `init.tools`, `init.p
 (content **Probe:** P-AG-03) and contains every `mcp_daromadar_<expected tool>`; `permission_mode` equals the
 baseline (expected `request-review`); version recorded per turn equals `certified_version`.
 
+Parse path (§7.5 and §7.6): each stream line is `{"event":"step_update","step_update":{...}}`. `step_type`,
+`tool_name`, `tool_info`, `text_delta`, `usage`, `state` and `subagent_info` are read from `line.step_update`; a
+top-level `step_type` or a missing `step_update` object is a parse failure, and so a §4.6 violation (shape
+confirmed by **Probe:** P-AG-17).
+
 During the turn, every `step_update` is checked against a `step_type` allowlist that fails closed:
 
 | allowed `step_type` | condition |
@@ -1172,9 +1341,10 @@ During the turn, every `step_update` is checked against a `step_type` allowlist 
 | `tool` | `tool_name` is `mcp_daromadar_*`, or `call_mcp_tool` naming `ServerName == "daromadar"` (§7.3) |
 
 A `tool` step naming any other tool is recorded as `NativeToolDenied{source: Hook}` if the hook denied it (no result
-follows) and as a §4.6 violation if it ran. `subagent_info` is a §4.6 violation (a subagent can use native tools,
-and its tool steps are not guaranteed to pass through this watch), as is any `step_type` not in the table, a missing
-`step_type`, and a step that does not parse. Violation handling is §4.6 (SIGTERM, `uncertified`, audit
+follows) and as a §4.6 violation if it ran. A `step_update` whose payload carries a non-null `subagent_info` field
+is a §4.6 violation whatever its `step_type` (an allowlisted one included), because a subagent can use native tools
+and its steps are not guaranteed to reach this watch; `step_type:"subagent_info"` is a violation too. So is any
+`step_type` not in the table, a missing `step_type`, and a step that does not parse. Violation handling is §4.6 (SIGTERM, `uncertified`, audit
 `provider.lockdown_violation` with `phase = mid_stream`).
 
 ### 7.6 Stream and stderr mapping
@@ -1187,7 +1357,8 @@ and its tool steps are not guaranteed to pass through this watch), as is any `st
 | `step_update` `step_type:"tool"` (`tool_name`, `tool_info`) | `ToolCallObserved` / `ToolResultObserved`; foreign tools per §7.5 |
 | `step_update` with `usage` | `UsageProgress` |
 | `step_update` `step_type:"checkpoint"` | ignored |
-| `step_update` `step_type:"subagent_info"` or any other `step_type` | §7.5 violation |
+| `step_update` with `subagent_info` present, or any `step_type` not in §7.5 | §7.5 violation |
+| line without a `step_update` object, or with top-level step fields | parse failure → §7.5 violation |
 | `result` | terminal: `status`, `response` → `final_text`, `error`, `usage`, `num_turns`, `duration_seconds`, `structured_output`, `finished_reason` |
 
 `result.status`: `SUCCESS` → `Completed`; `ERROR` → classify `error` (§7.7); `CANCELED` / `INTERRUPTED` →
@@ -1217,29 +1388,56 @@ from the cooldown rule (§10.3).
 ### 8.1 In-process tool loop (both kinds)
 
 ```
-messages = render(TurnInput::Replay)                      // API providers always replay (stateless)
+messages = render(TurnInput::Replay)                      // §8.1a; API providers always replay (stateless)
 for i in 1..=max_model_requests:
     resp = http.send(build_request(system_prompt, messages, tools, model, effort, max_output_tokens, stream=true))
-    stream → AssistantDelta events; collect text + tool calls; usage of THIS response → turn usage += (per-request
-             counts may be summed: each response reports its own request, not a running total)
+                                                          // raced against turn_cancel and the deadline (below)
+    stream → AssistantDelta events; collect text + tool calls (vendor id, name, raw arguments) in received order;
+             usage of THIS response → turn usage += (per-request counts may be summed: each response reports its
+             own request, not a running total)
     if HTTP 429 / rate-limit error → §10.2; if 5xx / overloaded → retry ≤ 2 with backoff 2 s, 8 s, then Overloaded
+    if StreamAborted and no tool call parsed from this response → same retry path as 5xx; else ProtocolError
     if HTTP 3xx (never followed, spec 06 §7.4) → end = ProviderError{ProtocolError}, detail "unexpected redirect"
     if no tool calls → end = Completed, final_text = text; break
+    append assistant turn to messages: one assistant message holding, in received order, the response's text and
+        every tool call with its vendor id, name and raw arguments (Anthropic: content blocks `text` +
+        `tool_use{id,name,input}` exactly as streamed; OpenAI-compatible: `{role:"assistant", content: text|null,
+        tool_calls:[{id, type:"function", function:{name, arguments:<raw string>}}]}`)
+    record InputItem::AssistantText, then one InputItem::ToolCall per call, into receipt.transcript_items
+    results = []
     // ToolExposure::InProcess { dispatcher, binding, .. }
     for call in tool_calls (in model order, sequentially):
-        if call.args is not a JSON object → tool result is_error "arguments must be a JSON object"; no dispatch
-        r = dispatcher.dispatch(DispatchRequest{binding: binding.clone(), tool: call.name,
+        if call.args is not valid JSON → r = is_error result "arguments were not valid JSON"; no dispatch
+        elif call.args is not a JSON object → r = is_error result "arguments must be a JSON object"; no dispatch
+        else r = dispatcher.dispatch(DispatchRequest{binding: binding.clone(), tool: call.name,
                                 arguments: call.args, vendor_call_id: Some(call.id),
                                 origin: CallOrigin::Api, progress: None, cancel: turn_cancel.child()})
-        append tool result (r.text, r.images, r.is_error) to messages
+        results.push((call.id, r))                        // r.text, r.images, r.is_error
+        record InputItem::ToolResult{call_id: call.id, ..} into receipt.transcript_items
         match (r.turn_effect, r.status):
             (Some(PausedForApproval{..}), _) | (_, PendingApproval) → end = StoppedByTool{PendingApproval}
             (Some(AskedUser{..}), _) | (_, QuestionSent)            → end = StoppedByTool{AskedUser}
             (_, Paused) | (_, VaultSealed)                          → end = StoppedByTool{Paused}
         if control.borrow().paused or .asked_user → end = StoppedByTool{Paused} unless already set (§4.9)
+    append results to messages:
+        anthropic_messages → ONE user message with one tool_result block per call {tool_use_id, content, is_error},
+                             in the order of the assistant's tool_use blocks
+        openai_chat        → one {role:"tool", tool_call_id, content: r.text} message per call, in the order of
+                             the assistant's tool_calls, immediately after that assistant message
     if end set → break (no further model request after a pause; brief §6.1 step 7)
 if loop exhausted → end = ProviderError{InvalidRequest} with detail "max_model_requests reached"
 ```
+
+Every call id in an assistant turn gets exactly one result, and no message may come between an assistant turn and
+its results. A call whose arguments were not valid JSON or not an object still appears in the assistant turn, with
+its id, and still gets an `is_error` result. The loop records `InputItem::AssistantText` / `ToolCall` / `ToolResult`
+in the same order in `TurnReceipt.transcript_items`, so a later Replay renders the same messages (§8.1a).
+
+Cancellation: each `http.send` and each read from its body stream is raced against `turn_cancel` and the turn
+deadline. On cancel, the provider drops the body stream (aborting the HTTP/2 stream or closing the connection),
+dispatches nothing further and ends the turn `Interrupted` (owner cancel) or `ProviderError{Timeout}` (deadline).
+A body larger than `ModelHttpRequest.max_response_bytes` ends the turn `ProviderError{ProtocolError}` with detail
+"response too large".
 
 Remaining calls of a batch after a pausing result are still dispatched (the dispatcher answers PAUSED without
 executing, brief §6.1 step 4) so every vendor call id gets a result in the transcript. Tool results are already
@@ -1250,7 +1448,24 @@ dispatches observe (spec 16 §8). API keys never pass through this crate: reques
 spec 06 §7.3). The key is a tijori secret pinned to the provider's API origin: kind `ApiKeyHeader { header:
 "x-api-key" }` for `anthropic_messages`, `BearerToken` for `openai_chat` (spec 04 §8.1). `ModelHttpError::VaultSealed`
 on the first request → `Err(ProviderError{VaultSealed})` (the run waits `waiting_unseal`, spec 12); `PinMismatch`,
-`Policy` and `ApprovalRequired` → `ProviderError{InvalidRequest}` with the code in `detail`.
+`Policy` and `ApprovalRequired` → `ProviderError{InvalidRequest}` with the code in `detail`. Every
+`ModelHttpRequest` of a turn carries `run = Some(RunAttemptRef{run_id, turn_id, attempt})` from the `TurnRequest`.
+
+### 8.1a Rendering InputItems
+
+`render(TurnInput::Replay)` turns `InputItem`s into vendor messages with the same grouping as the live loop:
+
+- `UserText` → one user message (consecutive `UserText` items are separate messages, in order).
+- Consecutive `AssistantText` followed by `ToolCall` items form one assistant message (Anthropic: `text` blocks then
+  `tool_use{id, name, input}` blocks; OpenAI-compatible: `content` = the text or null, `tool_calls` with
+  `function.arguments` = `raw_arguments` when present, else the canonical JSON of `arguments`).
+- The `ToolResult` items that follow are grouped per §8.1: Anthropic → one user message with one `tool_result` block
+  per call, in the order of the preceding `tool_use` blocks; OpenAI-compatible → one `{role:"tool", tool_call_id,
+  content}` message per call, in the order of the preceding `tool_calls`.
+- A `ToolResult` without a matching earlier `ToolCall`, or a `ToolCall` without a result, makes `render()` fail →
+  `end = ProviderError{ProtocolError}` before any request is sent.
+
+Rendering is a pure function; the same items always give byte-identical request bodies.
 
 ### 8.2 `api:anthropic` (Anthropic Messages)
 
@@ -1316,7 +1531,10 @@ pub struct Usage {
     pub raw: serde_json::Value,                // the vendor's own usage object(s), verbatim, for recomputation
 }
 // daromadar_providers
-pub struct UsageSnapshot { pub provider: ProviderId, pub vendor_session_id: String, pub fields: Usage }
+pub struct UsageSnapshot { pub provider: ProviderId, pub vendor_session_id: String,
+                           pub raw: daromadar_types::RawUsage /* spec 08 §13.3, includes cost_usd_micros */ }
+/// Declared per vendor and per field in §9.2.
+pub enum UsageScope { PerTurn, PerProcess, CumulativeSession }
 ```
 
 Normalised semantics: `input_tokens` and `output_tokens` are both inclusive. Each adapter maps the vendor's wire
@@ -1338,7 +1556,7 @@ step P.
 | total | Derived (input + output) | Derived | `total_tokens` | Derived | `total_tokens` |
 | cost estimate | `total_cost_usd` (client-side estimate [research: claude Q2b]) | Derived from optional user price table, else Unavailable | same | same | same |
 | context window | `modelUsage[m].contextWindow` | Unavailable | Unavailable | Unavailable | Unavailable |
-| scope | cumulative per process (brief §7) = the turn, one process per turn; across `--resume`: **Probe** P-CL-05 (rule 2 applies only if it is cumulative per session) | per turn (spec 08 §13.3; after resume **Probe** P-CX-06) | cumulative per session [research: agy Q3] | per response | per response |
+| `UsageScope` (per field) | token fields `PerProcess` (cumulative per process, brief §7 = the turn, one process per turn) until P-CL-05 is confirmed cumulative, then `CumulativeSession`; `total_cost_usd` `CumulativeSession` [research: claude Q5a: on resume it reports the conversation's whole total] | all fields `PerTurn` (**Probe** P-CX-06; the pinned 0.172 producer copies the thread's total token usage, so a fresh `exec` thread = this turn, and if P-CX-06 confirms the total is thread-cumulative across `resume`, codex becomes `CumulativeSession` and rule 2 applies against the stored same-thread snapshot) | all fields `CumulativeSession` [research: agy Q3] | `PerTurn` (per response, summed) | `PerTurn` (per response, summed) |
 | `normalise` accounting | `InputExcludesCache` (**Probe** P-CL-14), `OutputIncludesReasoning` (no reasoning field) | `InputIncludesCache`, `OutputIncludesReasoning` (both **Probe** P-CX-06) | both decided from `total_tokens` (**Probe** P-AG-11) | `InputExcludesCache`, `OutputIncludesReasoning` (P-API-01) | `InputIncludesCache`, `OutputIncludesReasoning` (P-API-02..04) |
 
 Rules:
@@ -1346,15 +1564,21 @@ Rules:
 1. Accounting comes only from the terminal event (claude `result`, codex `turn.completed`, agy `result`) or, for API
    providers, from each response's final usage. Claude per-assistant-message `output_tokens` is a `message_start`
    placeholder and is never used for accounting [research: claude Q2b].
-2. Cumulative scopes are never summed. Per-turn value = `current − prior_usage_snapshot` field by field, source
-   `Derived`. If there is no prior snapshot (fresh session) the current value is the turn value, source `Reported`.
-   If any field decreased (counter reset), the current value is taken as the turn value, source `Derived`, and a
-   `Warning{UsageCounterReset}` is emitted.
+2. A `CumulativeSession` field is never summed. When `TurnRequest.session` is `Resume` and `prior_usage_snapshot`
+   is `Some` with the same `provider` and `vendor_session_id`, the per-turn value = `delta(current, prior.raw)` field
+   by field (cost included), source `Derived`. If `session` is `Fresh`, the current value is the turn value, source
+   `Reported`. If `session` is `Resume` but the snapshot is `None` or names another session, or any field
+   decreased, the current value is taken as the turn value, source `Derived`, and `Warning{UsageCounterReset}` is
+   emitted. That is an over-count, never an under-count. A `PerProcess` or `PerTurn` field is never differenced. The
+   harness always fills `TurnReceipt.usage_snapshot` (and `VendorSessionRef.usage_snapshot`) with the current
+   cumulative raw counters when any field of the provider is `CumulativeSession`.
 3. Claude with no `result` (SIGTERM, crash): input/cache fields = Σ over distinct `message.id` of assistant
    `message.usage` input and cache counts (each is one API request), source `Derived`; output, reasoning and cost
    `Unavailable`. Codex/agy without a terminal event: all `Unavailable`.
 4. `error_during_execution` results may carry zeroed usage [research: claude Q5b]: zero values in an error result are
    stored as `Unavailable`, not `Reported(0)`.
+4b. A codex `turn.completed.usage` whose fields are all 0 is stored as `Unavailable`, not `Reported(0)`, because the
+   producer defaults to zeros when no usage update arrived.
 5. A field the vendor does not have is `Unavailable` (NULL in PostgreSQL and ClickHouse, spec 08, spec 13), never 0.
 6. Optional per-provider price table (`[providers.<id>.price]`, USD per million tokens, entered by the owner) yields a
    `Derived` cost estimate; daromadar ships no prices.
@@ -1416,10 +1640,15 @@ pub struct ProviderStatusRow {
 }
 ```
 
-The provider's effective state is the worst row (order: `Disabled` >
-`Uncertified` > `AuthRequired` > `Exhausted` > `Backoff` > `Warning` > `Available`). Expiry is lazy: a row with
-`state = Exhausted` and `resets_at_ms ≤ now` reads as `Available` (no timer needed); the next successful turn writes
-it back as `Available`.
+Expiry is lazy and uses `now` from the request: a row with `state = Exhausted` and `resets_at_ms ≤ now`, or with
+`state = Backoff` and `backoff_until_ms ≤ now`, reads as `Available` (no timer needed). The next status event for
+that row writes it back. A Backoff row read as Available keeps its `consecutive_failures`, so the next transient
+error continues the §10.3 exponent. A row's `utilization` is *active* only while `resets_at_ms > now`, or, when
+`resets_at_ms` is NULL, while `observed_at_ms + defaults.max_unknown_reset_cooldown > now`. An inactive utilization
+is ignored by §10.4 and §12.2. The provider's effective state is the worst row after lazy expiry (order: `Disabled` >
+`Uncertified` > `AuthRequired` > `Exhausted` > `Backoff` > `Warning` > `Available`). Its *blocked-until* time is the
+maximum `resets_at_ms` over its unexpired Exhausted rows and its unexpired `backoff_until_ms`. That is the earliest
+moment when none of those rows still blocks it.
 
 ### 10.2 Signals per provider
 
@@ -1462,9 +1691,11 @@ transition writes an audit event `provider.status_changed` (sys scope; its `wind
 
 `reserve_utilization` (0.0–1.0, subscription providers) keeps headroom for the owner's own interactive use of the
 same plan: `claude -p` shares the five-hour and weekly windows with interactive use [research: claude Q7d]. A
-provider whose latest utilization on any window ≥ `reserve_utilization` is skipped for unattended runs
+provider whose active utilization (§10.1) on any window ≥ `reserve_utilization` is skipped for unattended runs
 (`Scheduled`, `Followup`; the same set as spec 07's `Ctx.unattended`). Interactive daromadar runs may use it up to
-`interactive_ceiling` (default 1.0). When a provider reports no utilization (codex with `quota_probe = "none"`; agy
+`interactive_ceiling` (default 1.0). A reserve skip is a deferral, not a failure (spec 14 SEC-BUD-03). Its wake time
+is the `resets_at_ms` of the window that reached the reserve, or `observed_at_ms +
+defaults.max_unknown_reset_cooldown` when that reset is unknown. When a provider reports no utilization (codex with `quota_probe = "none"`; agy
 without a recent `/usage`), the reserve cannot be enforced; `daromadar doctor` warns if `allow_unattended = true` and
 `reserve_utilization < 1.0` for such a provider.
 
@@ -1530,6 +1761,7 @@ max_concurrent_turns = 1             # must be 1: one auth.json consumer (§15.2
 resume = false                       # until P-CX-04 / P-CX-05 pass (sheet B16)
 quota_probe = "none"                 # none | app_server (read-only account/rateLimits/read, §6.8; sheet B5)
 usage_poll_max_age = "10m"           # §6.8, used only with quota_probe = "app_server"
+models = { default = "<certified codex model>" }   # required, always passed as -m; must be in init_baseline.models (§6.5)
 
 [providers.agy]
 kind = "agy_cli"
@@ -1596,6 +1828,9 @@ Validation (at load; errors name the key path; the daemon refuses to start on er
   `unknown_reset_cooldown_ms`, `max_unknown_reset_cooldown_ms`, `usage_poll_max_age_ms`, `tribunal.timeout_ms`) →
   the same name without the suffix, as a unit string.
 - `models` / `effort` keys in roles name providers in that role's chain; effort values in the enum.
+- `codex_cli` requires a non-empty `models.default` (the §6.5 model pin); a role's `models.codex`, when set, must be
+  non-empty too. Whether the model is certified is checked at route time against `init_baseline.models` (§12.2),
+  not at load.
 - `base_url` must be `https://` except loopback `http://127.0.0.1` / `http://[::1]` / `http://localhost`.
 - Unknown keys are errors (`#[serde(deny_unknown_fields)]`).
 
@@ -1615,7 +1850,9 @@ pub struct RouteRequest {
     pub previous_provider: Option<ProviderId>,
     pub exclude: BTreeSet<ProviderId>,  // failed this turn with a non-quota error
     pub now_ms: EpochMs,
+    pub vault_sealed: bool,             // Vault::state() != Unsealed (spec 04 §5), read by the runtime at route time
 }
+/// decide never returns `WaitUntil { at_ms }` with `at_ms ≤ req.now_ms`.
 pub enum RouteDecision {
     Use { provider: ProviderId, model: Option<String>, effort: Option<Effort>, sticky: bool },
     WaitUntil { at_ms: EpochMs, skipped: Vec<(ProviderId, SkipReason)> },
@@ -1625,8 +1862,9 @@ pub enum RouteDecision {
 }
 pub enum SkipReason {
     Disabled, Held, TermsNotAcknowledged, UnattendedNotAllowed, AuthRequired, KeyringLocked, VaultSealed,
-    Uncertified, Exhausted { resets_at_ms: EpochMs }, Backoff { until_ms: EpochMs },
-    ReserveReached { utilization: f64 }, MissingCapability, Excluded,
+    Uncertified, Exhausted { resets_at_ms: EpochMs /* provider blocked-until, §10.1 */ },
+    Backoff { until_ms: EpochMs /* provider blocked-until, §10.1 */ },
+    ReserveReached { utilization: f64, wake_at_ms: EpochMs /* §10.4 */ }, MissingCapability, Excluded,
 }
 
 /// The harnesses by id, built by the daemon from routing.toml.
@@ -1657,25 +1895,41 @@ for p in chain:
     skip Excluded            if p ∈ req.exclude
     skip Disabled            if !cfg[p].enabled
     skip Held                if p ∈ held                                              (§12.4)
-    skip TermsNotAcknowledged if cfg[p].kind is CLI and profile.terms_ack_at_ms is None   (§14.3)
+    skip TermsNotAcknowledged if cfg[p].kind is CLI and !(profile.terms_ack_at_ms is Some
+                                  and profile.terms_digest == TERMS_QUOTE_SETS[p].digest)   (§14.4; const table, so
+                                                                                             decide stays pure)
     skip UnattendedNotAllowed if unattended and !cfg[p].allow_unattended
     skip MissingCapability   if !caps[p] satisfies req.needs
-    st = effective_state(p, now)                              // §10.1, lazy expiry
-    skip Uncertified / AuthRequired / KeyringLocked / VaultSealed per st
-    skip Exhausted{resets}   if st == Exhausted
-    skip Backoff{until}      if st == Backoff
-    u = max utilization over p's windows (None if unknown)
-    skip ReserveReached      if u ≥ (unattended ? reserve_utilization : interactive_ceiling)
-    return Use{p, model = role.models[p] or cfg[p].models.default, effort = role.effort[p] or cfg[p].effort}
-times = [resets_at / backoff_until of skipped providers]
+    model = role.models[p] or cfg[p].models.default
+    st = effective_state(p, req.now_ms)                       // §10.1, lazy expiry of Exhausted and Backoff
+    skip Uncertified         if st == Uncertified
+                                or (cfg[p].kind is CLI and (profile.certified_version is None
+                                    or profile.certified_version != profile.cli_version
+                                    or profile.certified_binary_sha256 != profile.binary_sha256))
+                                or (cfg[p].kind is codex_cli and model ∉ profile.init_baseline.models)   (§6.5)
+    skip KeyringLocked       if profile.login_status == keyring_locked
+    skip AuthRequired        if st == AuthRequired
+                                or (cfg[p].kind is CLI and profile.login_status in (logged_out, unknown))
+    skip VaultSealed         if req.vault_sealed and profile.credential_handle is not None
+    skip Exhausted{resets_at_ms = blocked_until(p)}   if st == Exhausted
+    skip Backoff{until_ms = blocked_until(p)}         if st == Backoff
+    u = max active utilization over p's windows (§10.1; None if none is active)
+    skip ReserveReached{u, wake_at_ms}  if u ≥ (unattended ? reserve_utilization : interactive_ceiling)   (§10.4)
+    return Use{p, model, effort = role.effort[p] or cfg[p].effort}
+times = [s.resets_at_ms | s.until_ms | s.wake_at_ms for each skip of kind Exhausted, Backoff or ReserveReached]
+                                                          // all > req.now_ms by construction
 if times non-empty and defaults.on_all_exhausted == "sleep_until_earliest_reset": return WaitUntil{min(times)}
 if any VaultSealed: return WaitForUnseal
 if any AuthRequired/KeyringLocked: return WaitForLogin
 return NoEligibleProvider
 ```
 
-Ties do not exist (chain order). A busy provider (all slots taken) is still `Use`; the harness waits for a slot
-(§4.4 step 1). The runtime maps `WaitUntil` to `ctx.sleep_until("quota:{n}", at_ms)` and run status `waiting_quota`,
+The `TermsNotAcknowledged` line is the §14.4 enrollment predicate; §13 tribunal eligibility and Scheduled/Followup
+runs use it unchanged. A reserve skip is a deferral (§10.4): a chain whose providers are all reserve-skipped returns
+`WaitUntil{min wake_at_ms}`, not `NoEligibleProvider`.
+
+Ties do not exist (chain order). A busy provider (all slots taken, or its profile lock held by a login) is still
+`Use`; the harness waits for the slot and the lock (§4.4 step 1). The runtime maps `WaitUntil` to `ctx.sleep_until("quota:{n}", at_ms)` and run status `waiting_quota`,
 `WaitForUnseal` to `waiting_unseal`, `WaitForLogin` to `waiting_user` with a login notification, and
 `NoEligibleProvider` to a failed run with the skip list in the error (spec 12).
 
@@ -1705,9 +1959,12 @@ Spec 09's `providers hold <id>` and `POST /api/v1/providers/{id}/hold` (used aro
 call `Router::hold`. A held provider is skipped with `SkipReason::Held`; turns already running continue. `hold(id,
 true)` returns once no turn and no other vendor process of that provider holds a slot (§4.4 step 1), or
 `HoldError::Busy` after 60 s (spec 09 maps it to 409 `provider_busy`); the hold stays set either way until released.
-The hold set is in memory only, so a daemon restart releases every hold; a turn that then races an unfinished login
-fails at worst with `AuthRequired` and is re-routed (§12.3). A hold is not a status transition and writes no
-`provider_status` row.
+The hold set is in memory only and is a routing convenience, not the serialization guarantee. Serialization against
+a login comes from the §4.4 profile lock, which `providers login` holds exclusively for the whole vendor login
+(§14). `providers login` sets the hold first and takes the lock only after `hold(id, true)` returned, so the drain
+finishes before the lock is tried (§14 steps 2–3). A daemon restart therefore releases holds but not the lock: a turn routed to the provider during an
+unfinished login waits on the lock (§4.4 step 1) and never runs beside the vendor login. A hold is not a status
+transition and writes no `provider_status` row.
 
 ## 13. Tribunal transport
 
@@ -1716,7 +1973,11 @@ quorum; it is advisory and never approves anything (brief §7). This crate provi
 
 ```rust
 pub struct ReviewRequest { pub subject: ReviewSubject /* Plan | ApprovalIntent */, pub prompt: String,
-                           pub trigger: TriggerOrigin, pub deadline_ms: EpochMs }
+                           pub trigger: TriggerOrigin, pub deadline_ms: EpochMs,
+                           pub workspace_id: WorkspaceId, pub run_id: RunId,
+                           pub turn_no: u32 /* turn of the reviewed call or plan */,
+                           pub reviewers: Vec<ReviewerSlot> }
+pub struct ReviewerSlot { pub provider: ProviderId, pub turn_id: TurnId }
 pub struct ReviewVerdict { pub reviewer: ProviderId, pub verdict: ReviewDecision /* Approve | Reject | Abstain */,
                            pub confidence: Option<f64>, pub concerns: Vec<String>, pub summary: String,
                            pub usage: Usage, pub error: Option<ProviderErrorClass> }
@@ -1724,13 +1985,22 @@ pub async fn review(router: &Router, harnesses: &Harnesses, req: ReviewRequest, 
     -> Vec<ReviewVerdict>;
 ```
 
+- `review()` runs exactly `reviewers`; it does not read `routing.toml [tribunal].reviewers` itself (the runtime
+  builds the slots from that key or from spec 09's explicit provider list, spec 12). Each reviewer's `TurnRequest`
+  uses the request's `workspace_id`, `run_id` and `turn_no`, `turn_id = slot.turn_id`, `attempt = 0` and
+  `role = "tribunal"` (routing role only), so its scratch dir is unique (§4.1).
 - Each reviewer runs `execute_turn` with `tools = ToolExposure::None`, `session = Fresh`, and `output_schema` =
 
   ```json
-  {"type":"object","required":["verdict","summary","concerns"],"additionalProperties":false,
-   "properties":{"verdict":{"enum":["approve","reject","abstain"]},"confidence":{"type":"number","minimum":0,"maximum":1},
-                 "summary":{"type":"string","maxLength":2000},"concerns":{"type":"array","items":{"type":"string","maxLength":500},"maxItems":10}}}
+  {"type":"object","required":["verdict","confidence","summary","concerns"],"additionalProperties":false,
+   "properties":{"verdict":{"type":"string","enum":["approve","reject","abstain"]},
+                 "confidence":{"type":["number","null"]},"summary":{"type":"string"},
+                 "concerns":{"type":"array","items":{"type":"string"}}}}
   ```
+
+  This wire schema meets OpenAI strict Structured Outputs (all properties required, `additionalProperties:false`;
+  codex sends `--output-schema` strict by default). The local validator then enforces `confidence` in [0,1] or
+  null, `summary` ≤ 2000 chars, ≤ 10 concerns each ≤ 500 chars; any violation → `Abstain` with `ProtocolError`.
 
   Codex `--output-schema <file>` [research: codex Q6], agy `--json-schema` [research: agy recommendations]; Claude
   `--json-schema` only after P-CL-18 confirms it (§5.1); API providers: OpenAI-compatible `response_format` with the
@@ -1739,25 +2009,45 @@ pub async fn review(router: &Router, harnesses: &Harnesses, req: ReviewRequest, 
   API backend without `response_format`, or a vendor flag rejected at runtime): the schema is appended to the review
   prompt with the instruction "Reply with exactly one JSON object matching this schema and nothing else", and the
   final text is parsed leniently: strip one surrounding Markdown code fence if present, take the first balanced
-  top-level `{…}` object, parse it, then validate against the schema. Lowercased `verdict` strings and a missing
-  `confidence` are accepted.
+  top-level `{…}` object, parse it, then validate against the schema and the local validator. Lowercased `verdict`
+  strings are accepted, and a missing `confidence` is accepted as null.
 - Output that does not validate on any path → `Abstain` with `error = ProtocolError`.
 - `timeout` (routing.toml `[tribunal]`, default `"120s"`) is the deadline of each reviewer turn; a reviewer that
-  misses it is interrupted (`Graceful`) and returns `Abstain` with `error = Timeout`. `reviewers` and `quorum` are
-  read from the same table; spec 12's daromadar.toml keeps only `tribunal.enabled` and `tribunal.actions`.
+  misses it is interrupted (`Graceful`) and returns `Abstain` with `error = Timeout`. `reviewers` and `quorum` live
+  in the same table (the runtime reads them and passes the slots, above); spec 12's daromadar.toml keeps only
+  `tribunal.enabled` and `tribunal.actions`.
 - Tool-less gates: claude `tools == []`; agy `init.tools` equal to the certified tool-less baseline; codex: no MCP
   server configured and the §6.5 allowlist with `mcp_tool_call` removed (**Probe:** P-CL-11, P-CX-12, P-AG-15).
 - Eligibility per reviewer uses the router filters of §12.2 for that single provider (enabled, terms, unattended per
   the run's trigger, state, reserve); ineligible reviewers return `Abstain` with the skip reason. Reviewers share no
   context with each other; the subject content is marked untrusted data in the prompt (spec 12 renders it).
-- Tribunal turns count against quota and budgets like any turn and write `daromadar.turns` rows with
-  `role = "tribunal"` (spec 13).
+- Tribunal reviewer calls count against quota and budgets (one auxiliary reservation per reviewer, spec 12 §9.5).
+  They write no `daromadar.runs` or `daromadar.turns` rows (spec 12 D-10, spec 13). Their usage is one `llm_turns`
+  record each with `purpose = tribunal_review` (spec 08 §14.2).
 
 ## 14. Login, enrollment and terms acknowledgement
 
 `daromadar providers login <name>` (spec 09 owns the syntax) runs in the owner's terminal, not in the daemon, with
 `inherit_stdio = true`, the profile env of §4.1–§4.2 and cwd = the profile root. daromadar does not capture the
-vendor's output.
+vendor's output. The order is fixed (spec 09 §9.6 lists the same steps):
+
+1. Terms step (§14.4 steps 1–2) and, when the daemon is reachable, the acknowledgement (§14.4 step 3).
+2. When the daemon is reachable, hold the provider (`POST /api/v1/providers/{id}/hold {"hold":true}`, §12.4). This
+   stops new turns and waits for in-flight turns and other vendor processes of the provider to finish. Each of them
+   releases its profile lock before its slot (§4.4 step 9), so once the hold returns no process of this daemon holds
+   the lock. 409 `provider_busy` (still busy after 60 s) releases the hold and aborts with CONFLICT (spec 09 exit 6).
+   When the daemon is unreachable this step is skipped.
+3. Take `<data>/run/provider-<name>.lock` exclusively with `try_lock` (no wait; §4.4 step 1), whether or not the
+   daemon is reachable. `WouldBlock` (another login, a second daemon instance, or a vendor process the hold does not
+   cover) releases the hold and aborts with CONFLICT (spec 09 exit 6, "provider profile in use").
+4. Spawn the vendor login and wait for it. The login child runs in the CLI's foreground process group, so terminal
+   Ctrl-C reaches both.
+5. Release the profile lock, then the hold (`{"hold":false}`; also on every abort and error path after step 2).
+6. The §14.4 refresh and `self_test(Canary)`.
+
+The hold comes before the lock on purpose. Taken the other way round, any in-flight claude or agy turn holds the
+lock shared and the `try_lock` fails at once; and a turn that already holds its slot when the CLI wins the lock
+polls the lock while keeping the slot (§4.4 step 1), so the hold's drain can never finish.
 
 ### 14.1 Claude
 
@@ -1775,11 +2065,19 @@ vendor's output.
 
 ### 14.2 Codex
 
+Every command below runs with `CODEX_HOME=<data>/providers/codex/home` (§6.1 rule).
+
 - `subscription`: `codex login --device-auth -c cli_auth_credentials_store="file"` (device code must be enabled in
-  ChatGPT security settings [research: codex Q8b]); fallback `codex login` (browser).
-- `api_key`: `codex login --with-api-key` reading the key from stdin (local help); the CLI prompts the owner without
-  echo and pipes the key straight to codex; daromadar does not store it.
-- Status: `codex login status` (output and exit codes **Probe:** P-CX-11).
+  ChatGPT security settings [research: codex Q8b]); fallback `codex login -c cli_auth_credentials_store="file"`
+  (browser).
+- `api_key`: `codex login --with-api-key -c cli_auth_credentials_store="file"` reading the key from stdin (local
+  help); the CLI prompts the owner without echo and pipes the key straight to codex; daromadar does not store it.
+- Status: `codex login status -c cli_auth_credentials_store="file"`. Mapping from the pinned `login.rs`: output goes
+  to stderr only; exit 0 = logged in, with the method read from the text ("Logged in using ChatGPT" → subscription,
+  "API key configured" → `api_key`); exit 1 with "Not logged in" → `LoggedOut`; any other exit 1 → `Unknown`. The
+  stderr text is parsed in memory and never written to `stderr.log`, `login_detail` or audit, because the API-key
+  line contains the first 8 and last 5 key characters. **Probe:** P-CX-11 confirms this mapping and dedicated-home
+  enrollment.
 
 ### 14.3 Antigravity
 
@@ -1820,7 +2118,8 @@ Terms step of `providers login <name>` (before the vendor login is spawned; spec
 When this spec's quoted text changes in a release, `quote_set_version` is incremented, `terms_digest` no longer
 matches and the provider is skipped (`TermsNotAcknowledged`) until re-acknowledged with `daromadar providers terms
 <id> --accept` (spec 09, steps 1–3 without a new login). The same rule applies to all three CLI providers. Spec 09
-§9.6 holds the provider (§12.4) around the vendor login. After login the CLI asks the daemon to refresh status
+§9.6 holds the provider (§12.4) first and then takes the exclusive profile lock, in the order of §14 steps 2–5. After
+login the CLI asks the daemon to refresh status
 (`POST /api/v1/providers/{id}/refresh`, spec 09) and runs `self_test(Canary)`; a login-state or `auth_mode` change
 is audited as spec 08's `provider.login_changed` (sys scope, same transaction as the `provider_profiles` update;
 `state` per spec 08: `LoggedIn` → `logged_in`, `LoggedOut` → `logged_out`, `KeyringLocked` → `keyring_locked`,
@@ -1974,7 +2273,7 @@ Each probe runs against the installed binary with the exact recipe of this spec,
 `meta.toml` (spec 11 §9: `probe`, `cli`, `cli_version`, `captured_on`, `recipe_sha256`, `synthetic`, `source`,
 `scrub_version`; `cargo xtask fixtures check` rejects a fixture without it), and the fast-tier tests replay it. Every id below is a registry entry or alias in
 spec 11's `xtask/probes.toml` (build step P; ids without an alias are entries under their own id, spec 11 §3.2);
-P-CX-13 is new in this revision.
+P-CX-14 and P-AG-17 are new in this revision.
 
 | id | question |
 |---|---|
@@ -1997,26 +2296,27 @@ P-CX-13 is new in this revision.
 | P-CL-17 | `--effort <level>` accepted in `-p` mode; which levels; how it shows in `system/init` or `result` |
 | P-CL-18 | `--json-schema <schema>` accepted in `-p` stream-json mode; field carrying the structured output (with P-CL-11) |
 | P-SYS-01 | macOS `sysctl -n kern.boottime`, `ps -o lstart= -p`, `ps -o comm= -p` output formats; Linux `/proc/<pid>/stat` starttime and `/proc/<pid>/exe` for a vendor CLI started through a script wrapper |
-| P-CX-01 | Native tool inventory under the recipe (attempt shell, apply_patch, web search, view_image, file reads) |
+| P-CX-01 | Native tool inventory under the recipe (attempt shell, apply_patch, web search, view_image, file reads); code-mode `exec` attempt: does a cell emit any JSONL item, and can it read a canary file outside the turn dir or open a network connection |
 | P-CX-02 | Read access under `-s read-only` + `sandbox_mode`: can any native path read files outside the turn dir? |
-| P-CX-03 | `--strict-config` with an unknown `-c` key; `codex features list` output format under `-c` overrides |
+| P-CX-03 | `codex --strict-config -c <unknown_key>=1 features list` exit status, and whether `codex exec --strict-config --ignore-user-config -c <unknown_key>=1 -` with empty stdin fails at config load, before any network request or quota use. Answers whether `--strict-config` covers `-c` overrides or only `config.toml`. Also: `codex --strict-config features list <lockdown -c list>` output format under `-c` overrides, and whether it needs auth |
 | P-CX-04 | Do exec-level `-s`/`-C` apply to `resume`; `sandbox_mode` key effective |
 | P-CX-05 | `thread.started.thread_id` accepted by `codex exec resume`; resume from another cwd |
 | P-CX-06 | `turn.completed.usage` per turn or cumulative after resume; `input_tokens` inclusive of `cached_input_tokens`? `output_tokens` inclusive of `reasoning_output_tokens`? |
 | P-CX-07 | Usage-limit / rate-limit / unauthorized / context-window error texts, any reset time in them |
 | P-CX-08 | SIGINT / SIGTERM behaviour and exit codes |
-| P-CX-09 | Config keys for developer instructions and reasoning effort in `exec` |
+| P-CX-09 | `developer_instructions` and `model_reasoning_effort` take effect in `exec` (§6.3) |
 | P-CX-10 | `default_tools_approval_mode="approve"` + `approval_policy="never"` runs daromadar tools; MCP revision (expect 2025-06-18 [research: mcp Q1b]) |
-| P-CX-11 | `codex login status` output and exit codes; device auth into a dedicated `CODEX_HOME` with `cli_auth_credentials_store="file"` |
+| P-CX-11 | Confirm the §14.2 `codex login status -c cli_auth_credentials_store="file"` mapping (stderr text, exit codes) and device-auth enrollment into the dedicated `CODEX_HOME`; `login status` and `app-server` with the file store both find the login in `<data>/providers/codex/home/auth.json`; no macOS Keychain item is created during login, status or the app-server probe |
 | P-CX-12 | Tool-less `--output-schema` turn with no MCP servers |
-| P-CX-13 | `codex app-server` quota probe (§6.8): required JSON-RPC handshake; `account/rateLimits/read` response under subscription auth in the dedicated `CODEX_HOME` (windows populated, `resetsAt` seconds); no thread or turn created, no quota spent; exit after stdin close |
+| P-CX-13 | `codex app-server` quota probe (§6.8): `initialize`/`initialized` handshake accepted with `codexHome` equal to the dedicated home; `account/rateLimits/read` response under subscription auth in the dedicated `CODEX_HOME` (windows populated, `resetsAt` seconds); no thread or turn created, no quota spent; clean exit after stdin close |
+| P-CX-14 | Effective model catalog for the dedicated `CODEX_HOME`: (1) does `codex debug models` (without `--bundled`) refresh the catalog remotely, and which `tool_mode` does it give for each subscription model; (2) does `-c model_catalog_json=<file>` with `tool_mode` removed (and `apply_patch_tool_type` / `shell_type` changed) take effect for ChatGPT-plan models under `--ignore-user-config`; (3) under the full §6.1 recipe with the pinned code-mode model, prompt the model to use the code-mode executor to run a host shell command, read a canary file outside the turn dir, write a file and open a network socket: record whether any succeeds, and whether the executor calls and any MCP calls nested in them appear as `item.*` JSONL events or are dropped by the mapper. Codex stays `uncertified` until this passes |
 | P-AG-01 | `HOME` override: settings, mcp_config and keychain lookup; is the macOS Keychain item shared with the owner's own agy? |
 | P-AG-02 | Login path (`agy` TUI vs `agy acp --login`) that `agy -p` under the profile `HOME` accepts |
 | P-AG-03 | `init.tools` content; eager tools appear as `mcp_daromadar_<tool>` |
 | P-AG-04 | Eager tools work with `read_file(*)` denied; lazy `call_mcp_tool` path under strict permissions |
-| P-AG-05 | Does `toolPermission: "strict"` soft-deny allowlisted MCP calls in headless mode? |
-| P-AG-06 | `agentMode: "default"` via `--settings` → `init.permission_mode == "request-review"` |
-| P-AG-07 | hooks.json schema; static `PreToolUse` deny matcher blocks built-ins |
+| P-AG-05 | Confirm `toolPermission: "strict"` soft-deny of allowlisted MCP calls headless (expected; then the recipe switches to `request-review`, §7.3) |
+| P-AG-06 | `agentMode: ""` via `--settings` → `init.permission_mode == "request-review"` (not Auto) |
+| P-AG-07 | One `-p` turn under the recipe with the `type: command` hook and matcher `.*` (§7.3), recording: (a) the hook fires for a built-in (`run_command`/`view_file`) and for `mcp_daromadar_<tool>`; (b) the exact stdin JSON, including `toolCall.name`, `toolCall.args` and the server-name key of a `call_mcp_tool` call; (c) stdout `{"decision":"deny"}` blocks the tool, and what step_update/stderr follows; (d) stdout `{"decision":"allow"}` lets the daromadar MCP call proceed under the §7.3 `toolPermission` + `mcp(daromadar/*)` and does not override a settings deny rule; (e) behaviour when the hook exits non-zero, prints invalid JSON, or exceeds its timeout (fail-open vs fail-closed). If it fails open, agy stays `uncertified` until a layer that fails closed is found, and the step watch remains the only backstop |
 | P-AG-08 | Soft-deny stderr notice format |
 | P-AG-09 | `.agents/mcp_config.json` in the turn dir is loaded; global servers not loaded under the profile `HOME`; MCP revision negotiated |
 | P-AG-10 | Quota error strings; `/usage --output-format json` shape and reset timestamps |
@@ -2026,8 +2326,9 @@ P-CX-13 is new in this revision.
 | P-AG-14 | `AGY_CLI_DISABLE_AUTO_UPDATE=true` honoured |
 | P-AG-15 | Tool-less `--json-schema` turn: `init.tools`, `structured_output` |
 | P-AG-16 | Error text when the keyring is locked (daemon under launchd before login) |
-| P-API-01 | Anthropic Messages wire: endpoint, headers, SSE events, usage fields and semantics, stop reasons, 429/529, `retry-after`, prompt caching |
-| P-API-02 | OpenAI Chat Completions wire: streamed `tool_calls`, `stream_options.include_usage`, usage fields |
+| P-AG-17 | In one throwaway `-p --output-format stream-json` turn under the recipe, the raw `step_update` lines: fields top-level or nested under `step_update` (§7.5 parse path), and on which `step_type` a `subagent_info` payload appears when the model is asked to delegate to a subagent |
+| P-API-01 | Anthropic Messages wire: endpoint, headers, SSE events, usage fields and semantics, stop reasons, 429/529, `retry-after`, prompt caching. With a live key and the owner's spend opt-in, one two-round tool turn: record the exact request-2 message array the vendor accepts (an assistant message with `text` + `tool_use` blocks, then one user message with all `tool_result` blocks) and the error returned when the assistant turn is omitted; both saved as fixtures under `testdata/probes/api/` |
+| P-API-02 | OpenAI Chat Completions wire: streamed `tool_calls`, `stream_options.include_usage`, usage fields. With a live key and the owner's spend opt-in, one two-round tool turn: record the exact request-2 message array accepted (an assistant message with `tool_calls`, then one `tool` message per call) and the error returned when the assistant turn is omitted; both saved under `testdata/probes/api/` |
 | P-API-03 | Ollama `/v1`: streamed tool calls, usage chunk |
 | P-API-04 | Gemini OpenAI-compatible endpoint: base URL, tool calls, usage, JSON Schema subset |
 | P-API-05 | `response_format` JSON-schema support per OpenAI-compatible backend |
@@ -2056,12 +2357,15 @@ Fast tier (`cargo nextest run -p daromadar-providers --lib`; no network, no real
     `codex_turn_todo_list_allowed.jsonl`, `codex_tool_less_mcp_tool_call_violation.jsonl`,
     `codex_turn_failed_usage_limit.jsonl`, `codex_turn_failed_unauthorized.jsonl`, `codex_error_then_completed.jsonl`,
     `codex_resume_turn.jsonl`, `codex_exit_without_completion.jsonl`, `codex_tool_less_structured.jsonl`,
-    `codex_features_list.txt`, `codex_login_status_ok.txt`, `codex_login_status_none.txt`, `codex_version.txt`,
+    `codex_turn_all_zero_usage.jsonl`, `codex_features_list.txt`, `codex_login_status_ok.txt`,
+    `codex_login_status_apikey.txt`, `codex_login_status_none.txt`, `codex_version.txt`,
     `codex_app_server_rate_limits.jsonl` (handshake + one `account/rateLimits/read` response),
     `codex_app_server_rate_limit_reached.jsonl`
   - agy: `agy_init_ok.jsonl`, `agy_init_wrong_permission_mode.jsonl`, `agy_init_unknown_tool.jsonl`,
     `agy_turn_mcp_eager.jsonl`, `agy_turn_mcp_lazy_call_mcp_tool.jsonl`, `agy_turn_native_tool_attempt.jsonl`,
-    `agy_turn_subagent_step.jsonl`, `agy_turn_unknown_step_type.jsonl`,
+    `agy_turn_subagent_step.jsonl` (`subagent_info` under `step_type: "tool"`), `agy_turn_unknown_step_type.jsonl`,
+    `agy_turn_flat_step_fields.jsonl` (top-level fields, no `step_update` object), `agy_hook_stdin_*.json`
+    (P-AG-07 captures),
     `agy_softdeny_stderr.txt`, `agy_softdeny_own_tool_stderr.txt`, `agy_result_error_quota.jsonl`,
     `agy_auth_required_stderr.txt`, `agy_keyring_locked_stderr.txt`, `agy_usage.json`, `agy_print_timeout.jsonl`,
     `agy_interrupted.jsonl`, `agy_resume_cumulative_usage.jsonl`, `agy_tool_less_structured.jsonl`
@@ -2078,9 +2382,27 @@ Fast tier (`cargo nextest run -p daromadar-providers --lib`; no network, no real
   configured; generated `mcp.json`, `settings.json`, `agy-settings.json`, `.agents/mcp_config.json`,
   `.agents/hooks.json` byte-exact against spec 16 §4.4 (timeouts 600 000 ms / 600 s, codex
   `tool_timeout_sec=600`, `startup_timeout_sec=30`; a non-default `mcp.client_timeout` changes all three);
-  token-bearing files written 0600 and removed at turn end; the agy hook matcher excludes `mcp_daromadar_*` and
-  `call_mcp_tool`, and a `call_mcp_tool` step naming another server is a violation; codex resume argv and agy
-  `--conversation` appear only with `resume = true`.
+  token-bearing files written 0600 and removed at turn end; hooks.json golden is the single `type: command` entry of
+  §7.3 (an executable path with a space or shell metacharacter → `ConfigDrift`); `hook::decide` table test:
+  `mcp_daromadar_x` → allow; `call_mcp_tool` with server `daromadar` → allow; `call_mcp_tool` with another server,
+  missing args, or unknown key → deny; `run_command`, `view_file`, `search_web`, `invoke_subagent` → deny; garbage
+  stdin → deny; output is always exactly one line and the exit code 0; a `call_mcp_tool` step naming another server
+  that ran is a violation; agy settings golden has `"agentMode": ""` and `"toolPermission": "strict"` (or
+  `"request-review"` once `confirmed_flags` records P-AG-05); codex resume argv and agy `--conversation` appear only
+  with `resume = true`; codex fresh and resume argv both carry `-m <model>` (and `--output-schema` when set), and
+  every codex argv (turn, `features list`, `login*`, `login status`, `app-server`) carries
+  `-c cli_auth_credentials_store="file"` and `features.multi_agent_v2=false` where the lockdown list applies; a
+  per-call scratch dir path contains the `turn_id`, and two auxiliary calls with the same `(run_id, turn_no,
+  attempt = 0)` get distinct dirs.
+- Codex self-test (Static): argv is `codex --strict-config features list <lockdown -c list>` (never
+  `--ignore-user-config`), cwd a fresh empty dir under `<data>/run/selftest-<id>/`; a `CODEX_HOME` listing with
+  `config.toml`, `AGENTS.md`, `skills/`, `rules/` or a `*.config.toml` → `ConfigDrift` before any spawn; an entry
+  outside the allowlist → `ConfigDrift`; an unknown feature name → `ConfigDrift`; the unknown-key run exiting 0 →
+  failure (or, after a P-CX-03 negative, the compiled key allowlist refuses a misspelled key); a certified model
+  whose catalog `tool_mode` is `code_mode_only` → failure `code_mode_active`, and then the router skips codex as
+  `Uncertified` (as `Disabled` with `enabled = false`), for both a turn `Use` and tribunal eligibility (the
+  uncertified-gate tests spec 11 runs if PX-9 is refuted, §6.5); the self-test takes the codex slot
+  and the exclusive profile lock; `SelfTestReport.self_test_id` equals the id returned to the caller.
 - Claude probe-gated flags: default argv contains none of `--no-chrome`, `--effort`, `--json-schema`; each appears
   only when `init_baseline.confirmed_flags` lists it; tool-less turn without P-CL-18 uses the prompt fallback.
 - Gates: claude and agy gate pass/fail matrix from fixtures; prompt not written when the gate fails before input;
@@ -2088,27 +2410,60 @@ Fast tier (`cargo nextest run -p daromadar-providers --lib`; no network, no real
   codex allowlist: every known native item type, an unknown item type, a missing type and a foreign MCP server each
   give `LockdownViolation` and one `provider.lockdown_violation` with `phase = mid_stream` (violation
   `native_item:<type>`); an init-gate failure gives one with `phase = init_gate`; `agent_message`, `reasoning`, `todo_list`,
-  `error` and a daromadar `mcp_tool_call` pass; agy `subagent_info` and an unknown step type each give a violation.
+  `error` and a daromadar `mcp_tool_call` pass; an agy `step_update` carrying `subagent_info` under
+  `step_type: "tool"` (an allowlisted type), `step_type: "subagent_info"`, and an unknown step type each give a
+  violation; a fixture with top-level fields (no `step_update` object) is a violation; an agy init whose
+  `permission_mode` is not `request-review` fails the gate.
 - Boot reaper (`FakeProcessInspector`): different boot id → file deleted, no signal; pid absent → no signal; start
   time differs (pid reused) → no signal; exe differs → no signal; full match → SIGTERM then SIGKILL after
   `kill_grace` if still alive; unparsable or old-format `child.pid` → deleted, no signal.
-- Filesystem seam: no `TurnDir` call made by any code path of this crate reads under `<data>/providers/`
-  (`MemTurnDir` records every call and fails the test on such a read).
+- Filesystem seam: no `TurnDir` call made by any code path of this crate reads file contents under
+  `<data>/providers/`; the only call touching that tree besides `ensure_dir` is `codex_home_entries` on the codex
+  home, from the codex self-test (`MemTurnDir` records every call and fails the test otherwise).
 - Audit strings: every event this crate causes uses a string from the §16 table (asserted against spec 08's
   registry constant); none of the unused names listed under §16 is emitted.
-- Usage: per-vendor conversion tables; delta rule with/without prior snapshot; counter reset; claude no-result path;
-  zeroed error-result usage stored as `Unavailable`; API per-request summation; raw object preserved.
+- Usage: per-vendor conversion tables and per-field `UsageScope`; rule 2: `Resume` with a matching snapshot →
+  `Derived` delta (claude cost and agy fields included); `Fresh` → `Reported`; `Resume` with `None`, a snapshot of
+  another session, or a decreased field → current value, `Derived`, `Warning{UsageCounterReset}`; claude token
+  fields are never differenced (`PerProcess`) while P-CL-05 is unconfirmed; codex fields are never differenced;
+  `TurnReceipt.usage_snapshot` and `VendorSessionRef.usage_snapshot` are filled exactly when a provider field is
+  `CumulativeSession`; claude no-result path; zeroed error-result usage and an all-zero codex `turn.completed.usage`
+  stored as `Unavailable`; API per-request summation; raw object preserved.
 - Rate limits: claude `resetsAt` seconds/ms heuristic; utilization percent heuristic; overage treated as exhausted
   unless `allow_overage`; codex/agy error-text tables; agy `/usage` parsing; API `retry-after` ≤ 60 retried once.
 - Codex quota probe (§6.8): with `quota_probe = "none"` no `codex app-server` spawn ever happens; with
-  `"app_server"`: the probe sends exactly the handshake and one `account/rateLimits/read`, window/utilization/reset
-  mapping per fixture, `rateLimitReachedType` → `Rejected`; the probe waits for the codex slot while a codex turn
-  holds it; a failed probe leaves the error-text path in force.
-- Quota state machine: every cell of §10.3; lazy expiry; unknown-reset cooldown doubling and cap; reset after success.
+  `"app_server"`: argv is `codex app-server --listen stdio:// -c cli_auth_credentials_store="file"`; the probe sends
+  exactly `initialize`, `initialized` and one `account/rateLimits/read` (no `jsonrpc` field), in that order, and
+  closes stdin only after the response with the same id; a `result.codexHome` different from the profile home is a
+  handshake error (no observation); window/utilization/reset mapping per fixture, `rateLimitReachedType` →
+  `Rejected`; the probe waits for the codex slot while a codex turn holds it; a failed probe leaves the error-text
+  path in force.
+- Codex login status (§14.2): exit 0 + "Logged in using ChatGPT" → `LoggedIn{method: subscription}`; exit 0 + "API
+  key configured" → API key; exit 1 + "Not logged in" → `LoggedOut`; other exit 1 → `Unknown`; the fixture's key
+  fragment never appears in `stderr.log`, `login_detail` or any audit payload.
+- Env-var secrets (§5.2, §7.2): with a `UseGate` double that fails with `AuditUnavailable`, no child
+  process is started (`ScriptedSpawner` records zero spawns), `execute_turn` returns `Err` with detail
+  `vault_use_denied:audit_unavailable`, and no spawn without the variable or with another auth mode follows.
+- Quota state machine: every cell of §10.3; lazy expiry of Exhausted and Backoff; a Backoff row read as Available
+  keeps `consecutive_failures`; unknown-reset cooldown doubling and cap; reset after success.
 - Router: table-driven cases for every `SkipReason`; sticky ordering; attended vs unattended reserve; `WaitUntil` =
   min of resets; `WaitForUnseal`, `WaitForLogin`, `NoEligibleProvider`; `terms_digest` mismatch skips; a held
   provider is skipped with `Held`; `hold(id, true)` resolves after the running turn ends and returns `Busy` at 60 s
-  on the simulated clock.
+  on the simulated clock. Also: a Backoff row with `backoff_until_ms ≤ now` routes `Use` and never yields
+  `WaitUntil{at_ms ≤ now}`; a Warning row whose `resets_at_ms ≤ now` does not trigger `ReserveReached`; an
+  Exhausted row lazily expired keeps none of its utilization; a chain fully reserve-skipped returns
+  `WaitUntil{min wake_at_ms}`, not `NoEligibleProvider`; a provider with two Exhausted windows reports
+  `blocked_until = max` of the two; `vault_sealed = true` with a `credential_handle` skips `VaultSealed` and returns
+  `WaitForUnseal`; `login_status = keyring_locked` skips `KeyringLocked`; `certified_version != cli_version` skips
+  `Uncertified`; `terms_digest` that differs from `TERMS_QUOTE_SETS` skips `TermsNotAcknowledged`; a codex model not
+  in `init_baseline.models` skips `Uncertified`; property: no `WaitUntil{at_ms}` with `at_ms ≤ req.now_ms`.
+- Profile lock (`MemProfileLocks`, FakeClock, plus a real temp-dir lock in the `system`-module test): a codex
+  turn/`login status`/quota probe waits while another process holds the exclusive lock and returns `Busy` after
+  `slot_wait`; two claude turns with `max_concurrent_turns = 2` share the lock; a second `providers login` while one
+  runs exits 6; a `providers login` started while a claude turn is in flight sets the hold, waits for the turn to
+  end, then takes the exclusive lock and succeeds (no exit 6); a hold that returns `Busy` at 60 s releases the hold
+  and exits 6 without taking the lock; a `WouldBlock` after the hold releases the hold; a daemon restarted mid-login does not spawn codex until the login CLI releases the lock; the lock and
+  slot are released only after the child is reaped; the boot reaper finishes before the first `route()`.
 - Failover: every row of §12.3 with a scripted runtime double; transient retries then exclude; `SessionUnavailable`
   → one `Replay` retry; no failover on `Interrupted`.
 - Resume verdict: each of the ten conditions (0–9) toggled individually; condition 0 for `sessions.resume = false`
@@ -2123,14 +2478,28 @@ Fast tier (`cargo nextest run -p daromadar-providers --lib`; no network, no real
   `AskedUser`; status `VaultSealed` and a `TurnSignal.paused` flip both stop the loop; `max_model_requests`; invalid
   JSON or non-object arguments answered without dispatch; a 3xx → `ProtocolError`; vault sealed →
   `Err(VaultSealed)`; auth injected only as `AuthInjection { handle, scheme }` (request headers contain no key).
-- Tribunal: structured path per provider; prompt fallback parses a fenced JSON reply, a reply with leading prose,
-  and rejects a non-matching object as `Abstain{ProtocolError}`; reviewer past `tribunal.timeout` → `Abstain`
-  with `Timeout`.
+  Also: (1) a two-call, two-round turn per backend whose scripted HTTP double asserts request 2 contains the
+  assistant turn with both call ids followed by the results in the required grouping (Anthropic: one user message,
+  two `tool_result` blocks; OpenAI: two `tool` messages), including a call with invalid JSON arguments that still
+  appears with its id and an `is_error` result; (2) Replay rendering of the recorded `transcript_items` gives
+  byte-identical messages, and a `ToolResult` without its `ToolCall` (or the reverse) fails `render()` with
+  `ProtocolError` before any request; (3) owner cancel while the SSE body is still open (the double holds the stream
+  open on the simulated clock) drops the stream, dispatches nothing and ends `Interrupted`; (4) the `RunHolder` handed
+  to the adapter equals the `TurnRequest`'s run/turn/attempt (`ModelHttpRequest.run`); a body over
+  `max_response_bytes` → `ProtocolError` "response too large"; `StreamAborted` before any tool call → retry path,
+  after a parsed tool call → `ProtocolError`.
+- Tribunal: structured path per provider; the wire schema has every property in `required` and
+  `additionalProperties:false`; the local validator rejects `confidence` 1.5, a 2001-char summary, 11 concerns or a
+  501-char concern as `Abstain{ProtocolError}`; prompt fallback parses a fenced JSON reply, a reply with leading
+  prose, accepts a missing `confidence` as null, and rejects a non-matching object as `Abstain{ProtocolError}`;
+  reviewer past `tribunal.timeout` → `Abstain` with `Timeout`; `review()` runs exactly `ReviewRequest.reviewers`
+  (never reads `[tribunal].reviewers`), and each reviewer `TurnRequest` has `attempt = 0`, `turn_id = slot.turn_id`
+  and the request's `run_id` / `turn_no`.
 - routing.toml: valid example parses; each validation rule has a failing case; unknown key rejected; every removed
   name of §11 (`mcp_tool_timeout_ms`, `turn_timeout_ms`, `tribunal.timeout_ms`, …) is rejected with its replacement
   in the error; `"30m"`/`"1800s"` parse equal, `"30"` and `"30 min"` are errors; codex `max_concurrent_turns = 2`
-  and `quota_probe = "app_server"` with `auth = "api_key"` are errors; a `ProviderId` outside the spec 13 pattern
-  (`api:Foo`, `api:`) is rejected.
+  and `quota_probe = "app_server"` with `auth = "api_key"` are errors; a `codex_cli` with an empty
+  `models.default` is an error; a `ProviderId` outside the spec 13 pattern (`api:Foo`, `api:`) is rejected.
 - Version/certification: version change → `provider.version_changed` + `uncertified` → canary pass →
   `provider.self_test{passed: true}` + `provider.version_certified` → certified; failing canary →
   `provider.self_test{passed: false}` and no `version_certified`; `on_version_change = "disable"`; a login change →
@@ -2194,8 +2563,12 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
 3. `daromadar-providers` depends on `daromadar-types` only (plus external crates): no HTTP client, no egress, no
    tools, no otel, no tijori. `ModelHttpClient` is injected; the daemon adapts `daromadar-egress` with spec 06's
    `EgressPurpose::Provider { provider, origins, run }` allowing exactly the provider's configured API origin
-   (a loopback Ollama origin additionally needs the operator allowlist). `ModelHttpRequest` carries `workspace_id`
-   and `run_id`, and `AuthInjection { handle, scheme: Bearer | Header{name} }` maps 1:1 onto spec 06's `VaultAuth`.
+   (a loopback Ollama origin additionally needs the operator allowlist). `ModelHttpRequest` carries `workspace_id`,
+   `run: Option<RunAttemptRef>` (daromadar-types; the daemon builds spec 06's `RunHolder{run_id, turn_id, attempt}`
+   from it) and `max_response_bytes`, and `AuthInjection { handle, scheme: Bearer | Header{name} }` maps onto spec
+   06's `VaultHeaderSpec { handle, header, scheme }` (Bearer → (`authorization`, `HeaderScheme::Bearer`);
+   `Header{name}` → (`name`, `HeaderScheme::Raw`)). The adapter calls `HttpClient::execute_streaming`; each `send`
+   is one fresh, individually authorised connection that is never reused for another turn, run or provider.
 4. Provider status and profile persistence through `ProviderStateStore` in this crate, the only trait over those
    tables, implemented by `daromadar-store-pg` (edge store-pg → providers). Both tables are per installation (no
    `workspace_id`); column sets and CHECK values are fixed in §4.10 and §10.1 for spec 13. The `provider_profiles`
@@ -2214,15 +2587,25 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
    is unverified) and passed by env var for codex.
 8. Codex runs with `--ignore-user-config --ignore-rules --strict-config` and every setting as `-c`, plus
    `history.persistence="none"`, `approvals_reviewer="user"`, `sandbox_mode="read-only"`,
-   `cli_auth_credentials_store="file"`; the system prompt is a delimited stdin preamble until P-CX-09.
-9. agy mode pinned through settings `agentMode: "default"` (the `--mode` flag offers no `default` in 1.5.18); daromadar
-   tools declared `eager`; `--sandbox` and `--print-timeout` passed; static hooks.json generated from the certified
-   tool baseline, denying every tool except `mcp_daromadar_*` and `call_mcp_tool` (brief §7 keeps the lazy path
-   working; spec 16 §4.4); the step watch rejects a `call_mcp_tool` to any server other than `daromadar`.
+   `features.multi_agent_v2=false`, `cli_auth_credentials_store="file"` (the last on every codex process, logins and
+   `app-server` included); the system prompt is a delimited stdin preamble until P-CX-09 confirms
+   `developer_instructions`. Every turn pins its model with `-m` (non-empty `models.default`, certified in
+   `init_baseline.models` with its catalog `tool_mode`); a code-mode model is not certifiable until P-CX-14. The
+   self-test lists the codex `CODEX_HOME` entries (names only) and fails on `config.toml`, `AGENTS.md`, `skills/`,
+   `rules/` or any entry outside the vendor allowlist; `features list` runs as `codex --strict-config features list`
+   (it has no `--ignore-user-config`).
+9. agy mode pinned through settings `agentMode: ""` (the schema's Default value; `"default"` is not in the enum and
+   the `--mode` flag offers no default in 1.5.18); daromadar tools declared `eager`; `--sandbox` and
+   `--print-timeout` passed; `toolPermission: "strict"` (brief §7) until P-AG-05, then `request-review`; a
+   `type: command` PreToolUse hook (`daromadar provider-hook agy-pre-tool-use`, matcher `.*`, decision made by the
+   pure `hook::decide`) that allows only `mcp_daromadar_*` and `call_mcp_tool` to server `daromadar` (brief §7 keeps
+   the lazy path working; spec 16 §4.4); the step watch still rejects a `call_mcp_tool` to any server other than
+   `daromadar`.
 10. Lockdown failure → provider `uncertified` until a self-test passes; canary self-test on enrollment and version
     change; `on_version_change = "self_test"` default. The Codex stream watch and the agy step watch are allowlists
     that fail closed (Codex items: `agent_message`, `reasoning`, daromadar `mcp_tool_call`, `todo_list`, `error`;
-    agy steps: `user_input`, `agent_response`, `checkpoint`, daromadar `tool`); `subagent_info` is a violation.
+    agy steps: `user_input`, `agent_response`, `checkpoint`, daromadar `tool`, read from the nested `step_update`
+    object); any step carrying `subagent_info` is a violation.
 11. One usage type, `daromadar_types::usage::Usage` (name per spec 00 §15.3, declaration per spec 08 §13.3; the
     earlier `TurnUsage` name is gone), with per-field `UsageField{value, source}` and GenAI-style names
     (`cache_read_input_tokens`, `cache_write_input_tokens`, `reasoning_output_tokens`); this spec owns the
@@ -2236,7 +2619,9 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
 14. Reserve applies to unattended triggers (`Scheduled`, `Followup`); attended runs use `interactive_ceiling`.
 15. Shipped `routing.toml` template: the three CLI providers `enabled = true`, `allow_unattended = false` (sheet
     B5); API providers `enabled = false`; a provider is routable only after login, certification and terms
-    acknowledgement.
+    acknowledgement. Exception: if P-CX-14 (PX-9) is refuted, codex ships `enabled = false` and `uncertified`
+    (§6.5). Spec 11 §3.8/§3.10 then swaps its live M6/M8 rows for uncertified-gate tests, and the owner is asked
+    at that point.
 16. Terms acknowledgement with `terms_digest` and `quote_set_version` applies to all three CLI providers; typed
     `I accept` (or `--accept-terms` off a TTY) through `POST /api/v1/providers/{id}/terms-ack`; text changes require
     re-acknowledgement.
@@ -2257,7 +2642,11 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     This crate has no retention key: the earlier `providers.raw_stream_retention_days` is dropped and not renamed
     to a `providers.raw_stream_retention` unit string, so the same files never have two retention rules (spec 10
     already states `retention.run_scratch` for them).
-22. Tribunal verdict JSON schema of §13; invalid reviewer output = `Abstain`. Reviewers, quorum and
+22. Tribunal verdict JSON schema of §13, written to meet OpenAI strict Structured Outputs (all four properties
+    required, `confidence` nullable, no length keywords on the wire) with the ranges enforced by a local validator;
+    invalid reviewer output = `Abstain`. `ReviewRequest` carries `workspace_id`, `run_id`, `turn_no` and explicit
+    `reviewers: Vec<ReviewerSlot>`; reviewer calls are auxiliary (`attempt = 0`, own `turn_id`, no `runs`/`turns`
+    rows, one `llm_turns` record with `purpose = tribunal_review`). Reviewers, quorum and
     `timeout` (default `"120s"`) live in one `[tribunal]` table in `routing.toml`; only `enabled` and `actions`
     stay in daromadar.toml (spec 12). Providers without a confirmed structured-output path use the lenient prompt
     fallback.
@@ -2297,13 +2686,15 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     read-only `codex app-server` session that sends only `account/rateLimits/read`, under the codex slot; turns never
     use app-server. Probe P-CX-13.
 32. Codex `max_concurrent_turns` is fixed at 1 and every codex process (turns, self-test commands, `login status`,
-    quota probe) takes the codex slot (spec 14 decision 8).
+    quota probe) takes the codex slot (spec 14 decision 8) and the exclusive profile lock (decision 44).
 33. Provider hold (§12.4) for spec 09's `providers hold` and the login sequence: in-memory, `SkipReason::Held`, no
-    status row. `Router::route`, `Router::hold` and the pure `decide` function are the router API spec 12 calls.
+    status row; a routing convenience only, the profile lock is the serialization guarantee. `Router::route`, `Router::hold` and the pure `decide` function are the router API spec 12 calls.
 34. `LogScrubber` / `ChunkScrubber` (§3.2): the raw stream logs are scrubbed through an injected trait the daemon
     implements over `tijori_core::Scrubber::stream()`, because this crate has no tijori dependency.
-35. `TurnDir` gains `ensure_dir` and `child_pid_files` but no read method under `<data>/providers/` (spec 14
-    decision 5b); `ProcessInspector::binary_identity` computes the binary's size, mtime and SHA-256 (§4.3).
+35. `TurnDir` gains `ensure_dir`, `child_pid_files` and `codex_home_entries` (entry names and types of the codex
+    home only, for the §6.1 drift check) but no method that reads file contents under `<data>/providers/` (spec 14
+    decision 5b narrowed to contents: a names-only listing exposes no credential byte);
+    `ProcessInspector::binary_identity` computes the binary's size, mtime and SHA-256 (§4.3).
 36. Env-injected secrets use `env:` pins (spec 04 §10.1): the Claude OAuth token (`BearerToken`,
     `env:CLAUDE_CODE_OAUTH_TOKEN`) and the agy API key (`Opaque`, `env:GEMINI_API_KEY`); API keys for `api:*` are
     `ApiKeyHeader { header: "x-api-key" }` (Anthropic) or `BearerToken` (OpenAI-compatible) pinned to the API origin.
@@ -2313,8 +2704,9 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     a vendor signal; the earlier `daemon` value is dropped). `ProviderStatusRow` (§10.1) has one field per column
     under the column names, with `StatusWindow::{Window, Provider}` for `quota_window`.
 38. `daromadar_providers::scripted` (feature `scripted-cli`) holds the fake Claude-compatible CLI for spec 11 §3.4.
-39. Claude usage is cumulative per process (brief §7), so the per-turn value is the `result` value; the prior-snapshot
-    delta applies to Claude only if P-CL-05 shows `--resume` continues the session's totals.
+39. Claude tokens are `PerProcess` and never differenced until P-CL-05 is confirmed. Claude cost is
+    `CumulativeSession` and is differenced on resume. Differencing tokens before the probe confirms it could
+    under-count and bypass hard budgets.
 40. agy profile isolation stays **Probe** P-AG-01; if it fails, agy stays unroutable and the owner chooses then
     between the owner's own `HOME` and `auth = "api_key"` (sheet B5).
 41. `ToolExposure.expected_tools` and `catalog_digest` (and the `catalog_digest` copies in `VendorSessionRef` and
@@ -2322,6 +2714,32 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     (canon domain `daromadar.tool.catalog.v1`); this crate never computes them.
 42. Fixture layout and metadata are spec 11 §9's: probe captures under `testdata/probes/<cli>/<id>/`, golden
     fixtures under `testdata/golden/<cli>/<name>/`, each with a `meta.toml`; there is no `testdata/MANIFEST.toml`.
+43. Per-call scratch dirs are `<data>/run/<run_id>/<turn_no>-<attempt>-<turn_id>/`; auxiliary calls (tribunal,
+    compaction) use `attempt = 0` and their own `turn_id` (`TurnRequest.attempt` is 0 for them).
+44. Per-provider profile lock `<data>/run/provider-<name>.lock` through a new `ProfileLocks` trait (`FsProfileLocks`
+    in `system.rs`, `MemProfileLocks` for tests): shared for claude/agy turns and probes, exclusive for every codex
+    process and for the whole `providers login`; waits within `slot_wait`, then `Busy`; released after the child is
+    reaped; the boot reaper runs before the first `route()`. `providers login` holds the provider (§12.4) and waits
+    for the drain before it tries the lock (§14 steps 2–3), so a login while a turn is in flight succeeds.
+45. API tool loop protocol (§8.1, §8.1a): the assistant turn (text + every tool call with its id and raw arguments) is
+    appended before its results; Anthropic results go in one user message, OpenAI results as one `tool` message per
+    call; `TurnReceipt.transcript_items` and `InputItem::ToolCall.raw_arguments` make Replay byte-identical; each
+    send and body read is raced against cancel and the deadline; `ModelHttpRequest.max_response_bytes` (daromadar.toml
+    `[providers] max_response_size`, default `"32MiB"`), `ByteStream` and `ModelHttpError::StreamAborted{sent}` are
+    defined in §3.3. New external deps `bytes`, `futures-core` (types only).
+46. Usage scope is declared per field as `UsageScope { PerTurn, PerProcess, CumulativeSession }`; only
+    `CumulativeSession` fields are differenced, only on `Resume` against a same-session `UsageSnapshot { raw: RawUsage
+    }`, and every fallback over-counts. `VendorSessionRef.usage_snapshot` carries the snapshot; codex stays `PerTurn`
+    until P-CX-06; an all-zero codex usage is `Unavailable`.
+47. Router expiry (§10.1, §12.2): lazy expiry covers Backoff too; utilization is active only within its window;
+    `blocked_until` is the max over blocking rows; `RouteRequest.vault_sealed`; reserve skips carry `wake_at_ms` and
+    are deferrals; `decide` never returns a `WaitUntil` in the past; certification, login and terms predicates are
+    spelled out in `decide` (the terms check is the full §14.4 digest predicate).
+48. Env-var secrets (Claude OAuth token, agy API key): the vault's `UseGate` commits `vault.secret_used{sink: env_var}`
+    before delivery; on `AuditUnavailable` the child is not spawned and no other credential is tried.
+49. Codex `login status` is mapped from its stderr text and exit code, parsed in memory only (the API-key line holds
+    key fragments); the §6.8 probe speaks `initialize` → `initialized` → `account/rateLimits/read` and checks
+    `codexHome`.
 
 ## Changes from the Gemini draft
 
@@ -2365,4 +2783,5 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
 ## Open questions
 
 None. The three earlier questions are settled by sheet B5 (decisions 15, 31, 40); the agy isolation fallback is put
-to the owner only if probe P-AG-01 fails.
+to the owner only if probe P-AG-01 fails. In the same way, codex with only code-mode models goes to the owner only if
+P-CX-14 (PX-9) is refuted (§6.5, spec 11 §3.8/§3.10, spec 14 Q3).

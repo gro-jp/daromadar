@@ -17,7 +17,8 @@ Non-goals:
   string, not text search.
 - Not a distributed or replicated database. One process owns a collection's in-memory index (brief §1 "ONE
   `daromadar serve` process per user"); no replica tailing [consult: codex Q3, agy Q3]. §14.4 defines how a writer
-  detects foreign writes so it stays correct, which is not a replication feature.
+  detects foreign writes so it stays correct (collection incarnation, persisted replay floor, unconditional delete
+  logging), which is not a replication feature.
 - No sparse vectors, multi-vector points, named vectors, payload nesting, geo filters or product/binary quantization.
 - No parallel (multi-threaded) graph construction in v1 (§12.6).
 
@@ -52,13 +53,13 @@ Rules (checked by `cargo xtask dag`, spec 00):
   `nuqta-core` as a normal dependency; it takes `nuqta-embed` as a dev-dependency for `HashEmbedder` (an R1 exception
   that spec 00 lists), and `daromadar-daemon` constructs the production embedders.
 - Feature `testkit` of `nuqta-core` (the `contract` and `testkit` modules, both contract macros, `MemPointLog`'s fault
-  hook, §21) and feature `testkit` of `nuqta-embed` (`tiny_bert()`, `MemModelCache`, §20.4) may be enabled only on
-  dev edges. `testkit` is one of the `TEST_FEATURES` that spec 00 rule R8 keeps off shipped builds; nuqta uses no
+  hook, §21), feature `testkit` of `nuqta-hnsw` (`nuqta_hnsw::contract`, `assert_hnsw_store_contract!`, §21) and
+  feature `testkit` of `nuqta-embed` (`tiny_bert()`, `MemModelCache`, §20.4) may be enabled only on dev edges. `testkit` is one of the `TEST_FEATURES` that spec 00 rule R8 keeps off shipped builds; nuqta uses no
   other test feature name.
 - Dev edges stay inside the family (spec 00 §2 dev rule). Because spec 00 R2 also bans `redb` and `sqlx` from the dev
   closure of `nuqta-hnsw`, the `HnswStore<RedbPointLog>` and `HnswStore<PgPointLog>` contract runs live in the
-  adapter crates: `nuqta-redb` and `nuqta-pg` take `nuqta-hnsw` as a dev-dependency; `nuqta-hnsw` never takes an
-  adapter as one.
+  adapter crates: `nuqta-redb` and `nuqta-pg` take `nuqta-hnsw` (feature `testkit`, for the HS cases of §21) as a
+  dev-dependency; `nuqta-hnsw` never takes an adapter as one.
 - `tokenizers` must be built with `default-features = false, features = ["fancy-regex"]`; its defaults pull the C
   library Oniguruma (`onig`) and C++ (`esaxx_fast`) [research: vector Q4f]. `model2vec-rs` is NOT a dependency: both
   of its regex features force `tokenizers/esaxx_fast` and it pins an older `tokenizers` line [research: vector Q4f].
@@ -202,6 +203,8 @@ pub enum NuqtaError {
     #[error("unsupported by this backend: {0}")]             Unsupported(&'static str),
     #[error("capacity exceeded: {0}")]                       CapacityExceeded(&'static str),
     #[error("corrupt stored data: {0}")]                     Corrupt(&'static str),
+    #[error("collection {0} was dropped or recreated")]      IncarnationChanged(String),
+    #[error("replay below pruned floor {floor}")]            ReplayGap { floor: u64 },
     #[error("index lock poisoned; reopen the store")]        Poisoned,
     #[error("storage backend error: {0}")]                   Storage(String),
 }
@@ -273,7 +276,7 @@ pub trait VectorStore: Send + Sync + 'static {
 | `ensure_collection` | Validate spec. Absent → create empty, `Created`. Present with an equal spec (all fields, `==`) → `Existed`. Present with any difference → `SpecMismatch`. Never alters an existing collection. |
 | `drop_collection` | Removes the collection, all points, snapshots. `true` if it existed, `false` otherwise (not an error). |
 | `upsert` | Validate (§4). Cosine vectors are L2-normalised (§6.2) before storage. Each point is inserted or, if the id exists, REPLACED entirely: new vector, new payload (no payload merge; keys absent in the new payload are gone). After `Ok`, every point in the batch is visible to all later calls. Durable once `Ok` returns (for a durable `PointLog`). |
-| `delete` | Removes existing ids; missing ids are ignored; duplicate ids in input count once. Returns the number of points that existed and were removed. |
+| `delete` | Removes existing ids; missing ids are ignored; duplicate ids in input count once. Returns the number of points that existed and were removed (for an `HnswStore` sharing its log with other writers, §14.1 defines the count). |
 | `get` | Output has the same length and order as `ids`; `None` for missing. Duplicate input ids yield duplicate outputs. `vector` is the STORED form (§6.3). |
 | `query` | Validate; empty collection or no matching point → `Ok(vec![])`. Returns at most `k` results, sorted by (score desc, id asc), after applying `filter` and then `score_threshold` (the threshold removes results from the top-k; it never causes more points to be searched). |
 | `count` | Exact number of live points matching `filter` (all live points if `None`). |
@@ -351,6 +354,9 @@ Higher is better, always.
 
 Internally the index ranks by a "distance" where lower is better: `-dot` for Cosine/Dot, squared L2 for Euclidean;
 squared L2 is converted to the external score only for returned results (monotone, so order is preserved).
+
+Every internal squared-L2 distance is ≥ 0 by construction (the int8 approximation is clamped, §9.2), so the external
+Euclidean score is never NaN. A returned score is always finite.
 
 ### 6.2 Cosine pre-normalisation
 
@@ -502,7 +508,9 @@ stored: codes q (dimension bytes), scale s (f32), norm_sq = Σ x_i² of the f32 
 
 Approximate distances (query quantised the same way, once per query):
 - dot ≈ `s_q * s_x * dot_i8(q_q, q_x)`; Cosine/Dot distance = `-dot`.
-- Euclidean squared ≈ `norm_sq_q + norm_sq_x - 2 * dot` (norms exact, from f32).
+- Euclidean squared ≈ `max(0.0, norm_sq_q + norm_sq_x - 2 * dot)` (norms exact, from f32). int8 rounding can make
+  the raw value negative (e.g. x = q = [1.0, 0.5] gives −0.0079); it is clamped before ranking and before §6.1's
+  `-sqrt`.
 
 Justification: per-vector scaling needs no training data, is defined for the first point of an empty collection, never
 drifts as the corpus changes and needs no recalibration or rebuild; a collection-level `[min, max]` calibration is
@@ -552,10 +560,16 @@ pub enum PointOp { Upsert(Point), Delete(PointId) }   // Upsert vectors are alre
 pub struct LoggedOp { pub lsn: Lsn, pub op: PointOp }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AppendReceipt { pub first: Lsn, pub last: Lsn }
+pub struct AppendReceipt { pub incarnation: u64, pub first: Lsn, pub last: Lsn }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct CollectionRecord { pub spec: CollectionSpec, pub head_lsn: Lsn, pub created_at_ms: i64 }
+pub struct CollectionRecord {
+    pub spec: CollectionSpec,
+    pub incarnation: u64,      // assigned by create_collection; strictly increasing per log
+    pub head_lsn: Lsn,
+    pub replay_floor: Lsn,     // Lsn(0) at creation; raised only by prune_tombstones
+    pub created_at_ms: i64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotMeta { pub lsn: Lsn, pub len: u64, pub sha256: [u8; 32], pub created_at_ms: i64 }
@@ -569,32 +583,51 @@ pub trait PointLog: Send + Sync + 'static {
 
     /// Atomic: all ops or none. ops get consecutive lsns head+1..=head+n. Ids unique within ops, else
     /// DuplicateId and nothing is written. Empty ops → Err(InvalidQuery("empty append")).
-    async fn append(&self, c: &CollectionName, ops: &[PointOp]) -> Result<AppendReceipt, NuqtaError>;
+    /// `incarnation` ≠ the collection's current one → IncarnationChanged, nothing written.
+    async fn append(&self, c: &CollectionName, incarnation: u64, ops: &[PointOp]) -> Result<AppendReceipt, NuqtaError>;
     /// Ops with lsn > after, ascending lsn, at most `limit` (1..=10_000). COLLAPSED: only the latest op per
     /// point is guaranteed to be present (earlier superseded ops may be absent).
-    async fn read_since(&self, c: &CollectionName, after: Lsn, limit: u32) -> Result<Vec<LoggedOp>, NuqtaError>;
+    /// `incarnation` ≠ current → IncarnationChanged; 0 < after < replay_floor → ReplayGap { floor }.
+    async fn read_since(&self, c: &CollectionName, incarnation: u64, after: Lsn, limit: u32)
+        -> Result<Vec<LoggedOp>, NuqtaError>;
     async fn head_lsn(&self, c: &CollectionName) -> Result<Lsn, NuqtaError>;
 
     async fn put_snapshot(&self, c: &CollectionName, meta: &SnapshotMeta, blob: &[u8]) -> Result<(), NuqtaError>;
     async fn list_snapshots(&self, c: &CollectionName) -> Result<Vec<SnapshotMeta>, NuqtaError>; // desc lsn
     async fn read_snapshot(&self, c: &CollectionName, lsn: Lsn) -> Result<Option<Vec<u8>>, NuqtaError>;
     async fn delete_snapshots_before(&self, c: &CollectionName, lsn: Lsn) -> Result<u64, NuqtaError>;
-    /// Physically removes Delete records with lsn <= up_to. Returns how many.
+    /// Physically removes Delete records with lsn <= up_to and sets replay_floor := max(replay_floor, up_to),
+    /// both in one transaction. Returns how many records were removed.
     async fn prune_tombstones(&self, c: &CollectionName, up_to: Lsn) -> Result<u64, NuqtaError>;
 }
 ```
 
+Incarnation and replay-floor rules (every backend, contract cases PL05, PL07, PL09):
+- `create_collection` of an absent collection assigns an `incarnation` strictly greater than any earlier incarnation
+  of any collection in that log (including dropped ones), and sets `replay_floor = Lsn(0)`. `Existed` and
+  `SpecMismatch` leave the record unchanged.
+- `append` and `read_since` check, in this order: collection absent → `CollectionNotFound`; `incarnation` ≠ the
+  record's → `IncarnationChanged(name)`; for `read_since` only, `0 < after < replay_floor` → `ReplayGap { floor }`
+  (`after = 0` is always allowed). A refused call has no effect.
+- The incarnation and floor checks run in the same transaction (append) or read snapshot (read_since) as the write or
+  read itself, so a concurrent drop, re-create or prune is either fully before or fully after the call.
+- `prune_tombstones(up_to)` sets `replay_floor := max(replay_floor, up_to)` in the same transaction that deletes the
+  rows. The floor never decreases within one incarnation.
+
 ### 10.2 Collapse semantics (the replay property)
 
-Let `S(x)` be the logical point set after all ops with lsn ≤ x. For every `x ≤ head`, applying (in order) the ops
-returned by paging `read_since(x, ·)` to `S(x)` yields `S(head)`, where applying `Upsert(p)` sets `p` and
-`Delete(id)` removes `id` if present. An implementation may therefore keep only the latest record per point (both pg
-and redb do), or keep full history. Corollaries: `read_since(Lsn(0))` paged to the end, skipping deletes, is the full
-current point set; deletes with lsn ≤ x are not needed for replay from x.
+Let `S(x)` be the logical point set after all ops with lsn ≤ x. For every `x` with `x = 0` or
+`replay_floor ≤ x ≤ head`, applying (in order) the ops returned by paging `read_since(incarnation, x, ·)` to `S(x)`
+yields `S(head)`, where applying `Upsert(p)` sets `p` and `Delete(id)` removes `id` if present (a `Delete` of an absent
+id is a no-op). An implementation may therefore keep only the latest record per point (both pg and redb do), or keep
+full history. Corollaries: `read_since(Lsn(0))` paged to the end, skipping deletes, is the full current point set;
+deletes with lsn ≤ x are not needed for replay from x. Below the floor, deletes may be missing, so `read_since`
+refuses with `ReplayGap`. Replay from 0 never needs deletes, so it is always allowed.
 
 Other rules: lsns are strictly increasing in commit order per collection (a reader never later sees a smaller lsn
 appear below its cursor — the defect of Gemini's `BIGSERIAL` tailing [consult: codex Q3, agy Part 1 specs/02]);
-`create_collection` after `drop_collection` starts again at head 0; `put_snapshot` requires `meta.lsn ≤ head`, `meta.len
+`create_collection` after `drop_collection` starts again at head 0 and replay_floor 0 with a new, strictly greater
+incarnation (§10.1); `put_snapshot` requires `meta.lsn ≤ head`, `meta.len
 == blob.len()`, `meta.sha256 == SHA-256(blob)` (else `InvalidQuery`/`Corrupt`), and replaces a snapshot with the same
 lsn; `read_snapshot` returns the exact bytes; on any backend error the method returns `Storage` and has no effect.
 
@@ -603,12 +636,18 @@ lsn; `read_snapshot` returns the exact bytes; on any backend error the method re
 `HnswStore` keeps the newest `snapshot.keep` (default 2) snapshots; after writing one it calls
 `delete_snapshots_before(oldest kept lsn)` and `prune_tombstones(oldest kept lsn)`. If snapshots are disabled,
 recovery is always a full rebuild, which never needs Delete records, so they are pruned up to `applied_lsn` after each
-compaction.
+compaction. Every prune raises the collection's persisted `replay_floor` (§10.1), so another handle whose
+`applied_lsn` is below it gets `ReplayGap` and reloads (§14.4) instead of silently missing the pruned deletes. Kept
+snapshots all have lsn ≥ the floor, so they stay usable for open (§16).
 
 ### 10.4 `MemPointLog`
 
-In `nuqta-core`: `Mutex<BTreeMap<CollectionName, MemColl>>`; `MemColl { record, latest: BTreeMap<PointId, (Lsn,
-PointOp)>, by_lsn: BTreeMap<Lsn, PointId>, snapshots: BTreeMap<Lsn, (SnapshotMeta, Vec<u8>)> }`. Has an injectable
+In `nuqta-core`: `Arc<Mutex<MemState>>` (clones share one log, so tests can open two stores on it);
+`MemState { colls: BTreeMap<CollectionName, MemColl>, next_incarnation: u64 /* log-wide, starts at 1 */ }`;
+`MemColl { record /* CollectionRecord incl. incarnation and replay_floor */, latest: BTreeMap<PointId, (Lsn,
+PointOp)>, by_lsn: BTreeMap<Lsn, PointId>, snapshots: BTreeMap<Lsn, (SnapshotMeta, Vec<u8>)> }`. `create_collection`
+takes `next_incarnation` and increments it; `append`, `read_since` and `prune_tombstones` apply the §10.1 incarnation
+and floor rules under the same lock acquisition as the operation itself. Has an injectable
 fault hook (`fail_next(op_kind)`, compiled only under `cfg(any(test, feature = "testkit"))`, §2) used by tests to
 prove atomicity and error paths. Passes the PointLog contract.
 
@@ -647,6 +686,8 @@ struct CollectionHandle {
 }
 struct CollectionIndex {
     spec: CollectionSpec,
+    incarnation: u64,                            // from the CollectionRecord at open / ensure_collection / reload;
+                                                 // passed to every append and read_since (§10.1)
     applied_lsn: Lsn,
     slots: Vec<SlotMeta>,                        // slot (u32) -> SlotMeta
     by_id: BTreeMap<PointId, u32>,               // live points only; BTreeMap gives scroll order
@@ -742,9 +783,11 @@ results and a fuller layer 0 keeps the graph navigable; this is a tunable checke
 ### 12.5 Insert (slot s, level L)
 
 ```
-if graph empty: entry = s; top_level = L; return
+if graph empty or live.is_empty(): entry = s; top_level = L; return   // live is checked before s is added (§14.2 order);
+                                                                       // earlier tombstoned slots stay orphaned until compaction or rebuild
 ep := [entry]
-for lc in (L+1 ..= top_level).rev(): ep := [search_layer(q, ep, 1, lc, live, ∞).first()]
+for lc in (L+1 ..= top_level).rev(): ep := [search_layer(q, ep, 1, lc, |_| true, ∞)[0]]   // navigation only: tombstones are
+                                                                       // valid waypoints, and entries ⊆ W so the result is never empty
 for lc in (0 ..= min(L, top_level)).rev():
     W := search_layer(q, ep, ef_construction, lc, |_| true, ∞)
     cap := if lc == 0 { 2m } else { m }
@@ -754,6 +797,9 @@ for lc in (0 ..= min(L, top_level)).rev():
     ep := W
 if L > top_level: entry = s; top_level = L
 ```
+
+The upper-layer descent ignores liveness, like query descent (§12.7). The entry point is never moved when it is
+tombstoned, because tombstoned slots keep their edges (§14.2). It is reset only when an insert finds no live slot.
 
 ### 12.6 Determinism and build mode
 
@@ -819,16 +865,32 @@ Q2-qdrant-lucene]. `count` and `scroll` never use the graph.
 
 ```
 validate (§4) → normalise (Cosine) → acquire write_gate (async)
-ops := upserts as PointOp::Upsert; deletes only for ids currently live (missing ids are not logged)
+ops := upserts as PointOp::Upsert;
+       deletes: one PointOp::Delete for every distinct requested id, whether or not it is live in this handle's index
+       (the local index may be stale)
 if ops empty → release, return
-receipt := log.append(c, ops).await?                 // durable first; on Err nothing changed
-if receipt.first != applied_lsn + 1 → catch_up(c, receipt.last) (§14.4) else apply(ops, lsns) under index write lock
+if log.head_lsn(c) > applied_lsn → catch_up(c, head) (§14.4)                 // freshness check before writing
+receipt := log.append(c, incarnation, ops).await?    // durable first; on Err nothing changed
+if receipt.first != applied_lsn + 1 → catch_up(c, receipt.first − 1), then apply(ops, lsns)
+else apply(ops, lsns)                                // apply runs under the index write lock
 release write_gate
 ```
 
-`apply` takes the std write lock per op (readers interleave between ops; §5.2). Apply cannot fail except by capacity or
+`apply` takes the std write lock per op (readers interleave between ops; §5.2) and skips any op whose lsn ≤
+`applied_lsn` (a reload during catch-up may already have replayed it). Apply cannot fail except by capacity or
 poisoning; a poisoned lock makes every later call return `Poisoned` (the owner reopens the store, which rebuilds from
 the log).
+
+`delete` returns the number of requested ids live in the index immediately before their Delete is applied. A Delete
+of a non-live id is a no-op in apply (§10.2). The freshness check makes this the number of ids that existed when no
+other writer commits to one of those ids between the check and the append; if one does, the collapsed log (§10.2) can
+hide that write from catch-up and the count is best effort, while the log and every handle's index stay correct.
+
+On `IncarnationChanged` from `append`, the handle reloads (§14.4) and returns `CollectionNotFound` if the collection
+is gone. Otherwise it retries the call once against the reloaded index, with spec validation repeated; if the
+reloaded spec differs from the spec the call was validated against (a SpecMismatch with the new spec), the call
+returns `SpecMismatch` without writing. The same applies when catch-up after a successful append finds that the
+receipt's incarnation is no longer current (the write landed in a dropped incarnation).
 
 ### 14.2 Apply semantics
 
@@ -837,7 +899,8 @@ the log).
   (postings updated, slot lsn updated, no graph change).
 - Upsert of an existing id with a different vector: tombstone the old slot, then insert as new.
 - Delete: tombstone the slot. Tombstone = `live.remove`, payload dropped, postings removed, `by_id.remove`; the vector
-  and graph edges remain for navigation and are excluded from results and from new neighbour selection.
+  and graph edges remain for navigation and are excluded from results and from new neighbour selection. Delete of an
+  id that is not live: no index change (only `applied_lsn` advances).
 - `applied_lsn := lsn`; `ops_since_snapshot += 1`.
 
 ### 14.3 Compaction
@@ -852,7 +915,8 @@ impl<L: PointLog> HnswStore<L> {
     pub fn prepare_compaction(&self, c: &CollectionName) -> Result<CompactionJob, NuqtaError>; // clone live set at applied_lsn X (read lock)
     // CompactionJob::build(self) -> BuiltIndex   — sync, no locks; inserts live points in ascending lsn order
     pub async fn finish_compaction(&self, built: BuiltIndex) -> Result<CompactionReport, NuqtaError>;
-        // write_gate; read_since(X) paged → apply to built; swap under write lock; snapshot if enabled
+        // write_gate; read_since(job incarnation, X) paged → apply to built; swap under write lock; snapshot if enabled.
+        // ReplayGap or IncarnationChanged → the job is discarded and the handle reloads (§14.4)
     pub async fn snapshot(&self, c: &CollectionName) -> Result<SnapshotMeta, NuqtaError>;
     pub async fn refresh(&self, c: &CollectionName) -> Result<u64, NuqtaError>; // catch_up to log head
 }
@@ -877,10 +941,17 @@ progress")`). Errors are logged and retried on the next tick; they never affect 
 `ArcSwap` is not used (an O(N) clone per write) [consult: agy Q4; plan §02]. Queries hold the read lock for their whole
 duration and are CPU-bound; a caller that cannot accept a block of that length on an async worker calls them from a
 blocking thread (nuqta-hnsw has no tokio `rt` feature and does not spawn).
-`catch_up(c, target)`: page `read_since(applied_lsn)` up to `target`, applying each op. It runs when `append` reveals
-that another handle or process wrote to the log (`receipt.first != applied_lsn + 1`), and from `refresh`. This keeps a
-store correct if a CLI tool writes to the same log; it is not replication: a second process's in-memory index sees
-foreign writes only on its own next write or `refresh`.
+`catch_up(c, target)`: page `read_since(incarnation, applied_lsn)` up to `target`, applying each op. `ReplayGap` or
+`IncarnationChanged` → reload. It runs from the write path's freshness check, when `append` reveals that another
+handle or process wrote to the log (`receipt.first != applied_lsn + 1`), and from `refresh` (target = head).
+
+Reload: re-read the `CollectionRecord`. If it is absent, remove the handle. Otherwise build a fresh `CollectionIndex`
+as §16 open does for one collection (newest valid snapshot with lsn ≥ `replay_floor`, then replay; else rebuild from
+`Lsn(0)`), with the record's incarnation, replaying up to the catch-up target; a `ReplayGap` during that replay
+(a concurrent prune) → retry once from a re-read record. Swap the new index in under the index write lock.
+
+This keeps every handle correct when other handles or processes write, compact, prune, drop or recreate the same log;
+a handle sees foreign writes only on its next write or `refresh`. It is not replication.
 
 ## 15. Snapshot format (version 1)
 
@@ -921,10 +992,13 @@ pub struct CollectionOpen { pub name: CollectionName, pub source: OpenSource /* 
     pub rejected_snapshots: Vec<(Lsn, &'static str)>, pub replayed_ops: u64, pub elapsed_ms: i64 /* via Clock */ }
 ```
 
-For each collection from `list_collections`: try snapshots newest first (§15); on success replay `read_since(lsn)`
-paged; otherwise rebuild: page `read_since(Lsn(0))`, skip deletes, insert in ascending lsn. `open` is eager for all
-collections. `ensure_collection` on the store writes `create_collection` to the log first, then creates the empty
-in-memory index; `drop_collection` drops in the log first, then removes the handle.
+For each collection from `list_collections`: try snapshots newest first (§15), skipping any with lsn < the record's
+`replay_floor` as rejected (reason "below replay floor"); on success replay `read_since(incarnation, lsn)` paged;
+otherwise rebuild: page `read_since(incarnation, Lsn(0))`, skip deletes, insert in ascending lsn. Every replay passes
+the record's incarnation, and the index stores it (§11). A `ReplayGap` during snapshot replay (a concurrent prune)
+→ retry that collection once from a re-read record. `open` is eager for all collections. `ensure_collection` on the
+store writes `create_collection` to the log first, then reads the `CollectionRecord` and creates the empty in-memory
+index with its incarnation; `drop_collection` drops in the log first, then removes the handle.
 
 ## 17. `nuqta-pg` — PostgreSQL `PointLog`
 
@@ -967,17 +1041,23 @@ pub enum MigrateError {                    // each variant carries an #[error("�
 `check_schema` runs as the app role and returns `db_version = max(version)` (0 if the schema or table is absent).
 The migrations create no roles and nuqta-pg defines no grant routine: daromadar's orchestrator applies spec 13 §4.3's
 generic engine rule to schema `nuqta` (USAGE on the schema, DML on all tables, USAGE/SELECT on sequences, then
-INSERT/UPDATE/DELETE revoked on `nuqta._migrations`), which is exactly what `PgPointLog` needs. Another host grants
-the same set itself.
+INSERT/UPDATE/DELETE revoked on `nuqta._migrations`), which is exactly what `PgPointLog` needs; its USAGE on sequences
+is granted with the other grants and covers `nuqta.incarnation_seq`, which `create_collection`'s `nextval` needs.
+Another host grants the same set itself. `0001_init.sql` has not shipped, so the incarnation and replay-floor columns
+are part of it and `EXPECTED_VERSION` stays 1.
 
 ```sql
 -- 0001_init.sql (schema nuqta and nuqta._migrations already exist: migrate step 2)
+CREATE SEQUENCE nuqta.incarnation_seq;               -- create_collection inserts nextval('nuqta.incarnation_seq')
+
 CREATE TABLE nuqta.collections (
     name           TEXT    PRIMARY KEY CHECK (name ~ '^[a-z0-9][a-z0-9_.:-]{0,127}$'),
     spec           BYTEA   NOT NULL,                 -- spec codec v1
     dimension      INTEGER NOT NULL CHECK (dimension BETWEEN 1 AND 4096),
     metric         TEXT    NOT NULL CHECK (metric IN ('cosine','dot','euclidean')),
+    incarnation    BIGINT  NOT NULL,
     head_lsn       BIGINT  NOT NULL DEFAULT 0 CHECK (head_lsn >= 0),
+    replay_floor   BIGINT  NOT NULL DEFAULT 0 CHECK (replay_floor >= 0),
     created_at_ms  BIGINT  NOT NULL
 );
 
@@ -1015,24 +1095,30 @@ payloads; filtering happens in memory.
 Statements (one transaction each):
 
 ```sql
--- append(c, ops): lock the collection row until commit, so lsn order == commit order
-UPDATE nuqta.collections SET head_lsn = head_lsn + $2 WHERE name = $1 RETURNING head_lsn;   -- none → CollectionNotFound
+-- append(c, incarnation, ops): lock the collection row until commit, so lsn order == commit order
+UPDATE nuqta.collections SET head_lsn = head_lsn + $2 WHERE name = $1 AND incarnation = $8 RETURNING head_lsn;
+--   no row → re-select by name: absent → CollectionNotFound, present → IncarnationChanged (rollback, nothing written)
 INSERT INTO nuqta.points (collection, point_id, lsn, deleted, vector, payload)
 SELECT $1, t.id, t.lsn, t.deleted, t.vector, t.payload
 FROM UNNEST($3::uuid[], $4::bigint[], $5::bool[], $6::bytea[], $7::bytea[]) AS t(id, lsn, deleted, vector, payload)
 ON CONFLICT (collection, point_id) DO UPDATE
   SET lsn = EXCLUDED.lsn, deleted = EXCLUDED.deleted, vector = EXCLUDED.vector, payload = EXCLUDED.payload;
 
--- read_since
+-- read_since(c, incarnation, after, limit): one REPEATABLE READ transaction
+SELECT incarnation, replay_floor FROM nuqta.collections WHERE name = $1;
+--   none → CollectionNotFound; incarnation ≠ $inc → IncarnationChanged; 0 < after < replay_floor → ReplayGap{floor}
 SELECT point_id, lsn, deleted, vector, payload FROM nuqta.points
 WHERE collection = $1 AND lsn > $2 ORDER BY lsn LIMIT $3;
 
--- create_collection: INSERT ... ON CONFLICT (name) DO NOTHING; then SELECT spec and compare bytes → Created/Existed/SpecMismatch
+-- create_collection: INSERT (..., incarnation = nextval('nuqta.incarnation_seq'), replay_floor = 0, ...)
+--   ON CONFLICT (name) DO NOTHING; then SELECT spec and compare bytes → Created/Existed/SpecMismatch
 -- drop_collection: DELETE FROM nuqta.collections WHERE name = $1   (cascade)
 -- put_snapshot: DELETE same (collection, lsn); INSERT chunks of config.chunk_bytes (default 4 MiB)
 -- list_snapshots: complete snapshots only (count(chunk_no) = chunk_count), ORDER BY lsn DESC
 -- read_snapshot: SELECT data ORDER BY chunk_no; verify total_len and sha256 → else Corrupt
--- prune_tombstones: DELETE FROM nuqta.points WHERE collection = $1 AND deleted AND lsn <= $2
+-- prune_tombstones: one transaction:
+--   UPDATE nuqta.collections SET replay_floor = GREATEST(replay_floor, $2) WHERE name = $1;   -- none → CollectionNotFound
+--   DELETE FROM nuqta.points WHERE collection = $1 AND deleted AND lsn <= $2
 ```
 
 Decoded rows are validated (vector length = 4 × dimension, payload codec) → `Corrupt` on violation. One `append`
@@ -1047,14 +1133,18 @@ append stays atomic while each statement stays bounded (≤ 512 × (16 KiB vecto
 
 | table | key | value |
 |---|---|---|
-| `nuqta_collections` | `name bytes` | `u64 head_lsn LE | i64 created_at_ms LE | spec codec` |
+| `nuqta_meta` | `b"incarnation_seq"` | `u64 LE` (last incarnation assigned in this file) |
+| `nuqta_collections` | `name bytes` | `u64 incarnation LE | u64 head_lsn LE | u64 replay_floor LE | i64 created_at_ms LE | spec codec` |
 | `nuqta_points` | `cp(name) | 16-byte id` | `u64 lsn LE | u8 deleted | [vector | payload codec]` |
 | `nuqta_points_by_lsn` | `cp(name) | u64 lsn BE` | `16-byte id` |
 | `nuqta_snapshots` | `cp(name) | u64 lsn BE` | `u64 len | 32-byte sha256 | i64 created_at_ms | u32 chunk_count` |
 | `nuqta_snapshot_chunks` | `cp(name) | u64 lsn BE | u32 chunk BE` | chunk bytes (≤ 4 MiB) |
 
-Each trait method is one redb transaction (`append`: update head, for each op remove the old `points_by_lsn` entry of
-that id, write `points` and `points_by_lsn`, commit). `read_since` ranges `points_by_lsn` from `cp | (after+1) BE`.
+Each trait method is one redb transaction (`create_collection`: increment `nuqta_meta.incarnation_seq` and write the
+collection row with that incarnation and replay_floor 0; `append`: check the incarnation, update head, for each op
+remove the old `points_by_lsn` entry of that id, write `points` and `points_by_lsn`, commit; `prune_tombstones`: raise
+`replay_floor` and remove the Delete rows). `read_since` runs in one read transaction: check incarnation and floor
+(§10.1), then range `points_by_lsn` from `cp | (after+1) BE`.
 redb's file format is stable and 5.0 is current; a future redb major may need a copy-migration [research: deps
 Q3-redb]. Tests use `redb::backends::InMemoryBackend` with `Builder::create_with_backend` [research: deps Q3-redb].
 
@@ -1290,8 +1380,14 @@ pub struct VectorStoreCaps { pub prefix_filter: bool, pub null_and_has_key_exact
 // FULL = all true, tolerance 1e-5;  QDRANT = prefix/null_has_key/tie_cut false, scroll per probe, tolerance 1e-4
 ```
 
+Feature `testkit` of `nuqta-hnsw` (dev edges only, like nuqta-core's) exposes `nuqta_hnsw::contract::hnsw_store` and
+`nuqta_hnsw::assert_hnsw_store_contract!(name, async { log_factory })`, where the factory returns a closure that opens
+a new `L` handle on ONE shared underlying log (a `MemPointLog` clone, `PgPointLog::new(pool.clone())`,
+`RedbPointLog::new(db.clone())`), so the HS cases can run two `HnswStore`s on one log. nuqta-core cannot host these
+cases because it does not depend on `nuqta-hnsw`.
+
 Each case creates its own uniquely named collection (`contract-<case>-<n>`) so cases may run concurrently against one
-backend. Vector store cases (VS) and point log cases (PL):
+backend. Vector store cases (VS), point log cases (PL) and HnswStore cases (HS):
 
 | id | case |
 |---|---|
@@ -1318,22 +1414,25 @@ backend. Vector store cases (VS) and point log cases (PL):
 | VS21 | concurrency: 8 tasks upserting disjoint ids while 8 tasks query; final count and get correct |
 | VS22 | differential: 200 seeded random op sequences vs `ExactStore`; get/count/scroll identical, exact queries identical within tolerance |
 | PL01 | create/get/list; identical create `Existed`; differing spec `SpecMismatch` |
-| PL02 | append assigns consecutive lsns from head+1; receipt first/last; head_lsn |
+| PL02 | append assigns consecutive lsns from head+1; receipt incarnation/first/last; head_lsn |
 | PL03 | append to missing collection → `CollectionNotFound`; duplicate ids → `DuplicateId`, nothing written; empty → error |
 | PL04 | read_since ascending, limit and paging; deletes appear as `Delete` |
-| PL05 | replay property §10.2 for every x in 0..=head on a seeded op sequence |
+| PL05 | replay property §10.2 for every x in {0} ∪ [replay_floor, head] on a seeded op sequence (with and without a prior prune) |
 | PL06 | vector bytes bit-exact roundtrip incl. -0.0 and subnormals; payload roundtrip all value types |
-| PL07 | drop cascades points and snapshots; re-create starts at head 0 |
+| PL07 | drop cascades points and snapshots; re-create starts at head 0 and replay_floor 0; re-create gets a strictly greater incarnation; append/read_since with the old incarnation → `IncarnationChanged`, nothing written |
 | PL08 | snapshots: put/list (desc)/read exact bytes; same lsn replaces; lsn > head rejected; bad digest rejected; multi-chunk (> chunk size) |
-| PL09 | delete_snapshots_before; prune_tombstones removes only deletes ≤ lsn and keeps replay property for x ≥ lsn |
+| PL09 | delete_snapshots_before; prune_tombstones removes only deletes ≤ lsn and keeps replay property for x ≥ lsn; replay_floor = max of up_to values; read_since(0 < after < floor) → `ReplayGap`; read_since(0) still allowed |
 | PL10 | two handles appending concurrently: unique, strictly increasing lsns; read_since sees all |
 | PL11 | (fakes with fault hook only) failed append leaves head and contents unchanged |
+| HS-foreign-prune | stores A and B on one log; A applies point P; B deletes P, snapshots twice and prunes; `A.refresh()` → P absent in get/count/query |
+| HS-foreign-delete | B inserts X; A (not refreshed) `delete([X])` returns 1, and X is absent from A, from B after refresh, and from a reopened store |
+| HS-recreate | A at applied_lsn 500; B drops, recreates with a different dimension, and writes exactly 500 ops; `A.upsert` → reloads and returns `SpecMismatch` (or `CollectionNotFound` if B dropped without recreating) per §14.1, and A never holds old-incarnation points |
 
 Run matrix (crate that hosts the run in parentheses, §2 dev-edge rule): fast tier — `ExactStore`, `MemPointLog`
-(nuqta-core), `HnswStore<MemPointLog>` with Exact and Hnsw specs, all quantizations (nuqta-hnsw), `RedbPointLog` and
-`HnswStore<RedbPointLog>` on `InMemoryBackend` (nuqta-redb). Integration tier — `PgPointLog` and
-`HnswStore<PgPointLog>` (nuqta-pg), `RedbPointLog` on a temp file (nuqta-redb), `QdrantStore` with
-`VectorStoreCaps::QDRANT` (nuqta-qdrant).
+(nuqta-core), `HnswStore<MemPointLog>` with Exact and Hnsw specs, all quantizations, plus the HS cases (nuqta-hnsw),
+`RedbPointLog`, `HnswStore<RedbPointLog>` and the HS cases on `InMemoryBackend` (nuqta-redb). Integration tier —
+`PgPointLog`, `HnswStore<PgPointLog>` and the HS cases (nuqta-pg), `RedbPointLog` on a temp file (nuqta-redb),
+`QdrantStore` with `VectorStoreCaps::QDRANT` (nuqta-qdrant).
 
 ## 22. Recall gate (slow tier)
 
@@ -1403,18 +1502,25 @@ No primary-source throughput figure exists for candle bge-small on Intel x86_64 
 Fast tier (`cargo nextest run --workspace --lib`, no network/DB/containers/models):
 - `nuqta-core`: validation table (one test per §4 row); codec roundtrip + rejection proptests (§10.5); kernel vs f64
   reference proptests, remainder lengths 0..=17, `simd-wide` bit-equality; normalisation; int8 quantize/dequantize
-  error bound `|x_i − s q_i| ≤ s/2`; filter evaluator truth table (§7.2) and indexed-vs-scan property (§7.4); filter
+  error bound `|x_i − s q_i| ≤ s/2`; int8 Euclidean known-answer test with x = q = [1.0, 0.5] (raw approximation
+  −0.0079, clamped to 0, score −0.0); proptest that no-rescore Euclidean scores are finite and ≤ 0 for random vectors,
+  including identical query/stored pairs; filter evaluator truth table (§7.2) and indexed-vs-scan property (§7.4); filter
   validation (§7.3); `ExactStore` contract; `MemPointLog` contract incl. PL11; `copy_collection` parity true/false;
   splitmix64 known-answer vectors; level distribution test (10^5 ids: fraction at level ≥ 1 within ±10 % of 1/m).
 - `nuqta-hnsw`: contract over `HnswStore<MemPointLog>` for Exact and Hnsw × {F32, F16, Int8 rescore, Int8
   no-rescore}; maintenance (`needs_snapshot` threshold, second `prepare_compaction` rejected while one is outstanding); planner routing table (each §13 step forced by a fixture, asserted
   through a `PlanTrace` debug output); visited-budget fallback; fewer-than-k fallback; ACORN neighbour order; heuristic
-  selection on a hand-built 2-D fixture; tombstone navigation (entry point deleted, still correct); payload-only
+  selection on a hand-built 2-D fixture; tombstone navigation (entry point deleted, still correct); insert after the
+  single top-layer node is deleted (no panic, and the new point is reachable through the graph without the §13 step 5
+  fallback, asserted via `PlanTrace`); overwrite of the only point with a different vector (the new slot becomes the
+  entry, and a following insert links to it); delete all points, then insert (the entry is reset, and the graph serves
+  the query without fallback); the determinism snapshot-bytes test repeated over these three sequences; payload-only
   update keeps slot; overwrite tombstones old slot; compaction trigger thresholds and three-phase compaction with
   writes during build (result equals ExactStore under ForceExact); determinism (two builds → identical snapshot
   bytes); snapshot write/load equality (queries bit-identical before/after reopen); corrupt snapshot (flipped byte,
   truncated, wrong magic, future version, spec mismatch) → falls back to older snapshot, then rebuild, `OpenReport`
-  reasons; foreign-write catch-up (two stores on one `MemPointLog`); poisoned lock → `Poisoned`; capacity error path
+  reasons; foreign-write catch-up (two stores on one `MemPointLog`: the HS cases HS-foreign-prune, HS-foreign-delete
+  and HS-recreate of §21, plus `delete` of a non-live id logs a `Delete` and returns 0); poisoned lock → `Poisoned`; capacity error path
   via a test-only slot limit; recall smoke (§22).
 - `nuqta-embed`: `HashEmbedder` known-answer vectors, empty input, determinism; `ensure_model` with fake `Fetcher` +
   `MemModelCache` (cached hit, cached-but-corrupt refetch, digest mismatch writes nothing, oversize, no fetcher →
@@ -1424,8 +1530,8 @@ Fast tier (`cargo nextest run --workspace --lib`, no network/DB/containers/model
   hidden 8, 1 layer, WordLevel tokenizer JSON, SplitMix weights; tensor names as candle's bert module expects —
   **Probe:** names), checking shape, normalisation, prefix application, truncation and batch equality
   (`embed_passages([a,b])[0] == embed_passages([a])[0]` within 1e-6).
-- `nuqta-redb`: PointLog contract and `HnswStore<RedbPointLog>` vector-store contract (Hnsw, F32 and Int8 rescore) on
-  `InMemoryBackend`; key encoding order tests.
+- `nuqta-redb`: PointLog contract, `HnswStore<RedbPointLog>` vector-store contract (Hnsw, F32 and Int8 rescore) and
+  the HS cases on `InMemoryBackend`; key encoding order tests.
 - `nuqta-pg`, `nuqta-qdrant`: pure mapping functions only (filter → Qdrant condition tree, score conversion, id and
   payload conversion, collection name mapping, SQL parameter building, migration file checksum with CRLF → LF).
 - `nuqta-embed`: `MODEL_ORIGINS` contains `https://huggingface.co` and only `https` origins.
@@ -1438,10 +1544,13 @@ Integration tier (env-gated per spec 11's rule: the engine-local name first, the
 `NUQTA_IT_PG_URL` → `DAROMADAR_IT_PG_URL`, `NUQTA_IT_QDRANT_URL` → `DAROMADAR_IT_QDRANT_URL`, `NUQTA_IT_MODELS_DIR` →
 `DAROMADAR_IT_MODELS_DIR`; `NUQTA_IT_REQUIRED=1` or `DAROMADAR_IT_REQUIRED=1` turns a missing service into a
 failure; the models directory holds pre-downloaded, digest-pinned files in the `FsModelCache` layout of §20.3 and is
-never filled by a test):
+never filled by a test; `cargo xtask it-setup` fills it from the manifests of §20.3 (spec 11 §5.3). A set directory
+that lacks a pinned file, or holds one failing its size or SHA-256 pin, fails the test: `ensure_model` with
+`fetcher = None` returns `ModelUnavailable` (a file failing its pin counts as absent, §20.3; `DigestMismatch` arises
+only on the fetch path), asserted as a failure, never as a skip):
 - `PgPointLog` contract; migration idempotence, `ChecksumMismatch`, `DatabaseAhead`, `Gap`; `check_schema` as an app
-  role holding only spec 13 §4.3's generic grants; `PgPointLog` works with exactly those grants;
-  `HnswStore<PgPointLog>` contract; kill-and-reopen
+  role holding only spec 13 §4.3's generic grants; `PgPointLog` works with exactly those grants (including `nextval`
+  on `nuqta.incarnation_seq`); `HnswStore<PgPointLog>` contract and the HS cases; kill-and-reopen
   (drop pool mid-sequence) equals committed state; concurrent appends from two pools (PL10) prove lsn/commit order;
   100 MB multi-chunk snapshot.
 - `RedbPointLog` on a temp file: contract; reopen after process-style drop.
@@ -1484,7 +1593,8 @@ never filled by a test):
     types).
 13. Snapshots are self-contained (include tombstoned vectors), SHA-256 trailer, format version 1, chunked 4 MiB; keep 2.
 14. Concurrency: per-collection `std::sync::RwLock` + `tokio::sync::Mutex` write gate; no whole-index `ArcSwap`.
-15. Foreign-write catch-up on append/refresh (correctness, not replication).
+15. Foreign-write catch-up on append/refresh, made safe by collection incarnation, a persisted replay floor and
+    unconditional delete logging (correctness, not replication).
 16. `Embedder` is synchronous; lives in `nuqta-core` and is not re-exported by `nuqta-embed` (one path:
     `nuqta_core::Embedder`); `nuqta-embed` default features empty. `daromadar-memory` needs `nuqta-embed` only as a
     dev-dependency (`HashEmbedder`); spec 00 lists that R1 exception.
@@ -1520,6 +1630,22 @@ never filled by a test):
 31. Model downloads are allowed only from `MODEL_ORIGINS` (Hugging Face resolve host plus probe-recorded redirect
     origins), which daromadar passes as `EgressPurpose::ModelDownload { origins }` (spec 06); integrity rests on the
     SHA-256 pin.
+32. `PointLog::append` and `read_since` take the collection `incarnation`; `CollectionRecord` carries `incarnation`
+    and `replay_floor`; new errors `IncarnationChanged` and `ReplayGap`. pg gets `nuqta.incarnation_seq` and two
+    columns in the unshipped `0001_init.sql` (`EXPECTED_VERSION` stays 1); redb gets the `nuqta_meta` table (§10.1,
+    §17, §18).
+33. The HnswStore write path runs a `head_lsn` freshness check (catch-up when the log head is ahead) before every
+    append, in addition to the receipt check. Without it a stale handle could not count a delete of a point another
+    writer inserted, because the collapsed log hides the superseded insert (§10.2); the HS-foreign-delete case depends
+    on it. The cost is one `head_lsn` read per write. Under a concurrent foreign write to the same ids the `delete`
+    count is best effort (§14.1).
+34. `nuqta-hnsw` gets a `testkit` feature exposing `assert_hnsw_store_contract!` (cases HS-*, two stores on one log),
+    run by `nuqta-hnsw`, `nuqta-redb` and `nuqta-pg` (§21); dev edges only (spec 00 R8).
+35. HNSW insert (§12.5): the upper-layer descent ignores liveness, like query descent, so a tombstoned entry with no
+    neighbours never yields an empty candidate list; the entry point is reset only when an insert finds no live slot,
+    never merely because it is tombstoned (a reviewer's "move the entry whenever it is not live" was not adopted:
+    tombstoned slots keep their edges and stay valid waypoints).
+36. The int8 Euclidean approximation is clamped at 0 (§9.2), so no score is NaN.
 
 ## Changes from the Gemini draft
 
@@ -1546,7 +1672,8 @@ never filled by a test):
 - Persistence: `suraagh_points` with `BIGSERIAL seq_no` and Valkey-notified replica tailing removed (sequences commit
   out of order; replicas dropped) [research: priorart B3c via brief §1; consult: codex Q3, agy Q3]; replaced by the
   `PointLog` trait, schema `nuqta` with lsn under row lock and its own migrator (spec 13 §3.4 convention), redb
-  layout, versioned checksummed snapshots.
+  layout, versioned checksummed snapshots. Writers sharing one log stay correct through collection incarnations, a
+  persisted replay floor and unconditional delete logging (§10.1, §14.4), which the draft's tailing lacked.
 - Distance kernels specified (safe, deterministic, optional `wide`; no `std::simd`) [research: vector Q8a–Q8c].
 - Recall gate moved to the slow tier with an exact protocol, held-out queries, tie-tolerant recall and ratcheted
   thresholds; fast-tier smoke added [consult: agy Q4, codex Q4]. Draft's single "≥ 0.95 everywhere" replaced.

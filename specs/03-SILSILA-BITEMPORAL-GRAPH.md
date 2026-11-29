@@ -69,7 +69,11 @@ Invariants (each is a test oracle in §Tests; numbering is stable for cross-spec
 - **SIL-6 Reproducibility.** The answer to any query at `AsOfRev(r)` never changes after revision r is committed, no
   matter what later revisions do, with one exception: content redacted by a later revision reads as its marker at
   every revision (SIL-9). Which versions and nodes are visible, and their ids, intervals, confidence and evidence,
-  never change.
+  never change. View-scoped reads report the transaction end as believed at the resolved revision: every
+  `FactVersion` returned by `facts`, `timeline`, `neighbours` (in `Edge.fact`) and `induced_facts` carries
+  `tx_to = None`, because a version visible at r has `r < tx_to` by definition. The stored close revision is reported
+  only by the unscoped reads `history`, `scan_versions` and `revision_changes`. They are not `TemporalView` queries and
+  are outside SIL-6.
 - **SIL-7 Referential closure.** A version's subject, object node and predicate exist in the same namespace and were
   created at or before the version's `tx_from_rev`.
 - **SIL-8 Determinism.** Given the same store contents, every query and PPR call returns bit-identical results, whether
@@ -199,7 +203,8 @@ pub struct FactVersionBody {
     pub redaction: Option<RedactionMark>, // None unless redacted (§4.8); copied into Trimmed/Ended remainders
 }
 
-/// What queries return: shared body + the mutable close field. A redaction swaps the shared body (§6.3).
+/// Shared body + close field. View-scoped reads (§5.3) return it with `tx_to` projected to `None`. `history`,
+/// `scan_versions` and `revision_changes` return the stored value. A redaction swaps the shared body (§6.3).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactVersion { pub body: std::sync::Arc<FactVersionBody>, pub tx_to: Option<Rev> }
 
@@ -639,7 +644,7 @@ impl Space {
     pub fn node(&self, lookup: &NodeLookup, tx: TxView) -> Result<Option<NodeRecord>, SilsilaError>;
     /// current / valid-at / as-of-revision / as-of-time / both axes: all through `view`.
     pub fn facts(&self, q: &FactQuery) -> Result<FactPage, SilsilaError>;
-    /// Every version ever written for the subject (optionally one predicate), any tx state.
+    /// Every version ever written for the subject (optionally one predicate), any tx state, with the stored `tx_to`.
     pub fn history(&self, subject: NodeId, predicate: Option<&PredicateName>) -> Result<Vec<FactVersion>, SilsilaError>;
     /// The valid-time timeline believed at `tx`: visible versions with ValidView::All (or Overlapping(window)).
     pub fn timeline(&self, subject: NodeId, tx: TxView, window: Option<Interval>) -> Result<Vec<FactVersion>, SilsilaError>;
@@ -667,6 +672,9 @@ Query rules:
 - Ordering is part of the contract (SIL-8): `facts`, `timeline`, `induced_facts` order by
   `(predicate, valid.from, object, id)`; `history` by `(tx_from, id)`; `neighbours` by `(direction Out before In,
   predicate, other, id)`.
+- Projection (SIL-6): `facts`, `timeline`, `neighbours` and `induced_facts` filter with `visible(v, r, valid)` on the
+  stored version, then return `FactVersion{ body: v.body.clone(), tx_to: None }`. A caller that needs the stored close
+  revision calls `history` or `scan_versions`.
 - Every page reports the resolved `rev`; a caller that needs several consistent reads passes `TxView::AsOfRev(page.rev)`
   to the next calls.
 
@@ -1496,7 +1504,9 @@ coverage for `silsila-core` and `silsila-redb` (spec 11 §6.1 `Fast95`, `silsila
    ms `m` in the clock range: `rev_at_time(m)` = oracle max rev with time ≤ m and `AsOfTime(m)` answers equal
    `AsOfRev(rev_at_time(m))`; oracle cells changed ⇒ `changed = true`, `changed = false` ⇒ cells unchanged; SIL-1 (diff
    of all rows before/after each batch: only `tx_to None → Some(rev)`), SIL-3, SIL-4 and SIL-5 at every revision
-   (`verify_history`), SIL-6 (answers at `AsOfRev(r)` recorded right after r equal answers at the end).
+   (`verify_history`), SIL-6 (the full serialized `FactPage` / `EdgePage` / timeline answers at `AsOfRev(r)`, recorded
+   right after r and compared field by field including `tx_to`, equal the answers at the end, with redaction markers
+   as the only allowed difference).
 7. Reload determinism: after each generated sequence, build a second `Graph` over the same `MemGraphStore`; every grid
    answer, `history`, `scan_versions` and a PPR result are bit-identical (SIL-8).
 8. Commit protocol with `MemGraphStore` faults: `FailBeforeCommit` → error, arena unchanged, retry succeeds;
@@ -1519,7 +1529,10 @@ coverage for `silsila-core` and `silsila-redb` (spec 11 §6.1 `Fast95`, `silsila
     nodes; edges closed at rev r used at `AsOfRev(r−1)` but not at `Current`; unknown seeds reported; invalid params →
     `InvalidPprParams`.
 13. Queries: ordering contracts of §5.3; `QueryTooBroad`; `RevisionInFuture`; `timeline` window; `induced_facts`;
-    `revision_changes` equals the appended batch; `scan_versions` pagination covers every version exactly once.
+    `revision_changes` equals the appended batch; `scan_versions` pagination covers every version exactly once;
+    `as_of_projection_hides_later_close`: insert V at rev 2. Record `facts`, `timeline`, `neighbours` and
+    `induced_facts` at `AsOfRev(2)`. Close V at rev 3. The same four answers are bit-identical (`tx_to = None`), and
+    `history` shows `tx_to = Some(3)`.
 14. Loader validation: hand-corrupted snapshots (gap in revs, `tx_to ≤ tx_from`, two overlapping current functional
     versions, dangling subject) → `Corrupt`.
 15. `assert_graph_store_contract!(mem, …)` on `MemGraphStore`; `assert_graph_store_contract!(redb_mem, …)` on
@@ -1659,6 +1672,9 @@ tests need no variable):
   numbered files (spec 13 §3.4, spec 10 §5.4). `rewrite_redacted_tables` is also a free function on the owner pool.
 - D-03-23 `silsila-pg` defines no grant routine: daromadar applies spec 13 §4.3's generic engine rule to schema
   `silsila` (resolution sheet A14). The append-only guarantees come from the triggers of §9.2, not from grants.
+- D-03-24 View-scoped reads project `tx_to` to `None` so that as-of answers are reproducible (SIL-6). Stored close
+  revisions are exposed only through `history`, `scan_versions` and `revision_changes`. An explicit `Unknown` marker
+  was rejected because it would still differ from the answer recorded at r. [consult: codex round2 #13]
 
 ## Changes from the Gemini draft
 

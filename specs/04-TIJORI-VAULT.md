@@ -121,7 +121,22 @@ pub trait KdfRunner: Send + Sync {
     async fn argon2id(&self, params: &Argon2Params, passphrase: &[u8]) -> Result<zeroize::Zeroizing<[u8; 32]>, TijoriError>;
 }
 pub trait VaultObserver: Send + Sync { fn on_event(&self, ev: &VaultEvent); } // must not block
+
+/// What the vault is about to release, passed to the host's durability gate (§11.2 step 9, §12.8).
+pub struct UseRecord<'a> { pub scope: &'a ScopeId, pub handle: &'a Handle, pub version: u32, pub sink: &'static str,
+                           pub target_origin: &'a str, pub correlation: Option<&'a str> }
+#[async_trait::async_trait]
+pub trait UseGate: Send + Sync { async fn before_use(&self, rec: &UseRecord<'_>) -> Result<(), UseGateError>; }
+pub struct UseGateError; // carries no text
+pub struct NoGate;       // always Ok; used by tijori-cli and in tests
 ```
+
+`UseGate` is the durability point that `VaultObserver` is not. The vault awaits `before_use` on every sink use and on
+`leak_matcher`, after the payload has been decrypted and before the delivery is built, with the version it loaded
+from the verified head (§11.2 step 4), so the host never looks the version up itself and cannot record a version a
+concurrent rotation replaced. An `Err` releases nothing (§11.2). No vault lock is held while the gate runs.
+`version` is the version the vault delivers; `sink` is `Sink::NAME` or `"leak_scan"`; `target_origin` and
+`correlation` are the same values `SecretUsed` carries.
 
 `system` module (the only place allowed `#[allow(clippy::disallowed_methods)]`): `SystemClock`, `OsEntropy`
 (getrandom), `UuidV7Gen`, `FileCheckpointStore` (feature `fs`). `OsKeychain` is not in `tijori-core` (§1). Test doubles
@@ -143,7 +158,7 @@ pub enum UnsealFailReason { BadCredential, KdfParamsOutOfBounds, SlotCorrupt /* 
 pub enum CommitOp { Init, Put, Rotate, Repin, CasReplace, OAuth2Refresh, Delete, SlotAdd, SlotRemove,
                     ChangePassphrase, Rekey, Import, Rebaseline }
 pub enum UseDenyReason { Sealed, Quarantined, NotFound, Tombstoned, KindMismatch, TargetRejected, PinViolation,
-                         FieldRejected, Integrity }
+                         FieldRejected, Integrity, AuditUnavailable /* UseGate::before_use returned Err */ }
 ```
 Throttled attempts emit no event (they never reach a slot).
 
@@ -238,11 +253,21 @@ and its passphrase; that is an MK compromise → `rekey` (§4.6) and rotate the 
 
 `rekey(RekeyOptions { full: bool, rotate_host_root: bool, passphrases: Vec<(SlotId, SecretString)>,
 export_previous: Vec<HostKeyLabel> }) -> Result<RekeyReport, TijoriError>`: new MK′;
-re-wrap every current DEK under KWK′ (or, with `full`, decrypt and re-encrypt every current version as a new
-version with a fresh DEK and destroy the old); re-wrap keychain slots (slot key readable) and age slots (recipient
-public); passphrase slots are re-created only for passphrases supplied, others are dropped (refused if no slot
-would remain); new checkpoint key; one commit. host_root is re-wrapped unchanged unless `rotate_host_root`, so
-`derive_subkey` outputs (§6) change only with `rotate_host_root`.
+re-wrap every current, not-destroyed DEK under KWK′ with a fresh 24-byte dek_nonce, committed as
+`CommitBatch.rewrap_versions` (§14) conditioned on the old wrapped_dek (or, with `full`, decrypt and re-encrypt every
+current version as a new version with a fresh DEK and destroy the old); re-wrap keychain slots (slot key readable)
+and age slots (recipient public); passphrase slots are re-created only for passphrases supplied, others are dropped
+(refused if no slot would remain); new checkpoint key: the committed vault row sets `checkpoint_prev_pubkey` = the
+old `checkpoint_pubkey`, `checkpoint_pubkey` = the key from CSK′ and `checkpoint_key_since` = the rekey commit's
+counter; one commit. Rekey (with or without `full` or `rotate_host_root`) refuses with `CheckpointLagging` unless
+the checkpoint for the current counter was written successfully, whatever `require_checkpoint` says. The file
+therefore never lags by more than one checkpoint key. host_root is re-wrapped unchanged unless `rotate_host_root`,
+so `derive_subkey` outputs (§6) change only with `rotate_host_root`.
+
+A plain rekey keeps every version number, `payload_nonce` and `payload_ct`; only `dek_nonce` and `wrapped_dek`
+change (the DEK-wrap AAD of §7.2 binds the version number, not the key, so the old row is updated in place). If any
+row's stored `wrapped_dek` no longer equals the one the rekey read, the whole commit fails (`Store(Corrupt)`) and
+nothing is applied.
 
 `RekeyOptions` also carries `export_previous: Vec<HostKeyLabel>` (default empty). With `rotate_host_root`, tijori
 derives each listed label under the OLD host_root before rotating and returns them in
@@ -463,7 +488,10 @@ then seals and opens with `SeededEntropy` and checks that changing any single fi
 
 `HeaderName`: RFC 9110 token characters, stored lowercase, 1..=64 bytes; refused: `host`, `content-length`,
 `transfer-encoding`, `connection`, `upgrade`, `te`, `trailer`, `keep-alive`, `proxy-authorization`,
-`proxy-connection`.
+`proxy-connection`. `pub struct HeaderName` (newtype over a lowercase `String`) has
+`pub fn parse(s: &str) -> Result<HeaderName, TijoriError>` (validates as above and lowercases),
+`pub fn as_str(&self) -> &str` (always lowercase) and `PartialEq`/`Eq`/`Clone`/`Debug`. tijori-core does not depend
+on the `http` crate; hosts convert with `as_str()` (spec 06 §7.3).
 
 Kind names (`SecretKind::name()`, used by `HandleDescriptor` consumers, `tijori put --kind` and hosts' wire formats):
 `bearer`, `api-key`, `basic`, `web-login`, `oauth2`, `opaque` for codes 1–6.
@@ -544,10 +572,15 @@ Head MAC test vector (HMK from §6 `head-mac`, head for A1 with current = min = 
 MAC `5e7c305e68ac2467251fd7d3047e1f6a160c118f8350f3b2d2932908a60950a8`.
 
 `VaultRecord { vault_id, format_version: u8 = 1, counter: u64, heads_digest: [u8; 32], slots_digest: [u8; 32],
-checkpoint_pubkey: [u8; 32], host_root_nonce: [u8; 24], host_root_ct: Vec<u8> /* 48 */, created_at_ms,
-updated_at_ms, mac }` with `mac = HMAC-SHA256(HMK, canon(1 "tijori.vault.v1", 2 vault_id, 3 format_version u8,
-4 counter u64, 5 heads_digest, 6 slots_digest, 7 checkpoint_pubkey, 8 host_root_nonce ‖ host_root_ct,
-9 created_at_ms i64))`. host_root AAD = `canon(1 "tijori.host-root.v1", 2 vault_id)`.
+checkpoint_pubkey: [u8; 32], checkpoint_prev_pubkey: [u8; 32], checkpoint_key_since: u64,
+host_root_nonce: [u8; 24], host_root_ct: Vec<u8> /* 48 */, created_at_ms, updated_at_ms, mac }` with
+`mac = HMAC-SHA256(HMK, canon(1 "tijori.vault.v1", 2 vault_id, 3 format_version u8, 4 counter u64, 5 heads_digest,
+6 slots_digest, 7 checkpoint_pubkey, 8 host_root_nonce ‖ host_root_ct, 9 created_at_ms i64,
+10 checkpoint_prev_pubkey, 11 checkpoint_key_since u64))`. host_root AAD = `canon(1 "tijori.host-root.v1",
+2 vault_id)`. `checkpoint_prev_pubkey` is the checkpoint public key in force before the last rekey (32 zero bytes
+when there has been no rekey); `checkpoint_key_since` is the counter of the commit that introduced
+`checkpoint_pubkey` (1 at init). Only a rekey commit changes either field (§4.6); every other commit, including the
+re-baseline commit, copies them unchanged.
 
 ### 9.2 Digests
 
@@ -575,7 +608,7 @@ calls `VaultStore::commit(expected_counter, batch)`.
 | OAuth2 refresh commit | `oauth2_commit_refresh(scope, handle, expected_version, OAuth2Update { access_token, access_expires_at_ms, refresh_token: Option<SecretString> })` | CAS replace of an `OAuth2Refresh` secret; a `None` refresh token keeps the old one |
 | delete | `delete(scope, handle, expected_version: Option<u32>)` | head `tombstoned = true`, min = current + 1; all DEKs destroyed; head kept forever |
 | slot add/remove, change passphrase | §4.5 | slots_digest changes |
-| rekey | §4.6 | — |
+| rekey | §4.6 | plain: `rewrap_versions` for every current version (same numbers); `full`: new versions + destroys; vault row gets the new checkpoint key fields |
 
 "Destroyed" means the version row's `sealed` fields are set to NULL and `destroyed_at_ms` set in the same commit;
 metadata rows stay for history. `rotate` does not keep the previous version usable; there is no grace window in
@@ -608,19 +641,32 @@ Format: `body = "TJCK" 0x01 canon-fields(1 "tijori.checkpoint.v1", 2 vault_id, 3
 Written after every successful commit (the same record is also inserted into the store's `checkpoints` table and
 passed to `VaultObserver` so a host can mirror it elsewhere; the file is the authority).
 
-Unseal comparison (DB vault row D, checkpoint C, after verifying C's signature with the pubkey derived from CSK):
+Unseal comparison (DB vault row D, checkpoint C). Signature rule: verify C's signature with D.checkpoint_pubkey,
+which must equal the pubkey derived from CSK, else `Quarantined(VaultMacInvalid)`. If C does not verify under
+D.checkpoint_pubkey, and
+D.checkpoint_prev_pubkey is non-zero, and C.counter < D.checkpoint_key_since, and C verifies under
+D.checkpoint_prev_pubkey, then treat C as valid and continue with the counter rows. Here C.counter < D.counter always
+holds, so the result is "ok (checkpoint lagged); write a catch-up checkpoint" signed with the new key. Any other
+signature failure → `Quarantined(CheckpointInvalid)`.
+
+The only order is DB commit, then file. The file is never written before its commit succeeds, so both sides of the
+file replacement are covered: an old file is accepted under the previous key, and a new file is accepted under the
+current key. A file signed by an older key than the previous one is `CheckpointInvalid`.
 
 | condition | result |
 |---|---|
 | C missing | `Quarantined(CheckpointMissing)` unless `accept_missing_checkpoint` |
-| signature invalid or C.vault_id ≠ D.vault_id | `Quarantined(CheckpointInvalid)` |
+| D.checkpoint_pubkey ≠ pubkey derived from CSK | `Quarantined(VaultMacInvalid)` |
+| C verifies under D.checkpoint_prev_pubkey (non-zero) and C.counter < D.checkpoint_key_since | ok (checkpoint lagged across a rekey); write a catch-up checkpoint signed with the current key |
+| signature invalid under both keys (or the previous-key case with C.counter ≥ D.checkpoint_key_since), or C.vault_id ≠ D.vault_id | `Quarantined(CheckpointInvalid)` |
 | C.counter > D.counter | `Quarantined(RollbackDetected)` |
 | C.counter = D.counter and digests differ | `Quarantined(RollbackDetected)` |
 | C.counter = D.counter and digests equal | ok |
 | C.counter < D.counter | ok (checkpoint lagged); write a catch-up checkpoint |
 
 `VaultConfig.require_checkpoint` (default true): when a checkpoint write fails, uses continue but further mutations
-fail with `CheckpointLagging` until a write succeeds.
+fail with `CheckpointLagging` until a write succeeds. `rekey` fails with `CheckpointLagging` while the checkpoint
+for the current counter is unwritten even when `require_checkpoint = false` (§4.6).
 
 ### 9.6 Rollback detection limits (state these to users)
 
@@ -633,6 +679,9 @@ fail with `CheckpointLagging` until a write succeeds.
    checkpoint's and a new checkpoint is written.
 4. Tombstones are heads, so undoing a delete is a rollback and is detected under the same rules.
 5. The live-process check (§9.4) catches DB rewrites made while the vault is unsealed, from the next use on.
+6. An attacker who holds the pre-rekey MK and can write the checkpoint directory can forge a checkpoint below
+   `checkpoint_key_since`. It is accepted only as a lagging checkpoint, so it cannot cause or hide a rollback beyond
+   N7.
 
 ## 10. Pins
 
@@ -784,8 +833,11 @@ pub struct TotpSink;        pub struct EnvVarSink;     pub struct OAuth2RefreshS
 pub struct UseRequest<T> { pub scope: ScopeId, pub handle: Handle, pub target: T, pub correlation: Option<String> }
 
 impl Vault {
-    /// Checks state, head, kind and pins BEFORE unwrapping; then unwraps, decrypts, builds the delivery,
-    /// awaits `f(delivery)` and drops (zeroizes) it. No lock is held while `f` runs.
+    /// Checks state, head, kind and pins BEFORE unwrapping; then unwraps and decrypts. After decrypting it awaits
+    /// `use_gate.before_use` with the version it loaded at §11.2 step 4. If that returns Err, it drops (zeroizes)
+    /// the plaintext, emits `UseDenied{reason: AuditUnavailable}` and returns `TijoriError::AuditUnavailable`
+    /// without calling `f`. Otherwise it builds the delivery, emits `SecretUsed`, awaits `f(delivery)` and drops
+    /// (zeroizes) it. No lock is held while the gate or `f` runs.
     pub async fn use_secret<S: Sink, F, R>(&self, sink: S, req: UseRequest<S::Target>, f: F) -> Result<R, TijoriError>
     where F: AsyncFnOnce(S::Delivered) -> R;
 }
@@ -793,7 +845,7 @@ impl Vault {
 
 | sink | Target | Delivered |
 |---|---|---|
-| `HttpHeaderSink` | `HttpTarget { url: String, method: String }` | `HeaderDelivery { name: HeaderName, value: SecretString }` — `authorization: Bearer <t>`, `<header>: <v>`, or OAuth2 access token as Bearer |
+| `HttpHeaderSink` | `HttpTarget { url: String, method: String }` | `HeaderDelivery { pub name: HeaderName, pub value: SecretString }` — `authorization: Bearer <t>`, `<header>: <v>`, or OAuth2 access token as Bearer |
 | `BasicAuthSink` | `HttpTarget` | `HeaderDelivery { name: "authorization", value: "Basic base64(u:p)" }` |
 | `BrowserFillSink` | `BrowserFillTarget` (§11.3) with role Username or Password | `FillDelivery { role, value: SecretString }` |
 | `TotpSink` | `BrowserFillTarget` with role Otp | `TotpDelivery { code: SecretString, step: u64, valid_until_ms: i64 }` |
@@ -834,10 +886,12 @@ or the console.
 | 6 | target validation + pin match (row pins) | `TargetRejected` / `PinViolation` / `FieldRejected` |
 | 7 | unwrap DEK with AAD(dek-wrap) built from the requested identity and row metadata | `Integrity(DekWrap)` — row pins or label were tampered |
 | 8 | decrypt payload with AAD(payload); decode material | `Integrity(Payload)` |
-| 9 | build delivery; `VaultObserver::SecretUsed`; `f(delivery).await`; drop | — |
+| 9 | `use_gate.before_use(UseRecord{version = the row loaded at step 4, sink = S::NAME, target_origin, correlation})`.await | `AuditUnavailable` (plaintext dropped, `f` never called) |
+| 10 | build delivery; `VaultObserver::SecretUsed`; `f(delivery).await`; drop | — |
 
 A denied use (steps 5–6) emits `UseDenied` and never touches ciphertext; a tampered pin that passes step 6 fails at
-step 7 before plaintext exists. Every error's `Display`/`Debug` contains at most handle, scope, sink name, kind
+step 7 before plaintext exists. A gate failure (step 9) emits `UseDenied{reason: AuditUnavailable}`, not
+`SecretUsed`, and the decrypted material is zeroized before `use_secret` returns. Every error's `Display`/`Debug` contains at most handle, scope, sink name, kind
 name, target origin, version numbers and reason codes.
 
 ### 11.3 Browser fill target
@@ -845,9 +899,9 @@ name, target origin, version numbers and reason codes.
 ```rust
 pub struct BrowserFillTarget {
     pub frame_url: String,                 // URL of the frame that owns the input (not only the top page)
-    pub ancestor_urls: Vec<String>,        // top-level page first, then each parent frame
-    pub form_action: Option<String>,       // resolved absolute action of the owning form, if any
-    pub submit_override: Option<String>,   // resolved formaction of the submit control the host will use
+    pub ancestor_urls: Vec<String>,        // top-level page first, then each parent frame; empty = host asserts top-level
+    pub form_action: Option<String>,       // resolved absolute action attribute of the owning form, if any
+    pub submit_override: Option<String>,   // resolved formaction of the form's default button (rule below)
     pub role: FieldRole,                   // Username | Password | Otp
     pub input_type: String,                // lowercase type attribute ("" = text)
     pub document_id: String,               // host's id for the document/navigation; echoed in events only
@@ -855,7 +909,8 @@ pub struct BrowserFillTarget {
 ```
 Checks: (1) `frame_url` matches a pin (§10.2, path prefix applies); (2) every ancestor has the same scheme, host
 and port as `frame_url` (a login frame inside a foreign page, or a foreign frame inside the login page, is refused);
-(3) `form_action` and `submit_override`, when present, parse, are not `javascript:` and match some origin pin of
+`ancestor_urls` empty is valid only when the host asserts the frame is top-level; tijori cannot check this, so the
+host must reject a sub-frame with an empty ancestor list (daromadar: spec 06 §14.5 step 4); (3) `form_action` and `submit_override`, when present, parse, are not `javascript:` and match some origin pin of
 the secret (path prefix ignored); (4) role vs type: Password → `password`; Username → `text`, `email`, `tel` or
 empty; Otp → `text`, `tel`, `number` or `password`. Failures → `FieldRejected(reason)`. These checks follow the
 review finding that a top-level `page.url()` check misses cross-origin iframes and form-action hijacks
@@ -867,6 +922,15 @@ ancestors, form action, submit overrides) into whatever approval digest it keeps
 check cover the same page (daromadar: spec 16 `ResourceBinding::BrowserSecret`, spec 06 §14.5, which also maps its
 `component` argument to `FieldRole` and checks every `formaction` override of the form, not only the submit
 control's).
+
+`submit_override` is the formaction of the HTML default button (the first submit or image-submit control in tree
+order whose form owner is the form, including controls outside the form that use `form=`), and `form_action` is
+read from the form's action attribute, never from a named-property lookup (DOM clobbering). Hosts that cannot
+guarantee both must pass a target that fails check (3).
+**Probe:** (spec 06 P-SBX-09 extension) that `browser_evaluate` with an element target runs the v3 inspector and a
+submit evaluate (with the bound values as embedded JSON constants), that `HTMLElement.prototype.click.call(def)`
+inside it submits the form with the submitter's formaction, and that `browser_type{submit:false}` on a stale ref
+after navigation fails with "ref not found" and does not type into the new document.
 
 ## 12. Stream scrubber
 
@@ -1047,8 +1111,10 @@ impl LeakMatcher {
 impl Vault {
     /// Requires Unsealed. Every scrub value (§8.1 table) of the CURRENT version of (scope, handle); destroyed
     /// versions cannot be scanned for, because their DEKs are gone (§9.3). Goes through the use path checks of
-    /// §11.2 steps 1–4, 7, 8 (no pin check: nothing leaves the process) and emits `SecretUsed` with sink
-    /// "leak_scan" and target_origin "".
+    /// §11.2 steps 1–4, 7, 8 (no pin check: nothing leaves the process). After step 8 and before building the
+    /// matcher it runs the §11.2 step 9 gate (`UseRecord` with sink "leak_scan", target_origin ""); an Err drops
+    /// the plaintext, emits `UseDenied{reason: AuditUnavailable}`, returns `AuditUnavailable` and builds no matcher.
+    /// On success it emits `SecretUsed` with sink "leak_scan" and target_origin "".
     pub async fn leak_matcher(&self, scope: ScopeId, handle: &Handle) -> Result<LeakMatcher, TijoriError>;
 }
 ```
@@ -1108,14 +1174,26 @@ pub struct CommitBatch {
     pub upsert_heads: Vec<HeadRecord>,
     pub insert_versions: Vec<VersionRecord>,        // DuplicateVersion if (scope, handle, version) exists
     pub destroy_versions: Vec<(ScopeId, Handle, u32)>, // NULL the sealed fields, set destroyed_at_ms
+    /// Conditional in-place rewrap of an existing, not-destroyed version. It replaces only `dek_nonce` and
+    /// `wrapped_dek`. `payload_nonce`, `payload_ct` and all metadata stay byte-identical. It applies only if the
+    /// stored `wrapped_dek` equals `expected_wrapped_dek`. A missing row, a destroyed row or a mismatch fails the
+    /// whole batch with `Corrupt` and nothing is applied.
+    pub rewrap_versions: Vec<RewrapVersion>,
     pub upsert_slots: Vec<KeySlotRecord>,
     pub delete_slots: Vec<SlotId>,
     pub checkpoint: CheckpointRecord,               // informational copy of the checkpoint body + signature
 }
+pub struct RewrapVersion { pub scope: ScopeId, pub handle: Handle, pub version: u32,
+                           pub expected_wrapped_dek: Vec<u8>, pub dek_nonce: [u8; 24], pub wrapped_dek: Vec<u8> }
 pub enum StoreError { CounterMismatch { actual: u64 }, AlreadyExists, DuplicateVersion, NotFound, Corrupt(String), Backend(String) }
 ```
+Only `CommitOp::Rekey` without `full` may put entries in `rewrap_versions`. tijori-core never emits them for any
+other op. A batch that rewraps and inserts the same (scope, handle, version) is `Corrupt`. The rewrap precondition
+compares raw bytes; the store still does not interpret them.
+
 Stores are dumb: they never interpret MACs or ciphertext and never generate ids or timestamps. `StoreError`
-strings never contain row bytes. `MemVaultStore` is a `tokio::sync::Mutex<BTreeMap…>` reference implementation;
+strings never contain row bytes. `MemVaultStore` is a `tokio::sync::Mutex<BTreeMap…>` reference implementation
+(it implements `rewrap_versions` the same way: check every precondition before applying anything);
 it also exposes test-only tamper hooks (`tamper_version`, `tamper_head`, `restore_snapshot`, `snapshot`) used by the
 rollback and AAD tests.
 
@@ -1129,6 +1207,7 @@ store from the factory. Tests:
 | `commit_cas_mismatch` | wrong expected counter → `CounterMismatch{actual}` and nothing applied |
 | `commit_is_atomic` | a batch with a duplicate version fails as a whole (heads, slots, vault row unchanged) |
 | `destroy_nulls_sealed_fields` | sealed = None, destroyed_at set, metadata kept |
+| `rewrap_versions_conditional` | a rewrap replaces only dek_nonce and wrapped_dek; a wrong `expected_wrapped_dek`, a destroyed row or a missing row fails the whole batch (heads, slots, vault row and other rewraps unchanged); rewrap and insert of the same (scope, handle, version) in one batch is `Corrupt` |
 | `heads_and_slots_ordering` | list orders as documented |
 | `versions_ascending` | list_versions ordering |
 | `scope_isolation` | same handle in two scopes are independent rows |
@@ -1163,6 +1242,8 @@ CREATE TABLE tijori.vaults (
   heads_digest      BYTEA NOT NULL CHECK (octet_length(heads_digest) = 32),
   slots_digest      BYTEA NOT NULL CHECK (octet_length(slots_digest) = 32),
   checkpoint_pubkey BYTEA NOT NULL CHECK (octet_length(checkpoint_pubkey) = 32),
+  checkpoint_prev_pubkey BYTEA NOT NULL CHECK (octet_length(checkpoint_prev_pubkey) = 32),
+  checkpoint_key_since   BIGINT NOT NULL CHECK (checkpoint_key_since >= 1),
   host_root_nonce   BYTEA NOT NULL CHECK (octet_length(host_root_nonce) = 24),
   host_root_ct      BYTEA NOT NULL CHECK (octet_length(host_root_ct) = 48),
   created_at_ms     BIGINT NOT NULL,
@@ -1221,7 +1302,11 @@ CREATE TABLE tijori.checkpoints (
 ```
 `commit`: one transaction; `SELECT counter FROM tijori.vaults WHERE vault_id = $1 FOR UPDATE`; compare; apply
 upserts (`INSERT … ON CONFLICT … DO UPDATE`), inserts, destroys (UPDATE … SET the four sealed columns = NULL),
-slot deletes, checkpoint insert, vault row update; COMMIT. `counter()` is a single-row SELECT. Timestamps come from
+rewraps: `UPDATE tijori.secret_versions SET dek_nonce = $5, wrapped_dek = $6 WHERE vault_id = $1 AND scope_id = $2
+AND handle = $3 AND version = $4 AND destroyed_at_ms IS NULL AND wrapped_dek = $7`. Any rewrap affecting other than
+exactly 1 row → ROLLBACK and `Corrupt("rewrap precondition")`. Then slot deletes, checkpoint insert, vault row
+update; COMMIT. A rewrap of a (scope, handle, version) that the same batch inserts is rejected as `Corrupt` before
+any statement runs. `counter()` is a single-row SELECT. Timestamps come from
 the records (core clock); the adapter has no lease logic. Dead tuples and WAL may retain destroyed blobs (N9).
 
 ## 16. tijori-redb
@@ -1241,7 +1326,10 @@ in redb 5 [research: deps Q3-redb]) are never relied on.
 | `tijori_checkpoints` | vault_id ‖ u64 BE counter | CheckpointRecord |
 
 Key layouts make prefix range scans return the documented orders. `commit` runs in one write transaction that reads
-the vault row, compares the counter and applies the batch. **Probe:** redb 5.0 API names (`begin_write`,
+the vault row, compares the counter and applies the batch. For each `rewrap_versions` entry the write transaction
+reads the version record, checks not-destroyed and `wrapped_dek == expected_wrapped_dek`, else aborts with
+`Corrupt`, then writes the record with the new dek_nonce and wrapped_dek (every other field byte-identical). The
+redb `VaultRecord` canon carries `checkpoint_prev_pubkey` and `checkpoint_key_since` like the pg columns (§9.1). **Probe:** redb 5.0 API names (`begin_write`,
 `open_table`, `range`, durability defaults) at scaffold.
 
 ## 17. age export, import and backup streams (feature `age`)
@@ -1318,8 +1406,8 @@ pub fn age_decrypt_with(identity: &AgeIdentity, input: &mut dyn std::io::Read, o
 
 Because age authenticates per chunk, `age_decrypt_with` can return `Err` after it wrote plaintext. The host treats
 `output` as invalid on any `Err`: it deletes a partial file, and a consumer reading the plaintext from a pipe must be
-aborted (daromadar: `restore` stops `pg_restore --single-transaction`, whose transaction then rolls back, spec 10
-§10.3). The helpers are synchronous; an async host runs them on a blocking thread (e.g. `tokio::task::spawn_blocking`)
+aborted (daromadar: `restore` stops `pg_restore --single-transaction` into its staging database, which is then
+dropped; the live database is untouched, spec 10 §10.3). The helpers are synchronous; an async host runs them on a blocking thread (e.g. `tokio::task::spawn_blocking`)
 or a dedicated thread, as with `KdfRunner`. They emit no `VaultEvent` and need no `Vault` (a backup can be restored
 on a machine whose vault is still sealed). Hashing (spec 10's `sha256` and `plain_sha256`) is the host's: it wraps `input` or `output` in a hashing adapter.
 **Probe:** the age 0.12 calls (`age::x25519::Recipient::from_str`, `age::x25519::Identity::from_str`,
@@ -1335,6 +1423,12 @@ The age slot (§4.4) and `import` use the same `AgeRecipient` / `AgeIdentity` pa
 `UnsealFailReason::AgeDecrypt` / `BadCredential` (§5), not as `Age(_)`.
 
 ## 18. tijori-cli
+
+Binary target: the package `tijori-cli` declares `[[bin]] name = "tijori" path = "src/main.rs"` (spec 00 crate map
+row 16), so the built binary is `tijori`, not `tijori-cli`, and its integration tests use `CARGO_BIN_EXE_tijori`.
+`tijori --version` prints `CARGO_PKG_VERSION` and exits 0. That is the workspace version: `0.0.0` in a local build,
+and the version the release job stamps in a release build (spec 11 §8.2 step 3). Spec 11 §3.1 and §8.2 say which
+milestone's binary first answers `--version`.
 
 ```
 tijori [--db <file.redb> | --pg-url <url>] [--vault <uuid>] [--checkpoint-dir <dir>] [--scope <uuid>] [--json] <command>
@@ -1402,9 +1496,9 @@ command prints secret values except `reveal` and `totp`.
 9. Credential swap at the egress boundary, outside the agent's sandbox, is the pattern Meta's Muse Sentinel uses
    [research: priorart A5]; tijori supplies the value, the host's proxy or HTTP client performs the swap.
 10. `VaultObserver::on_event` is synchronous and not a durability point. A host that needs a durable record before
-    plaintext is used writes it as the first action inside the sink closure `f`, before it touches the delivery,
-    and returns without using the delivery if that write fails (daromadar: `vault.secret_used`, then
-    `vault.use_denied` with `audit_unavailable`, spec 08 §4.5).
+    plaintext is used implements `UseGate`. The vault awaits it on every sink and on `leak_matcher`, passing the
+    verified version, so the host never looks up the version itself (daromadar: `vault.secret_used` written by
+    `before_use`; an Err becomes `vault.use_denied{reason: audit_unavailable}`, spec 08 §4.5).
 11. Map events to the host's own audit vocabulary without inventing strings. The daromadar mapping (spec 08 §4.5
     owns every `event_type`):
 
@@ -1414,7 +1508,7 @@ command prints secret values except `reveal` and `totp`.
 | `UnsealFailed` | `vault.unseal_failed` (`BadCredential` → `bad_passphrase`, `SlotCorrupt` and `AgeDecrypt` → `slot_corrupt`, `KdfParamsOutOfBounds` → `kdf_params_rejected`, `KeychainUnavailable` → `keychain_unavailable`) |
 | `Sealed` | `vault.sealed` (the host supplies `reason`) |
 | `SecretUsed` | `vault.secret_used` (`sink` = `Sink::NAME` or `leak_scan`, `origin` = `target_origin`, `call_id` = `correlation`) |
-| `UseDenied` | `vault.use_denied` |
+| `UseDenied` | `vault.use_denied`; with `AuditUnavailable` → `vault.use_denied{reason: audit_unavailable}` |
 | `Committed` with `Put`, `Repin` | `vault.secret_written`; with `Rotate`, `CasReplace`, `OAuth2Refresh` → `vault.secret_rotated`; with `Delete` → `vault.secret_deleted`; `Init`, slot, rekey and import ops → the events requested of spec 08 (Decision 32); `Rebaseline` → covered by `RollbackAccepted` |
 | `RollbackDetected` | `vault.rollback_detected` |
 | `RollbackAccepted`, `IntegrityAlarm`, `CheckpointWriteFailed` | requested of spec 08 (`vault.rollback_accepted`, `vault.integrity_alarm`, `vault.checkpoint_write_failed`) |
@@ -1443,7 +1537,8 @@ pub struct VaultDeps { pub store: Arc<dyn VaultStore>, pub checkpoints: Arc<dyn 
     pub clock: Arc<dyn Clock>, pub entropy: Arc<dyn EntropySource>, pub ids: Arc<dyn IdGen>,
     pub kdf: Arc<dyn KdfRunner>,
     pub keychain: Option<Arc<dyn KeychainBackend>>, // None: keychain slots → Keychain(Unavailable) (§4.3)
-    pub observer: Arc<dyn VaultObserver> }
+    pub observer: Arc<dyn VaultObserver>,
+    pub use_gate: Arc<dyn UseGate> }              // NoGate when the host keeps no durable use record (§3)
 ```
 
 | limit | value |
@@ -1466,11 +1561,13 @@ Errors (`TijoriError`, `thiserror`): `Uninitialized`, `AlreadyInitialized`, `Sea
 `InvalidPin(PinError)`,
 `NotFound`, `AlreadyExists`, `Tombstoned`, `KindMismatch{kind, sink}`, `TargetRejected{reason, target_origin}`,
 `PinViolation{handle, sink, target_origin}`, `FieldRejected{reason}`, `NoTotp`, `AccessTokenExpired`,
-`VersionConflict{current}`, `Integrity(IntegrityWhat)`, `CheckpointLagging`, `Limits(LimitWhat)`,
+`VersionConflict{current}`, `Integrity(IntegrityWhat)`, `CheckpointLagging`, `AuditUnavailable`, `Limits(LimitWhat)`,
 `Unsupported(&'static str)`, `FeatureDisabled(&'static str)`, `Entropy`, `Keychain(KeychainErrorKind)`,
 `Age(AgeErrorKind)`, `Store(StoreError)`. `LimitWhat::{ScrubPatterns, Slots, Pins, Label, Material, Correlation,
-ScopedLabel, ScopedPatternLength, ScopedPatterns, ScopedPatternExpired, LeakValueLength}`. A unit test enumerates every variant and
-asserts its `Display` and `Debug` contain none of a set of planted secret strings.
+ScopedLabel, ScopedPatternLength, ScopedPatterns, ScopedPatternExpired, LeakValueLength}`. A unit test enumerates every
+variant (including `AuditUnavailable` and every `UseDenyReason`, `AuditUnavailable` among them) and asserts its
+`Display` and `Debug` contain none of a set of planted secret strings. `tijori-cli` passes `NoGate`, so it never
+sees `AuditUnavailable`.
 
 ## Tests
 
@@ -1506,6 +1603,17 @@ Fast tier (`cargo nextest run -p tijori-core --lib`, `KdfPolicy::TestOnly` with 
 - `rollback_live_process`: restore snapshot while unsealed → next `use_secret` → `Quarantined`.
 - `tombstone_undo_detected`, `checkpoint_missing`, `checkpoint_bad_signature`, `checkpoint_lagging_blocks_writes`,
   `checkpoint_never_lowered` (`FileCheckpointStore` in a temp dir, feature `fs`).
+- `rekey_plain_rewraps_in_place`: plain rekey with `rotate_host_root = false` and `full = false`. Versions keep
+  their numbers and payload_ct. Every wrapped_dek and dek_nonce changes. Old-MK unwrap fails. Use, re-open and
+  unseal with the new slot succeed. `derive_subkey` is unchanged. A tampered `expected_wrapped_dek` (concurrent
+  `MemVaultStore::tamper_version`) fails the rekey with nothing applied.
+- `rekey_crash_before_checkpoint_replace`: inject a `CheckpointStore` whose write fails once, after a plain rekey
+  (host-root rotation off) and after a full rekey. Re-open and unseal → Unsealed (not Quarantined), and a catch-up
+  checkpoint is signed by the new key. Second case: a checkpoint signed by the previous key with counter ≥
+  `checkpoint_key_since` → `Quarantined(CheckpointInvalid)`. Third case: a file signed by a key two rekeys old →
+  `CheckpointInvalid`.
+- `rekey_refused_while_checkpoint_lagging`: with `require_checkpoint = false` and a failed checkpoint write,
+  rekey → `CheckpointLagging` and no change.
 - `pin_canonical_vectors`, `pin_creation_rejections`, `pin_match_vectors` (§10.3, all 37 rows),
   `shared_suffix_list`, `wildcard_cc_sld_heuristic`, `wildcard_one_label_only` (`a.example.com` matches,
   `a.b.example.com` and `example.com` do not).
@@ -1517,10 +1625,18 @@ Fast tier (`cargo nextest run -p tijori-core --lib`, `KdfPolicy::TestOnly` with 
   for a 5-byte value; 3 bytes → `Limits(LeakValueLength)`; `Vault::leak_matcher` while Sealed → `Err(Sealed)`, on a
   rotated handle matches only the current value, and emits `SecretUsed{sink: "leak_scan"}`.
 - `browser_fill_checks`: cross-origin child frame, login frame in a foreign top page, foreign form action,
-  foreign submit override, `javascript:` action, wrong input type per role, path-prefix mismatch, all-good case.
+  foreign submit override, `javascript:` action, wrong input type per role, path-prefix mismatch, all-good case
+  (top-level, empty `ancestor_urls`).
 - `kind_sink_matrix`: every cell of §11.1.
 - `use_path_order`: a kind mismatch or pin violation performs zero AEAD operations (instrumented counter) and
   emits `UseDenied`; a tampered row pin that passes the pin check fails at the DEK unwrap with zero payload decrypts.
+- `use_gate_receives_delivered_version`: a scripted store rotates v1→v2 between a host-side `list` and
+  `use_secret`; the gate records version 2, and the delivered value is v2's.
+- `use_gate_failure_releases_nothing`: for each of the six sinks and `leak_matcher`, a failing gate means `f` is
+  never invoked, the result is `AuditUnavailable`, `UseDenied{AuditUnavailable}` is emitted, `SecretUsed` is not
+  emitted, and no matcher is returned.
+- `header_name_parse`: `HeaderName::parse("X-Api-Key").as_str() == "x-api-key"`; every refused name of §8.1, an
+  empty name, a 65-byte name and a non-token character → error.
 - `oauth2_cas`: two concurrent refresh commits on v3 → one v4, one `VersionConflict{current: 4}`; access token expiry.
 - `totp_rfc6238_vectors` (18 values), `totp_six_digits`, `base32_cases`, `otpauth_parse_cases`, `totp_rejects_hotp`.
 - `scrub_variants_detected`: every variant of §12.2 found when embedded at offsets 0–5 in random text.
@@ -1549,7 +1665,12 @@ Fast tier (`cargo nextest run -p tijori-core --lib`, `KdfPolicy::TestOnly` with 
 - `material_not_clone_debug_redacted` (doc tests with `compile_fail` for `Clone` / `Serialize`; `Debug` of
   `SecretString` / `SecretBytes` is exactly `<redacted len=N>`).
 - `reveal_requires_fresh_passphrase` (feature `reveal`): wrong passphrase → `BadCredential`; a vault unsealed by the
-  keychain slot still needs the passphrase; without the feature the method does not exist (`compile_fail`).
+  keychain slot still needs the passphrase; without the feature the method does not exist. This is a
+  `compile_fail` doctest emitted only under `#[cfg_attr(not(feature = "reveal"), doc = "```compile_fail …```")]`,
+  and it runs in `cargo test --workspace --doc --exclude tijori-cli` (spec 11 §7.1), where `reveal` is off. The
+  positive feature-on cases run in tijori-core's `#[cfg(all(test, feature = "reveal"))]` unit tests. Every other
+  `compile_fail` doctest that asserts a feature-gated item is absent uses the same `cfg_attr(not(feature = …))`
+  pattern.
 - `assert_vault_store_contract!(MemVaultStore::new)`.
 - `export_import_roundtrip` (feature `age`), `import_is_one_commit`.
 - Backup streams (feature `age`, in-memory `Cursor`s, a test identity generated once and stored under
@@ -1571,10 +1692,10 @@ build benchmark with 10,000 secrets (benchmark target, dev machine); fuzz-style 
 with random bytes (no panics).
 
 Integration tier:
-- `tijori-pg/tests/integration.rs`: `assert_vault_store_contract!` against PostgreSQL ≥ 16 (`DAROMADAR_IT_PG_URL`,
+- `tijori-pg/tests/integration/main.rs` (target name `integration`): `assert_vault_store_contract!` against PostgreSQL ≥ 16 (`DAROMADAR_IT_PG_URL`,
   fresh schema per test), migration idempotency, `grant_app` (= spec 13 §4.3's generic rule for schema `tijori`) lets
   the app role commit but not run DDL or write `tijori._migrations`, concurrent commits from two pools.
-- `tijori-redb/tests/integration.rs`: contract against a temp-file database and `InMemoryBackend`; reopen after drop.
+- `tijori-redb/tests/integration/main.rs` (target name `integration`): contract against a temp-file database and `InMemoryBackend`; reopen after drop.
 - `tijori-cli/tests/cli.rs`: init → put (stdin) → list → verify → rotate → exec (env injected, output scrubbed) →
   export/import (feature `age`) → copy the redb file, mutate, restore the copy → `unseal-check` exits 4; run a
   second `tijori` process against the same store while the first holds a vault open → CAS conflict handled;
@@ -1687,6 +1808,25 @@ Integration tier:
     config load with the same parser (spec 10 rejects plugin recipients there). `AgeIdentity` is parsed from the
     identity file's contents (the host reads the file) and zeroizes its key on drop. `AgeErrorKind` is defined
     here (it was named but not listed before).
+35. Durable use records go through an injected `UseGate` (`VaultDeps.use_gate`, `async_trait`), not through
+    `VaultObserver` or the sink closure: the vault awaits `before_use(UseRecord)` after decrypting and before
+    building the delivery (§11.2 step 9) and before building a `LeakMatcher` (§12.8), passing the version it
+    verified at step 4, because most `Delivered` types carry no version and a host-side lookup can race a
+    rotation. An `Err` (`UseGateError`, no text) zeroizes the plaintext, emits `UseDenied{AuditUnavailable}` and
+    returns `TijoriError::AuditUnavailable` without calling `f`. `NoGate` (always Ok) is used by `tijori-cli` and
+    tests. daromadar writes `vault.secret_used` in `before_use` (spec 08 §4.5).
+36. Plain rekey rewraps DEKs in place through a conditional `rewrap_versions` batch. The vault row keeps the
+    previous checkpoint pubkey and the counter at which the key changed, so a crash between the DB commit and the
+    checkpoint replacement recovers as a lagging checkpoint, not as quarantine. `checkpoint_prev_pubkey` and
+    `checkpoint_key_since` are vault-MAC fields 10 and 11 (§9.1) and columns of `tijori.vaults` in migration 0001;
+    rekey refuses with `CheckpointLagging` while the current checkpoint is unwritten, whatever
+    `require_checkpoint` says, so only one previous key is ever needed.
+37. `HeaderName` is tijori's own validated lowercase newtype (`parse`, `as_str`); tijori-core does not depend on
+    the `http` crate, and `HeaderDelivery`'s fields are `pub` so hosts convert with `as_str()` (spec 06 §7.3).
+38. `BrowserFillTarget.submit_override` is the formaction of the HTML default button (tree order, form owner,
+    including `form=` controls outside the form) and `form_action` comes from the action attribute, never a
+    named-property lookup; an empty `ancestor_urls` is accepted only on the host's assertion that the frame is
+    top-level (§11.3). tijori cannot observe the page, so these are host duties stated in the contract.
 
 ## Changes from the Gemini draft
 
