@@ -811,34 +811,52 @@ mod tests {
         assert_eq!(scrub_with(&up, &ctx), up);
     }
 
-    #[test]
-    fn host_rule_leaves_every_placeholder_alone() {
+    /// A host name equal to a word of a placeholder must not rewrite that placeholder, and the
+    /// result must be idempotent and pass `fixtures check`.
+    fn assert_host_rule_keeps_placeholders(name: &str) {
         let raw = concat!(
             r#"{"email":"someone@corp.example.com","x-api-key":"k-123","account_id":"acct_9","#,
             r#""cwd":"/Users/someone/w","tmp":"/tmp/run-1","id":"0190c3a1-2b3c-7d4e-8f50-123456789abc"}"#,
             "\n",
         );
-        for name in [
-            "user", "invalid", "example", "redacted", "token", "account", "home", "tmp", "7000",
-            "8000", "0000",
+        let ctx = ScrubContext {
+            host_names: vec![name.to_string()],
+        };
+        let once = scrub_with(raw, &ctx);
+        for kept in [
+            "user@example.invalid",
+            "REDACTED-TOKEN-1",
+            "ACCOUNT-1",
+            "/HOME/",
+            "/TMP/",
+            "00000000-0000-7000-8000-000000000001",
         ] {
-            let ctx = ScrubContext {
-                host_names: vec![name.to_string()],
-            };
-            let once = scrub_with(raw, &ctx);
-            for kept in [
-                "user@example.invalid",
-                "REDACTED-TOKEN-1",
-                "ACCOUNT-1",
-                "/HOME/",
-                "/TMP/",
-                "00000000-0000-7000-8000-000000000001",
+            assert!(once.contains(kept), "{name}: {kept} lost in {once}");
+        }
+        assert_eq!(scrub_with(&once, &ctx), once, "{name}");
+        let findings = crate::fixtures::check::check_text("f.jsonl", &once, None);
+        assert!(findings.is_empty(), "{name}: {findings:?}");
+    }
+
+    /// Fast tier: one name from each placeholder family (e-mail, token, UUID digits). The full
+    /// matrix of every placeholder word is `slow::host_rule_leaves_every_placeholder_alone`.
+    #[test]
+    fn host_rule_leaves_placeholders_alone() {
+        for name in ["user", "token", "7000"] {
+            assert_host_rule_keeps_placeholders(name);
+        }
+    }
+
+    /// Slow tier (spec 11 §5.2): the same check for every word that occurs in a placeholder.
+    mod slow {
+        #[test]
+        fn host_rule_leaves_every_placeholder_alone() {
+            for name in [
+                "user", "invalid", "example", "redacted", "token", "account", "home", "tmp",
+                "7000", "8000", "0000",
             ] {
-                assert!(once.contains(kept), "{name}: {kept} lost in {once}");
+                super::assert_host_rule_keeps_placeholders(name);
             }
-            assert_eq!(scrub_with(&once, &ctx), once, "{name}");
-            let findings = crate::fixtures::check::check_text("f.jsonl", &once, None);
-            assert!(findings.is_empty(), "{name}: {findings:?}");
         }
     }
 
