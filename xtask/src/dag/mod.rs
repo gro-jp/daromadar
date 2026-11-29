@@ -92,7 +92,7 @@ fn targets(args: &DagArgs) -> Vec<String> {
 ///
 /// Fails when Cargo or rustc fails, or when any rule is violated (exit status 1).
 pub fn run(args: DagArgs) -> anyhow::Result<()> {
-    let root = load::workspace_root()?;
+    let root = load::workspace_root();
     let meta = load::metadata(&root, None)?;
     let mut ws = load::declared(&meta, &load::read_file)?;
     let workspace_root = meta.workspace_root.clone().into_std_path_buf();

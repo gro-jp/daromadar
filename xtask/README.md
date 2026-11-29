@@ -56,6 +56,12 @@ flag, reported by clap).
 - `src/crates.rs` is the crate table of spec 11 §6.2: every workspace crate with its kind, coverage gate,
   implementing milestone and `active` flag, plus `COVERAGE_EXEMPT_FILES`. `dag` checks it against the members and
   spec 00 §2's kinds, `coverage` gates by it, and each milestone sets its crates `active = true` when it closes.
+- `src/root.rs` finds the repository root that every other module resolves its paths against. It uses the
+  `CARGO_MANIFEST_DIR` that `cargo run` (and so `cargo xtask`) sets when xtask starts, if that names an `xtask`
+  directory with a `Cargo.toml` inside a directory with a `Cargo.toml`. Otherwise it falls back to the path xtask
+  was compiled from. The runtime value matters because cargo can reuse a binary built in another copy of the
+  workspace, for example a worktree that shares `CARGO_TARGET_DIR`, or the copy that `verify --full` plants a
+  violation in. The compile-time path then names the wrong tree.
 - `src/output.rs` is the only place that prints (the workspace denies `print_stdout` and `print_stderr` elsewhere).
 - `testdata/` holds the recorded `cargo metadata`/`cargo tree` output and synthetic graphs of the `dag` tests, and
   `testdata/disallowed/`, a crate outside the workspace that calls seven disallowed methods. The slow-tier test

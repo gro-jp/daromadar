@@ -22,15 +22,7 @@ use super::model::{
 };
 use super::rules::text::REGISTRY_CALL;
 
-/// The repository root: the parent of the `xtask` crate directory of the workspace xtask was
-/// started in ([`crate::root::workspace_root`]).
-///
-/// # Errors
-///
-/// Never; the `Result` keeps the callers' signature.
-pub fn workspace_root() -> anyhow::Result<PathBuf> {
-    Ok(crate::root::workspace_root())
-}
+pub use crate::root::workspace_root;
 
 /// The `cargo` to run: the one that started xtask (`$CARGO`), else `cargo` from `PATH`.
 fn cargo() -> OsString {
@@ -724,7 +716,7 @@ mod tests {
         /// `daromadar-types` too.
         #[test]
         fn cargo_tree_is_per_package_on_every_graph_target() {
-            let mut trees = CargoTree::new(&workspace_root().unwrap());
+            let mut trees = CargoTree::new(&workspace_root());
             for target in GRAPH_TARGETS {
                 let types = trees
                     .packages("daromadar-types", target, TreeEdges::Normal)

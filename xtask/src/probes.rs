@@ -20,8 +20,9 @@ pub mod deps;
 pub mod markers;
 pub mod registry;
 
+use crate::root::workspace_root;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
@@ -158,11 +159,6 @@ pub fn list_lines(registry: &Registry) -> Vec<String> {
     lines
 }
 
-/// The repository root ([`crate::root::workspace_root`]).
-fn workspace_root() -> anyhow::Result<PathBuf> {
-    Ok(crate::root::workspace_root())
-}
-
 /// Runs a probe action.
 ///
 /// # Errors
@@ -171,7 +167,7 @@ fn workspace_root() -> anyhow::Result<PathBuf> {
 pub fn run(args: ProbesArgs) -> anyhow::Result<()> {
     match args.action {
         ProbesAction::List { check: with_check } => {
-            let root = workspace_root()?;
+            let root = workspace_root();
             let registry = load_registry(&root.join(REGISTRY_PATH))?;
             for line in list_lines(&registry) {
                 output::line(&line);
@@ -219,12 +215,12 @@ mod tests {
     use super::*;
 
     fn real_registry() -> Registry {
-        load_registry(&workspace_root().unwrap().join(REGISTRY_PATH)).unwrap()
+        load_registry(&workspace_root().join(REGISTRY_PATH)).unwrap()
     }
 
     #[test]
     fn the_committed_registry_maps_every_marker_and_id_in_the_specs() {
-        let root = workspace_root().unwrap();
+        let root = workspace_root();
         let report = check(&real_registry(), &root.join(SPECS_DIR)).unwrap();
         let listing: Vec<String> = report.problems.iter().map(ToString::to_string).collect();
         assert!(listing.is_empty(), "{}", listing.join("\n"));
@@ -278,7 +274,7 @@ mod tests {
     /// the consumers is enough.
     #[test]
     fn pending_z_entries_are_consumed_by_the_milestone_their_marker_names() {
-        let root = workspace_root().unwrap();
+        let root = workspace_root();
         let registry = real_registry();
         let resolver = registry.resolver();
         let mut checked = 0;

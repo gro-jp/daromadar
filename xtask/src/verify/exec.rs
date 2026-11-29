@@ -20,14 +20,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::Context as _;
 
-/// The repository root: the parent of the `xtask/` directory this crate was compiled from.
-///
-/// Every path xtask reads or writes (`target/coverage/`, `.config/it.env`,
-/// `xtask/coverage-ratchet.toml`, …) is resolved against it, so `cargo xtask` behaves the same from
-/// any working directory inside the repository.
-pub fn workspace_root() -> PathBuf {
-    crate::root::workspace_root()
-}
+pub use crate::root::workspace_root;
 
 /// One external command: program, arguments, extra environment and working directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
