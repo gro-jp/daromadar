@@ -2,9 +2,8 @@
 //!
 //! One table, two consumers: `daromadar-egress` checks it at connect time and `daromadar-policy`
 //! generates the Cedar guardrails `guard-blocked-ip*` from it, so the proxy and the policy cannot
-//! drift. The content (ranges, classes, order) is spec 06 §6.4's; spec 07 keeps no copy. Rows
-//! that share one line in spec 06 (the three IPv4 documentation ranges, ORCHID and ORCHIDv2) are
-//! separate rows here so that every row has a unique [`BlockedRange::name`]. The CIDR matcher is
+//! drift. The content (ranges, classes, order) is spec 06 §6.4's; spec 07 keeps no copy. Every
+//! row has a unique [`BlockedRange::name`], matching spec 06 §6.4's table row for row. The CIDR matcher is
 //! in-house over [`Ipv4Addr::to_bits`] / [`Ipv6Addr::to_bits`].
 //!
 //! ```

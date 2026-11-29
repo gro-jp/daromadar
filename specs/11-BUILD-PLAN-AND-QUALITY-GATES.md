@@ -240,7 +240,8 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 | PE-1 | nuqta-embed model manifests: pinned revision, SHA-256 and size of every file of each built-in model, the origins the resolve URL redirects to (`MODEL_ORIGINS`), and Model2Vec golden vectors for the 32 fixed texts (spec 02 §20.2, §20.3) | download through the real `Fetcher` into a temp dir; no LLM | nuqta-embed | 0 | spec 02 manifests (a fast test fails while a manifest holds a placeholder), `m3-nuqta-core` |
 
 Groups: C = PC-*, M = PM-*, X = PX-*, A = PA-*, API = P-API-* (spec 05, M6 entry), H = PH-*, K = PK-1, S = PS-*,
-E = PE-* (before `m3-nuqta-core` closes), T = toolchain (M0), CI = CI-* (§8).
+E = PE-* (before `m3-nuqta-core` closes), T = toolchain (M0), CI = CI-* (§8), Z = PZ-* (markers without an owning
+id, below).
 Quota for P: about 14 Claude, 13 Codex and 13 agy turns for the rows above, each prompt under 200 characters, plus
 the turns of the owning-spec entries below. Every turn counts against `probes run --max-turns` (default 40 per
 milestone label); if P needs more, the owner raises the cap explicitly (G4). The owner is told the count before the
@@ -311,7 +312,8 @@ Probe questions added by the round-2 review (each belongs to the entry named; th
 Markers from other specs: `cargo xtask probes list --check` greps `specs/*.md` for `**Probe:**`. Every hit must map
 to a registry entry (`[[marker]] spec = "05", contains = "<substring>", probe = "PA-2"`). M0 creates
 `xtask/probes.toml` with a `[[marker]]` mapping for every `**Probe:**` marker present at that time. A marker with no
-owning id gets a `PZ-<spec>-<n>` entry with `status = "pending"` at M0. A marker added later gets its entry in the
+owning id gets a `PZ-<spec>-<n>` entry with `status = "pending"` at M0, in registry group `Z` (`group = "Z"` in
+`xtask/probes.toml`). A marker added later gets its entry in the
 same change that adds the marker. So `probes list --check` passes from M0 on, and P only runs entries and records
 results. A probe's `status` is `pending | confirmed | refuted | changed | not-run`; a milestone
 whose consumers include a probe cannot start while that probe is `pending`. `refuted`/`changed` results update the
@@ -1196,8 +1198,14 @@ macOS x86_64 runners for public repositories [research: vector Q3e]: the Intel-M
 and CI covers Linux x86_64 and macOS arm64. Every third-party action is pinned by full commit SHA, resolved when the
 workflow is written. Service images use the same tags/digests as spec 10's compose file; `cargo xtask ci-images
 --check` fails when the two differ. The toolchain comes from `rust-toolchain.toml` (`rustup show`); every job caches
-`~/.cargo/registry`, `~/.cargo/git` and `target/` keyed by OS, job and `hashFiles('Cargo.lock')`. Runner labels below
-are the generic ones; **Probe:** (CI-1) confirm that `macos-latest` is arm64 and pin explicit labels in M0.
+`~/.cargo/registry`, `~/.cargo/git` and `target/` keyed by OS, job and `hashFiles('Cargo.lock')`. Runner labels are
+the explicit ones the three workflows use, never a `-latest` label: `ubuntu-24.04` (Linux x86_64) for every Linux job,
+`macos-26` (macOS arm64) for the macOS legs of `test`, `slow` and `build`, and `ubuntu-24.04-arm` (Linux arm64) for
+the `aarch64-unknown-linux-gnu` build. Each leg of those three matrices first compares `uname -m` with the
+architecture its matrix entry expects and fails on a mismatch.
+**Probe:** (CI-1) confirm that `macos-latest` is arm64 and pin explicit labels in M0 (confirmed 2026-11-29:
+`macos-latest` is macOS 26 arm64 and `ubuntu-latest` is Ubuntu 26.04 x64; the workflows pin the labels above, so a
+later move of a `-latest` label changes nothing).
 
 ### 8.1 `.github/workflows/ci.yml`
 
@@ -1211,7 +1219,7 @@ on:
 concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: true }
 jobs:
   lint:                       # (a) fmt, clippy, deny, dag, asset licences and the other static checks of §7.1
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@<sha>
       - run: rustup show
@@ -1229,10 +1237,11 @@ jobs:
       - run: cargo xtask invariants
       - run: cargo +1.94 check --workspace --all-targets --all-features --locked   # MSRV (spec 00 §7, §7.2)
   test:                       # (b) fast tier with nextest, budgets, doctests, release hygiene
-    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, macos-latest] } }
+    strategy: { fail-fast: false, matrix: { include: [ { os: ubuntu-24.04, arch: x86_64 }, { os: macos-26, arch: arm64 } ] } }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@<sha>
+      - run: test "$(uname -m)" = "$EXPECTED_ARCH"   # env EXPECTED_ARCH: matrix.arch (CI-1: the label gives that arch)
       - run: rustup show
       - <cache>
       - run: cargo xtask install-tools
@@ -1241,7 +1250,7 @@ jobs:
       - run: cargo test --workspace --doc --exclude tijori-cli --locked && cargo test -p tijori-cli --doc --locked
       - run: cargo xtask verify --release        # §7.4, spec 00 §3.4 (from M2 on; a stub before)
   coverage:                   # (c) per-crate Fast95 gate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@<sha>
       - run: rustup show
@@ -1249,12 +1258,12 @@ jobs:
       - run: cargo xtask install-tools
       - run: cargo xtask coverage fast
   integration:                # (d) linux only: service containers + the runner's Docker for ::containers::
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy: { fail-fast: false, matrix: { pg: ["16", "18"] } }
     services:
       postgres:   { image: "<spec 10 postgres image for matrix.pg>", env: { POSTGRES_PASSWORD: it }, ports: ["5432:5432"] }
       valkey:     { image: "<spec 10 valkey image>", ports: ["6379:6379"] }
-      qdrant:     { image: "<spec 10 qdrant image>" }
+      qdrant:     { image: "<spec 10 qdrant image>", ports: ["6333:6333", "6334:6334"] }
       clickhouse: { image: "<spec 10 clickhouse image>", ports: ["8123:8123"] }
     env:
       DAROMADAR_IT_REQUIRED: "1"
@@ -1262,14 +1271,19 @@ jobs:
       DAROMADAR_IT_VALKEY_URL: redis://127.0.0.1:6379
       DAROMADAR_IT_CLICKHOUSE_URL: http://127.0.0.1:8123
       DAROMADAR_IT_DOCKER_HOST: unix:///var/run/docker.sock
-      DAROMADAR_IT_MODELS_DIR: ${{ runner.temp }}/it-models
-      # DAROMADAR_IT_QDRANT_URL, DAROMADAR_IT_OTLP_URL, DAROMADAR_IT_OTLP_CAPTURE set by the steps below
+      # GitHub rejects the `runner` context (`runner.temp`) in a job-level env, so DAROMADAR_IT_MODELS_DIR and
+      # DAROMADAR_IT_QDRANT_URL are exported to $GITHUB_ENV by a step below; DAROMADAR_IT_OTLP_URL and
+      # DAROMADAR_IT_OTLP_CAPTURE are added with the collector start in `cargo xtask it-setup` (m4-telemetry)
     steps:
       - uses: actions/checkout@<sha>
       - run: rustup show && cargo xtask install-tools
       - <cache>
       - uses: actions/cache@<sha>
         with: { path: "${{ runner.temp }}/it-models", key: "it-models-${{ hashFiles('crates/nuqta-embed/src/manifest.rs') }}" }
+      - run: |                                     # step-level, where $RUNNER_TEMP exists
+          mkdir -p "$RUNNER_TEMP/it-models"
+          echo "DAROMADAR_IT_MODELS_DIR=$RUNNER_TEMP/it-models" >> "$GITHUB_ENV"
+          # then polls Qdrant's /readyz on 6333 and exports DAROMADAR_IT_QDRANT_URL=http://127.0.0.1:6334
       - run: cargo xtask it-setup                  # roles; models dir (pinned, digest-verified); starts the collector with the repo's config via docker run
       - run: cargo xtask images build              # workspace, browser, relay, fixture-site images (spec 06; stub until M5)
       - run: cargo xtask coverage-merged-ci        # §6.3 merged commands + ratchet check
@@ -1291,8 +1305,9 @@ this job. `coverage-merged-ci` fails if the JUnit report of the integration run 
 change refills the directory; `it-setup` verifies every file's size and SHA-256 whether it came from the cache or
 from a download.
 
-`.github/workflows/nightly.yml` (e): on `schedule` (daily) and `workflow_dispatch`: job `slow` (both OSes,
-`cargo nextest run --workspace --lib --profile slow`), job `integration-full` (as `integration` above plus
+`.github/workflows/nightly.yml` (e): on `schedule` (daily) and `workflow_dispatch`: job `slow` (`ubuntu-24.04` and
+`macos-26`, as `test`; `cargo nextest run --workspace --lib --profile slow`), job `integration-full` (as `integration`
+above on `ubuntu-24.04`, with the same models-dir export step, plus
 `cargo deny check advisories` against a fresh advisory database), uploading lcov and JUnit artifacts.
 
 Never in CI: `::live::` tests (no vendor credentials in CI; vendor terms, spec 14), the Intel-Mac run, quota-using
@@ -1333,18 +1348,18 @@ README states that the project is pre-alpha). Steps:
    entries, so `daromadar --version` and `tijori --version` report the release and later `--locked` commands still
    pass. This holds from `v0.0.1` on, because the M0 skeleton `main` of each CLI already answers `--version` with
    `CARGO_PKG_VERSION` (§3.1). Nothing is pushed back to `main` (no bump commits; the ruleset forbids them anyway).
-4. Gates (job `gates`, Linux, after the stamp): `cargo xtask verify --ci`; from M2 on also `cargo xtask verify
-   --release` (§7.4).
-5. Build (job `build`, after `gates`), matrix: `x86_64-unknown-linux-gnu` on `ubuntu-latest`,
+4. Gates (job `gates`, Linux `ubuntu-24.04`, after the stamp): `cargo xtask verify --ci`; from M2 on also `cargo xtask
+   verify --release` (§7.4). Jobs `version` and `publish-release` also run on `ubuntu-24.04`.
+5. Build (job `build`, after `gates`), matrix: `x86_64-unknown-linux-gnu` on `ubuntu-24.04`,
    `aarch64-unknown-linux-gnu` on the native arm64 runner `ubuntu-24.04-arm`, `aarch64-apple-darwin` and
-   `x86_64-apple-darwin` on `macos-latest` (the latter after `rustup target add x86_64-apple-darwin`). Each shipped
+   `x86_64-apple-darwin` on `macos-26` (the latter after `rustup target add x86_64-apple-darwin`). Each shipped
    package is built in its own invocation with default features: `cargo build --release --locked --target <t> -p
    daromadar-cli`, then `cargo build --release --locked --target <t> -p tijori-cli` (§7.4 step 2: one command naming
    both would compile `tijori-core/reveal` into `daromadar`). Each target is packaged as
    `daromadar-<version>-<target>.tar.gz` holding the binaries that exist at that milestone (`target/<t>/release/
    daromadar` and `target/<t>/release/tijori`, the `[[bin]]` targets of §3.1), `LICENSE-MIT`, `LICENSE-APACHE` and
    `README.md`, uploaded as a workflow artifact. **Probe:** (CI-3) the
-   `ubuntu-24.04-arm` runner is available to the repository and the `x86_64-apple-darwin` build on `macos-latest`
+   `ubuntu-24.04-arm` runner is available to the repository and the `x86_64-apple-darwin` build on `macos-26`
    succeeds (ring compiles C for that target).
 6. Publish (job `publish-release`, after `build`): download the four archives, write `SHA256SUMS` over them, create
    the annotated tag `v<version>` on the pushed commit (`git tag -a v<version> -m v<version> <sha>`, pushed as
@@ -1405,7 +1420,8 @@ Scrub rules (`cargo xtask fixtures scrub`, deterministic, idempotent):
 `cargo xtask fixtures check` (in `verify --full`) fails when any fixture contains: `/Users/`, `/home/<name>`, an
 e-mail address outside `example.invalid`, `sk-`, `eyJ` (JWT prefix), a Google or GitHub credential shape (`ya29.`,
 `AIza`, `1//0`, `gh[pousr]_`, `github_pat_`), `Bearer ` followed by ≥ 16 token characters
-other than exactly the MCP placeholder `dmcp_` + 43 `A`, a secret key's JSON value that is not a placeholder, a UUID
+other than exactly the MCP placeholder `dmcp_` + 43 `A` or the scrubber's own placeholder `REDACTED-TOKEN-<n>` (what
+the bearer rule above writes), a secret key's JSON value that is not a placeholder, a UUID
 that is not a placeholder, the local `$USER` value (local runs only), or a `meta.toml` missing any key above. It
 also fails on any hidden file under `testdata/{probes,golden}/` (vendor profile captures such as `.claude.json` are
 dotfiles; only `.gitkeep` and the git-ignored `.DS_Store` are skipped) and on a file that is neither UTF-8 nor a
@@ -1558,7 +1574,7 @@ Fast tier:
 - `fixtures scrub`: each rule of §9 on a synthetic raw capture; idempotence (scrub twice = once); consistent UUID
   mapping within a fixture.
 - `fixtures check`: each forbidden pattern detected; missing `meta.toml` key detected; the MCP placeholder `dmcp_` +
-  43 `A` after `Bearer ` passes, and any other `dmcp_` token fails.
+  43 `A` and the scrubber placeholder `REDACTED-TOKEN-<n>` after `Bearer ` pass, and any other `dmcp_` token fails.
 - `fixtures scrub` MCP bearer rule: a `dmcp_` bearer value becomes the fixed placeholder, any other bearer value
   becomes `REDACTED-TOKEN-<n>`.
 - `next-version`: no tag → `v0.0.1`; `v0.0.1 → v0.0.2`; `v0.0.99 → v0.1.0`; `v0.99.99 → v1.0.0`; `v99.99.99` →
@@ -1836,6 +1852,16 @@ Integration tier:
     keys (`token`, `password`, `secret`, `client_id`, `code_verifier`, …), secrets inside escaped JSON strings, Google
     (`ya29.`, `AIza`, `1//0`) and GitHub token shapes, hidden files (vendor profile captures) and non-UTF-8 files
     (found in the M0 review). `scrub_version` stays 1: no fixture had been produced with the earlier rules.
+47. `fixtures check` accepts `Bearer REDACTED-TOKEN-<n>` as well as `Bearer dmcp_` + 43 `A` (§9): the bearer scrub
+    rule writes that placeholder, so without the exception every scrubbed fixture with a non-MCP bearer token would
+    fail the check (found while implementing M0).
+48. `PZ-<spec>-<n>` entries (markers without an owning id) are registry group `Z` in `xtask/probes.toml` (§3.2), as
+    M0 implemented them; the group list of §3.2 names it.
+49. CI runner labels are the explicit ones of the three workflows (M0, probe CI-1 confirmed): `ubuntu-24.04` for
+    every Linux job, `macos-26` for the macOS legs, `ubuntu-24.04-arm` for the `aarch64-unknown-linux-gnu` build; no
+    `-latest` label, and each matrix leg of `test`, `slow` and `build` checks `uname -m` first. GitHub rejects the
+    `runner` context in a job-level `env`, so `DAROMADAR_IT_MODELS_DIR` (`$RUNNER_TEMP/it-models`) is exported to
+    `$GITHUB_ENV` by a step of `integration` and `integration-full`, not set in the job's `env` (§8.1).
 
 ## Changes from the Gemini draft
 

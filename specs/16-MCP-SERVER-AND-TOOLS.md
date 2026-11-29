@@ -509,8 +509,9 @@ pub struct ToolDescriptor {
     pub name: String, pub title: String, pub description: String,
     pub input_schema: serde_json::Value,                // parsed once at boot from ToolSpec.input_schema
     pub annotations: ToolAnnotations,                   // { read_only, destructive, idempotent, open_world }
-    pub slow: bool,                                     // Latency::Slow (decides JSON vs SSE, §3.5); not on the wire
+    pub latency: ToolLatency,                           // from ToolSpec.latency; decides JSON vs SSE (§3.5); not on the wire
 }
+pub enum ToolLatency { Fast, Slow }                     // spec 00 §15.2; ToolDescriptor::is_slow() = (latency == Slow)
 ```
 
 `ToolRegistry::descriptors()` (§7.2) produces `Vec<ToolDescriptor>` in catalog order. `daromadar-mcp` serialises
@@ -1525,8 +1526,8 @@ pub enum OutNode { Null, Bool(bool), Int(i64), Float(f64), Str(String), Untruste
    and the warning is logged with the name cut to 64 chars.
 2. Register the call in the `InflightRegistry` under the key `(token_key, request_id)`, indexed by `turn_id` and
    `run_id` for `McpAttemptWatch`. A duplicate in-flight key → JSON-RPC error −32600 `"duplicate request id"`.
-3. If the descriptor is `slow`, switch the response to SSE (§3.5) and start the progress ticker when a progressToken
-   is present.
+3. If the descriptor's `latency` is `ToolLatency::Slow`, switch the response to SSE (§3.5) and start the progress
+   ticker when a progressToken is present.
 4. If more than `mcp.max_concurrent_calls_per_turn` (default 8) calls are in flight on this token → `ERROR
    rate_limited` (retryable) without dispatching.
 5. `vendor_call_id` (resolution B14): no MCP client is assumed to send a per-call id. v1 sets it only from a `_meta`
@@ -2529,6 +2530,9 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
     PreToolUse hook is spec 05 §7.3's `type: command` hook (Probe P-AG-07 / PA-5). Probe fixtures replace bearers with
     the well-formed placeholder `dmcp_` + 43 `A` (spec 11 §9), and SEC-DSP-01 is `sec_dsp_01_permit_not_constructible`
     in the `redteam` doctest module (spec 11 §5.1).
+51. `ToolDescriptor` carries `latency: ToolLatency` (`Fast | Slow`), the field spec 00 §15.2 and spec 05 define and
+    `daromadar_types::dispatch` implements, not a `slow: bool`; §5.1 and §7.4 step 3 read it (found while
+    implementing M0).
 
 ## Changes from the Gemini draft
 

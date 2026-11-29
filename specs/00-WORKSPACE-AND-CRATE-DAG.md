@@ -109,7 +109,7 @@ use; general-purpose crates (`serde`, `serde_json`, `thiserror`, `tracing`, `asy
 
 | # | crate | kind | responsibility (one line) | allowed workspace deps | notable external crates |
 |---|---|---|---|---|---|
-| 1 | `zaamin-core` | core | durable-execution model, journal/promise/timer/lock/cron semantics, `JournalStore` + `WakeSignal` traits, `MemJournal`, contract macro + simulator (feature `testkit`), simulated clock | — | `tokio` (sync, time, rt, macros), `croner`, `jiff`, `sha2` |
+| 1 | `zaamin-core` | core | durable-execution model, journal/promise/timer/lock/cron semantics, `JournalStore` + `WakeSignal` traits, `MemJournal`, contract macro + simulator (feature `testkit`), simulated clock | — | `tokio` (sync, time, rt, macros), `croner`, `jiff`, `sha2`; `uuid` (v7) and `getrandom` in the `system` module only (feature `system`: `SystemClock`, `UuidV7Gen`, `OsEntropy`, `TokioSleeper`; spec 01 §2) |
 | 2 | `zaamin-pg` | adapter | `JournalStore` on PostgreSQL, `WakeSignal` via LISTEN/NOTIFY | `zaamin-core` | `sqlx`, `tokio` |
 | 3 | `zaamin-valkey` | adapter | `WakeSignal` via Valkey pub/sub | `zaamin-core` | `redis`, `tokio` |
 | 4 | `nuqta-core` | core | vector types, `VectorStore`, filter AST + evaluator, distance kernels, scalar quantizers, `ExactStore`, `PointLog` + `MemPointLog`, `Embedder` trait, contract macros (feature `testkit`) | — | `half`, `roaring`, `sha2`, `wide` (optional feature `simd-wide`, §12) |
@@ -125,7 +125,7 @@ use; general-purpose crates (`serde`, `serde_json`, `thiserror`, `tracing`, `asy
 | 14 | `tijori-pg` | adapter | `VaultStore` on PostgreSQL | `tijori-core` | `sqlx` |
 | 15 | `tijori-redb` | adapter | `VaultStore` on redb | `tijori-core` | `redb` |
 | 16 | `tijori-cli` | binary | standalone `tijori` CLI over redb or pg; binary target `[[bin]] name = "tijori" path = "src/main.rs"` (`autobins = false`, §4; `CARGO_BIN_EXE_tijori`); `system::OsKeychain`; enables `tijori-core` features `age`, `fs` and `reveal` (the only crate allowed to enable `reveal`, R8(d)); logic (clap `Cli`, command handlers, `system` module) in `src/lib.rs`, `src/main.rs` thin | `tijori-core`, `tijori-redb`, `tijori-pg` | `clap`, `rpassword`, `keyring`, `rustls`, `tokio`, `toml` |
-| 17 | `daromadar-types` | pure | ids (brief §4 list plus every further id newtype other specs name, e.g. `SandboxId`, `NotificationId`, `ScheduleId`, `ReservationId`), `TraceContext`, `Clock`/`IdGen`/`Entropy`, `TrustLevel`, `TaintSet` (§15.1), `ToolClass`, `TriggerOrigin`, `ProviderId`, `canon` (§10), `ErrorKind`, `paths` (§11.6), `config` value parsers (spec 10), `dispatch` (§15.2), `usage` (§15.3), `netblocks` (§15.4), `control_mac` (§15.5: `ControlTable`, `MacStatus`, the one trait `ControlMacKey`), `RunAttemptRef` in `ids` (§15.6) | — | `sha2`, `base64` (`hash_presented`), `tokio-util` (`CancellationToken` only), `zeroize` (`McpToken`) |
+| 17 | `daromadar-types` | pure | ids (brief §4 list plus every further id newtype other specs name, e.g. `SandboxId`, `NotificationId`, `ScheduleId`, `ReservationId`), `TraceContext`, `Clock`/`IdGen`/`Entropy` (traits; the `system` module has `SystemClock`, `UuidV7Gen` and `env::ProcessEnv` but no `OsEntropy`, which needs `getrandom` and lives in `daromadar-daemon`'s `system` module, row 31, §11.2), `TrustLevel`, `TaintSet` (§15.1), `ToolClass`, `TriggerOrigin`, `ProviderId`, `canon` (§10), `ErrorKind`, `paths` (§11.6), `config` value parsers (spec 10), `dispatch` (§15.2), `usage` (§15.3), `netblocks` (§15.4), `control_mac` (§15.5: `ControlTable`, `MacStatus`, the one trait `ControlMacKey`), `RunAttemptRef` in `ids` (§15.6) | — | `sha2`, `base64` (`hash_presented`), `tokio-util` (`CancellationToken` only), `zeroize` (`McpToken`) |
 | 18 | `daromadar-audit` | pure | audit event model, hash chain, Ed25519 checkpoints, verifier, `AuditLog` + mem impl | `daromadar-types` | `sha2`, `ed25519-dalek` (Ed25519, spec 08 §1; same crate as tijori-core), `zeroize`, `hex`, `base64`, `parking_lot`; no `ring` |
 | 19 | `daromadar-otel` | lib | tracing/OTLP setup, `Telemetry` trait, GenAI attribute constants, ClickHouse DDL, outbox exporter, analytics queries | `daromadar-types` | `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-otlp`, `opentelemetry-appender-tracing`, `tracing-subscriber`, `tracing-opentelemetry`, `reqwest` |
 | 20 | `daromadar-policy` | pure | Cedar schema + evaluator, presets → Cedar, obligations, grants, taint step-up, budgets; `GrantStore`, `BudgetStore`, `PolicyVersionStore` traits + mem impls; verifies control MACs through `Arc<dyn ControlMacKey>` (§15.5) | `daromadar-types` | `cedar-policy`, `arc-swap`, `sha2`, `toml`, `url`, `async-trait` (spec 07 §1; no `hmac`, no `tokio`) |
@@ -139,7 +139,7 @@ use; general-purpose crates (`serde`, `serde_json`, `thiserror`, `tracing`, `asy
 | 28 | `daromadar-runtime` | lib | `agent_run` workflows, turns, call ledger, approvals, context assembly, transcript, skills, tribunal, schedules, `ControlStore` + mem impl; implements `ToolDispatcher` (the brief §6.1 pipeline), `TurnCredentials` (per-attempt token lookup over `ControlStore`, spec 16 §4.2), `ConnectAuthorizer` (module `egress_auth`; also the `http_request` connect check, spec 06 decision 27), `ScheduleService`, `InteractionService`; defines the `RunLifecycle` port (spec 12 §17.3, implemented by the daemon over `SandboxManager`); calls `AttemptRevocations` after every attempt-ending or run-cancelling commit; the `CrashPoints` seam (§3.4) | `daromadar-types`, `daromadar-audit`, `daromadar-otel`, `daromadar-policy`, `daromadar-memory`, `daromadar-tools`, `daromadar-providers`, `daromadar-egress`, `zaamin-core` (never `daromadar-sandbox` or `tijori-core`: R6) | `toml`, `sha2`, `base64` |
 | 29 | `daromadar-store-pg` | adapter | PostgreSQL `ControlStore`, `AuditLog`, `NoteStore`, `LexicalIndex`, `IndexJobStore`, `GrantStore`, `BudgetStore`, `PolicyVersionStore`, `ProviderStateStore`, telemetry outbox; `daromadar` schema migrations | `daromadar-types`, `daromadar-runtime`, `daromadar-audit`, `daromadar-memory`, `daromadar-otel`, `daromadar-policy`, `daromadar-providers` | `sqlx` |
 | 30 | `daromadar-console` | lib | Axum + Maud + HTMX 2 + SSE console and `/api/v1`; its own service traits (spec 09 §6, implemented by `daromadar-daemon`); `wire` module (DTOs + SSE decoder) shared with the CLI; fakes in module `test_util` under feature `test-util` (spec 09 §1) | `daromadar-types` | `axum`, `maud` (`axum` feature), `tower`, `tower-http`, `tokio` (net, sync, time), `sha2`, `base64`, `zeroize` |
-| 31 | `daromadar-daemon` | root | composition root for `daromadar serve`: config, wiring (the only `ToolRegistry::new` call, R12), self-tests, supervision, signals; `system::OsKeychain`; `system` sets `RLIMIT_CORE` to 0 at `serve` start (spec 10 §7); egress → `ModelHttpClient` adapter (calls `HttpClient::execute_streaming` with `EgressPurpose::Provider`, building spec 06's `RunHolder` from `ModelHttpRequest.run: Option<RunAttemptRef>`, §15.6); implements `EgressSink` (over `OutboxWriter` + `AuditLog`, spec 06 §6.8) and `ControlMacKey` (HMAC-SHA256 under tijori `derive_subkey("daromadar.control-mac/v1")`, §15.5); `RunLifecycle` over `SandboxManager`'s `SandboxLifecycle`; `SandboxTrustStore` over spec 13's `VolumeTrustStore` and `RunStore` (spec 06 §12.2; mapping and tests moved from spec 12 §17.4); `offline` module for the CLI's offline commands; enables `tijori-core/fs`; default-off feature `age` = `["tijori-core/age"]` (backup/restore encryption, resolution B10); never `tijori-core/reveal` (R8(d)) | every crate except `daromadar-cli`, `daromadar-relay`, `tijori-cli`, `xtask` | `tokio` (full), `rustls`, `keyring`, `toml`, `rustix` (`process`; `setrlimit`), `hmac`, `sha2` (control MAC) |
+| 31 | `daromadar-daemon` | root | composition root for `daromadar serve`: config, wiring (the only `ToolRegistry::new` call, R12), self-tests, supervision, signals; `system::OsKeychain`; `system::OsEntropy` (the production `daromadar_types::Entropy`, §11.2); `system` sets `RLIMIT_CORE` to 0 at `serve` start (spec 10 §7); egress → `ModelHttpClient` adapter (calls `HttpClient::execute_streaming` with `EgressPurpose::Provider`, building spec 06's `RunHolder` from `ModelHttpRequest.run: Option<RunAttemptRef>`, §15.6); implements `EgressSink` (over `OutboxWriter` + `AuditLog`, spec 06 §6.8) and `ControlMacKey` (HMAC-SHA256 under tijori `derive_subkey("daromadar.control-mac/v1")`, §15.5); `RunLifecycle` over `SandboxManager`'s `SandboxLifecycle`; `SandboxTrustStore` over spec 13's `VolumeTrustStore` and `RunStore` (spec 06 §12.2; mapping and tests moved from spec 12 §17.4); `offline` module for the CLI's offline commands; enables `tijori-core/fs`; default-off feature `age` = `["tijori-core/age"]` (backup/restore encryption, resolution B10); never `tijori-core/reveal` (R8(d)) | every crate except `daromadar-cli`, `daromadar-relay`, `tijori-cli`, `xtask` | `tokio` (full), `rustls`, `keyring`, `toml`, `rustix` (`process`; `setrlimit`), `hmac`, `sha2` (control MAC), `getrandom` (`system::OsEntropy` only) |
 | 32 | `daromadar-cli` | binary | the `daromadar` binary (clap): binary target `[[bin]] name = "daromadar" path = "src/main.rs"` (`autobins = false`, §4; `CARGO_BIN_EXE_daromadar`); local-API client; `serve` and every offline command (including `audit verify` and `policy check --file`) delegate to `daromadar_daemon::offline` (spec 09 §1); binary target `daromadar-scripted-cli` (`required-features = ["scripted-cli"]`, spec 11 §3.4); default feature `age` = `["daromadar-daemon/age"]` (B4, B10) | `daromadar-daemon`, `daromadar-types`, `daromadar-console` (`wire` DTOs only), `daromadar-providers` (optional, enabled only by feature `scripted-cli`, for `daromadar_providers::scripted`), any adapter crate (R5 allowlist; spec 09 uses none directly) | `clap`, `reqwest`, `rpassword`, `rustls`, `tokio`, `jiff` |
 | 33 | `xtask` | binary | repository tooling (§9); subcommands and their tests in `src/lib.rs`, `src/main.rs` thin; `models` module provisions the integration model cache (§9.1 `it-setup`) by spawning `curl --proto '=https' --proto-redir '=https' -fL --max-filesize <size>` on `https://huggingface.co/{model_id}/resolve/{revision}/{path}`, writing `<path>.partial`, checking size and SHA-256, then renaming, in spec 02 §20.3's `FsModelCache` layout; no Rust HTTP client | `nuqta-embed` (`default-features = false`; reads the `ModelManifest` consts and `MODEL_ORIGINS` only) | `cargo_metadata` (tooling only), `toml`, `sha2` |
 
@@ -1159,7 +1159,11 @@ pub trait Entropy: Send + Sync + 'static {
 // with Display (hyphenated lowercase), FromStr, serde as string, From<Uuid>, as_uuid().
 ```
 
-The production `system::OsEntropy` reads the OS CSPRNG (`getrandom::fill`); deterministic generators exist only under
+`daromadar-types` defines the `Entropy` trait but no OS-backed implementation: it has no `getrandom` dependency
+(row 17). The production `Entropy` of the daromadar crates is `system::OsEntropy` in the composition root
+`daromadar-daemon` (row 31), which reads the OS CSPRNG (`getrandom::fill`) and is handed to every crate that needs
+entropy; the engines' own cores carry theirs (`zaamin_core::system::OsEntropy`, spec 01; tijori-core's
+`system::OsEntropy`, spec 04). Deterministic generators exist only under
 `cfg(any(test, feature = "test-util"))` and R8 keeps that feature out of shipped binaries. Key material (vault master
 key, DEKs, nonces) always comes from `Entropy`, so production keys come from the OS CSPRNG [consult: codex P1
 specs/00]. No workspace crate depends on `rand` directly in v1; seeded randomness for HNSW levels and tests uses an
@@ -1626,8 +1630,8 @@ pub struct RunAttemptRef { pub run_id: RunId, pub turn_id: TurnId, pub attempt: 
 
 Fast tier (`xtask` and `daromadar-types` unit tests; xtask's tests are in its `src/lib.rs` tree, so `--lib` runs
 them):
-- `dag::rules` on synthetic `Graph` fixtures (`xtask/testdata/graphs/*.json`), one passing and one failing case per
-  rule R1–R12, including: optional sibling-engine dep (R1 fails); `daromadar-memory` → `nuqta-embed` as a dev edge
+- `dag::rules` on synthetic `Graph` fixtures (`xtask/testdata/dag/graphs/*.json`), one passing and one failing case
+  per rule R1–R12, including: optional sibling-engine dep (R1 fails); `daromadar-memory` → `nuqta-embed` as a dev edge
   with default features off (R1 passes), as a non-optional normal edge (R1 fails), as an optional normal edge with
   default features off enabled only by `test-util` (R1 passes, R8 passes), and as an optional edge also enabled by a
   non-test feature or with default features on (R1 fails); `daromadar-runtime` with a dev edge to `daromadar-memory`
@@ -1656,7 +1660,7 @@ them):
   declares `tijori-core` with `features = ["reveal"]`, and one where `daromadar-daemon` has a default-off
   `[features]` entry `reveal = ["tijori-core/reveal"]` that `daromadar-cli` enables (R8(d) fails each, on the
   manifest check and on the resolved-feature check).
-- `dag::load` parsing of recorded `cargo metadata` and `cargo tree` output fixtures (`xtask/testdata/metadata/`).
+- `dag::load` parsing of recorded `cargo metadata` and `cargo tree` output fixtures (`xtask/testdata/dag/metadata/`).
 - `dag::report` shortest-path output and `--json` shape.
 - `verify --release` feature check on recorded `cargo tree -e features` fixtures: a closure with
   `daromadar-tools/dev-tools` fails; a closure with `daromadar-providers/scripted-cli` fails; a `daromadar-cli` or
@@ -1921,6 +1925,12 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   features = ["zeroize"]`. §4 first listed `features = ["std", "zeroize"]`, but 3.x has no `std` feature (the crate
   is no_std + alloc), so probe PZ-00-6 (and spec 08's PZ-08-2) is recorded as `changed` in `xtask/probes.toml`; the
   API names spec 08 §1 uses exist in 3.0.0. §4 and the §12 row now carry the resolved line.
+- `daromadar-types` has no `getrandom` dependency (row 17): it defines the `Entropy` trait, and its `system` module
+  holds `SystemClock`, `UuidV7Gen` and `env::ProcessEnv` but no entropy source. The OS-backed `system::OsEntropy`
+  for the daromadar crates is in the composition root `daromadar-daemon` (row 31 gains `getrandom`, system module
+  only; §11.2), as M0 implemented it.
+- The `xtask dag` fixtures live under `xtask/testdata/dag/` (`graphs/*.json` for the rule tests, `metadata/` for the
+  recorded `cargo metadata` and `cargo tree` output), as M0 laid them out (§Tests).
 
 ## Changes from the Gemini draft
 
