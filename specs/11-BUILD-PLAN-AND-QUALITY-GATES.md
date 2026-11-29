@@ -912,6 +912,18 @@ final-status-level = "slow"
 [profile.default.junit]
 path = "junit.xml"                                     # target/nextest/default/junit.xml, read by xtask test-budget
 
+[profile.budget-recheck]                                # xtask test-budget re-runs over-budget fast-tier tests one at a time
+default-filter = "not test(/::slow::/)"
+fail-fast = false
+retries = 0
+test-threads = 1
+slow-timeout = { period = "2s", terminate-after = 3 }
+status-level = "fail"
+final-status-level = "slow"
+
+[profile.budget-recheck.junit]
+path = "junit.xml"                                     # target/nextest/budget-recheck/junit.xml
+
 [profile.slow]
 default-filter = "test(/::slow::/)"
 fail-fast = false
@@ -972,10 +984,39 @@ serialise; red-team tests take no group of their own beyond these.
 
 Key acceptance by the installed nextest is check T-1 (§3.1).
 
-`cargo xtask test-budget [--max-ms <n>] [--total-s <n>]` reads `target/nextest/default/junit.xml` and fails on any
-test above `--max-ms` (default 100) or a total above `--total-s` (default 5, measured warm, local only). CI passes
-`--max-ms 300 --total-s 0` (0 = not checked) to absorb shared-runner noise. A test over budget moves to a `slow`
-module or gets faster; there is no allowlist.
+`cargo xtask test-budget [--max-ms <n>] [--total-s <n>]` reads `target/nextest/default/junit.xml`. nextest runs
+each test in its own process, so a JUnit time is process start-up plus the test, and machine load inflates both
+parts. The checks (decision 52):
+- Per test, flag then confirm with the best of two isolated runs: every test above `--max-ms` (default 100) in
+  that parallel run is a candidate (skipped tests never are). test-budget re-runs all candidates in the
+  `budget-recheck` profile above
+  (`test-threads = 1`, the `default` profile's filter, report `target/nextest/budget-recheck/junit.xml`):
+  `cargo nextest run --workspace --lib --locked --profile budget-recheck --no-tests=fail -E '<filterset>' …`. Each
+  filterset is `binary_id(=<binary>) & (test(=<path>) | test(=<path>) | …)`, one or more per binary. In a `=`
+  matcher only `\`, `,` and `)` are escaped (nextest 0.9.152 rejects other escapes such as `\:`; `::` needs
+  none). One `-E` argument stays under 16 KiB and the `-E` arguments of one invocation under 128 KiB; more
+  candidates mean more invocations (nextest runs the union of several `-E` arguments). A run alone on a loaded
+  machine still has a noise tail, so the candidates still above `--max-ms` after that run get one more isolated run
+  in the same profile, and only they do. A candidate fails only when the faster of its isolated runs is above
+  `--max-ms`, that is when min(isolated run 1, isolated run 2) > `--max-ms`. Load only adds time, so the minimum
+  is the better estimate of the test's own cost, and a genuinely slow test is still slow in both runs. A run whose
+  report lacks the candidate gives it no time; a candidate with no isolated time at all fails. A recheck
+  invocation that exits non-zero (a test that passed in parallel failed alone, or nothing matched) is an error.
+  The output prints each candidate's parallel time and both isolated times, the number of candidates and of
+  confirmed ones, and each round's and the whole recheck's nextest wall time (the `time` of its reports).
+- Total: the run's wall time (`time` of `<testsuites>`) above `--total-s` fails (default 5, measured warm, local
+  only; 0 = not checked). The exception is a saturated machine. The 1-minute load average is read when test-budget
+  runs (`sysctl -n vm.loadavg` on macOS, `/proc/loadavg` on Linux) and compared with the physical core count
+  (`sysctl -n hw.physicalcpu` on macOS; on Linux the unique (`physical id`, `core id`) pairs of `/proc/cpuinfo`).
+  When the physical count cannot be read, the logical CPU count stands in. When the load is above that count, the
+  total is reported as a warning, `NOT MEASURABLE (load X on N physical cores)`, instead of PASS or FAIL.
+  test-budget then passes or fails on the per-test check alone, so `verify` continues. A load that cannot be read
+  leaves the total judged. A report without a total fails whatever the load.
+- CI: with `CI` set (GitHub Actions sets `CI=true`; any value except empty, `false` or `0`), none of this applies.
+  Per-test times are raw, there is no recheck, the total is judged whatever the load, and the load is not read.
+  CI passes `--max-ms 300 --total-s 0` (0 = not checked) to absorb shared-runner noise; those flags are unchanged.
+
+A test over budget moves to a `slow` module or gets faster; there is no allowlist.
 
 ### 5.3 Integration environment
 
@@ -1653,7 +1694,31 @@ Fast tier:
 - `deny.toml` content check (required denies, allowlist equals brief §11, each exception has a reason).
 - `coverage`: LCOV attribution to crates (fixtures with nested paths, `system` exclusion); Fast95 pass/fail at
   94.99 / 95.00; ratchet raise rule, never-lower rule, `--lower` requires `--reason`; first floor < 80 rejected.
-- `test-budget`: JUnit fixture with one 101 ms test fails at `--max-ms 100`; total-time check; `--total-s 0` skips.
+- `test-budget`, per test: candidates are the non-skipped tests above `--max-ms` in the parallel report (exactly
+  100 ms is none), slowest first; the filtersets group candidates by binary as `binary_id(=…) & (test(=…) | …)`,
+  leave `::` unescaped and escape `\`, `,` and `)`, split a binary's tests so that no filterset exceeds the size
+  limit (every candidate exactly once; an over-long test alone), and batch them so that one invocation's `-E`
+  arguments stay under the argv limit; the command is `cargo nextest run --workspace --lib --locked --profile
+  budget-recheck --no-tests=fail` plus one `-E` per filterset; the recheck runs each batch through a fake
+  executor, removes the stale report before each run, merges the reports and sums their times, and fails on a
+  non-zero exit, a missing report or a malformed one; the best-of-two rule over parsed reports (a parallel report
+  and two recheck reports): round 1 re-runs every candidate, round 2 only those still above `--max-ms` after round
+  1 (a same-named test of another binary does not count), there is no round 3, and a round 1 with nothing
+  confirmed ends the recheck; a candidate fails only when min(run 1, run 2) > `--max-ms` (138 then 89 ms passes,
+  310 then 305 ms fails, 150 then 100 ms passes, missing then 70 ms passes, missing in both fails); with the fake
+  executor, `run_on` issues the second invocation for the confirmed candidates only, and none when round 1
+  confirms nothing; without a recheck every local candidate counts as confirmed; with `CI` set times are raw,
+  nothing is re-run and recheck results are ignored; the output lists each candidate's parallel and isolated
+  times, each round's selected, still-over and time, and the candidate and confirmed counts.
+- `test-budget`, total and load: total-time check; `--total-s 0` skips; a load above the physical core count gives
+  `NOT MEASURABLE` and passes (also with the total under budget), and the per-test check still fails a slow test; a
+  load at or below the core count, or a load that cannot be read, keeps the total judged; `CI=true` judges the
+  total under any load and never reads the load; pure parsers over text for macOS `sysctl -n vm.loadavg` (`,`
+  decimal separator accepted) and `sysctl -n hw.physicalcpu`, and for Linux `/proc/loadavg` and `/proc/cpuinfo`
+  (unique (`physical id`, `core id`) pairs; no entry, an entry without either field, or fields outside an entry
+  give no count, so the logical CPU count stands in); the macOS reader runs both `LC_ALL=C /usr/sbin/sysctl -n`
+  commands through a fake executor and falls back to the logical count when `hw.physicalcpu` fails; the Linux
+  reader reads both files through a fake file reader and spawns nothing.
 - `fixtures scrub`: each rule of §9 on a synthetic raw capture; idempotence (scrub twice = once); consistent UUID
   mapping within a fixture.
 - `fixtures check`: each forbidden pattern detected; missing `meta.toml` key detected; the MCP placeholder `dmcp_` +
@@ -1990,6 +2055,38 @@ Integration tier:
     requires linear history and the six CI checks on a head that is up to date with `main`, so a pull request with
     red or stale CI cannot be merged (§4). A tag ruleset blocks deleting or moving `v*` tags, so a published version
     always points at the commit it was built from; the release workflow only ever creates tags (§8.2).
+52. The fast-tier budget is robust to machine load (§5.2, 2026-11-30). nextest runs each test in its own process,
+    and its JUnit time includes process start-up. On the Intel Mac dev machine, under heavy unrelated load (load
+    average 50–250 on 16 threads), trivial tests measured 100–425 ms although each takes under 75 ms alone. So the
+    100 ms per-test budget failed almost everywhere, and the 5 s total failed from contention alone.
+    - Per test, flag then confirm: a test over 100 ms in the parallel run is re-run alone (profile
+      `budget-recheck`, `test-threads = 1`). A genuinely slow test is slow alone too; a test slowed by the queue
+      is not. The budget stays 100 ms, and the recheck needs no allowlist.
+    - Best of two isolated runs: a candidate still over 100 ms after its first run alone gets one more run alone,
+      and fails only when min(run 1, run 2) > 100 ms. Load only adds time, so the minimum is the better estimate
+      of the test's own cost, and a genuinely slow test is still slow in both runs. With a single isolated run, the
+      `verify` run of 2026-11-30 (1-minute load 44.72 on 8 physical cores) re-ran 481 of 489 tests in 22.3 s:
+      half took under 43 ms alone and 99 % under 87 ms, but 3 took 101–138 ms. Re-run alone three more times at a
+      load of about 31, the same 3 took 61–90 ms every time. They were the noise tail of a single run, not slow
+      tests. The second run costs only the candidates the first one confirms.
+    - The first design subtracted a baseline instead: the time of the fastest test of the same binary in the same
+      run. It was tried and dropped. In the `verify` run of 2026-11-30 (1-minute load about 10 on 8 physical
+      cores), xtask's 358 tests spread from 81 ms (fastest) to 584 ms (slowest). Half were over 252 ms and 95 % under
+      397 ms, so 345 of 477 tests were still over budget after the subtraction. The spread within one binary was
+      larger than the budget itself, so no baseline, not even the median, made a parallel per-test check usable
+      under load.
+    - Total: it is not judged while the 1-minute load average is above the physical core count. The wall time
+      then measures the run queue, so a PASS or FAIL would say nothing about the tests. test-budget prints the
+      warning `NOT MEASURABLE (load X on N physical cores)` and passes or fails on the per-test check alone.
+      Physical cores, not logical CPUs: hyperthreads share a core's execution units, and that run was already
+      several times slower than idle at a load of 10 on 16 logical CPUs. Without a readable core topology the
+      logical count stands in, which makes the exemption rarer, never more common. The load is read before the
+      recheck. The parallel run adds little to the 1-minute average (16 test processes for ~7 s add about 1.8),
+      so an otherwise idle machine stays measurable for a warm run; a long cold build just before can push it over.
+    - CI (`CI` set) keeps the pre-change rule: raw per-test times against `--max-ms 300`, no recheck, no load
+      reading and no load exemption. CI's 300 ms already absorbs runner noise, and CI does not check the total
+      (`--total-s 0`), so CI is not weakened. `verify --ci` run outside CI (no `CI` variable) uses CI's flags with
+      the local rules.
 
 ## Changes from the Gemini draft
 
