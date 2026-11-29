@@ -1,0 +1,7 @@
+target/
+.DS_Store
+*.swp
+.env
+.env.*
+# personal export of the design chat; kept locally, not published
+gemini-discussion.pdf
