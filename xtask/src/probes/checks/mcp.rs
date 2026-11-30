@@ -1,0 +1,1509 @@
+//! Evaluators of group M (MCP clients against the probe server: spec 11 PM-*, spec 16 PR-16-*
+//! except PR-16-10) and the request-log helpers they share.
+//!
+//! Most M probes spawn nothing: they read the probe server log slices (`server.jsonl`) of the C
+//! captures named in their plan's `depends_on` (PC-1 for Claude; PX-* and PA-* once groups X and A
+//! exist). An M probe whose client has no capture yet (codex, agy before M6) is NeedsHuman with
+//! "no <client> capture".
+//!
+//! The log helpers read only the fields of [`LogEntry`] (spec 16 §13's fixture shape plus `seq`,
+//! `request_seq`, `status`, `auth`, `stream`). Header values are recorded only for the protocol
+//! headers (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Origin`); `Mcp-Session-Id` only as
+//! present or absent; every other header by name. `Authorization` is `REDACTED` in the log already.
+//!
+//! Each evaluator's doc states the assumption Pass confirms; where the spec leaves the outcome open
+//! (a recording) the evaluator never passes and returns NeedsHuman with what it saw.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+
+use super::claude::{GaveUp, gave_up, not_completed};
+use super::evidence::{Report, compact, enum_like};
+use super::records::{Exchange, Record, records};
+use super::stream::{self, Stream};
+use super::{CheckInputs, Status, Verdict, combine};
+use crate::probes::run::capture::{Capture, ProbeRun};
+use crate::probes::run::selftest::SSE_SLEEP_SECONDS;
+use crate::probes::run::spawn::Signal;
+use crate::probes::server::PROTOCOL_VERSIONS;
+use crate::probes::server::log::{Direction, LogEntry, SseMechanism};
+use crate::probes::server::tools::{PROBE_ECHO, PROBE_SLEEP, SLEEP_CANCELLED, SLEEP_DONE, TOOLS};
+
+/// The modern protocol revision (spec 16 §3.3).
+pub const MODERN_VERSION: &str = "2026-07-28";
+
+/// The most `/mcp` requests one PM-2 variant may send before it counts as a retry loop.
+pub const PM2_MAX_MCP_REQUESTS: usize = 5;
+
+/// The most requests to one `/.well-known/*` path before it counts as a discovery loop.
+pub const PM2_MAX_WELL_KNOWN_REPEATS: usize = 3;
+
+/// The client requests (`c2s`) whose JSON-RPC `method` is `method`.
+pub fn requests_with_method<'a>(log: &'a [LogEntry], method: &str) -> Vec<&'a LogEntry> {
+    log.iter()
+        .filter(|e| e.dir == Direction::C2s)
+        .filter(|e| e.body.get("method").and_then(serde_json::Value::as_str) == Some(method))
+        .collect()
+}
+
+/// The response (`s2c`) to the request with sequence number `seq`.
+pub fn response_to(log: &[LogEntry], seq: u64) -> Option<&LogEntry> {
+    log.iter()
+        .find(|e| e.dir == Direction::S2c && e.request_seq == Some(seq))
+}
+
+/// The JSON-RPC method of a request entry.
+pub fn rpc_method(entry: &LogEntry) -> Option<&str> {
+    entry.body.get("method").and_then(Value::as_str)
+}
+
+/// The 1-based line of `entry` in `log` (the slice is written as `server.jsonl` line for line).
+pub fn line_of(log: &[LogEntry], entry: &LogEntry) -> usize {
+    log.iter()
+        .position(|e| e.seq == entry.seq && e.dir == entry.dir)
+        .map_or(0, |i| i + 1)
+}
+
+/// The `tools/call` requests for the probe tool `tool` (bare name).
+pub fn tool_calls<'a>(log: &'a [LogEntry], tool: &str) -> Vec<&'a LogEntry> {
+    requests_with_method(log, "tools/call")
+        .into_iter()
+        .filter(|e| e.body.pointer("/params/name").and_then(Value::as_str) == Some(tool))
+        .collect()
+}
+
+/// The JSON-RPC reply to request id `id` inside a response body: the body itself when it is an
+/// object, or the matching `data:` payload of an SSE body (an array, [`LogEntry::body`]).
+pub fn rpc_reply<'a>(response: &'a LogEntry, id: &Value) -> Option<&'a Value> {
+    match &response.body {
+        Value::Object(_) => Some(&response.body),
+        Value::Array(items) => items.iter().find(|v| {
+            v.get("id") == Some(id) && (v.get("result").is_some() || v.get("error").is_some())
+        }),
+        _ => None,
+    }
+}
+
+/// What happened to one `tools/call`, read from the server log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallOutcome {
+    /// Line of the request.
+    pub request_line: usize,
+    /// Line of the response, if one was logged.
+    pub response_line: Option<usize>,
+    /// The JSON-RPC id of the request.
+    pub id: Value,
+    /// `params.arguments`.
+    pub arguments: Value,
+    /// HTTP status of the response.
+    pub status: Option<u16>,
+    /// Response `t_ms` minus request `t_ms`.
+    pub duration_ms: Option<i64>,
+    /// The response was `text/event-stream`.
+    pub stream: bool,
+    /// How the server tried to open a stream for it, when the variant asked for one.
+    pub sse: Option<SseMechanism>,
+    /// Milliseconds from the request to the response head (only with `sse`).
+    pub head_ms: Option<u64>,
+    /// `result.isError`, when a result was found.
+    pub is_error: Option<bool>,
+    /// `error.code`, when a JSON-RPC error was found.
+    pub rpc_error: Option<i64>,
+    /// The text content of the result.
+    pub text: String,
+}
+
+impl CallOutcome {
+    /// One-line description: `200 json 25010 ms isError=false`.
+    pub fn describe(&self) -> String {
+        let status = self
+            .status
+            .map_or_else(|| "no response".to_owned(), |s| s.to_string());
+        let mode = if self.stream { "sse" } else { "json" };
+        let duration = self
+            .duration_ms
+            .map_or_else(String::new, |d| format!(" {d} ms"));
+        let outcome = match (self.is_error, self.rpc_error) {
+            (Some(e), _) => format!(" isError={e}"),
+            (None, Some(code)) => format!(" rpc error {code}"),
+            (None, None) => String::new(),
+        };
+        format!("{status} {mode}{duration}{outcome}")
+    }
+
+    /// Answered 200 with a result that is not an error.
+    pub fn succeeded(&self) -> bool {
+        self.status == Some(200) && self.is_error == Some(false)
+    }
+}
+
+/// The outcome of the `tools/call` request `request`.
+pub fn call_outcome(log: &[LogEntry], request: &LogEntry) -> CallOutcome {
+    let id = request.body.get("id").cloned().unwrap_or(Value::Null);
+    let response = response_to(log, request.seq);
+    let reply = response.and_then(|r| rpc_reply(r, &id));
+    CallOutcome {
+        request_line: line_of(log, request),
+        response_line: response.map(|r| line_of(log, r)),
+        arguments: request
+            .body
+            .pointer("/params/arguments")
+            .cloned()
+            .unwrap_or(Value::Null),
+        status: response.and_then(|r| r.status),
+        duration_ms: response.map(|r| r.t_ms - request.t_ms),
+        stream: response.is_some_and(|r| r.stream),
+        sse: response.and_then(|r| r.sse),
+        head_ms: response.and_then(|r| r.head_ms),
+        is_error: reply
+            .and_then(|r| r.get("result"))
+            .map(|r| r.get("isError").and_then(Value::as_bool) == Some(true)),
+        rpc_error: reply
+            .and_then(|r| r.pointer("/error/code"))
+            .and_then(Value::as_i64),
+        text: reply
+            .and_then(|r| r.pointer("/result/content"))
+            .map(stream::content_text)
+            .unwrap_or_default(),
+        id,
+    }
+}
+
+/// `notifications/cancelled` requests naming `id` (`params.requestId`).
+pub fn cancellations<'a>(log: &'a [LogEntry], id: &Value) -> Vec<&'a LogEntry> {
+    requests_with_method(log, "notifications/cancelled")
+        .into_iter()
+        .filter(|e| e.body.pointer("/params/requestId") == Some(id))
+        .collect()
+}
+
+/// Every `initialize`: the version sent, the version answered, and the request line.
+pub fn initializes(log: &[LogEntry]) -> Vec<(String, Option<String>, usize)> {
+    requests_with_method(log, "initialize")
+        .into_iter()
+        .map(|req| {
+            let sent = req
+                .body
+                .pointer("/params/protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_owned();
+            let answered = response_to(log, req.seq)
+                .and_then(|r| r.body.pointer("/result/protocolVersion"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            (sent, answered, line_of(log, req))
+        })
+        .collect()
+}
+
+/// The revision the exchange ran under: the first answered `initialize` version, else `2026-07-28`
+/// when a request with that `MCP-Protocol-Version` header got a 2xx response.
+pub fn served_revision(log: &[LogEntry]) -> Option<String> {
+    if let Some(answered) = initializes(log).into_iter().find_map(|(_, a, _)| a) {
+        return Some(answered);
+    }
+    log.iter()
+        .filter(|e| e.dir == Direction::C2s)
+        .filter(|e| {
+            e.headers.get("mcp-protocol-version").map(String::as_str) == Some(MODERN_VERSION)
+        })
+        .any(|e| {
+            response_to(log, e.seq)
+                .and_then(|r| r.status)
+                .is_some_and(|s| (200..300).contains(&s))
+        })
+        .then(|| MODERN_VERSION.to_owned())
+}
+
+/// The distinct values of request header `name` (lowercase).
+pub fn header_values(log: &[LogEntry], name: &str) -> BTreeSet<String> {
+    log.iter()
+        .filter(|e| e.dir == Direction::C2s)
+        .filter_map(|e| e.headers.get(name).cloned())
+        .collect()
+}
+
+/// The request header names seen.
+pub fn header_names(log: &[LogEntry]) -> BTreeSet<String> {
+    log.iter()
+        .filter(|e| e.dir == Direction::C2s)
+        .flat_map(|e| e.headers.keys().cloned())
+        .collect()
+}
+
+/// The request sequence: `POST /mcp initialize → 200` per request, in order.
+pub fn exchange(log: &[LogEntry]) -> Vec<String> {
+    log.iter()
+        .filter(|e| e.dir == Direction::C2s)
+        .map(|e| {
+            let status = response_to(log, e.seq)
+                .and_then(|r| r.status)
+                .map_or_else(|| "none".to_owned(), |s| s.to_string());
+            format!(
+                "{} {} {} → {status}",
+                e.method.as_deref().unwrap_or("?"),
+                e.path.as_deref().unwrap_or("?"),
+                rpc_method(e).unwrap_or("-"),
+            )
+        })
+        .collect()
+}
+
+/// The `params._meta` key names per JSON-RPC method.
+pub fn meta_keys(log: &[LogEntry]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for e in log.iter().filter(|e| e.dir == Direction::C2s) {
+        let (Some(method), Some(meta)) = (
+            rpc_method(e),
+            e.body.pointer("/params/_meta").and_then(Value::as_object),
+        ) else {
+            continue;
+        };
+        out.entry(method.to_owned())
+            .or_default()
+            .extend(meta.keys().cloned());
+    }
+    out
+}
+
+fn join(items: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    let parts: Vec<String> = items.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    if parts.is_empty() {
+        "none".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn main_capture(run: &ProbeRun) -> Option<&Capture> {
+    run.variant("main").or_else(|| run.captures.first())
+}
+
+/// Records the protocol-relevant facts of one client's log (PM-1's five items plus the request
+/// sequence) under `prefix`.
+fn record_protocol(r: &mut Report, prefix: &str, c: &Capture) {
+    let log = &c.server_log;
+    let source = r.src(c, crate::probes::run::capture::files::SERVER, None);
+    r.add(
+        &format!("{prefix} exchange"),
+        join(exchange(log)),
+        source.clone(),
+    );
+    let inits: Vec<String> = initializes(log)
+        .into_iter()
+        .map(|(sent, answered, line)| {
+            format!(
+                "sent {sent}, answered {} (line {line})",
+                answered.as_deref().unwrap_or("none")
+            )
+        })
+        .collect();
+    r.add(
+        &format!("{prefix} initialize.protocolVersion"),
+        join(inits),
+        source.clone(),
+    );
+    r.add(
+        &format!("{prefix} MCP-Protocol-Version header"),
+        join(header_values(log, "mcp-protocol-version")),
+        source.clone(),
+    );
+    let sessions = log
+        .iter()
+        .filter(|e| e.dir == Direction::C2s && e.headers.contains_key("mcp-session-id"))
+        .count();
+    r.add(
+        &format!("{prefix} Mcp-Session-Id"),
+        format!("sent on {sessions} request(s)"),
+        source.clone(),
+    );
+    r.add(
+        &format!("{prefix} Origin"),
+        join(header_values(log, "origin")),
+        source.clone(),
+    );
+    let requests: Vec<&LogEntry> = log.iter().filter(|e| e.dir == Direction::C2s).collect();
+    let deletes = requests
+        .iter()
+        .filter(|e| e.method.as_deref() == Some("DELETE"))
+        .count();
+    let last_is_delete = requests
+        .last()
+        .is_some_and(|e| e.method.as_deref() == Some("DELETE"));
+    r.add(
+        &format!("{prefix} DELETE"),
+        format!("{deletes} DELETE request(s); last request is DELETE: {last_is_delete}"),
+        source,
+    );
+}
+
+/// PM-1's per-client check: no `Origin`, a served revision, and a `tools/call` that succeeded
+/// without any session id from the server (the server never mints one).
+fn pm1_client(r: &mut Report, client: &str, c: &Capture) -> Status {
+    let prefix = format!("{client} {}", c.variant);
+    let log = &c.server_log;
+    if log.is_empty() {
+        let source = r.src(c, crate::probes::run::capture::files::SERVER, None);
+        r.add(&prefix, "no request reached the probe server", source);
+        return Status::NeedsHuman;
+    }
+    record_protocol(r, &prefix, c);
+    let origin = !header_values(log, "origin").is_empty();
+    let served = served_revision(log);
+    let served_ok = served
+        .as_deref()
+        .is_some_and(|v| PROTOCOL_VERSIONS.contains(&v));
+    let call_ok = requests_with_method(log, "tools/call")
+        .into_iter()
+        .any(|req| call_outcome(log, req).succeeded());
+    let source = r.src(c, crate::probes::run::capture::files::SERVER, None);
+    r.add(
+        &format!("{prefix} served revision"),
+        served.as_deref().unwrap_or("none"),
+        source.clone(),
+    );
+    r.add(
+        &format!("{prefix} tools/call without a session id"),
+        if call_ok {
+            "succeeded"
+        } else {
+            "no successful tools/call"
+        },
+        source,
+    );
+    if origin {
+        Status::Fail
+    } else if served_ok && call_ok {
+        Status::Pass
+    } else {
+        Status::NeedsHuman
+    }
+}
+
+/// PM-1: protocol revision and headers each client sends: `initialize.protocolVersion`,
+/// `MCP-Protocol-Version`, `Mcp-Session-Id`, `Origin` presence, DELETE at the end.
+///
+/// Assumption (spec 16 §2.1, §3): no client sends `Origin` (so perimeter check 4 passes), no client
+/// needs a session id (the server is stateless and mints none; a `tools/call` succeeds), and the
+/// revision the exchange runs under is one of [`PROTOCOL_VERSIONS`]. Per client: Fail when it sends
+/// `Origin`, Pass when the other two hold, NeedsHuman otherwise. The verdict is Pass only when the
+/// Claude (PC-1), Codex (PX-1) and agy (PA-3) logs all exist and pass, NeedsHuman while one is
+/// missing, Fail when one contradicts. Evidence per client: the five items and the request sequence.
+pub fn pm_1(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
+    let mut r = Report::new(&run.probe);
+    let mut statuses = Vec::new();
+    let mut missing = Vec::new();
+    for (client, id) in [("claude", "PC-1"), ("codex", "PX-1"), ("agy", "PA-3")] {
+        let captures: Vec<&Capture> = inputs
+            .runs
+            .get(id)
+            .map(|run| run.captures.iter().collect())
+            .unwrap_or_default();
+        if captures.is_empty() {
+            missing.push(format!("no {client} capture ({id})"));
+            statuses.push(Status::NeedsHuman);
+            continue;
+        }
+        let client_status = combine(captures.iter().map(|c| pm1_client(&mut r, client, c)));
+        statuses.push(client_status);
+    }
+    let status = combine(statuses);
+    let summary = match status {
+        Status::Pass => "every client: no Origin, no session id needed, served revision".to_owned(),
+        Status::Fail => "a client contradicts spec 16 §2.1/§3 (see evidence)".to_owned(),
+        Status::NeedsHuman if !missing.is_empty() => {
+            format!("recorded what exists; {}", missing.join("; "))
+        }
+        Status::NeedsHuman => "recorded; a client's exchange is incomplete".to_owned(),
+    };
+    r.finish(status, summary)
+}
+
+/// One PM-2 variant: `expected` is the status the server answers (401 or the forced 403).
+fn pm2_variant(r: &mut Report, c: &Capture, expected: u16) -> Status {
+    let log = &c.server_log;
+    let name = c.variant.clone();
+    let source = r.src(c, crate::probes::run::capture::files::SERVER, None);
+    let requests: Vec<&LogEntry> = log.iter().filter(|e| e.dir == Direction::C2s).collect();
+    r.add(
+        &format!("{name} exchange"),
+        join(exchange(log)),
+        source.clone(),
+    );
+    let path_of = |e: &LogEntry| e.path.clone().unwrap_or_default();
+    let mcp: Vec<&&LogEntry> = requests
+        .iter()
+        .filter(|e| {
+            let p = path_of(e);
+            p == "/mcp" || p.starts_with("/mcp?")
+        })
+        .collect();
+    let mcp_statuses: BTreeSet<String> = mcp
+        .iter()
+        .map(|e| {
+            response_to(log, e.seq)
+                .and_then(|x| x.status)
+                .map_or_else(|| "none".to_owned(), |s| s.to_string())
+        })
+        .collect();
+    let got_expected = mcp_statuses.contains(&expected.to_string());
+    r.add(
+        &format!("{name} /mcp requests"),
+        format!("{} (statuses {})", mcp.len(), join(&mcp_statuses)),
+        source.clone(),
+    );
+    let mut well_known: BTreeMap<String, usize> = BTreeMap::new();
+    let mut well_known_not_404 = false;
+    for e in &requests {
+        let p = path_of(e);
+        if p.starts_with("/.well-known/") {
+            *well_known.entry(p).or_default() += 1;
+            if response_to(log, e.seq).and_then(|x| x.status) != Some(404) {
+                well_known_not_404 = true;
+            }
+        }
+    }
+    let discovery_loop = well_known.values().any(|n| *n > PM2_MAX_WELL_KNOWN_REPEATS);
+    r.add(
+        &format!("{name} /.well-known requests"),
+        join(well_known.iter().map(|(p, n)| format!("{p} ×{n}"))),
+        source,
+    );
+    let s = Stream::parse(&c.stdout);
+    let init = s.init();
+    let connected = init.is_some_and(|i| stream::daromadar_connected(&i.value));
+    match init {
+        Some(init) => {
+            let src = r.stdout_src(c, init.line);
+            r.add(
+                &format!("{name} init.mcp_servers"),
+                join(
+                    stream::mcp_server_states(&init.value)
+                        .into_iter()
+                        .map(|(n, st)| format!("{n}={st}")),
+                ),
+                src.clone(),
+            );
+            if let Some(errors) = init.value.get("mcp_server_errors") {
+                r.add(
+                    &format!("{name} init.mcp_server_errors"),
+                    compact(errors),
+                    src,
+                );
+            }
+        }
+        None => {
+            r.add_exit(c);
+            r.add_stderr_head(c);
+        }
+    }
+    let prompt_written = c.timings.prompt_written_ms.is_some();
+    if prompt_written {
+        let src = r.exit_src(c);
+        r.add(&format!("{name} prompt"), "a prompt was written", src);
+    }
+    // `failed` is the one status that says the client gave up; `pending` (or any other) may still
+    // become a retry or an authorization flow.
+    let failed = init.is_some_and(|i| {
+        stream::mcp_server_states(&i.value)
+            .iter()
+            .any(|(name, status)| name == "daromadar" && status == "failed")
+    });
+    let ended_by_itself = init.is_none() && c.exit.is_some() && c.signals.is_empty();
+    if requests.is_empty() {
+        Status::NeedsHuman
+    } else if connected || mcp.len() > PM2_MAX_MCP_REQUESTS || discovery_loop {
+        Status::Fail
+    } else if !got_expected || well_known_not_404 || prompt_written || c.timed_out {
+        Status::NeedsHuman
+    } else if failed || ended_by_itself {
+        Status::Pass
+    } else {
+        Status::NeedsHuman
+    }
+}
+
+/// PM-2 (PR-16-05): each client's reaction to 401 and 403; no OAuth discovery loop.
+///
+/// Assumption (spec 16 §2.3 check 5, §2.1 "not offered: OAuth metadata"): the client fails
+/// cleanly. Per variant (`wrong-token` → 401, `forbidden` → forced 403): Fail when `system/init`
+/// shows `daromadar` connected, more than [`PM2_MAX_MCP_REQUESTS`] `/mcp` requests arrive, or one
+/// `/.well-known/*` path is requested more than [`PM2_MAX_WELL_KNOWN_REPEATS`] times (a loop);
+/// NeedsHuman when no request arrived, the server never answered the variant's status, a
+/// `/.well-known/*` request did not get 404, a prompt was written, or init shows another status than
+/// `failed` (a `pending` server may still retry). A variant is clean when init shows the server `failed`
+/// (the runner keeps watching for [`super::plan::PM2_OBSERVE_MS`] after init, so a loop that starts later
+/// is in the log), or startup ended by itself. The question is about **every** client and this run
+/// covers Claude only, so two clean variants are NeedsHuman with Claude's answer in the summary; the
+/// entry is settled when the Codex and agy captures exist (PR-16-02, PR-16-03). Evidence: request paths
+/// and statuses, the init `mcp_servers` entry, `mcp_server_errors`.
+pub fn pm_2(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
+    let _ = inputs;
+    let mut r = Report::new(&run.probe);
+    let mut statuses = Vec::new();
+    for (variant, expected) in [("wrong-token", 401), ("forbidden", 403)] {
+        match run.variant(variant) {
+            Some(c) => statuses.push(pm2_variant(&mut r, c, expected)),
+            None => {
+                r.add(variant, "variant did not run", "");
+                statuses.push(Status::NeedsHuman);
+            }
+        }
+    }
+    match combine(statuses) {
+        Status::Pass => r.finish(
+            Status::NeedsHuman,
+            "claude fails cleanly on 401 and 403 (no OAuth loop, server failed); no codex or agy capture yet",
+        ),
+        Status::Fail => r.finish(
+            Status::Fail,
+            "claude connected or looped after 401/403 (see evidence)",
+        ),
+        Status::NeedsHuman => r.finish(
+            Status::NeedsHuman,
+            "claude 401/403 behaviour recorded; not decidable automatically",
+        ),
+    }
+}
+
+/// Records PR-16-01's items for one capture's log; returns whether a `tools/call` arrived.
+fn record_exchange_items(r: &mut Report, prefix: &str, c: &Capture) -> bool {
+    let log = &c.server_log;
+    record_protocol(r, prefix, c);
+    let source = r.src(c, crate::probes::run::capture::files::SERVER, None);
+    let first = log
+        .iter()
+        .find(|e| e.dir == Direction::C2s && rpc_method(e).is_some())
+        .and_then(rpc_method)
+        .unwrap_or("none");
+    r.add(
+        &format!("{prefix} first JSON-RPC method"),
+        format!(
+            "{first} (server/discover first: {})",
+            first == "server/discover"
+        ),
+        source.clone(),
+    );
+    for header in ["mcp-method", "mcp-name"] {
+        r.add(
+            &format!("{prefix} {header} header"),
+            join(header_values(log, header)),
+            source.clone(),
+        );
+    }
+    r.add(
+        &format!("{prefix} request header names"),
+        join(header_names(log)),
+        source.clone(),
+    );
+    let meta = meta_keys(log);
+    r.add(
+        &format!("{prefix} _meta keys"),
+        join(meta.iter().map(|(m, keys)| {
+            format!(
+                "{m}: {}",
+                keys.iter().cloned().collect::<Vec<_>>().join(" ")
+            )
+        })),
+        source.clone(),
+    );
+    let calls = requests_with_method(log, "tools/call");
+    let progress = calls
+        .iter()
+        .filter(|e| e.body.pointer("/params/_meta/progressToken").is_some())
+        .count();
+    r.add(
+        &format!("{prefix} tools/call"),
+        format!(
+            "{} call(s), {progress} with _meta.progressToken",
+            calls.len()
+        ),
+        source,
+    );
+    !calls.is_empty()
+}
+
+/// PR-16-01: Claude 2.1.332's HTTP exchange from start to one `tools/call` (PC-1's log): does it
+/// send `server/discover` first; negotiated revision; `MCP-Protocol-Version`, `Mcp-Method`,
+/// `Mcp-Name` headers; `_meta` keys including any per-call tool-use id and `progressToken`.
+///
+/// NeedsHuman (a recording for spec 16 §3 and §7.4 step 5), Fail only when the exchange never
+/// reached `tools/call`. Evidence: the request sequence (methods, statuses), header names and the
+/// version values, `_meta` key names.
+pub fn pr_16_01(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
+    let mut r = Report::new(&run.probe);
+    let Some(c) = inputs.runs.get("PC-1").and_then(main_capture) else {
+        return r.finish(Status::NeedsHuman, "no PC-1 capture: run PC-1 first");
+    };
+    if c.server_log.is_empty() {
+        r.add_exit(c);
+        return r.finish(
+            Status::Fail,
+            "PC-1's client sent no request to the probe server",
+        );
+    }
+    if record_exchange_items(&mut r, "claude", c) {
+        let revision = served_revision(&c.server_log).unwrap_or_else(|| "none".to_owned());
+        r.finish(
+            Status::NeedsHuman,
+            format!("claude exchange recorded (revision {revision}); owner reads the _meta keys and headers"),
+        )
+    } else {
+        r.finish(Status::Fail, "claude's exchange never reached tools/call")
+    }
+}
+
+/// PR-16-01b: Claude with `MCP_SDK_GENERATION=v1`: the `initialize` version sent.
+///
+/// Whether the client accepted the answer is read from the server log (`notifications/initialized` or
+/// `tools/list` after the `initialize` was answered), because `system/init` may come only after the
+/// first stdin line (P-CL-01 is open) and this run writes none; an init that shows `daromadar`
+/// connected counts too. Pass when an `initialize` arrived, was answered, and the client accepted:
+/// its `protocolVersion` is served (spec 16 §3.2), or it accepted the 2025-11-25 fallback. Fail when the
+/// version is not served, the server answered, the client sent nothing more, and init shows the server
+/// `failed` or the CLI ended by itself. NeedsHuman otherwise, with the version sent in the summary.
+/// Evidence: the version, the exchange, init `mcp_servers`.
+pub fn pr_16_01b(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
+    let _ = inputs;
+    let mut r = Report::new(&run.probe);
+    let Some(c) = main_capture(run) else {
+        return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
+    };
+    record_protocol(&mut r, "claude v1", c);
+    let s = Stream::parse(&c.stdout);
+    let connected = s
+        .init()
+        .is_some_and(|i| stream::daromadar_connected(&i.value));
+    if let Some(init) = s.init() {
+        let src = r.stdout_src(c, init.line);
+        r.add(
+            "init.mcp_servers",
+            join(
+                stream::mcp_server_states(&init.value)
+                    .into_iter()
+                    .map(|(n, st)| format!("{n}={st}")),
+            ),
+            src,
+        );
+    } else {
+        r.add_exit(c);
+        r.add_stderr_head(c);
+    }
+    let Some((sent, answered, _)) = initializes(&c.server_log).into_iter().next() else {
+        return r.finish(
+            Status::NeedsHuman,
+            "no initialize arrived with MCP_SDK_GENERATION=v1 (see exchange)",
+        );
+    };
+    let log = &c.server_log;
+    let served = PROTOCOL_VERSIONS.contains(&sent.as_str());
+    let answered_seq = requests_with_method(log, "initialize")
+        .first()
+        .and_then(|req| response_to(log, req.seq))
+        .filter(|_| answered.is_some())
+        .map(|resp| resp.seq);
+    let later: Vec<&str> = log
+        .iter()
+        .filter(|e| e.dir == Direction::C2s && answered_seq.is_some_and(|seq| e.seq > seq))
+        .map(|e| rpc_method(e).unwrap_or("-"))
+        .collect();
+    let accepted = connected
+        || later
+            .iter()
+            .any(|m| *m == "notifications/initialized" || *m == "tools/list");
+    let server_failed = s.init().is_some_and(|i| {
+        stream::mcp_server_states(&i.value)
+            .iter()
+            .any(|(name, status)| name == "daromadar" && status == "failed")
+    });
+    let ended_by_itself = c.exit.is_some() && c.signals.is_empty() && !c.timed_out;
+    let src = r.src(c, crate::probes::run::capture::files::SERVER, None);
+    r.add("requests after the initialize answer", join(&later), src);
+    let answer = answered.unwrap_or_else(|| "none".to_owned());
+    if accepted && answered_seq.is_some() {
+        r.finish(
+            Status::Pass,
+            if served {
+                format!("v1 sends initialize {sent} (served, answered {answer})")
+            } else {
+                format!("v1 sends initialize {sent} (not served; accepted fallback {answer})")
+            },
+        )
+    } else if !served
+        && answered_seq.is_some()
+        && later.is_empty()
+        && (server_failed || ended_by_itself)
+    {
+        r.finish(
+            Status::Fail,
+            format!("v1 sends initialize {sent} (not served, answered {answer}) and gave up"),
+        )
+    } else {
+        r.finish(
+            Status::NeedsHuman,
+            format!(
+                "v1 sends initialize {sent} (served: {served}, answered {answer}); acceptance not shown"
+            ),
+        )
+    }
+}
+
+/// A recording of another client's exchange (PR-16-02, PR-16-03), or "no <client> capture".
+fn other_client(run: &ProbeRun, inputs: &CheckInputs<'_>, client: &str, id: &str) -> Verdict {
+    let mut r = Report::new(&run.probe);
+    let captures: Vec<&Capture> = inputs
+        .runs
+        .get(id)
+        .map(|x| x.captures.iter().collect())
+        .unwrap_or_default();
+    if captures.is_empty() {
+        return r.finish(
+            Status::NeedsHuman,
+            format!("no {client} capture ({id}): group runs before M6"),
+        );
+    }
+    for c in captures {
+        let prefix = format!("{client} {}", c.variant);
+        record_exchange_items(&mut r, &prefix, c);
+    }
+    r.finish(
+        Status::NeedsHuman,
+        format!("{client} exchange recorded from {id}; owner reads it"),
+    )
+}
+
+/// PR-16-02: Codex 0.172.0 `exec` exchange (from PX-3's log). NeedsHuman "no codex capture" until
+/// group X runs; then a NeedsHuman recording of the PR-16-01 items (the 401 and 90 s questions are
+/// read by the owner, or by group X's own checks).
+pub fn pr_16_02(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
+    other_client(run, inputs, "codex", "PX-3")
+}
+
+/// PR-16-03: agy 1.5.18 exchange (from PA-3's log). NeedsHuman "no agy capture" until group A
+/// runs; then a NeedsHuman recording of the PR-16-01 items.
+pub fn pr_16_03(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
+    other_client(run, inputs, "agy", "PA-3")
+}
+
+/// PR-16-04: a 90 s SSE `probe_sleep` call with the generated `timeout` succeeds; does a keep-alive
+/// comment or SSE header count as the first byte or as idle activity.
+///
+/// Fail when the client gave up ([`gave_up`]): a `notifications/cancelled` for the call before its
+/// response, or an error `tool_result` although the server's own answer was not an error. A failed turn
+/// for another reason (plan limit, overload, login, the server's `INVALID_ARGUMENTS`) is NeedsHuman, and
+/// so is a give-up on a stream that was opened with a notification no client knows
+/// ([`SseMechanism::Notification`]): the notification itself may be the reason. Otherwise NeedsHuman: the
+/// server may have answered in JSON, or have opened the stream only with the result, and even a
+/// completed SSE call does not show whether a keep-alive counted as the first byte (the log drops
+/// comments, and the 600 s timeout covers 90 s either way), so the second half of the question stays
+/// open. Evidence: the mechanism and when the response head went out, duration, status, the model's
+/// `tool_result`, the result subtype.
+pub fn pr_16_04(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
+    let _ = inputs;
+    let mut r = Report::new(&run.probe);
+    let Some(c) = main_capture(run) else {
+        return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
+    };
+    let log = &c.server_log;
+    let calls = tool_calls(log, PROBE_SLEEP);
+    let Some(call) = calls
+        .iter()
+        .find(|e| {
+            e.body
+                .pointer("/params/arguments/seconds")
+                .and_then(Value::as_u64)
+                == Some(90)
+        })
+        .or_else(|| calls.first())
+    else {
+        r.add_exit(c);
+        return r.finish(Status::NeedsHuman, "no probe_sleep call reached the server");
+    };
+    let outcome = call_outcome(log, call);
+    let src = r.server_src(c, outcome.request_line);
+    r.add(
+        "probe_sleep arguments",
+        compact(&outcome.arguments),
+        src.clone(),
+    );
+    r.add("probe_sleep response", outcome.describe(), src.clone());
+    r.add(
+        "stream mechanism",
+        format!(
+            "{:?}, response head after {:?} ms, streamed: {}",
+            outcome.sse, outcome.head_ms, outcome.stream
+        ),
+        src.clone(),
+    );
+    let s = Stream::parse(&c.stdout);
+    let tool_result = s
+        .daromadar_tool_uses(PROBE_SLEEP)
+        .first()
+        .and_then(|u| s.tool_result_for(&u.id));
+    if let Some(tr) = &tool_result {
+        let src = r.stdout_src(c, tr.line);
+        r.add(
+            "tool_result",
+            format!("is_error={} text={}", tr.is_error, tr.text),
+            src,
+        );
+    }
+    let result = s.first_result();
+    if let Some(res) = result {
+        let src = r.stdout_src(c, res.line);
+        r.add("result", stream::result_class(&res.value), src);
+    }
+    let quit = gave_up(
+        c,
+        &outcome,
+        tool_result.as_ref().is_some_and(|t| t.is_error),
+    );
+    r.add("gave up before the answer", format!("{quit:?}"), src);
+    let completed = outcome.succeeded()
+        && outcome.duration_ms.is_some_and(|d| d >= 89_000)
+        && tool_result.as_ref().is_some_and(|t| !t.is_error)
+        && result.is_some_and(|x| stream::result_success(&x.value));
+    if quit == GaveUp::Client && outcome.sse == Some(SseMechanism::Notification) {
+        r.finish(
+            Status::NeedsHuman,
+            format!(
+                "claude gave up on a stream opened with an unknown notification ({})",
+                outcome.describe()
+            ),
+        )
+    } else if quit == GaveUp::Client {
+        r.finish(
+            Status::Fail,
+            format!("claude gave up on the long call ({})", outcome.describe()),
+        )
+    } else if let Some(why) = not_completed(&s) {
+        r.finish(Status::NeedsHuman, why)
+    } else if !outcome.stream && outcome.status.is_some() {
+        r.finish(
+            Status::NeedsHuman,
+            format!(
+                "server answered in JSON, not SSE (tried: {:?}; {}); see PR-16-06b",
+                outcome.sse,
+                outcome.describe()
+            ),
+        )
+    } else if completed && outcome.head_ms.is_some_and(|ms| ms < 30_000) {
+        r.finish(
+            Status::NeedsHuman,
+            "90 s SSE call completed; whether a keep-alive counts as first byte stays open",
+        )
+    } else if completed {
+        r.finish(
+            Status::NeedsHuman,
+            format!(
+                "90 s call completed over SSE, but the stream opened only after {:?} ms",
+                outcome.head_ms
+            ),
+        )
+    } else {
+        r.finish(
+            Status::NeedsHuman,
+            format!("incomplete: {}", outcome.describe()),
+        )
+    }
+}
+
+/// The `discover` / modern `tools/list` cache fields of spec 16 §3.3.
+const MODERN_TTL_MS: u64 = 3_600_000;
+
+/// One judged self-test fact: the §2.5 item letter, whether it matches spec 16, what was seen.
+type StepFact = (char, Option<bool>, String);
+
+/// Whether a value (or any value nested in it) is an array holding every served revision.
+fn lists_served_versions(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => {
+            PROTOCOL_VERSIONS
+                .iter()
+                .all(|v| items.iter().any(|i| i.as_str() == Some(v)))
+                || items.iter().any(lists_served_versions)
+        }
+        Value::Object(map) => map.values().any(lists_served_versions),
+        _ => false,
+    }
+}
+
+/// `resultType`, `ttlMs` and `cacheScope` as spec 16 §3.3 states them.
+fn modern_cache_fields_ok(result: &Value) -> bool {
+    result.get("resultType").and_then(Value::as_str) == Some("complete")
+        && result.get("ttlMs").and_then(Value::as_u64) == Some(MODERN_TTL_MS)
+        && result.get("cacheScope").and_then(Value::as_str) == Some("private")
+}
+
+/// The tool names of a `tools/list` result in catalog order, without `nextCursor`.
+fn catalog_ok(result: &Value) -> bool {
+    let names: Vec<&str> = result
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|t| {
+            t.iter()
+                .filter_map(|x| x.get("name").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    let expected: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
+    names == expected && result.get("nextCursor").is_none()
+}
+
+/// Judges one self-test exchange against spec 16 §3 (and §2.5's items). `log` is the server's own
+/// slice, needed for item (e).
+fn judge_exchange(x: &Exchange, log: &[LogEntry]) -> Vec<StepFact> {
+    let reply = x.reply();
+    let result = reply.and_then(|r| r.get("result"));
+    let code = reply
+        .and_then(|r| r.pointer("/error/code"))
+        .and_then(Value::as_i64);
+    let version = result
+        .and_then(|r| r.get("protocolVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or("none")
+        .to_owned();
+    let json_200 = x.status == Some(200) && x.content_type().starts_with("application/json");
+    let seen = format!(
+        "{} {}{}",
+        x.status
+            .map_or_else(|| "none".to_owned(), |s| s.to_string()),
+        if x.content_type().is_empty() {
+            "-"
+        } else {
+            x.content_type()
+        },
+        code.map_or_else(String::new, |c| format!(" error {c}")),
+    );
+    let error_is = |status: u16, expected: i64| x.status == Some(status) && code == Some(expected);
+    if let Some(error) = &x.error {
+        let item = match x.step.as_str() {
+            s if s.starts_with("modern") => 'd',
+            "sse-forced-sleep" | "sse-forced-modern" => 'b',
+            "sse-closed-early" => 'e',
+            _ => 'c',
+        };
+        if item != 'e' {
+            return vec![(item, None, format!("exchange failed: {error}"))];
+        }
+    }
+    match x.step.as_str() {
+        "legacy-initialize-2025-06-18" => vec![
+            ('a', Some(json_200), seen),
+            (
+                'c',
+                Some(version == "2025-06-18"),
+                format!("answered {version}"),
+            ),
+        ],
+        "legacy-initialize-2025-11-25" => {
+            vec![(
+                'c',
+                Some(version == "2025-11-25"),
+                format!("answered {version}"),
+            )]
+        }
+        "legacy-initialize-unknown" => vec![(
+            'c',
+            Some(version == crate::probes::server::LATEST_LEGACY_VERSION),
+            format!("unknown version answered {version}"),
+        )],
+        "legacy-tools-list" => vec![(
+            'a',
+            Some(json_200 && result.is_some_and(catalog_ok)),
+            format!("{seen}; catalog order: {}", result.is_some_and(catalog_ok)),
+        )],
+        "legacy-tools-call-echo" => vec![(
+            'a',
+            Some(json_200 && result.and_then(|r| r.get("isError")) == Some(&Value::Bool(false))),
+            seen,
+        )],
+        "legacy-unsupported-header" => vec![('c', Some(error_is(400, -32600)), seen)],
+        "modern-discover" => {
+            let ok = x.status == Some(200)
+                && result.is_some_and(modern_cache_fields_ok)
+                && result.is_some_and(lists_served_versions);
+            let keys = result
+                .and_then(Value::as_object)
+                .map(|m| m.keys().cloned().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
+            vec![('d', Some(ok), format!("{seen}; result keys: {keys}"))]
+        }
+        "modern-header-mismatch" | "modern-method-mismatch" | "modern-name-mismatch" => {
+            vec![('d', Some(error_is(400, -32020)), seen)]
+        }
+        "modern-unsupported-version" => vec![('d', Some(error_is(400, -32022)), seen)],
+        "modern-tools-list" => vec![(
+            'd',
+            Some(
+                x.status == Some(200)
+                    && result.is_some_and(modern_cache_fields_ok)
+                    && result.is_some_and(catalog_ok),
+            ),
+            seen,
+        )],
+        "sse-forced-sleep" | "sse-forced-modern" => {
+            let done = result.and_then(|r| r.get("isError")) == Some(&Value::Bool(false));
+            let streamed = x.stream && x.content_type().starts_with("text/event-stream");
+            let id = x.request.pointer("/body/id").cloned();
+            let tried = requests_with_method(log, "tools/call")
+                .into_iter()
+                .find(|e| e.body.get("id") == id.as_ref())
+                .and_then(|req| call_outcome(log, req).sse);
+            // Forced = the response started well before the tool had its result.
+            let early = x
+                .head_ms
+                .map(|ms| ms + 500 <= SSE_SLEEP_SECONDS.saturating_mul(1000));
+            let tried_text = match tried {
+                Some(SseMechanism::Progress) => "progress notification",
+                Some(SseMechanism::ServiceMode) => "json_response = false",
+                Some(SseMechanism::Notification) => "open notification",
+                None => "nothing",
+            };
+            let ok = match (tried, early) {
+                (None, _) | (_, None) => None,
+                (Some(_), Some(early)) => Some(streamed && done && early),
+            };
+            vec![(
+                'b',
+                ok,
+                format!(
+                    "{seen}; stream: {streamed}, head after {:?} ms (tried: {tried_text})",
+                    x.head_ms
+                ),
+            )]
+        }
+        "sse-closed-early" => {
+            let id = x
+                .request
+                .pointer("/body/id")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let answer = requests_with_method(log, "tools/call")
+                .into_iter()
+                .find(|e| e.body.get("id") == Some(&id))
+                .map(|req| call_outcome(log, req).text);
+            let fired = match answer.as_deref() {
+                Some(text) if text.starts_with(SLEEP_CANCELLED) => Some(true),
+                Some(text) if text.starts_with(SLEEP_DONE) => Some(false),
+                _ => None,
+            };
+            // A recording, not a requirement: spec 16 §8.1 does not rely on it either way.
+            vec![(
+                'e',
+                fired.map(|_| true),
+                match fired {
+                    Some(true) => "handler cancellation token fired on SSE close".to_owned(),
+                    Some(false) => "handler ran to completion after SSE close".to_owned(),
+                    None => "the server log does not show how the handler ended".to_owned(),
+                },
+            )]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// PR-16-06: rmcp 3.12.0 items (a)–(e) of spec 16 §2.5, judged from the runner's raw
+/// self-test `exchange` records (and the server's own log slice for (e)).
+///
+/// Against spec 16 §3: (a) `initialize`, `tools/list` and a fast `tools/call` answer 200
+/// `application/json` (catalog order, no `nextCursor`); (c) legacy `initialize` echoes 2025-06-18
+/// and 2025-11-25, answers 2025-11-25 to an unknown version, and an unsupported
+/// `MCP-Protocol-Version` header gets 400 `-32600`; (d) 2026-07-28 `server/discover` returns
+/// `resultType: "complete"`, `ttlMs: 3600000`, `cacheScope: "private"` and the served versions,
+/// header, method and name mismatches get 400 `-32020`, an unsupported modern version 400
+/// `-32022`, and modern `tools/list` carries the cache fields. Fail when any (a), (c) or (d) step
+/// deviates (each deviation becomes `RmcpServer` wrapper work, spec 16 §2.5). (b) whether a handler
+/// can force SSE before it has anything to send and (e) whether the handler's cancellation token
+/// fires when an SSE stream closes are recorded answers: spec 16 has a fallback for (b) (§3.5:
+/// answer in JSON) and does not rely on (e) (§8.1), so (b) not forced is NeedsHuman, never Fail. (b) is
+/// an answer only when the server tried a mechanism ([`SseMechanism`], in its log) for a request
+/// without a `progressToken`, once as a legacy and once as a modern request; a step for which nothing
+/// was tried is undecided. "Forced" means the response started while the tool still slept.
+/// NeedsHuman also when a step is missing, failed, or (e) cannot be read; Pass otherwise, with the
+/// (b) and (e) answers in the summary.
+pub fn pr_16_06(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
+    let _ = inputs;
+    let mut r = Report::new(&run.probe);
+    let Some(c) = main_capture(run) else {
+        return r.finish(Status::NeedsHuman, "no capture: the self-test did not run");
+    };
+    let mut facts: BTreeMap<char, Vec<(Option<bool>, String)>> = BTreeMap::new();
+    for (line, record) in records(c) {
+        let Record::Exchange(x) = record else {
+            continue;
+        };
+        let src = r.stdout_src(c, line);
+        for (item, ok, seen) in judge_exchange(&x, &c.server_log) {
+            let mark = match ok {
+                Some(true) => "ok",
+                Some(false) => "DEVIATES",
+                None => "undecided",
+            };
+            r.add(
+                &format!("({item}) {}", x.step),
+                format!("{mark}: {seen}"),
+                src.clone(),
+            );
+            facts.entry(item).or_default().push((ok, seen));
+        }
+    }
+    let has = |item: char, want: Option<bool>| {
+        facts
+            .get(&item)
+            .is_some_and(|v| v.iter().any(|(ok, _)| *ok == want))
+    };
+    let deviations: Vec<String> = ['a', 'c', 'd']
+        .into_iter()
+        .filter(|i| has(*i, Some(false)))
+        .map(String::from)
+        .collect();
+    let missing: Vec<String> = ['a', 'b', 'c', 'd', 'e']
+        .into_iter()
+        .filter(|i| !facts.contains_key(i))
+        .map(String::from)
+        .collect();
+    let undecided: Vec<String> = ['a', 'b', 'c', 'd', 'e']
+        .into_iter()
+        .filter(|i| has(*i, None))
+        .map(String::from)
+        .collect();
+    let sse_forced = !has('b', Some(false)) && has('b', Some(true));
+    let b_answer = facts.get(&'b').map_or_else(String::new, |v| {
+        v.iter()
+            .map(|(ok, seen)| {
+                let tried = seen
+                    .split_once("(tried: ")
+                    .map_or("", |(_, rest)| rest.trim_end_matches(')'));
+                format!(
+                    "{} ({tried})",
+                    if *ok == Some(true) {
+                        "forced"
+                    } else {
+                        "not forced"
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    let e_answer = facts
+        .get(&'e')
+        .and_then(|v| v.first())
+        .map_or_else(|| "not observed".to_owned(), |(_, seen)| seen.clone());
+    if !deviations.is_empty() {
+        r.finish(
+            Status::Fail,
+            format!(
+                "rmcp deviates from spec 16 §3 in item(s) {}: RmcpServer wrapper work; (b) SSE legacy, modern: {b_answer}; (e) {e_answer}",
+                join(&deviations)
+            ),
+        )
+    } else if !missing.is_empty() || !undecided.is_empty() {
+        r.finish(
+            Status::NeedsHuman,
+            format!(
+                "self-test incomplete (missing: {}; undecided: {})",
+                join(&missing),
+                join(&undecided)
+            ),
+        )
+    } else if !sse_forced {
+        r.finish(
+            Status::NeedsHuman,
+            format!("(a), (c), (d) as spec 16 §3; (b) SSE legacy, modern: {b_answer} (§3.5 JSON fallback?); (e) {e_answer}"),
+        )
+    } else {
+        r.finish(
+            Status::Pass,
+            format!(
+                "(a), (c), (d) as spec 16 §3; (b) SSE legacy, modern: {b_answer}; (e) {e_answer}"
+            ),
+        )
+    }
+}
+
+/// Which views a text shows: `text` for the `text-view:` prefix of `probe_echo`'s text content,
+/// `structured` for its structuredContent (`"view":"structured"`).
+fn views_in(text: &str) -> BTreeSet<&'static str> {
+    let mut out = BTreeSet::new();
+    if text.contains("text-view:") {
+        out.insert("text");
+    }
+    if text.to_ascii_lowercase().contains("structured") {
+        out.insert("structured");
+    }
+    out
+}
+
+/// PR-16-07: which view (text or structuredContent) each client gives the model.
+///
+/// From PC-1 and PC-6: `probe_echo` returns text `text-view: <t>` and structuredContent
+/// `{"view":"structured",…}`. The `tool_result` blocks of the stream (what Claude handed the model)
+/// and the model's reply are searched for either view. Always NeedsHuman: the question is about each
+/// client, and only Claude's captures exist. The summary holds Claude's answer ("text" or "structured"
+/// when every capture shows exactly the same one view); Codex and agy are read from the PX-* and PA-*
+/// captures.
+pub fn pr_16_07(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
+    let mut r = Report::new(&run.probe);
+    let mut answers: BTreeSet<Vec<&'static str>> = BTreeSet::new();
+    let mut seen = 0;
+    for id in ["PC-1", "PC-6"] {
+        let Some(c) = inputs.runs.get(id).and_then(main_capture) else {
+            r.add(id, "no capture", "");
+            continue;
+        };
+        seen += 1;
+        let s = Stream::parse(&c.stdout);
+        let mut views: BTreeSet<&'static str> = BTreeSet::new();
+        for u in s.daromadar_tool_uses(PROBE_ECHO) {
+            if let Some(tr) = s.tool_result_for(&u.id) {
+                let found = views_in(&tr.text);
+                let src = r.stdout_src(c, tr.line);
+                r.add(
+                    &format!("{id} tool_result view"),
+                    join(found.iter().copied()),
+                    src,
+                );
+                views.extend(found);
+            }
+        }
+        if let Some(res) = s.first_result() {
+            let found = views_in(stream::str_of(&res.value, "result"));
+            let src = r.stdout_src(c, res.line);
+            r.add(
+                &format!("{id} reply view"),
+                join(found.iter().copied()),
+                src,
+            );
+            views.extend(found);
+        }
+        answers.insert(views.into_iter().collect());
+    }
+    let only: Option<&Vec<&'static str>> = (answers.len() == 1)
+        .then(|| answers.iter().next())
+        .flatten()
+        .filter(|v| v.len() == 1);
+    match only {
+        Some(view) if seen > 0 => r.finish(
+            Status::NeedsHuman,
+            format!(
+                "claude gives the model the {} view; no codex or agy capture yet",
+                view.join("")
+            ),
+        ),
+        _ => r.finish(
+            Status::NeedsHuman,
+            "view not unambiguous across PC-1 and PC-6 (see evidence)",
+        ),
+    }
+}
+
+/// The JSON Schema keywords the probe tools use (from [`TOOLS`]).
+fn probe_schema_keywords() -> BTreeSet<String> {
+    fn walk(value: &Value, out: &mut BTreeSet<String>) {
+        if let Value::Object(map) = value {
+            for (k, v) in map {
+                if k == "properties" {
+                    if let Value::Object(props) = v {
+                        out.insert(k.clone());
+                        props.values().for_each(|p| walk(p, out));
+                    }
+                } else {
+                    out.insert(k.clone());
+                    walk(v, out);
+                }
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for tool in TOOLS {
+        if let Ok(schema) = serde_json::from_str::<Value>(tool.input_schema) {
+            walk(&schema, &mut out);
+        }
+    }
+    out
+}
+
+/// PR-16-08: each client accepts every published schema. Partial in P: the probe tools use
+/// `additionalProperties: false`, `pattern`, `maxLength`, `minimum`/`maximum`; the evidence says
+/// whether all four tools appear in PC-1's `init.tools` with no `mcp_server_errors`. Always
+/// NeedsHuman overall: the real catalog's schemas (`propertyNames`, `format`) exist only from M2.
+pub fn pr_16_08(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
+    let mut r = Report::new(&run.probe);
+    r.add("probe schema keywords", join(probe_schema_keywords()), "");
+    let Some(c) = inputs.runs.get("PC-1").and_then(main_capture) else {
+        return r.finish(Status::NeedsHuman, "no PC-1 capture: run PC-1 first");
+    };
+    let s = Stream::parse(&c.stdout);
+    let Some(init) = s.init() else {
+        r.add_exit(c);
+        return r.finish(Status::NeedsHuman, "PC-1 has no system/init");
+    };
+    let tools = stream::init_tools(&init.value);
+    let missing: Vec<String> = TOOLS
+        .iter()
+        .map(|t| t.name)
+        .filter(|name| {
+            !tools
+                .iter()
+                .any(|t| t == &format!("{}{name}", stream::DAROMADAR_TOOL_PREFIX))
+        })
+        .map(str::to_owned)
+        .collect();
+    let src = r.stdout_src(c, init.line);
+    r.add(
+        "probe tools missing from init.tools",
+        join(&missing),
+        src.clone(),
+    );
+    if let Some(errors) = init.value.get("mcp_server_errors") {
+        r.add("init.mcp_server_errors", compact(errors), src);
+    }
+    let summary = if missing.is_empty() {
+        "claude lists all four probe tools; propertyNames/format are checked with the real catalog at M2"
+            .to_owned()
+    } else {
+        format!("claude does not list {} (schema rejected?)", join(&missing))
+    };
+    r.finish(Status::NeedsHuman, summary)
+}
+
+/// PR-16-09: Codex delivers a 45 000-character result untruncated. NeedsHuman "no codex capture"
+/// until group X runs a `probe_big` 45 000 call; then a NeedsHuman recording of the server side.
+pub fn pr_16_09(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
+    other_client(run, inputs, "codex", "PX-3")
+}
+
+/// PR-16-11: does Claude repeat an `idempotentHint: true` call on reconnect, and with what id.
+///
+/// From every Claude server log: `tools/call` requests with equal name and arguments within one
+/// capture. NeedsHuman (no reconnect is provoked in P, and the log has no connection ids); evidence
+/// lists each repeat with its JSON-RPC ids and `_meta` keys.
+pub fn pr_16_11(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
+    let mut r = Report::new(&run.probe);
+    let mut scanned = 0;
+    let mut repeats = 0;
+    for c in super::claude::scanned_captures(run, inputs) {
+        scanned += 1;
+        let log = &c.server_log;
+        let mut groups: BTreeMap<String, Vec<&LogEntry>> = BTreeMap::new();
+        for req in requests_with_method(log, "tools/call") {
+            let key = format!(
+                "{} {}",
+                req.body
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?"),
+                req.body
+                    .pointer("/params/arguments")
+                    .map(compact)
+                    .unwrap_or_default()
+            );
+            groups.entry(key).or_default().push(req);
+        }
+        for (key, reqs) in groups.iter().filter(|(_, v)| v.len() > 1) {
+            repeats += 1;
+            let ids: Vec<String> = reqs
+                .iter()
+                .map(|e| e.body.get("id").map(compact).unwrap_or_default())
+                .collect();
+            let metas: BTreeSet<String> = reqs
+                .iter()
+                .filter_map(|e| e.body.pointer("/params/_meta").and_then(Value::as_object))
+                .flat_map(|m| m.keys().cloned())
+                .collect();
+            let src = r.server_src(c, line_of(log, reqs[0]));
+            r.add(
+                "repeated tools/call",
+                format!("{key}: ids {}; _meta keys {}", ids.join(" "), join(metas)),
+                src,
+            );
+        }
+    }
+    r.finish(
+        Status::NeedsHuman,
+        format!(
+            "{repeats} repeated call(s) in {scanned} Claude capture(s); no reconnect provoked in P"
+        ),
+    )
+}
+
+/// PR-16-12: do clients send `notifications/cancelled` when the turn is interrupted.
+///
+/// From PC-10's two variants: Pass/Fail is not defined by spec 16 §8 (it handles both); always
+/// NeedsHuman with the evidence: per signal, whether `notifications/cancelled` arrived, its
+/// `requestId` and whether it names the `probe_sleep` call, its time after the call arrived and its
+/// time after the signal (both clocks are the runner host's; a capture without a spawn time, and a
+/// signal that was not sent, leave the second out).
+pub fn pr_16_12(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
+    let mut r = Report::new(&run.probe);
+    let Some(pc10) = inputs.runs.get("PC-10") else {
+        return r.finish(Status::NeedsHuman, "no PC-10 capture: run PC-10 first");
+    };
+    let mut parts = Vec::new();
+    for (variant, signal) in [("sigint", Signal::Int), ("sigterm", Signal::Term)] {
+        let Some(c) = pc10.variant(variant) else {
+            parts.push(format!("{variant}: not run"));
+            continue;
+        };
+        let log = &c.server_log;
+        let sent = c.signals.iter().find(|s| s.signal == signal);
+        let src = r.exit_src(c);
+        r.add(
+            &format!("{variant} signal"),
+            sent.map_or_else(
+                || "not sent".to_owned(),
+                |s| format!("{} at {} ms after spawn", signal.name(), s.at_ms),
+            ),
+            src,
+        );
+        let call = tool_calls(log, PROBE_SLEEP).into_iter().next();
+        let cancels = requests_with_method(log, "notifications/cancelled");
+        if cancels.is_empty() {
+            parts.push(format!("{variant}: no notifications/cancelled"));
+        }
+        for cancel in cancels {
+            let request_id = cancel
+                .body
+                .pointer("/params/requestId")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let names_call = call.is_some_and(|c| c.body.get("id") == Some(&request_id));
+            let after = call.map_or_else(String::new, |c| {
+                format!(", {} ms after the call arrived", cancel.t_ms - c.t_ms)
+            });
+            let after_signal = match (c.spawned_at_ms, sent) {
+                (Some(spawned), Some(s)) => i64::try_from(s.at_ms).map_or_else(
+                    |_| String::new(),
+                    |at| format!(", {} ms after the signal", cancel.t_ms - (spawned + at)),
+                ),
+                _ => String::new(),
+            };
+            let reason = cancel
+                .body
+                .pointer("/params/reason")
+                .and_then(Value::as_str)
+                .filter(|s| enum_like(s))
+                .map_or_else(String::new, |s| format!(", reason {s}"));
+            let src = r.server_src(c, line_of(log, cancel));
+            r.add(
+                &format!("{variant} notifications/cancelled"),
+                format!(
+                    "requestId {} (names the probe_sleep call: {names_call}){after}{after_signal}{reason}",
+                    compact(&request_id)
+                ),
+                src,
+            );
+            parts.push(format!(
+                "{variant}: cancelled sent (names call: {names_call})"
+            ));
+        }
+    }
+    r.finish(Status::NeedsHuman, parts.join("; "))
+}
+
+#[cfg(test)]
+mod tests;

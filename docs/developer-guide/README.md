@@ -22,12 +22,12 @@ For the contribution process (pull requests, review, gates, development environm
 | 4 | [Adding a tool](#4-adding-a-tool) | `adding-a-tool.md` | M2 |
 | 5 | [Writing policies](#5-writing-policies-cedar-and-policytoml) | `policies.md` | M2 (minimal), complete in M4 |
 | 6 | [Using the engines standalone](#6-using-the-engines-standalone) | one file per engine: [`zaamin.md`](zaamin.md) (**available**, M1); `tijori.md`, `silsila.md`, `nuqta.md` planned | M1 (zaamin, done), M3a/M3b (tijori, silsila, nuqta), M8 (Qdrant, Valkey, quantization) |
-| 7 | [Probes and fixtures](#7-probes-and-fixtures) | `probes-and-fixtures.md` | step P (after M0) |
+| 7 | [Probes and fixtures](#7-probes-and-fixtures): [Running the live probes (step P)](running-live-probes.md) | [`running-live-probes.md`](running-live-probes.md) (**available**, groups C and M) | step P (after M0) |
 | 8 | [Release process](#8-release-process) | `release-process.md` | M0 (automatic releases), crates.io part in M8 |
 | 9 | [Docs conventions](#9-docs-conventions) | `docs-conventions.md` | now |
 
-Apart from [`zaamin.md`](zaamin.md), the chapter files do not exist yet. The sections below describe what each one
-will cover.
+Apart from [`zaamin.md`](zaamin.md) and [`running-live-probes.md`](running-live-probes.md), the chapter files do not
+exist yet. The sections below describe what each one will cover.
 
 ### 1. Repository tour
 
@@ -382,10 +382,11 @@ variables and scrubs the program's output.
 
 ### 7. Probes and fixtures
 
-Planned (step P, which runs after M0 alongside M1).
+Step P runs after M0 alongside M1. The chapter [Running the live probes (step P)](running-live-probes.md) is written
+and covers the Claude and MCP groups (C and M). The Codex and Antigravity groups follow before M6.
 
 Facts about the vendor CLIs that the specs mark `**Probe:**` are confirmed against the installed binaries before code
-depends on them. The chapter will cover the registry `xtask/probes.toml` (one entry per probe, with status
+depends on them. The chapter covers the registry `xtask/probes.toml` (one entry per probe, with status
 `pending`, `confirmed`, `refuted`, `changed` or `not-run`, and in `consumers` the milestones or branches a
 pending entry blocks; `cargo xtask probes list --check` rejects a pending entry that blocks nothing),
 `cargo xtask probes server` (a small MCP test server on

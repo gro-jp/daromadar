@@ -143,7 +143,7 @@ use; general-purpose crates (`serde`, `serde_json`, `thiserror`, `tracing`, `asy
 | 30 | `daromadar-console` | lib | Axum + Maud + HTMX 2 + SSE console and `/api/v1`; its own service traits (spec 09 §6, implemented by `daromadar-daemon`); `wire` module (DTOs + SSE decoder) shared with the CLI; fakes in module `test_util` under feature `test-util` (spec 09 §1) | `daromadar-types` | `axum`, `maud` (`axum` feature), `tower`, `tower-http`, `tokio` (net, sync, time), `sha2`, `base64`, `zeroize` |
 | 31 | `daromadar-daemon` | root | composition root for `daromadar serve`: config, wiring (the only `ToolRegistry::new` call, R12), self-tests, supervision, signals; `system::OsKeychain`; `system::OsEntropy` (the production `daromadar_types::Entropy`, §11.2); `system` sets `RLIMIT_CORE` to 0 at `serve` start (spec 10 §7); egress → `ModelHttpClient` adapter (calls `HttpClient::execute_streaming` with `EgressPurpose::Provider`, building spec 06's `RunHolder` from `ModelHttpRequest.run: Option<RunAttemptRef>`, §15.6); implements `EgressSink` (over `OutboxWriter` + `AuditLog`, spec 06 §6.8) and `ControlMacKey` (HMAC-SHA256 under tijori `derive_subkey("daromadar.control-mac/v1")`, §15.5); `RunLifecycle` over `SandboxManager`'s `SandboxLifecycle`; `SandboxTrustStore` over spec 13's `VolumeTrustStore` and `RunStore` (spec 06 §12.2; mapping and tests moved from spec 12 §17.4); `offline` module for the CLI's offline commands; enables `tijori-core/fs`; default-off feature `age` = `["tijori-core/age"]` (backup/restore encryption, resolution B10); never `tijori-core/reveal` (R8(d)) | every crate except `daromadar-cli`, `daromadar-relay`, `tijori-cli`, `xtask` | `tokio` (full), `rustls`, `keyring`, `toml`, `rustix` (`process`; `setrlimit`), `hmac`, `sha2` (control MAC), `getrandom` (`system::OsEntropy` only) |
 | 32 | `daromadar-cli` | binary | the `daromadar` binary (clap): binary target `[[bin]] name = "daromadar" path = "src/main.rs"` (`autobins = false`, §4; `CARGO_BIN_EXE_daromadar`); local-API client; `serve` and every offline command (including `audit verify` and `policy check --file`) delegate to `daromadar_daemon::offline` (spec 09 §1); binary target `daromadar-scripted-cli` (`required-features = ["scripted-cli"]`, spec 11 §3.4); default feature `age` = `["daromadar-daemon/age"]` (B4, B10) | `daromadar-daemon`, `daromadar-types`, `daromadar-console` (`wire` DTOs only), `daromadar-providers` (optional, enabled only by feature `scripted-cli`, for `daromadar_providers::scripted`), any adapter crate (R5 allowlist; spec 09 uses none directly) | `clap`, `reqwest`, `rpassword`, `rustls`, `tokio`, `jiff` |
-| 33 | `xtask` | binary | repository tooling (§9); subcommands and their tests in `src/lib.rs`, `src/main.rs` thin; `models` module provisions the integration model cache (§9.1 `it-setup`) by spawning `curl --proto '=https' --proto-redir '=https' -fL --max-filesize <size>` on `https://huggingface.co/{model_id}/resolve/{revision}/{path}`, writing `<path>.partial`, checking size and SHA-256, then renaming, in spec 02 §20.3's `FsModelCache` layout; no Rust HTTP client | `nuqta-embed` (`default-features = false`; reads the `ModelManifest` consts and `MODEL_ORIGINS` only) | `cargo_metadata` (tooling only), `toml`, `sha2`, and the tooling-only `clap`, `anyhow`, `regex`, `semver`, `toml_edit` (comment-preserving manifest edits) and `walkdir` (§12 rows marked "xtask only") |
+| 33 | `xtask` | binary | repository tooling (§9); subcommands and their tests in `src/lib.rs`, `src/main.rs` thin; `models` module provisions the integration model cache (§9.1 `it-setup`) by spawning `curl --proto '=https' --proto-redir '=https' -fL --max-filesize <size>` on `https://huggingface.co/{model_id}/resolve/{revision}/{path}`, writing `<path>.partial`, checking size and SHA-256, then renaming, in spec 02 §20.3's `FsModelCache` layout; no Rust HTTP client | `nuqta-embed` (`default-features = false`; reads the `ModelManifest` consts and `MODEL_ORIGINS` only) | `cargo_metadata` (tooling only), `toml`, `sha2`, and the tooling-only `clap`, `anyhow`, `regex`, `semver`, `toml_edit` (comment-preserving manifest edits) and `walkdir` (§12 rows marked "xtask only"); probe server only (`probes server` and `probes run`, spec 11 §3.2): `rmcp` (the workspace line's `server` + `transport-streamable-http-server` features), `tokio` (`rt`, `net`, `macros`, `time`, `signal`, `sync`) and `axum` |
 
 Where shared vocabulary lives (decision, so that specs 05/07/08/12/13/16 import from one place):
 - `daromadar-types`: ids, `TrustLevel`, `TaintSet`, `ToolClass`, `TriggerOrigin`, `ProviderId`; the dispatch-facing
@@ -308,9 +308,9 @@ wrapper, so a second, independent tool rejects a stray direct edge (full table i
 | `qdrant-client` | `nuqta-qdrant` | R2, R5 |
 | `tonic` | `qdrant-client` | R2 |
 | `bollard` | `daromadar-sandbox` | R2 |
-| `rmcp` | `daromadar-mcp` | R2 |
+| `rmcp` | `daromadar-mcp`, `xtask` (probe server only) | R2 |
 | `reqwest` | `daromadar-egress`, `daromadar-otel`, `daromadar-cli`, `opentelemetry-otlp`, `opentelemetry-http` | R2 |
-| `axum` | `daromadar-console`, `daromadar-mcp` | R2 |
+| `axum` | `daromadar-console`, `daromadar-mcp`, `xtask` (probe server only) | R2 |
 | `cedar-policy` | `daromadar-policy` | crate map |
 | `candle-core` | `nuqta-embed`, `candle-nn`, `candle-transformers` | crate map |
 | `keyring` | `tijori-cli`, `daromadar-daemon` | crate map |
@@ -876,9 +876,9 @@ deny = [
   { crate = "qdrant-client", wrappers = ["nuqta-qdrant"], reason = "Qdrant only in nuqta-qdrant" },
   { crate = "tonic",         wrappers = ["qdrant-client"], reason = "gRPC only under the Qdrant adapter; OTLP is http-proto" },
   { crate = "bollard",       wrappers = ["daromadar-sandbox"], reason = "container API only in the sandbox driver" },
-  { crate = "rmcp",          wrappers = ["daromadar-mcp"], reason = "MCP SDK behind our own traits; the sandbox's MCP client is hand-written (spec 06)" },
+  { crate = "rmcp",          wrappers = ["daromadar-mcp", "xtask"], reason = "MCP SDK behind our own traits; the sandbox's MCP client is hand-written (spec 06); xtask: probe server only" },
   { crate = "reqwest",       wrappers = ["daromadar-egress", "daromadar-otel", "daromadar-cli", "opentelemetry-otlp", "opentelemetry-http"], reason = "HTTP clients only where named; opentelemetry-http is otlp's reqwest-blocking-client transport" },
-  { crate = "axum",          wrappers = ["daromadar-console", "daromadar-mcp"], reason = "HTTP servers only where named" },
+  { crate = "axum",          wrappers = ["daromadar-console", "daromadar-mcp", "xtask"], reason = "HTTP servers only where named; xtask: probe server only" },
   { crate = "cedar-policy",  wrappers = ["daromadar-policy"], reason = "policy engine behind daromadar-policy" },
   { crate = "candle-core",   wrappers = ["nuqta-embed", "candle-nn", "candle-transformers"], reason = "inference only in nuqta-embed" },
   { crate = "keyring",       wrappers = ["tijori-cli", "daromadar-daemon"], reason = "OS keychain only at composition roots" },
@@ -996,7 +996,7 @@ each subcommand's milestone and the order inside `verify`.
 | `ci-images --check` | CI image pins current | spec 11 |
 | `schema-snapshot` | `daromadar` schema snapshot for migration review | spec 13 |
 | `fixtures {scrub\|check}` | fixture scrubbing and freshness | spec 11 §9 |
-| `probes {list [--check]\|server\|run [--milestone <id>] [--max-turns <n>]}` | live-probe registry (build step P); `run` refuses past the per-milestone turn cap (default 40, resolution B15) | spec 11 §3.1, §3.2 |
+| `probes {list [--check]\|server [--log <file>] [--token-file <file>] [--port <n>] [--allowed-origin <origin>]…\|run [<group>] [--only <id>]… [--milestone <id>] [--max-turns <n>] [--data-dir <dir>] [--cli-bin <file>] [--dry-run]}` | live-probe registry (build step P); `run` refuses past the per-milestone turn cap (default 40, resolution B15); `run --dry-run` spawns nothing | spec 11 §3.1, §3.2 |
 | `it-setup`, `it-clean` | integration databases and roles; with `DAROMADAR_IT_MODELS_DIR` set, the pinned embedding-model cache (download, then size and SHA-256 check; row 33) | spec 11 §5.3 |
 | `next-version` | prints the next release tag from the existing tags (§4.1) | §4.1, spec 11 §8 |
 | `tag-version <tag>` | prints the version of a canonical release tag, exit 1 for any other tag (§4.1) | §4.1, spec 11 §8 |
@@ -2068,6 +2068,14 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
     the milestone that first uses each crate.
   - §5 gains the `elapsed`, `TimeZone`, `rand::random*`, `temp_dir` and `current_dir` entries, and the jiff 1.x
     name `ZonedDateTime::now`.
+- Owner decision (2026-11-30), probe server dependencies of `xtask`. Question: may `xtask` depend on `rmcp`, `tokio`
+  and `axum` for the step P probe server (spec 11 §3.2: "a minimal rmcp Streamable-HTTP server … like production"),
+  or must it use a hand-written server? Owner's choice: "Allow them in xtask". Row 33 lists them as "probe server
+  only": `rmcp` with the workspace line unchanged (`server` + `transport-streamable-http-server`, default features
+  off), `tokio` with `rt`, `net`, `macros`, `time`, `signal`, `sync`, and `axum` from the workspace line. Only
+  `xtask/src/probes/server*` and the runner that starts it use them. The `deny.toml` wrappers of `rmcp` and `axum`
+  (§3.3, §6) add `xtask`, so a stray direct edge from any other crate still fails `cargo deny`. xtask stays outside
+  the closure rules (§9.1), so R2 is unaffected.
 
 ## Changes from the Gemini draft
 

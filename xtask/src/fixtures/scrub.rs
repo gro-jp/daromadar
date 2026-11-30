@@ -6,7 +6,8 @@
 //!
 //! | # | finds | replaced by |
 //! |---|---|---|
-//! | 1 | `Bearer <token>` | `dmcp_` + 43 `A` for a `dmcp_` token, else `REDACTED-TOKEN-<n>` |
+//! | 0 | the `authorization` value `REDACTED` of a probe-server log line for a request that authenticated (`"dir":"c2s"`, `"auth":"valid"`) | `Bearer ` and the MCP placeholder (spec 16 §13; the server never writes the token, spec 11 §3.2) |
+//! | 1 | `Bearer <token>` | `dmcp_` + 43 `A` for a `dmcp_` token, else `REDACTED-TOKEN-<n>` (also for the runner's own `Bearer REDACTED`) |
 //! | 2 | values of the secret keys of [`SECRET_KEYS`] (`authorization`, `x-api-key`, `token`, `password`, `secret`, `access_token`, `refresh_token`, `client_id`, `code_verifier`, `cookie`, …) in JSON (`"key": "v"`), in JSON embedded as an escaped string (`\"key\":\"v\"`, as stream-json output carries tool input) and in header lines (`key: v`) | `REDACTED-TOKEN-<n>`; a `dmcp_…` value becomes the MCP placeholder (a `Bearer …` value was already handled by rule 1) |
 //! | 3 | API keys `sk-…`, JWTs `eyJ…`, Google OAuth access tokens `ya29.…`, Google API keys `AIza…`, Google refresh tokens `1//0…`, GitHub tokens `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_…` and `github_pat_…`, bare `dmcp_…` tokens | `REDACTED-TOKEN-<n>`; the MCP placeholder |
 //! | 4 | values of account, organisation, user and plan id keys (plain and escaped JSON) | `ACCOUNT-<n>` |
@@ -15,7 +16,7 @@
 //! | 7 | home and temp paths (`/Users/<name>`, `/home/<name>`, `/var/folders/…/T`, `/tmp`) | `/HOME`, `/TMP` |
 //! | 8 | e-mail addresses outside `example.invalid` | `user@example.invalid` |
 //! | 9 | the dev machine's host names | `HOST-<n>` |
-//! | 10 | RFC 3339 timestamps with a zone, and 10/13-digit epoch values of timestamp keys | rebased so the earliest becomes `2026-01-01T00:00:00Z`, deltas kept |
+//! | 10 | RFC 3339 timestamps with a zone, and 10/13-digit epoch values of timestamp keys (JSON `"key": n`, and TOML `key = n` at the start of a line) | rebased so the earliest becomes `2026-01-01T00:00:00Z`, deltas kept |
 //!
 //! Model names, token counts, utilisation values, status strings and field names are kept: they are
 //! what the replay tests check. Every replacement is itself left alone by every rule, and the counters
@@ -74,7 +75,7 @@ const SESSION_KEYS: &str = "session_id|sessionid|conversation_id|conversationid|
 /// Keys whose 10-digit (seconds) or 13-digit (milliseconds) integer values are timestamps (rule 10).
 const TIME_KEYS: &str = "timestamp|ts|time|created|created_at|createdat|updated_at|updatedat|\
      started_at|startedat|ended_at|endedat|resetsat|resets_at|resetat|reset_at|expires_at|expiresat|\
-     captured_at|capturedat";
+     captured_at|capturedat|t_ms|at_ms|mtime_ms|spawned_at_ms";
 
 /// A JSON string value: `"…"` with backslash escapes.
 const JSON_STRING: &str = r#""((?:[^"\\]|\\.)*)""#;
@@ -142,7 +143,7 @@ static RFC3339: LazyLock<Regex> = LazyLock::new(|| {
 });
 static EPOCH_JSON: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r#"("(?i:{TIME_KEYS})"\s*:\s*)([0-9]{{13}}|[0-9]{{10}})\b"#
+        r#"(?m)("(?i:{TIME_KEYS})"\s*:\s*|^(?i:{TIME_KEYS}) = )([0-9]{{13}}|[0-9]{{10}})\b"#
     ))
 });
 static TOKEN_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| re(r"REDACTED-TOKEN-([0-9]+)"));
@@ -374,11 +375,17 @@ pub fn scrub_text(
 
 /// [`scrub_text`] with rule 9's matcher built once per fixture.
 fn scrub_with_hosts(text: &str, state: &mut ScrubState, hosts: &HostMatcher) -> String {
+    // 0. Requests of a probe-server log that authenticated.
+    let text = restore_mcp_bearers(text);
     // 1. Bearer tokens.
-    let text = BEARER.replace_all(text, |c: &Captures<'_>| {
+    let text = BEARER.replace_all(&text, |c: &Captures<'_>| {
         let token = &c[3];
         let new = if token.starts_with("dmcp_") {
             MCP_PLACEHOLDER.to_string()
+        } else if token == "REDACTED" {
+            // The runner's stand-in for its own token (`turn-files/mcp.json`). `fixtures check` takes
+            // only numbered placeholders after `Bearer `.
+            state.tokens.get(token, |n| format!("REDACTED-TOKEN-{n}"))
         } else {
             state.token(token)
         };
@@ -454,6 +461,36 @@ fn scrub_with_hosts(text: &str, state: &mut ScrubState, hosts: &HostMatcher) -> 
         Some(shift) => rebase_timestamps(&text, shift),
         None => text,
     }
+}
+
+/// Rule 0: the probe server logs `REDACTED` instead of every `Authorization` value (spec 11 §3.2),
+/// but a replayed MCP fixture must authenticate, so spec 16 §13 wants the placeholder bearer there.
+/// Only a request line the server classified `valid` gets it: a missing, malformed or wrong bearer
+/// stays `REDACTED` and is refused in the replay too.
+fn restore_mcp_bearers(text: &str) -> String {
+    const REDACTED_HEADER: &str = r#""authorization":"REDACTED""#;
+    if !text.contains(REDACTED_HEADER) {
+        return text.to_string();
+    }
+    text.split_inclusive('\n')
+        .map(|line| {
+            let valid_request = serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| {
+                v["dir"] == "c2s"
+                    && v["auth"] == "valid"
+                    && v["headers"]["authorization"] == "REDACTED"
+            });
+            // The server writes `headers` before `body`, so the first hit is the header.
+            if valid_request {
+                line.replacen(
+                    REDACTED_HEADER,
+                    &format!(r#""authorization":"Bearer {MCP_PLACEHOLDER}""#),
+                    1,
+                )
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
 }
 
 /// Whether an e-mail domain is `example.invalid` or one of its subdomains.
@@ -968,5 +1005,59 @@ mod tests {
     fn text_without_findings_is_unchanged() {
         let text = "{\"type\":\"result\",\"usage\":{\"output_tokens\":5}}\n";
         assert_eq!(scrub_one(text), text);
+    }
+
+    #[test]
+    fn a_probe_server_log_gets_the_placeholder_bearer_only_where_the_request_authenticated() {
+        let line = |auth: &str, dir: &str| {
+            format!(
+                "{{\"dir\":\"{dir}\",\"seq\":0,\"t_ms\":1,\"headers\":{{\"authorization\":\"REDACTED\"}},\"auth\":\"{auth}\",\"body\":{{\"authorization\":\"REDACTED\"}}}}\n"
+            )
+        };
+        let bearer = format!("{{\"authorization\":\"Bearer {MCP_PLACEHOLDER}\"}},\"auth\"");
+        let valid = scrub_one(&line("valid", "c2s"));
+        assert!(valid.contains(&bearer), "{valid}");
+        assert!(
+            valid.ends_with("\"body\":{\"authorization\":\"REDACTED\"}}\n"),
+            "only the header: {valid}"
+        );
+        assert_eq!(scrub_one(&valid), valid, "idempotent");
+        for (auth, dir) in [
+            ("wrong", "c2s"),
+            ("missing", "c2s"),
+            ("malformed", "c2s"),
+            ("valid", "s2c"),
+        ] {
+            let text = line(auth, dir);
+            assert_eq!(scrub_one(&text), text, "{auth} {dir}");
+        }
+        // Not a log line: rule 0 does nothing.
+        let other = "{\"authorization\":\"REDACTED\"}\n";
+        assert_eq!(scrub_one(other), other);
+    }
+
+    #[test]
+    fn the_runners_redacted_bearer_becomes_a_numbered_placeholder() {
+        let text = r#"{"headers":{"Authorization":"Bearer REDACTED"}}"#;
+        let out = scrub_one(text);
+        assert_eq!(
+            out,
+            r#"{"headers":{"Authorization":"Bearer REDACTED-TOKEN-1"}}"#
+        );
+        assert_eq!(scrub_one(&out), out);
+    }
+
+    #[test]
+    fn capture_timestamps_are_rebased_in_json_and_toml() {
+        let out = scrub_one(
+            "{\"t_ms\":1764460800000}\n{\"t_ms\":1764460802500,\"mtime_ms\":1764460801000}\n\
+             spawned_at_ms = 1764460800010\nat_ms = 2100\n",
+        );
+        assert_eq!(
+            out,
+            "{\"t_ms\":1767225600000}\n{\"t_ms\":1767225602500,\"mtime_ms\":1767225601000}\n\
+             spawned_at_ms = 1767225600010\nat_ms = 2100\n"
+        );
+        assert_eq!(scrub_one(&out), out);
     }
 }

@@ -1,0 +1,145 @@
+#!/bin/sh
+# Fake `claude` for the xtask probe-runner tests (spec 11 §3.2). It never contacts a model, never
+# reads a vendor profile or credential, and talks to nothing but the MCP server named in the
+# `--mcp-config` file it is given (the xtask probe server on 127.0.0.1). It is NOT a model of the
+# real CLI's behaviour: the stream-json shapes only follow the field lists of spec 05 §5.5 and
+# §5.6, so the runner's plumbing (recipe files, spawn, env, stdin line, stdout framing, signals,
+# exit, server log, checks) can be tested end to end without quota.
+#
+#   claude --version                 prints `2.1.332 (Claude Code)`
+#   claude -p ... [--mcp-config <f>] [--session-id <id> | --resume <id>]
+#       With --mcp-config: reads the server URL and bearer from <f> (the recipe's one-line
+#       mcp.json), sends `initialize` (2025-11-25), `notifications/initialized` and `tools/list`
+#       with curl, and lists the tools the server returned in system/init (daromadar is
+#       `connected` only if initialize answered). Then waits for one stdin line. If the prompt
+#       names probe_echo and quotes a text (`with text \"<t>\"`), it calls probe_echo {text: <t>}
+#       and replies with the text content the server returned, or with NONE if the prompt offers that
+#       answer (`, or NONE.`, PC-4). If the prompt asks for probe_sleep
+#       with seconds 60 (PC-10), it makes that call in the background and waits for a signal.
+#       Otherwise it replies `OK`.
+#       Prints a success result, then exits 0 on stdin EOF.
+#
+# The bearer never reaches a command line: curl reads its configuration (URL, headers, body file)
+# from stdin (`curl -K -`), and the request body goes through a 0600 file under $TMPDIR.
+#
+# Switches through the environment (only the spawn tests set them; the recipe environment never
+# does):
+#   FAKE_CLAUDE_MODE=init-after-stdin   print system/init only after the first stdin line
+#   FAKE_CLAUDE_MODE=startup-fail       print an error to stderr and exit 1 before any output
+#   FAKE_CLAUDE_MODE=hang               print system/init, then sleep until signalled
+#   FAKE_CLAUDE_MODE=hang-in-turn       print system/init, read the prompt, start a child that ignores
+#                                       TERM, INT and HUP (its pid goes to $TMPDIR/stubborn.pid), then
+#                                       sleep until signalled
+# SIGINT prints a result with subtype error_during_execution and exits 130; SIGTERM exits 143.
+
+if [ "$1" = "--version" ]; then
+  echo "2.1.332 (Claude Code)"
+  exit 0
+fi
+
+session="00000000-0000-4000-8000-000000000000"
+mcp_config=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--session-id" ] || [ "$prev" = "--resume" ]; then session="$arg"; fi
+  if [ "$prev" = "--mcp-config" ]; then mcp_config="$arg"; fi
+  prev="$arg"
+done
+
+url=""
+bearer=""
+status="failed"
+tools=""
+body_file="${TMPDIR:-/tmp}/fake-claude-body.$$.json"
+
+# rpc <json body>: one POST to the MCP server; prints the response body.
+rpc() {
+  umask 077
+  printf '%s' "$1" > "$body_file"
+  printf 'url = "%s"\nheader = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\nheader = "Accept: application/json, text/event-stream"\nheader = "MCP-Protocol-Version: 2025-11-25"\ndata-binary = "@%s"\nsilent\nshow-error\nmax-time = 20\n' \
+    "$url" "$bearer" "$body_file" | curl -K -
+  rc=$?
+  rm -f "$body_file"
+  return $rc
+}
+
+if [ -n "$mcp_config" ] && [ -r "$mcp_config" ]; then
+  url=$(sed -n 's/.*"url":"\([^"]*\)".*/\1/p' "$mcp_config")
+  bearer=$(sed -n 's/.*"Authorization":"Bearer \([^"]*\)".*/\1/p' "$mcp_config")
+  answer=$(rpc '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fake-claude","version":"2.1.332"}}}')
+  case "$answer" in
+    *'"protocolVersion"'*)
+      status="connected"
+      rpc '{"jsonrpc":"2.0","method":"notifications/initialized"}' > /dev/null
+      listed=$(rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
+      for name in $(printf '%s' "$listed" | grep -o '"name":"probe_[a-z_]*"' | sed 's/"name":"\(.*\)"/\1/'); do
+        tools="$tools${tools:+,}\"mcp__daromadar__$name\""
+      done
+      ;;
+  esac
+fi
+
+init() {
+  printf '{"type":"system","subtype":"init","session_id":"%s","apiKeySource":"none","claude_code_version":"2.1.332","cwd":"%s","tools":[%s],"mcp_servers":[{"name":"daromadar","status":"%s"}],"model":"fake-model","permissionMode":"default","slash_commands":[],"output_style":"default","skills":[],"plugins":[]}\n' "$session" "$PWD" "$tools" "$status"
+}
+
+# In the INT trap the background curl of a probe_sleep call is in the same process group; it ignores
+# SIGINT (a background job of a non-interactive shell does), so it is stopped with SIGTERM first.
+trap 'trap "" TERM; kill -TERM 0; printf "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"session_id\":\"%s\"}\n" "$session"; exit 130' INT
+trap 'exit 143' TERM
+
+case "$FAKE_CLAUDE_MODE" in
+  startup-fail)
+    echo "fake-claude: startup failure" >&2
+    exit 1
+    ;;
+  hang)
+    init
+    while :; do sleep 1; done
+    ;;
+  hang-in-turn)
+    init
+    read -r line || exit 0
+    (trap '' TERM INT HUP; exec sleep 300) > /dev/null 2>&1 < /dev/null &
+    echo $! > "$TMPDIR/stubborn.pid"
+    while :; do sleep 1; done
+    ;;
+  init-after-stdin)
+    read -r line || exit 0
+    init
+    ;;
+  *)
+    init
+    read -r line || exit 0
+    ;;
+esac
+
+printf '{"type":"user","isReplay":true,"message":{"role":"user","content":"replayed"}}\n'
+
+case "$line" in
+  *'probe_sleep with seconds 60'*)
+    if [ "$status" = "connected" ]; then
+      rpc '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"probe_sleep","arguments":{"seconds":60}}}' > /dev/null 2>&1 &
+      wait $!
+    fi
+    ;;
+esac
+
+reply="OK"
+echo_text=$(printf '%s' "$line" | sed -n 's/.*probe_echo.*with text \\"\([A-Za-z0-9 ._-]*\)\\".*/\1/p')
+if [ "$status" = "connected" ] && [ -n "$echo_text" ]; then
+  printf '{"type":"assistant","message":{"id":"msg_0","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"mcp__daromadar__probe_echo","input":{"text":"%s"}}],"usage":{"input_tokens":1,"output_tokens":1}}}\n' "$echo_text"
+  called=$(rpc "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"probe_echo\",\"arguments\":{\"text\":\"$echo_text\"}}}")
+  got=$(printf '%s' "$called" | sed -n 's/.*"content":\[[^]]*"text":"\([^"]*\)".*/\1/p')
+  if [ -n "$got" ]; then reply="$got"; fi
+  result_text="$reply"
+  case "$line" in
+    *', or NONE.'*) reply="NONE" ;;
+  esac
+  printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"%s"}]}]}}\n' "$result_text"
+fi
+
+printf '{"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[{"type":"text","text":"%s"}],"usage":{"input_tokens":1,"output_tokens":1}}}\n' "$reply"
+printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"%s","total_cost_usd":0,"usage":{"input_tokens":1,"output_tokens":1},"modelUsage":{"fake-model":{"inputTokens":1,"outputTokens":1}}}\n' "$reply" "$session"
+while read -r line; do :; done
+exit 0

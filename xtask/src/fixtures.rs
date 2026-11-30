@@ -222,7 +222,8 @@ fn scrub_files(files: &[FixtureFile], ctx: &ScrubContext) -> anyhow::Result<Vec<
     let mut texts = Vec::new();
     let mut out = Vec::new();
     for file in files {
-        if file.rel == META_FILE {
+        // A capture may hold one per directory (`main/meta.toml`): every fixture directory needs one.
+        if file.rel_path.file_name().is_some_and(|n| n == META_FILE) {
             let text = std::str::from_utf8(&file.bytes).context("meta.toml is not UTF-8")?;
             out.push(FixtureFile {
                 rel: file.rel.clone(),

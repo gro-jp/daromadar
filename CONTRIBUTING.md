@@ -384,7 +384,9 @@ it then exits 0 and looks like a pass.
 A probe checks one `**Probe:**` fact against the installed vendor CLIs and saves the scrubbed wire transcript as a
 test fixture. `cargo xtask probes list` prints the registry (`xtask/probes.toml`) and the milestones that pending
 probes block; `cargo xtask probes list --check` checks that every marker in the specs is mapped. Probes are run with
-`cargo xtask probes run [--milestone <id>] [--max-turns <n>]` (available from step P; a stub until then). The rules:
+`cargo xtask probes run` (groups C and M; the other groups follow before M6).
+[Running the live probes](docs/developer-guide/running-live-probes.md) describes every step, starting with
+`cargo xtask probes run C --dry-run`, which spends nothing. The rules:
 
 - You log the dedicated profile in yourself, through the vendor's own login flow. Tooling never reads, copies or
   prints vendor credentials.

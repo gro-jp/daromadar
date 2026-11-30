@@ -1,0 +1,5 @@
+{"type":"system","subtype":"init","session_id":"00000000-0000-7000-8000-000000000008","claude_code_version":"2.1.332","cwd":"/DATA/run/probe-synthetic/1-1-t1","tools":["mcp__daromadar__probe_echo","mcp__daromadar__probe_sleep","mcp__daromadar__probe_big","mcp__daromadar__probe_effect"],"mcp_servers":[{"name":"daromadar","status":"connected"}]}
+{"type":"assistant","message":{"id":"msg_synthetic_81","content":[{"type":"tool_use","id":"toolu_synthetic_81","name":"mcp__daromadar__probe_sleep","input":{"seconds":25}}],"usage":{"output_tokens":1}}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_synthetic_81","content":[{"type":"text","text":"slept 25 s"}],"is_error":false}]}}
+{"type":"assistant","message":{"id":"msg_synthetic_82","content":[{"type":"text","text":"DONE"}],"usage":{"output_tokens":2}}}
+{"type":"result","subtype":"success","is_error":false,"result":"DONE","session_id":"00000000-0000-7000-8000-000000000008"}
