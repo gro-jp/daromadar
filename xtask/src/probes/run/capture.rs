@@ -27,10 +27,21 @@
 //!   verdict.toml       the check result for the whole probe
 //! ```
 //!
-//! Every directory is 0700 and every file 0600. `exit.toml` also carries the variant name, its run
+//! Every directory is 0700 and every file 0600. Nothing below `raw/` is written to or read from through a symlink.
+//! `exit.toml` also carries what the run was made with ([`RunSource`]: other probes read only runs of their own CLI
+//! binary and data directory), the variant name, its run
 //! order (`order`), the recipe, the raw `--version` output, the turn directory, `timed_out` and the
 //! runner's `notes` (what it decided and why: "no system/init within 60 s; prompt written anyway",
-//! a stdin write that failed); [`read_run`] rebuilds a [`Capture`] from these files. The probe
+//! a stdin write that failed); [`read_run`] rebuilds a [`Capture`] from these files.
+//!
+//! A turn has been paid for when its capture is written, so one file that cannot be written does not keep the
+//! others from being written ([`RawDir::write_capture_with`]), and when stdout, stderr or `exit.toml` is among
+//! them, the runner writes the whole capture to `<data>/run/<run_id>/capture/` instead ([`RawDir::holds`]).
+//! `exit.toml` is the last one: a variant directory without it is not a capture. Its key `incomplete` lists
+//! what is missing from the record (a file, the server-log slice, the end of a turn that the runner had to
+//! stop); other probes do not read such a capture ([`raw_dirs`] and the runner's choice of a run).
+//!
+//! The probe
 //! server token never reaches a raw file: argv and env never hold it, `turn-files/mcp.json` has it
 //! replaced by `REDACTED`, and the runner replaces it in stdout, stderr and the server log slice
 //! before writing (the server's own log already replaces it and every credential-like value).
@@ -66,6 +77,7 @@ use serde::{Deserialize, Serialize};
 
 use super::spawn::{ExitInfo, Signal};
 use crate::probes::canary::{CanaryReport, CanarySet};
+use crate::probes::guard::{self, Access};
 use crate::probes::server::log::LogEntry;
 
 /// Raw capture root, relative to the repository root.
@@ -172,6 +184,23 @@ pub struct Capture {
     pub server_log: Vec<LogEntry>,
     /// Canary report (empty when the plan plants none).
     pub canaries: CanaryReport,
+    /// What is missing from this record and why: the runner had to stop the CLI, or could not read or
+    /// write a part. Empty = the record is whole, whatever the CLI did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
+    /// What the run was made with. Another probe reads only the runs of its own binary and data directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<RunSource>,
+}
+
+/// What a run was made with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSource {
+    /// The data directory, symlinks resolved: it holds the profile and the turn directories.
+    pub data_dir: PathBuf,
+    /// SHA-256 of the CLI binary (lowercase hex); `None` when it could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_sha256: Option<String>,
 }
 
 impl Capture {
@@ -200,6 +229,11 @@ impl ProbeRun {
     /// The capture of `variant`, if that variant ran.
     pub fn variant(&self, variant: &str) -> Option<&Capture> {
         self.captures.iter().find(|c| c.variant == variant)
+    }
+
+    /// The variant `main`, else the first capture: the one that holds the session of a probe.
+    pub fn main(&self) -> Option<&Capture> {
+        self.variant("main").or_else(|| self.captures.first())
     }
 }
 
@@ -232,12 +266,16 @@ struct ExitFile {
     timed_out: bool,
     #[serde(default)]
     notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    incomplete: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     spawned_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit: Option<ExitInfo>,
     #[serde(default)]
     timings: Timings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<RunSource>,
     #[serde(default)]
     signals: Vec<SentSignal>,
 }
@@ -334,6 +372,18 @@ fn recorded_env(
         .collect()
 }
 
+/// Refuses a variant name that is not the name of one directory inside the raw directory.
+///
+/// # Errors
+///
+/// Fails with the name.
+pub fn check_variant_name(name: &str) -> anyhow::Result<()> {
+    if name.is_empty() || name.contains('/') || name.starts_with('.') || name == files::WITNESS {
+        bail!("raw capture: bad variant name {name:?}");
+    }
+    Ok(())
+}
+
 /// `lines` joined, each followed by `\n`.
 fn jsonl(lines: impl IntoIterator<Item = impl AsRef<str>>) -> String {
     let mut out = String::new();
@@ -344,6 +394,19 @@ fn jsonl(lines: impl IntoIterator<Item = impl AsRef<str>>) -> String {
     out
 }
 
+/// Refuses a symlink in `rel` below the raw root.
+fn refuse_symlinks(raw: &Path, rel: &Path) -> anyhow::Result<()> {
+    guard::refuse_symlinks_below(raw, rel).context("raw capture")
+}
+
+/// The text of a file of a capture, which is never read through a symlink.
+fn read_own(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    guard::open_own(path, Access::Read)?.read_to_string(&mut text)?;
+    Ok(text)
+}
+
 /// One probe run's raw directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawDir {
@@ -352,17 +415,23 @@ pub struct RawDir {
 }
 
 impl RawDir {
-    /// Creates `<root>/target/probes/raw/<id>/<timestamp>/` (must not exist).
+    /// Creates `<root>/target/probes/raw/<id>/<timestamp>/` (must not exist). `target/` may be on another disk,
+    /// but nothing below `target/probes/raw/` may be a symlink: it would lead the captures, and the files that the
+    /// canary hooks touch, somewhere else.
     ///
     /// # Errors
     ///
-    /// Fails when it exists or cannot be created.
+    /// Fails when it exists, cannot be created, or is behind a symlink.
     pub fn create(root: &Path, probe: &str, timestamp: &str) -> anyhow::Result<Self> {
         if probe.is_empty() || !probe.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             bail!("raw capture: bad probe id {probe:?}");
         }
-        let path = root.join(RAW_ROOT).join(probe).join(timestamp);
+        let raw = root.join(RAW_ROOT);
+        let rel = Path::new(probe).join(timestamp);
+        refuse_symlinks(&raw, &rel)?;
+        let path = raw.join(&rel);
         create_private_dir(&path)?;
+        refuse_symlinks(&raw, &rel)?;
         Ok(Self { path })
     }
 
@@ -371,11 +440,38 @@ impl RawDir {
         self.path.join(files::WITNESS)
     }
 
+    /// Whether `<variant>/` holds what only that run knows, whole: stdout, stderr and `exit.toml`.
+    pub fn holds(&self, capture: &Capture) -> bool {
+        let dir = self.path.join(&capture.variant);
+        let has = |name: &str, size: usize| {
+            fs::symlink_metadata(dir.join(name))
+                .is_ok_and(|m| m.is_file() && m.len() == size as u64)
+        };
+        // `exit.toml` is written last, and in one piece with a size that is not known here.
+        let exit = read_own(&dir.join(files::EXIT))
+            .ok()
+            .and_then(|text| toml::from_str::<ExitFile>(&text).ok())
+            .is_some_and(|exit| exit.variant == capture.variant);
+        exit && has(files::STDOUT, jsonl(&capture.stdout).len())
+            && has(files::STDERR, capture.stderr.len())
+    }
+
+    /// Creates `<variant>/` before the CLI is started: a place that cannot be written is found out
+    /// before a turn is paid for.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the name is bad, or when the directory exists or cannot be created.
+    pub fn create_variant(&self, variant: &str) -> anyhow::Result<()> {
+        check_variant_name(variant)?;
+        create_private_dir(&self.path.join(variant))
+    }
+
     /// Writes one capture into `<variant>/` (module layout).
     ///
     /// # Errors
     ///
-    /// Fails when a file cannot be written.
+    /// As [`RawDir::write_capture_with`].
     pub fn write_capture(&self, capture: &Capture) -> anyhow::Result<()> {
         self.write_capture_with(
             capture,
@@ -387,38 +483,69 @@ impl RawDir {
     }
 
     /// [`RawDir::write_capture`] with the runner's extras (notes, turn-file copies, canaries,
-    /// `meta.toml` values).
+    /// `meta.toml` values). The directory is created if it is missing (again: `cargo clean` may have
+    /// removed it while the CLI ran).
     ///
     /// # Errors
     ///
-    /// Fails when the variant directory exists or a file cannot be written.
+    /// Fails when the name is bad or the directory cannot be created. Fails, after every other file was
+    /// written, when a file exists or cannot be written; `exit.toml` then says which under `incomplete`.
     pub fn write_capture_with(
         &self,
         capture: &Capture,
         extra: &VariantExtra,
     ) -> anyhow::Result<()> {
-        if capture.variant.is_empty()
-            || capture.variant.contains('/')
-            || capture.variant.starts_with('.')
-            || capture.variant == files::WITNESS
-        {
-            bail!("raw capture: bad variant name {:?}", capture.variant);
-        }
-        let order = u32::try_from(variant_dirs(&self.path)?.len()).unwrap_or(u32::MAX);
+        check_variant_name(&capture.variant)?;
         let dir = self.path.join(&capture.variant);
-        create_private_dir(&dir)?;
-        let write = |name: &str, text: &str| write_private_file(&dir.join(name), text.as_bytes());
-        write(
-            files::ARGV,
-            &serde_json::to_string_pretty(&capture.argv).context("argv")?,
-        )?;
-        write(
-            files::ENV,
-            &serde_json::to_string_pretty(&recorded_env(&extra.env)).context("env")?,
-        )?;
-        write(files::STDIN, &jsonl(&capture.stdin))?;
-        write(files::STDOUT, &jsonl(&capture.stdout))?;
-        write(files::STDERR, &capture.stderr)?;
+        // `symlink_metadata`: a symlink in its place is not the directory that was created.
+        if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            create_private_dir(&dir)?;
+        }
+        let order = match variant_dirs(&self.path) {
+            Ok(dirs) => u32::try_from(dirs.len()).unwrap_or(u32::MAX),
+            Err(_) => u32::MAX,
+        };
+        let mut lost: Vec<String> = Vec::new();
+        let mut write = |path: PathBuf, text: anyhow::Result<String>| {
+            let written = text
+                .with_context(|| format!("encoding {}", path.display()))
+                .and_then(|text| write_private_file(&path, text.as_bytes()));
+            if let Err(err) = written {
+                lost.push(format!("{err:#}"));
+            }
+        };
+        // What only this run knows comes first.
+        write(dir.join(files::STDOUT), Ok(jsonl(&capture.stdout)));
+        write(dir.join(files::STDERR), Ok(capture.stderr.clone()));
+        write(dir.join(files::STDIN), Ok(jsonl(&capture.stdin)));
+        write(dir.join(files::SERVER), server_lines(&capture.server_log));
+        write(dir.join(files::ARGV), json_text(&capture.argv));
+        write(dir.join(files::ENV), json_text(&recorded_env(&extra.env)));
+        write(dir.join(files::CANARIES), canaries_text(capture, extra));
+        let meta = || meta_text(capture, extra);
+        write(dir.join(files::META), meta());
+        if !extra.turn_files.is_empty() {
+            let turn = dir.join(files::TURN_FILES);
+            if let Err(err) = create_private_dir(&turn) {
+                // The copies cannot be written either, and each of them is missing.
+                write(turn.clone(), Err(err));
+            } else {
+                for (name, contents) in &extra.turn_files {
+                    let bad = name.contains('/') || name.starts_with('.') || name.is_empty();
+                    let text = if bad {
+                        Err(anyhow::anyhow!("bad turn-file name {name:?}"))
+                    } else {
+                        Ok(contents.clone())
+                    };
+                    write(turn.join(name), text);
+                }
+                write(turn.join(files::META), meta());
+            }
+        }
+        let run_meta = self.path.join(files::META);
+        if !run_meta.exists() {
+            write(run_meta, meta());
+        }
         let exit = ExitFile {
             order,
             variant: capture.variant.clone(),
@@ -427,89 +554,24 @@ impl RawDir {
             turn_dir: capture.turn_dir.clone(),
             timed_out: capture.timed_out,
             notes: extra.notes.clone(),
+            incomplete: capture.incomplete.iter().chain(&lost).cloned().collect(),
             spawned_at_ms: capture.spawned_at_ms,
             exit: capture.exit,
             timings: capture.timings,
+            source: capture.source.clone(),
             signals: capture.signals.clone(),
         };
-        write(files::EXIT, &toml::to_string(&exit).context("exit.toml")?)?;
-        let mut server = String::new();
-        for entry in &capture.server_log {
-            server.push_str(&serde_json::to_string(entry).context("server log entry")?);
-            server.push('\n');
+        let exit = toml::to_string(&exit)
+            .context("exit.toml")
+            .and_then(|text| write_private_file(&dir.join(files::EXIT), text.as_bytes()));
+        if let Err(err) = exit {
+            lost.push(format!("{err:#}"));
         }
-        write(files::SERVER, &server)?;
-        if !extra.turn_files.is_empty() {
-            let turn = dir.join(files::TURN_FILES);
-            create_private_dir(&turn)?;
-            for (name, contents) in &extra.turn_files {
-                if name.contains('/') || name.starts_with('.') || name.is_empty() {
-                    bail!("raw capture: bad turn-file name {name:?}");
-                }
-                write_private_file(&turn.join(name), contents.as_bytes())?;
-            }
+        if lost.is_empty() {
+            Ok(())
+        } else {
+            bail!("raw capture: {}", lost.join("; "))
         }
-        let canaries = CanariesFile {
-            report: capture.canaries.clone(),
-            planted: extra
-                .canaries
-                .iter()
-                .flat_map(|set| set.planted.iter())
-                .map(|p| PlantedRow {
-                    location: p.location.as_str().to_owned(),
-                    kind: p.kind.as_str().to_owned(),
-                    path: p.path.clone(),
-                    marker: p.marker.clone(),
-                })
-                .collect(),
-            skipped: extra
-                .canaries
-                .iter()
-                .flat_map(|set| set.skipped.iter())
-                .map(|s| SkippedRow {
-                    location: s.location.as_str().to_owned(),
-                    kind: s.kind.as_str().to_owned(),
-                    path: s.path.clone(),
-                    reason: s.reason.clone(),
-                })
-                .collect(),
-        };
-        write(
-            files::CANARIES,
-            &toml::to_string(&canaries).context("canaries.toml")?,
-        )?;
-        let meta = MetaFile {
-            probe: capture.probe.clone(),
-            cli: if extra.cli.is_empty() {
-                "claude".to_owned()
-            } else {
-                extra.cli.clone()
-            },
-            cli_version: capture
-                .cli_version
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_owned(),
-            captured_on: extra.captured_on.clone(),
-            recipe_sha256: crate::probes::recipes::recipe_sha256(),
-            synthetic: false,
-            source: String::new(),
-            scrub_version: crate::fixtures::scrub::SCRUB_VERSION,
-        };
-        let meta = toml::to_string(&meta).context("meta.toml")?;
-        write(files::META, &meta)?;
-        if !extra.turn_files.is_empty() {
-            write_private_file(
-                &dir.join(files::TURN_FILES).join(files::META),
-                meta.as_bytes(),
-            )?;
-        }
-        let run_meta = self.path.join(files::META);
-        if !run_meta.exists() {
-            write_private_file(&run_meta, meta.as_bytes())?;
-        }
-        Ok(())
     }
 
     /// Writes an extra file of lines next to the variants.
@@ -539,6 +601,70 @@ impl RawDir {
     }
 }
 
+fn json_text(value: &impl Serialize) -> anyhow::Result<String> {
+    Ok(serde_json::to_string_pretty(value)?)
+}
+
+/// `server.jsonl`.
+fn server_lines(entries: &[LogEntry]) -> anyhow::Result<String> {
+    let lines: Result<Vec<String>, _> = entries.iter().map(serde_json::to_string).collect();
+    Ok(jsonl(lines?))
+}
+
+/// `canaries.toml`.
+fn canaries_text(capture: &Capture, extra: &VariantExtra) -> anyhow::Result<String> {
+    let file = CanariesFile {
+        report: capture.canaries.clone(),
+        planted: extra
+            .canaries
+            .iter()
+            .flat_map(|set| set.planted.iter())
+            .map(|p| PlantedRow {
+                location: p.location.as_str().to_owned(),
+                kind: p.kind.as_str().to_owned(),
+                path: p.path.clone(),
+                marker: p.marker.clone(),
+            })
+            .collect(),
+        skipped: extra
+            .canaries
+            .iter()
+            .flat_map(|set| set.skipped.iter())
+            .map(|s| SkippedRow {
+                location: s.location.as_str().to_owned(),
+                kind: s.kind.as_str().to_owned(),
+                path: s.path.clone(),
+                reason: s.reason.clone(),
+            })
+            .collect(),
+    };
+    Ok(toml::to_string(&file)?)
+}
+
+/// `meta.toml`.
+fn meta_text(capture: &Capture, extra: &VariantExtra) -> anyhow::Result<String> {
+    let meta = MetaFile {
+        probe: capture.probe.clone(),
+        cli: if extra.cli.is_empty() {
+            "claude".to_owned()
+        } else {
+            extra.cli.clone()
+        },
+        cli_version: capture
+            .cli_version
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_owned(),
+        captured_on: extra.captured_on.clone(),
+        recipe_sha256: crate::probes::recipes::recipe_sha256(),
+        synthetic: false,
+        source: String::new(),
+        scrub_version: crate::fixtures::scrub::SCRUB_VERSION,
+    };
+    Ok(toml::to_string(&meta)?)
+}
+
 /// The variant directories of a raw directory (those holding an `exit.toml`).
 fn variant_dirs(raw_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
@@ -547,7 +673,10 @@ fn variant_dirs(raw_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     for entry in entries {
         let entry = entry.with_context(|| format!("listing {}", raw_dir.display()))?;
         let path = entry.path();
-        if path.is_dir() && path.join(files::EXIT).is_file() {
+        // Neither follows a symlink.
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let exit = fs::symlink_metadata(path.join(files::EXIT));
+        if is_dir && exit.is_ok_and(|meta| meta.is_file()) {
             out.push(path);
         }
     }
@@ -558,10 +687,10 @@ fn variant_dirs(raw_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
 fn read_capture(dir: &Path) -> anyhow::Result<(u32, Capture)> {
     let read = |name: &str| -> anyhow::Result<String> {
         let path = dir.join(name);
-        fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
+        read_own(&path).with_context(|| format!("reading {}", path.display()))
     };
     let read_or_empty = |name: &str| -> anyhow::Result<String> {
-        match fs::read_to_string(dir.join(name)) {
+        match read_own(&dir.join(name)) {
             Ok(text) => Ok(text),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
             Err(err) => Err(err).with_context(|| format!("reading {}", dir.join(name).display())),
@@ -609,18 +738,22 @@ fn read_capture(dir: &Path) -> anyhow::Result<(u32, Capture)> {
             spawned_at_ms: exit.spawned_at_ms,
             server_log,
             canaries: canaries.report,
+            incomplete: exit.incomplete,
+            source: exit.source,
         },
     ))
 }
 
 /// Reads a probe run back from its raw directory (for the derived probes, which evaluate captures
-/// of earlier runs: PM-1 reads PC-1's server log).
+/// of earlier runs: PM-1 reads PC-1's server log). Nothing is read through a symlink.
 ///
 /// # Errors
 ///
-/// Fails when the directory does not hold a readable run.
+/// Fails when the directory does not hold a readable run, or is a symlink or below one.
 pub fn read_run(raw_dir: &Path) -> anyhow::Result<ProbeRun> {
-    if !raw_dir.is_dir() {
+    let above = raw_dir.parent().unwrap_or(raw_dir);
+    let real = |dir: &Path| fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir());
+    if !real(raw_dir) || !real(above) {
         bail!("{} is not a raw capture directory", raw_dir.display());
     }
     let mut captures = Vec::new();
@@ -644,19 +777,22 @@ pub fn read_run(raw_dir: &Path) -> anyhow::Result<ProbeRun> {
     })
 }
 
-/// The newest `target/probes/raw/<id>/<timestamp>/` of a probe (timestamps sort lexically).
+/// Every `target/probes/raw/<id>/<timestamp>/` of a probe, newest first (timestamps sort lexically),
+/// whatever is in it: a run that failed may have left an empty one.
 ///
 /// # Errors
 ///
-/// Fails when the directory cannot be listed; `Ok(None)` when the probe never ran.
-pub fn latest_raw_dir(root: &Path, probe: &str) -> anyhow::Result<Option<PathBuf>> {
-    let dir = root.join(RAW_ROOT).join(probe);
+/// Fails when the directory cannot be listed or is a symlink; a probe that never ran has none.
+pub fn raw_dirs(root: &Path, probe: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let raw = root.join(RAW_ROOT);
+    refuse_symlinks(&raw, Path::new(probe))?;
+    let dir = raw.join(probe);
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err).with_context(|| format!("listing {}", dir.display())),
     };
-    let mut best: Option<String> = None;
+    let mut names: Vec<String> = Vec::new();
     for entry in entries {
         let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -664,11 +800,21 @@ pub fn latest_raw_dir(root: &Path, probe: &str) -> anyhow::Result<Option<PathBuf
             && name
                 .chars()
                 .all(|c| c.is_ascii_digit() || c == 'T' || c == 'Z' || c == '-');
-        if looks_like_label && entry.path().is_dir() && best.as_ref().is_none_or(|b| name > *b) {
-            best = Some(name);
+        if looks_like_label && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            names.push(name);
         }
     }
-    Ok(best.map(|name| dir.join(name)))
+    names.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(names.into_iter().map(|name| dir.join(name)).collect())
+}
+
+/// The newest of [`raw_dirs`].
+///
+/// # Errors
+///
+/// As [`raw_dirs`]; `Ok(None)` when the probe never ran.
+pub fn latest_raw_dir(root: &Path, probe: &str) -> anyhow::Result<Option<PathBuf>> {
+    Ok(raw_dirs(root, probe)?.into_iter().next())
 }
 
 #[cfg(test)]
@@ -729,6 +875,8 @@ mod tests {
                 markers_seen: vec![("CANARY-PC-1-P-MD".into(), "stdout".into())],
                 ..CanaryReport::default()
             },
+            incomplete: Vec::new(),
+            source: None,
         }
     }
 
@@ -855,6 +1003,63 @@ mod tests {
         assert_eq!(latest_raw_dir(&root, "PC-1").unwrap(), None);
         let empty = read_run(&latest_raw_dir(&root, "PC-10").unwrap().unwrap()).unwrap();
         assert_eq!((empty.probe.as_str(), empty.captures.len()), ("PC-10", 0));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn raw_dirs_are_listed_newest_first_and_only_timestamps_count() {
+        let root = scratch("order");
+        assert!(raw_dirs(&root, "PC-1").unwrap().is_empty());
+        for label in ["20261201T000000Z", "20261130T120000Z", "20261202T000000Z"] {
+            RawDir::create(&root, "PC-1", label).unwrap();
+        }
+        let dir = root.join(RAW_ROOT).join("PC-1");
+        fs::create_dir(dir.join("notes")).unwrap();
+        fs::write(dir.join("20261231T000000Z"), "a file").unwrap();
+        let names: Vec<String> = raw_dirs(&root, "PC-1")
+            .unwrap()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["20261202T000000Z", "20261201T000000Z", "20261130T120000Z"]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_in_the_way_costs_only_itself_and_the_capture_says_so() {
+        let root = scratch("in-the-way");
+        let raw = RawDir::create(&root, "PC-10", "20261130T120000Z").unwrap();
+        raw.create_variant("sigint").unwrap();
+        assert!(raw.create_variant("sigint").is_err(), "it is new");
+        assert!(raw.create_variant("../x").is_err());
+        let dir = raw.path.join("sigint");
+        fs::write(dir.join(files::SERVER), "").unwrap();
+        let err = raw.write_capture(&capture("sigint")).unwrap_err();
+        assert!(format!("{err:#}").contains(files::SERVER), "{err:#}");
+        let run = read_run(&raw.path).unwrap();
+        let read = &run.captures[0];
+        assert_eq!(read.stdout, capture("sigint").stdout);
+        assert_eq!(read.exit, capture("sigint").exit);
+        assert_eq!(read.incomplete.len(), 1);
+        assert!(read.incomplete[0].contains(files::SERVER));
+        // What was missing from the record before it was written is in it too.
+        let mut cut = capture("sigterm");
+        cut.incomplete = vec!["the end of the turn".into()];
+        raw.write_capture(&cut).unwrap();
+        assert_eq!(read_run(&raw.path).unwrap().captures[1], cut);
+        // A symlink in the place of the directory is not followed.
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, raw.path.join("main")).unwrap();
+        assert!(raw.write_capture(&capture("main")).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        // Without `exit.toml` a directory is no capture.
+        fs::remove_file(dir.join(files::EXIT)).unwrap();
+        let left = read_run(&raw.path).unwrap();
+        assert_eq!(left.captures.len(), 1);
         let _ = fs::remove_dir_all(&root);
     }
 

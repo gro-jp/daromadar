@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use super::CheckInputs;
+use super::{CheckInputs, plan};
 use crate::probes::canary::CanaryReport;
 use crate::probes::run::capture::{Capture, ProbeRun, Timings};
 use crate::probes::run::spawn::ExitInfo;
@@ -60,6 +60,28 @@ pub(crate) fn log(text: &str) -> Vec<LogEntry> {
         .collect()
 }
 
+/// The command line of a planned variant: the flags that a probe is about, without the rest of the recipe.
+fn argv(probe: &str, variant: &str) -> Vec<String> {
+    let mut out = vec!["/DATA/bin/claude".to_owned(), "-p".to_owned()];
+    let planned = plan::plan(probe).and_then(|p| p.variants.iter().find(|v| v.name == variant));
+    if let Some(flags) = planned.map(|v| v.flags) {
+        let mut push = |words: &[&str]| out.extend(words.iter().map(|w| (*w).to_owned()));
+        if flags.safe_mode {
+            push(&["--safe-mode"]);
+        }
+        if flags.no_chrome {
+            push(&["--no-chrome"]);
+        }
+        if let Some(level) = flags.effort {
+            push(&["--effort", level]);
+        }
+        if let Some(schema) = flags.json_schema {
+            push(&["--json-schema", schema]);
+        }
+    }
+    out
+}
+
 /// A capture of a completed turn: exit 0, init before prompt, stdin closed after the result.
 pub(crate) fn capture(probe: &str, variant: &str, stdout: &str, server: &str) -> Capture {
     Capture {
@@ -67,7 +89,7 @@ pub(crate) fn capture(probe: &str, variant: &str, stdout: &str, server: &str) ->
         variant: variant.to_owned(),
         recipe: "claude_full_lockdown".to_owned(),
         cli_version: "2.1.332 (Claude Code)".to_owned(),
-        argv: Vec::new(),
+        argv: argv(probe, variant),
         turn_dir: PathBuf::from(TURN_DIR),
         stdin: Vec::new(),
         stdout: lines(stdout),
@@ -92,6 +114,8 @@ pub(crate) fn capture(probe: &str, variant: &str, stdout: &str, server: &str) ->
         spawned_at_ms: Some(1_000_000),
         server_log: log(server),
         canaries: CanaryReport::default(),
+        incomplete: Vec::new(),
+        source: None,
     }
 }
 
@@ -105,7 +129,7 @@ pub(crate) fn run_of(probe: &str, captures: Vec<Capture>) -> ProbeRun {
 }
 
 /// Owned evaluator inputs.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Inputs {
     pub(crate) runs: BTreeMap<String, ProbeRun>,
     pub(crate) tools: Vec<String>,

@@ -31,6 +31,8 @@
 pub mod claude;
 pub mod evidence;
 pub mod mcp;
+#[cfg(test)]
+mod outside_tests;
 pub mod plan;
 pub mod records;
 pub mod stream;
@@ -100,8 +102,9 @@ impl Verdict {
 /// What an evaluator may read besides its own run.
 #[derive(Debug, Clone, Copy)]
 pub struct CheckInputs<'a> {
-    /// Runs of other probes by id: those of this invocation, else the newest raw capture of each
-    /// id in the plan's `depends_on`.
+    /// Runs of other probes by id: those of this invocation, else the newest usable run on disk of each
+    /// id in the plan's `depends_on`. A run that was cut short, or that was made with another CLI binary or data
+    /// directory, is not among them, but for a session that was resumed because there was no better one.
     pub runs: &'a BTreeMap<String, ProbeRun>,
     /// The probe tool names (`server::tools::expected_tools`), as `expected_tools` of the init gate.
     pub expected_tools: &'a [String],

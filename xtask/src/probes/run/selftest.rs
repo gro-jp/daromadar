@@ -504,7 +504,7 @@ pub fn run(
         "item (e) is read from the server log: the client only sees the connection it closed"
             .to_owned(),
     );
-    let server_log = server.log_since(mark)?;
+    let server_log = server.finish_log(mark)?;
     let total = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
     let capture = Capture {
         probe: probe.to_owned(),
@@ -526,6 +526,8 @@ pub fn run(
         spawned_at_ms: None,
         server_log,
         canaries: CanaryReport::default(),
+        incomplete: Vec::new(),
+        source: None,
     };
     Ok(VariantOutcome {
         capture,
@@ -534,6 +536,7 @@ pub fn run(
             notes,
             ..super::capture::VariantExtra::default()
         },
+        problems: Vec::new(),
     })
 }
 

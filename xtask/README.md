@@ -64,34 +64,72 @@ cargo xtask probes server                    # the probe MCP server alone, in th
 
 | argument | default | meaning |
 |---|---|---|
-| `--milestone <id>` | `P` | label the turns are counted under in `target/probes/turns.toml`: `P`, `M0` to `M8`, or a branch named in a registry entry's `consumers` |
+| `--milestone <id>` | `P` | label the turns are counted under in `<data>/probes/turns.toml`: `P`, `M0` to `M8`, or a branch named in a registry entry's `consumers` |
 | `--max-turns <n>` | 40 | cap for that label; a selection that would pass it exits 1 and spawns nothing |
-| `--data-dir <dir>` | `DAROMADAR_DATA_DIR`, `DAROMADAR_HOME`, else the OS default (spec 00 §11.6) | profiles are read by the CLI from `<data>/providers/<cli>/`; turn directories are `<data>/run/probe-<id>-<timestamp>/`. Refused: `..`, a symlink at the profile or run directory, anything that leads into `~/.claude`, `~/.codex` or `~/.gemini` |
+| `--data-dir <dir>` | `DAROMADAR_DATA_DIR`, `DAROMADAR_HOME`, else the OS default (spec 00 §11.6) | profiles are read by the CLI from `<data>/providers/<cli>/`; turn directories are `<data>/run/probe-<id>-<timestamp>/`. Refused: `..`, a symlink at the profile, run or ledger directory, anything that leads into `~/.claude`, `~/.codex` or `~/.gemini` (the entries of the profile that the CLI writes too), and anything that cannot be resolved |
 | `--cli-bin <file>` | `claude` on `PATH` | the binary to drive; a missing or non-executable file is an error, never a reason to look on `PATH` |
-| `--dry-run` | off | print only: nothing is spawned, written or counted, and the profile directory is not read |
+| `--dry-run` | off | print only: nothing is spawned, written or counted, and the profile directory is not read; the last line has the turns used so far, from the ledger |
 
-Files a run writes, all 0600 in 0700 directories and all git-ignored:
+Files a run writes, all 0600 in 0700 directories. Those under `target/` are git-ignored; `<data>` is the data directory:
 
 | path | content |
 |---|---|
-| `target/probes/raw/<id>/<timestamp>/<variant>/` | argv, environment, stdin, stdout, stderr, exit and timings, server-log slice, generated files (token replaced), canaries, `meta.toml`; the full layout is in `src/probes/run/capture.rs` |
+| `target/probes/raw/<id>/<timestamp>/<variant>/` | argv, environment, stdin, stdout, stderr, exit and timings, server-log slice, generated files (token replaced), canaries, `meta.toml`; the full layout is in `src/probes/run/capture.rs`. `exit.toml` is written last; its key `incomplete`, if present, lists what is missing |
 | `target/probes/raw/<id>/<timestamp>/verdict.toml` | the automatic check: `pass`, `fail` or `needs-human`, a one-line summary and the evidence |
-| `target/probes/server/server-<timestamp>.jsonl` | the probe server's request log (every credential-like value is `REDACTED`) |
-| `target/probes/server/server-<timestamp>.effects` | one line per `probe_effect` call |
-| `target/probes/turns.toml` | the turn ledger |
-| `target/probes/turns.lock`, `target/probes/turns.toml.lock` | one `probes run` at a time; one ledger writer at a time |
+| `target/probes/server/server-<timestamp>-<pid>.jsonl` | the probe server's request log (every credential-like value is `REDACTED`) |
+| `target/probes/server/server-<timestamp>-<pid>.effects` | one line per `probe_effect` call (credential-like values `REDACTED` too) |
+| `target/probes/run.lock` | one `probes run` of this worktree at a time, whatever its data directory |
+| `<data>/run/probe-<id>-<timestamp>/capture/<variant>/` | only if `target/` took no output any more: the capture that should be under `raw/` |
+| `<data>/probes/turns.toml` | the turn ledger: one for every worktree that uses this data directory, and `cargo clean` does not touch it |
+| `<data>/probes/turns.lock`, `<data>/probes/turns.toml.lock` | one `probes run` at a time; one ledger writer at a time |
 | `<data>/run/provider-claude.lock` | the profile lock (spec 05 §4.4), held exclusively during a run |
 
-A run stopped by Ctrl-C, SIGTERM or SIGHUP stops the CLI's process group, removes the token file and the canaries, keeps
-the capture so far and exits 130.
+A ledger at the old place, `target/probes/turns.toml`, is never ignored: `probes run` and its dry run refuse and say
+where to move it. A missing ledger is an empty one; an existing one without a count, or with a key that a ledger does
+not have, is an error.
+
+Nothing below `target/probes/raw/` is written to or read from through a symlink. What can keep a probe from running (a
+place for its captures, the canaries, a session to resume, a clock behind the newest run) is checked before its turns
+are counted.
+
+A run stopped by Ctrl-C, Ctrl-\, SIGTERM or SIGHUP stops the CLI's process group, removes the token file and the
+canaries, keeps the capture so far and exits 130. A process that the CLI put into a group of its own is not stopped. A
+file that took the place of a canary, or that was written to, is named and not deleted.
+
+Once a CLI was started, its capture is written even when something else fails: the token file cannot be removed, the
+server log cannot be read or lost a line, the probe server is gone, one of the raw files cannot be written, nobody reads
+the runner's output. The error is in the notes of `exit.toml` and fails the run afterwards. Nothing is written
+unscrubbed: a log entry that cannot be scrubbed is left out. A turn ends when the CLI exits, also when a process that it
+started keeps its stdout or stderr open. What is left of the CLI's process group is stopped, and what is still in the
+two pipes is read for up to 5 s each. Then the probe server is waited for (up to 30 s) until it has read and answered
+everything that the CLI sent, so that no request is missing from this capture or turns up in the next one.
+
+PC-7 and P-CL-10 resume PC-6's session: that of the newest run with a session id and a result, if possible one that
+ended well and is not `incomplete`. The other probes that read earlier captures read this command's run of a probe, or
+else the newest whole run on disk: one with every variant and nothing `incomplete`. Empty directories of failed runs are
+passed over, with a notice, and so are the runs of another CLI binary or another data directory. A missing session is
+refused before anything is spawned or counted. If PC-6 is in the same selection and fails, the probes that need it are
+left out without a turn, the others run, and the command exits 1.
+
+A verdict is `pass` or `fail` only on evidence of the probed fact. A login, plan-limit or API error, a CLI that did not
+start or was killed, an error of the probe server itself, a record with a gap (`incomplete`), another CLI version than
+the certified one, and the right fact with the wrong parameters (another size or duration than the prompt asked for,
+another number of calls, another session, a missing flag) give `needs-human`, with the reason in the summary. A `fail`
+survives only if `system/init`, a canary or the server log proves it by itself. `src/probes/checks/outside_tests.rs`
+holds the table of all checks and the exceptions.
 
 `probes server` in the foreground writes its bearer token to `--token-file` (0600, default
-`target/probes/server/token-<timestamp>-<pid>`) and never prints it. The file must not exist; it is removed when the server
-stops (Ctrl-C, SIGTERM, SIGHUP). `--log`, `--port` and `--allowed-origin` set the
-log file, the port on 127.0.0.1 (0 = any free port) and accepted `Origin` values (none by default). When a call is
+`target/probes/server/token-<timestamp>-<pid>`) and never prints it. The file must not exist; it is removed when the
+server stops (Ctrl-C, Ctrl-\, SIGTERM, SIGHUP). `--log`, `--port` and `--allowed-origin` set the log file, the port on
+127.0.0.1 (0 = any free port) and accepted `Origin` values (none by default). The token file, the log and the effect
+file next to the log (`<name>.effects` for `<name>.jsonl`, else `<log>.effects`) are checked before anything is created:
+they must be three files, and `..`, a path that cannot be resolved, a path that leads into `~/.claude`, `~/.codex` or
+`~/.gemini`, a vendor profile (`<data>/providers`), a vendor state file (`.claude.json`, `.credentials.json`,
+`auth.json`) and any path while `HOME` is not set are refused. An existing log is appended to if it is a regular file
+that is called `*.jsonl` or begins like a log, and that no other server has open; a symlink is refused. When a call is
 answered over SSE, the log entry holds the messages the tool handler sent, not the bytes on the wire: xtask has no
-stream crate to copy them from. For a tool the variant wants streamed, the entry also says how the server tried to open the
-stream (`sse`) and when the response head went out (`head_ms`).
+stream crate to copy them from. For a tool the variant wants streamed, the entry also says how the server tried to open
+the stream (`sse`) and when the response head went out (`head_ms`).
 
 The tests never start a vendor CLI. They use a fake spawner, or the script `testdata/probes-fake-cli/claude` with an
 explicit `--cli-bin`, a temporary data directory and a decoy `claude` on `PATH` that must not run
@@ -120,8 +158,9 @@ explicit `--cli-bin`, a temporary data directory and a decoy `claude` on `PATH` 
   `clippy.toml` and expects one `disallowed_methods` error per call.
 
 - `src/probes/`: `registry`, `markers` and `deps` (`probes list`); `server` (the probe MCP server; the only code that
-  uses rmcp and axum, spec 00 row 33); `recipes` (the vendor command lines of spec 05), `guard` (path checks), `canary`,
-  `quota` and `run` (the runner: process spawning, signals, captures, self-test); `checks` (one evaluator and one run plan per probe).
+  uses rmcp and axum, spec 00 row 33); `recipes` (the vendor command lines of spec 05), `guard` (path checks, and how a
+  file is opened without following a symlink), `canary`, `quota` and `run` (the runner: process spawning, signals,
+  captures, self-test); `checks` (one evaluator and one run plan per probe).
 
 Unit tests run with the fast tier: `cargo nextest run -p xtask --lib`; the slow ones with
 `cargo nextest run -p xtask --lib --profile slow`.

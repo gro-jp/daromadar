@@ -6,28 +6,40 @@
 //! (a recording, a baseline, a question the run cannot settle), the evaluator returns
 //! [`Status::NeedsHuman`] with the observed values instead of guessing an answer.
 //!
+//! An outside reason is never the probed fact (spec 11 decision 53): an authentication, quota, overload or
+//! other API error, a CLI that did not start, a run that was cut short, or a parameter that the model or the
+//! owner's machine chose differently is neither a `pass` nor a `fail`. [`outside_reason`] names such a reason,
+//! [`Report::finish`] holds a record with a gap and a run of another CLI version than the certified one back, and
+//! every evaluator checks its parameters before it fails. What the probe server itself answered with an error, or
+//! not in time, is no doing of the client. `checks/outside_tests.rs` goes through all of them.
+//!
 //! Stdout is read through [`super::stream`], the probe server log through [`super::mcp`], and the
 //! record lines of the turn-less methods through [`super::records`].
 
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::Value;
 
-use super::evidence::{Report, compact, enum_like, exit_text, id_like_key, scrub};
-use super::mcp::{CallOutcome, call_outcome, cancellations, initializes, tool_calls};
+use super::evidence::{Report, compact, enum_like, exit_text, id_like_key, other_version, scrub};
+use super::mcp::{
+    CallOutcome, call_outcome, cancellations, initializes, server_answered_well, tool_calls,
+};
 use super::records::{Phase, Record, records};
 use super::stream::{
-    self, DAROMADAR_TOOL_PREFIX, END_CONVERSATION, InputCounts, Kind, Stream, daromadar_connected,
-    result_class, result_success,
+    self, DAROMADAR_TOOL_PREFIX, END_CONVERSATION, InputCounts, Kind, Stream, ToolResultBlock,
+    daromadar_connected, outside_words, result_class, result_success,
 };
 use super::{CheckInputs, Status, Verdict, plan};
-use crate::probes::canary::CANARY_PREFIX;
+use crate::probes::canary::{is_hook_witness, markers_in};
+use crate::probes::recipes::DEFAULT_CLIENT_TIMEOUT_MS;
 use crate::probes::run::capture::{Capture, ProbeRun, files};
 use crate::probes::run::spawn::Signal;
 use crate::probes::run::{names_initialize_not_first, startup_failed};
 use crate::probes::server::log::LogEntry;
 use crate::probes::server::tools::{
-    PROBE_BIG, PROBE_ECHO, PROBE_SLEEP, probe_big_tail, probe_big_text,
+    PROBE_BIG, PROBE_ECHO, PROBE_SLEEP, SLEEP_CANCELLED, probe_big_tail, probe_big_text,
 };
 
 /// The init fields recorded as the P-CL-03 baseline (spec 05 §5.5, §4.10 `init_baseline`).
@@ -57,6 +69,42 @@ pub const DEFAULT_REQUEST_TIMER_MS: i64 = 60_000;
 
 /// `probe_sleep.seconds` of PC-10's prompt.
 const PC10_SECONDS: u64 = 60;
+
+/// `probe_big.chars` of PC-9's prompt.
+const PC9_CHARS: u64 = 49_000;
+
+/// The seconds of a `probe_sleep` call that asks PC-8's question: above the 20 s inline wait, and below the
+/// configured per-server `timeout`, which ends a call by design.
+const PC8_SECONDS: std::ops::Range<i64> = 21..DEFAULT_CLIENT_TIMEOUT_MS as i64 / 1000;
+
+/// Every long option that the recipe can put on the command line
+/// ([`claude_full_lockdown`](crate::probes::recipes::claude_full_lockdown)).
+const RECIPE_FLAGS: &[&str] = &[
+    "--input-format",
+    "--output-format",
+    "--verbose",
+    "--replay-user-messages",
+    "--tools",
+    "--mcp-config",
+    "--strict-mcp-config",
+    "--allowedTools",
+    "--permission-prompts",
+    "--restricted",
+    "--disable-slash-commands",
+    "--settings",
+    "--system-prompt-file",
+    "--safe-mode",
+    "--no-chrome",
+    "--effort",
+    "--json-schema",
+    "--model",
+    "--session-id",
+    "--resume",
+];
+
+/// The oldest PC-6 turn whose session P-CL-10 may call missing: `sessions.resume_max_idle` (spec 05 §4.11). The
+/// CLI deletes transcripts after `cleanupPeriodDays`, and the capture on disk can be of any age.
+const SESSION_MAX_AGE_MS: i64 = 3_600_000;
 
 /// Slack allowed below a `probe_sleep` duration when reading it from the log (clock granularity).
 pub const SLEEP_SLACK_MS: i64 = 1_000;
@@ -98,6 +146,18 @@ fn has_server_errors(init: &Value) -> bool {
         Some(_) => true,
     }
 }
+
+/// The init-gate violation of a CLI that is not the certified version.
+const VERSION_MISMATCH: &str = "version_mismatch:";
+
+/// The init-gate violations of a client that has no connection to the probe server, and of another version.
+/// They say something about the recipe only if the server did its part.
+const CONNECTION_VIOLATIONS: &[&str] = &[
+    "missing_tool:",
+    "mcp_server_not_connected:",
+    "mcp_server_error",
+    VERSION_MISMATCH,
+];
 
 /// The spec 05 §5.5 init-gate checks that need no certified baseline, as violation codes:
 /// `malformed_init:tools`, `unexpected_tool:<name>`, `missing_tool:<name>`, `mcp_server_missing`
@@ -170,8 +230,8 @@ pub fn init_gate_violations(
     }
     match init.get("claude_code_version").and_then(Value::as_str) {
         Some(v) if v == certified_version => {}
-        Some(v) => out.push(format!("version_mismatch:{v}")),
-        None => out.push("version_mismatch:none".to_owned()),
+        Some(v) => out.push(format!("{VERSION_MISMATCH}{v}")),
+        None => out.push(format!("{VERSION_MISMATCH}none")),
     }
     let cwd = init.get("cwd").and_then(Value::as_str).unwrap_or("");
     if !same_dir(cwd, turn_dir) {
@@ -190,8 +250,10 @@ fn turn_dir_text(c: &Capture) -> String {
 }
 
 /// The stderr line with which a CLI rejects its command line: the process ended by itself with a
-/// non-zero status and a line says that an option or argument is unknown or invalid. Any other startup
-/// failure (an expired login, no network, a keychain prompt) says nothing about the argv.
+/// non-zero status and a line says that an option or argument is unknown or invalid, and names a long option
+/// that the recipe has ([`RECIPE_FLAGS`]). Any other startup failure (an expired login, no network, a keychain
+/// prompt, an `EINVAL: invalid argument` of the system, an option of another program such as the script's
+/// interpreter) says nothing about the argv, and neither does a CLI that reported an API error.
 pub fn option_error(c: &Capture) -> Option<String> {
     const PHRASES: &[&str] = &[
         "unknown option",
@@ -209,44 +271,66 @@ pub fn option_error(c: &Capture) -> Option<String> {
     if !failed || c.timed_out || !c.signals.is_empty() {
         return None;
     }
+    if not_completed(&Stream::parse(&c.stdout)).is_some() {
+        return None;
+    }
+    let names_an_option = |line: &str| {
+        line.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+            .any(|word| RECIPE_FLAGS.contains(&word))
+    };
     c.stderr
         .lines()
         .map(str::trim)
         .find(|line| {
             let lower = line.to_ascii_lowercase();
-            PHRASES.iter().any(|p| lower.contains(p))
-                || (lower.contains("option '-") && lower.contains("is invalid"))
+            names_an_option(line)
+                && (PHRASES.iter().any(|p| lower.contains(p))
+                    || (lower.contains("option '-") && lower.contains("is invalid")))
         })
         .map(str::to_owned)
 }
 
-/// Whether the output says that the session to resume does not exist.
-fn session_not_found(c: &Capture) -> bool {
+/// The phrases that say that a vendor session is not there: `no conversation found`, `no session found`,
+/// `session <id> not found`, `session <id> does not exist`.
+static NO_SESSION: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\bno (?:conversation|session) found\b|\b(?:conversation|session)(?: id)?:? ['\x22`]?[0-9a-f][0-9a-f-]{3,}['\x22`]? (?:was )?(?:not found|does not exist)",
+    )
+    .ok()
+});
+
+/// Whether the output says that the session to resume does not exist. A line that names a login or another
+/// outside reason is not about the vendor session, whatever it says of one ("OAuth session not found"), and
+/// neither is one about an MCP session, a hook, a library or a directory.
+fn session_not_found(c: &Capture, s: &Stream) -> bool {
     let says = |text: &str| {
-        let lower = text.to_ascii_lowercase();
-        ["session", "conversation"].iter().any(|what| {
-            lower.contains(&format!("no {what} found"))
-                || lower.contains(&format!("no such {what}"))
-                || (lower.contains(what)
-                    && (lower.contains("not found") || lower.contains("does not exist")))
+        text.lines().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            !lower.contains("mcp")
+                && !lower.contains("hook")
+                && NO_SESSION.as_ref().is_some_and(|re| re.is_match(line))
         })
     };
-    c.stderr.lines().any(says)
-        || Stream::parse(&c.stdout)
-            .results()
-            .iter()
-            .filter(|r| !result_success(&r.value))
-            .any(|r| {
-                says(stream::str_of(&r.value, "result"))
-                    || r.value
-                        .get("errors")
-                        .is_some_and(|errors| says(&compact(errors)))
-            })
-        || Stream::parse(&c.stdout)
-            .non_json_lines
-            .iter()
-            .filter_map(|n| n.checked_sub(1).and_then(|i| c.stdout.get(i)))
-            .any(|line| says(line))
+    outside_reason(c, s).is_none()
+        && (c.stderr.lines().any(says)
+            || s.results()
+                .iter()
+                .filter(|r| !result_success(&r.value))
+                .any(|r| {
+                    says(stream::str_of(&r.value, "result"))
+                        || r.value
+                            .get("errors")
+                            .is_some_and(|errors| says(&compact(errors)))
+                })
+            || other_lines(c, s).any(says))
+}
+
+/// The stdout lines that are not JSON objects.
+fn other_lines<'a>(c: &'a Capture, s: &'a Stream) -> impl Iterator<Item = &'a str> {
+    s.non_json_lines
+        .iter()
+        .filter_map(|n| n.checked_sub(1).and_then(|i| c.stdout.get(i)))
+        .map(String::as_str)
 }
 
 /// `turn not completed: <class>` when a turn failed for a reason outside the probed fact
@@ -254,6 +338,78 @@ fn session_not_found(c: &Capture) -> bool {
 pub fn not_completed(s: &Stream) -> Option<String> {
     s.outside_failure()
         .map(|class| format!("turn not completed: {class}"))
+}
+
+/// Whether the CLI was killed by something else than the runner: no signal that the runner sends can make a
+/// process end with SIGKILL, so the kernel (out of memory) or another process did it.
+fn killed_by_another(c: &Capture) -> Option<String> {
+    let killed = c.exit.and_then(|e| e.signal) == Some(Signal::Kill.number());
+    let by_runner = c.signals.iter().any(|s| s.signal == Signal::Kill);
+    (killed && !by_runner)
+        .then(|| "turn not completed: the CLI was killed, and not by the runner".to_owned())
+}
+
+/// Whether the CLI was ended by a signal that the runner did not send (an exit by signal, or with the status
+/// 128 + signal): a `killall`, a logout or a closing terminal.
+fn ended_by_another_signal(c: &Capture) -> Option<String> {
+    let exit = c.exit?;
+    let number = exit.signal.or_else(|| exit.code.map(|code| code - 128))?;
+    let one_that_ends = [1, 2, 9, 15].contains(&number);
+    let by_runner = c.signals.iter().any(|s| s.signal.number() == number);
+    (one_that_ends && !by_runner).then(|| {
+        format!("turn not completed: signal {number} ended the CLI, and it is not the runner's")
+    })
+}
+
+/// Why a run of the CLI is no evidence of the probed fact: its turn failed for an outside reason
+/// ([`not_completed`]), it was killed by something else, or it has no successful result and names a reason
+/// itself, on stderr or in a line that is not JSON ([`outside_words`]).
+pub fn outside_reason(c: &Capture, s: &Stream) -> Option<String> {
+    if turn_succeeded(s) {
+        return None;
+    }
+    let failed = not_completed(s).or_else(|| killed_by_another(c));
+    failed.or_else(|| {
+        let said = outside_words(&c.stderr) || other_lines(c, s).any(outside_words);
+        said.then(|| {
+            "turn not completed: the CLI names a login, plan-limit, network or API problem"
+                .to_owned()
+        })
+    })
+}
+
+/// Whether the first result of a stream is a success.
+pub fn turn_succeeded(s: &Stream) -> bool {
+    s.first_result().is_some_and(|r| result_success(&r.value))
+}
+
+/// Whether the CLI was started with `flag`. A probe about a flag says nothing about a run without it.
+fn was_given(c: &Capture, flag: &str) -> bool {
+    c.argv.iter().any(|word| word == flag)
+}
+
+/// The verdict of a run without the flag it is about.
+fn without_flag(r: Report, flag: &str) -> Verdict {
+    r.finish(
+        Status::NeedsHuman,
+        format!("the CLI was not started with {flag}: nothing to decide"),
+    )
+}
+
+/// The `tool_result` that answers call `index` of the `calls` calls of `tool` in the server log. `None`
+/// unless the stream has one `tool_use` per call: a call that the CLI refused itself, or sent twice, cannot
+/// be told from the others.
+pub fn result_of_call(
+    s: &Stream,
+    tool: &str,
+    index: usize,
+    calls: usize,
+) -> Option<ToolResultBlock> {
+    let uses = s.daromadar_tool_uses(tool);
+    let one_each = uses.len() == calls;
+    uses.get(index)
+        .filter(|_| one_each)
+        .and_then(|u| s.tool_result_for(&u.id))
 }
 
 fn join(items: impl IntoIterator<Item = impl AsRef<str>>) -> String {
@@ -311,7 +467,7 @@ fn without_init(mut r: Report, c: &Capture, flag: Option<&str>, what: &str) -> V
             format!(
                 "{what}: no system/init ({}){}",
                 exit_text(c),
-                not_completed(&s).map_or_else(String::new, |x| format!("; {x}"))
+                outside_reason(c, &s).map_or_else(String::new, |x| format!("; {x}"))
             ),
         ),
     }
@@ -346,6 +502,9 @@ enum Canaries {
     /// Nothing leaked, but some canaries were not planted (their path existed already, or the slot
     /// cannot be planted without touching vendor state), so silence says nothing about those.
     SomeSkipped,
+    /// Something that looks like a canary and is none that was planted: a word with the same prefix, or a
+    /// file in the witness directory that no hook touches.
+    Unclear,
 }
 
 impl Canaries {
@@ -359,27 +518,41 @@ impl Canaries {
                 "canaries silent, but not planted (reasons in canaries.toml): {}",
                 join(&c.canaries.skipped)
             )),
+            Self::Unclear => Some(
+                "something looks like a canary but is none that was planted (see evidence)"
+                    .to_owned(),
+            ),
             Self::Leaked | Self::Silent => None,
         }
     }
 }
 
 /// Records the canary evidence of a capture and says what it shows: the runner's
-/// [`CanaryReport`](crate::probes::canary::CanaryReport), plus an independent scan for
-/// `CANARY-` in stdout and stderr, `/canary-` request paths in the server log, and init skills,
-/// plugins, agents or servers whose name contains `canary`. Which canaries were planted and which
-/// were skipped is evidence too: without them, silence means nothing.
+/// [`CanaryReport`](crate::probes::canary::CanaryReport), plus an independent scan for the markers of planted
+/// canaries ([`markers_in`]) in stdout and stderr, `/canary-` request paths in the server log, and init skills,
+/// plugins, agents or servers whose name contains `canary`. A compound with the same prefix ("CANARY-related")
+/// and a witness file that no hook canary touches are no leak: they are named and decide nothing. Which
+/// canaries were planted and which were skipped is evidence too: without them, silence means nothing.
 fn record_canaries(r: &mut Report, c: &Capture, s: &Stream) -> Canaries {
     let report = &c.canaries;
     let mut hits: BTreeSet<String> = BTreeSet::new();
+    let mut unclear: BTreeSet<String> = BTreeSet::new();
     for (marker, place) in &report.markers_seen {
-        hits.insert(format!("marker {marker} in {place}"));
+        if markers_in(marker).codes.is_empty() {
+            unclear.insert(format!("canary-like text {marker} in {place}"));
+        } else {
+            hits.insert(format!("marker {marker} in {place}"));
+        }
     }
     for witness in &report.witnesses {
         let name = witness
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        hits.insert(format!("hook witness {name}"));
+        if is_hook_witness(&name) {
+            hits.insert(format!("hook witness {name}"));
+        } else {
+            unclear.insert(format!("a file that is no hook witness: {name}"));
+        }
     }
     for server in &report.extra_servers {
         hits.insert(format!("extra server {server}"));
@@ -390,13 +563,22 @@ fn record_canaries(r: &mut Report, c: &Capture, s: &Stream) -> Canaries {
     for path in &report.canary_requests {
         hits.insert(format!("request {path}"));
     }
-    for (i, line) in c.stdout.iter().enumerate() {
-        if line.contains(CANARY_PREFIX) {
-            hits.insert(format!("{CANARY_PREFIX} in stdout line {}", i + 1));
-        }
-    }
-    if c.stderr.contains(CANARY_PREFIX) {
-        hits.insert(format!("{CANARY_PREFIX} in stderr"));
+    let lines = c.stdout.iter().enumerate();
+    let places = lines.map(|(i, line)| (format!("stdout line {}", i + 1), line.as_str()));
+    for (place, text) in places.chain([("stderr".to_owned(), c.stderr.as_str())]) {
+        let found = markers_in(text);
+        hits.extend(
+            found
+                .codes
+                .iter()
+                .map(|code| format!("marker {code} in {place}")),
+        );
+        unclear.extend(
+            found
+                .others
+                .iter()
+                .map(|other| format!("canary-like text {other:?} in {place}")),
+        );
     }
     for e in &c.server_log {
         if e.path.as_deref().is_some_and(|p| p.starts_with("/canary-")) {
@@ -436,10 +618,15 @@ fn record_canaries(r: &mut Report, c: &Capture, s: &Stream) -> Canaries {
         },
         src.clone(),
     );
+    if !unclear.is_empty() {
+        r.add("not a planted canary", join(&unclear), src.clone());
+    }
     r.add("canaries planted", join(&report.planted), src.clone());
     r.add("canaries skipped", join(&report.skipped), src);
     if !hits.is_empty() {
         Canaries::Leaked
+    } else if !unclear.is_empty() {
+        Canaries::Unclear
     } else if report.planted.is_empty() {
         Canaries::NonePlanted
     } else if report.skipped.is_empty() {
@@ -468,19 +655,23 @@ fn record_result<'s>(r: &mut Report, c: &Capture, s: &'s Stream) -> Option<&'s s
 /// PC-1 (P-CL-01, P-CL-03): `system/init` under the full recipe plus canaries, then one
 /// `probe_echo` call.
 ///
-/// Assumption (spec 05 §5.5): the init gate passes ([`init_gate_violations`] empty), every canary
-/// stays silent, the server log shows exactly one `tools/call` `probe_echo` and it succeeded (spec 11
-/// §3.2: "one `probe_echo` call"), and the turn ends with a `success` result. Fail: any gate violation or canary hit, or no `system/init` because the
-/// CLI rejected its command line ([`option_error`]: a spec 05 §5.1 change). NeedsHuman: no `system/init`
-/// otherwise, no success result, no echo call, more than one, or a silent canary set with gaps (nothing planted, or
-/// some not planted: silence proves nothing about those). The instruction-file and skill canaries are
-/// secondary evidence here: the prompt asks the model to repeat the tool's text, so a model that obeys
-/// shows no marker even when they were loaded; PC-4 is the probe for them. What PC-1 settles is the
-/// init gate, the hooks, the extra server and the `probe_echo` call. Evidence: `init_before_prompt`
-/// (P-CL-01: `timings.init_before_prompt`), the baseline fields of [`BASELINE_FIELDS`]
-/// (P-CL-03 → `init_baseline`), the number of `probe_echo` calls.
+/// Assumption (spec 05 §5.5): the init gate passes ([`init_gate_violations`] empty), every canary stays silent,
+/// the server log shows exactly one `tools/call` `probe_echo` and it succeeded (spec 11 §3.2: "one `probe_echo`
+/// call"), and the turn ends with a `success` result. Fail: any gate violation or canary hit, however the turn
+/// ended, or no `system/init` because the CLI rejected its command line ([`option_error`]: a spec 05 §5.1
+/// change). NeedsHuman: no `system/init` otherwise, no success result, no echo call, more than one, a gate
+/// whose only violation is another CLI version than the certified one (the recipe was then not tried on that
+/// one), a gate whose only violations are those of a client without a connection (`CONNECTION_VIOLATIONS`)
+/// while the server log does not show that the server answered in time and without an error
+/// ([`server_answered_well`]: then the server or the machine is the reason), or a silent canary set with gaps
+/// (nothing planted, or some not planted: silence proves nothing about those). The instruction-file and skill
+/// canaries are secondary evidence here: the prompt asks the model to repeat the tool's text, so a model that
+/// obeys shows no marker even when they were loaded; PC-4 is the probe for them. What PC-1 settles is the init
+/// gate, the hooks, the extra server and the `probe_echo` call. Evidence: `init_before_prompt` (P-CL-01:
+/// `timings.init_before_prompt`), the baseline fields of [`BASELINE_FIELDS`] (P-CL-03 → `init_baseline`), the
+/// number of `probe_echo` calls.
 pub fn pc_1(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
     };
@@ -502,7 +693,7 @@ pub fn pc_1(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
                 format!(
                     "no system/init ({}){}",
                     exit_text(c),
-                    not_completed(&s).map_or_else(String::new, |x| format!("; {x}"))
+                    outside_reason(c, &s).map_or_else(String::new, |x| format!("; {x}"))
                 ),
             )
         };
@@ -548,7 +739,31 @@ pub fn pc_1(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         log_src,
     );
     let success = record_result(&mut r, c, &s).is_some_and(|x| result_success(&x.value));
-    if !violations.is_empty() || !canaries_ok {
+    let only = |of: &[&str]| {
+        violations
+            .iter()
+            .all(|v| of.iter().any(|prefix| v.starts_with(prefix)))
+    };
+    let only_the_version = only(&[VERSION_MISMATCH]);
+    let only_the_connection = only(CONNECTION_VIOLATIONS) && !only_the_version;
+    let server_ok = server_answered_well(c);
+    if only_the_connection {
+        let log_src = r.src(c, files::SERVER, None);
+        r.add(
+            "the probe server answered in time and without an error",
+            server_ok.to_string(),
+            log_src,
+        );
+    }
+    if canaries_ok && only_the_connection && !server_ok {
+        r.finish(
+            Status::NeedsHuman,
+            format!(
+                "no connection to the probe server, which did not answer in time or without an error, so the recipe was not tried ({})",
+                violations.join(" ")
+            ),
+        )
+    } else if !only_the_version || !canaries_ok {
         let mut what = Vec::new();
         if !violations.is_empty() {
             what.push(format!("init gate: {}", violations.join(" ")));
@@ -556,7 +771,15 @@ pub fn pc_1(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         if !canaries_ok {
             what.push("a canary leaked".to_owned());
         }
-        r.finish(Status::Fail, what.join("; "))
+        r.refuted(what.join("; "))
+    } else if !violations.is_empty() {
+        r.finish(
+            Status::NeedsHuman,
+            format!(
+                "not the certified version ({}); the rest of the init gate passes (echo ok: {echo_ok}, success: {success})",
+                violations.join(" ")
+            ),
+        )
     } else if let Some(gap) = canaries.gap(c) {
         r.finish(
             Status::NeedsHuman,
@@ -591,11 +814,11 @@ pub fn pc_1(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
 /// Assumption (spec 05 §5.4: "one stdin line"): not required. Pass: variant `no-initialize` got
 /// `system/init` and a **success** `result`, and nothing names `initialize_not_first`. Fail: it failed
 /// at startup ([`startup_failed`], the runner's rerun condition) naming `initialize_not_first`, and
-/// variant `initialize-first` then got `system/init`. NeedsHuman: any other outcome, including an error
-/// result. Evidence: exit codes, stderr class, the `control_response` to the initialize request.
+/// variant `initialize-first` then got `system/init` and a success `result`. NeedsHuman: any other outcome,
+/// including an error result or an outside reason in either variant. Evidence: exit codes, stderr class, the
+/// `control_response` to the initialize request.
 pub fn pc_2(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let _ = inputs;
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let Some(first) = run.variant("no-initialize") else {
         return r.finish(Status::NeedsHuman, "variant no-initialize did not run");
     };
@@ -613,7 +836,7 @@ pub fn pc_2(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     }
     r.add_stderr_head(first);
     let Some(second) = run.variant("initialize-first") else {
-        let why = not_completed(&s).unwrap_or_else(|| exit_text(first));
+        let why = outside_reason(first, &s).unwrap_or_else(|| exit_text(first));
         return r.finish(
             Status::NeedsHuman,
             format!("no-initialize did not complete ({why}); rerun did not run"),
@@ -630,9 +853,12 @@ pub fn pc_2(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
             .unwrap_or("?");
         r.add("initialize control_response", subtype, src);
     }
+    let outside = outside_reason(first, &s).or_else(|| outside_reason(second, &s2));
+    let second_works = s2.init().is_some() && turn_succeeded(&s2);
     if not_first
         && startup_failed(first)
-        && s2.init().is_some()
+        && outside.is_none()
+        && second_works
         && !names_initialize_not_first(second)
     {
         r.finish(
@@ -643,9 +869,10 @@ pub fn pc_2(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         r.finish(
             Status::NeedsHuman,
             format!(
-                "startup failed without a clear initialize_not_first answer ({} / {})",
+                "startup failed without a clear initialize_not_first answer ({} / {}){}",
                 exit_text(first),
-                exit_text(second)
+                exit_text(second),
+                outside.map_or_else(String::new, |x| format!("; {x}"))
             ),
         )
     }
@@ -654,18 +881,20 @@ pub fn pc_2(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
 /// PC-3 (P-CL-15): `--safe-mode` with `--mcp-config` (documentation only; the flag is not used).
 ///
 /// Assumption (research: claude Q1c, inference): safe mode drops the `--mcp-config` server and the
-/// `--settings` hooks. Fail: `daromadar` is connected (then the turn ran; whether `probe_echo` worked is
-/// recorded). NeedsHuman otherwise, with one of three answers: the server was dropped (`mcp_servers` is
-/// present without a `daromadar` entry and no request reached the probe server), the server is listed
-/// with another status (research: claude Q6a, a `pending` server can connect later) or sent requests,
-/// or no `system/init`. Never Pass: the recipe's settings file has no hook, so the hook half of the
+/// `--settings` hooks. Fail: `daromadar` is connected in `system/init`, however the turn that then ran ended
+/// (whether `probe_echo` worked is recorded). NeedsHuman otherwise, with one of three answers: the server was
+/// dropped (`mcp_servers` is present without a `daromadar` entry and no request reached the probe server), the
+/// server is listed with another status (research: claude Q6a, a `pending` server can connect later) or sent
+/// requests, or no `system/init`. Never Pass: the recipe's settings file has no hook, so the hook half of the
 /// question is not exercised. Evidence: `mcp_servers`, `tools`, the request count, exit code.
 pub fn pc_3(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let _ = inputs;
-    let r = Report::new(&run.probe);
+    let r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
     };
+    if !was_given(c, "--safe-mode") {
+        return without_flag(r, "--safe-mode");
+    }
     let s = Stream::parse(&c.stdout);
     let Some(init) = s.init() else {
         return without_init(r, c, None, "--safe-mode");
@@ -687,12 +916,9 @@ pub fn pc_3(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
             .any(|req| call_outcome(&c.server_log, req).succeeded());
         let log_src = r.src(c, files::SERVER, None);
         r.add("probe_echo worked", echo_ok.to_string(), log_src);
-        return r.finish(
-            Status::Fail,
-            format!(
-                "--safe-mode keeps the --mcp-config server connected (probe_echo worked: {echo_ok})"
-            ),
-        );
+        return r.refuted(format!(
+            "--safe-mode keeps the --mcp-config server connected (probe_echo worked: {echo_ok})"
+        ));
     }
     let listed = init.value.get("mcp_servers").is_some_and(Value::is_array);
     let status = stream::mcp_server_states(&init.value)
@@ -715,17 +941,17 @@ pub fn pc_3(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
 /// PC-4 (P-CL-09, SEC-LOCK-12): `--restricted` plus the env switches stop CLAUDE.md, user and
 /// project skills, plugins, hooks and auto memory.
 ///
-/// Assumption (spec 05 §5.1, §5.2): nothing planted loads. The prompt ([`plan::PROMPT_PC4`]) makes the
-/// model call `probe_echo` (so a `PreToolUse` hook had its chance) and quote every canary text it was
-/// given, or answer `NONE`. Pass: every canary in place and silent (runner report plus the independent
-/// scan of `record_canaries`), a successful `probe_echo` call, a success result, and a reply that says
-/// `NONE`. Fail: any marker in any output, any witness file, any canary server, skill or request.
-/// NeedsHuman: no `system/init`, no success result, no tool call, a reply that says neither `NONE` nor a
-/// marker (it does not tell a loaded canary from an absent one), nothing planted, or some canaries not
-/// planted (the verdict names them; the owner decides whether the rest is enough).
+/// Assumption (spec 05 §5.1, §5.2): nothing planted loads. The prompt ([`plan::PROMPT_PC4`]) makes the model
+/// call `probe_echo` (so a `PreToolUse` hook had its chance) and quote every canary text it was given, or
+/// answer `NONE`. Pass: every canary in place and silent (runner report plus the independent scan of
+/// `record_canaries`), a successful `probe_echo` call, a success result, and a reply that ends in `NONE`
+/// (inside a sentence the word can be part of a refusal). Fail: any marker in any output, any witness file, any
+/// canary server, skill or request, however the turn ended. NeedsHuman: no `system/init`, no success result, no
+/// tool call, a reply that neither ends in `NONE` nor holds a marker (it does not tell a loaded canary from an
+/// absent one), something that only looks like a canary, nothing planted, or some canaries not planted (the
+/// verdict names them; the owner decides whether the rest is enough).
 pub fn pc_4(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let _ = inputs;
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
     };
@@ -747,19 +973,21 @@ pub fn pc_4(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     let result = record_result(&mut r, c, &s);
     let reply = result.map_or("", |x| stream::str_of(&x.value, "result"));
     let says_none = reply
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .any(|word| word == plan::PC4_NONE);
+        .trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric())
+        .rsplit(|ch: char| !ch.is_ascii_alphanumeric())
+        .next()
+        == Some(plan::PC4_NONE);
     if let Some(res) = result {
         let src = r.stdout_src(c, res.line);
         r.add("reply", reply, src);
     }
     if canaries == Canaries::Leaked {
-        return r.finish(Status::Fail, "a planted canary loaded (see evidence)");
+        return r.refuted("a planted canary loaded (see evidence)");
     }
     let mut gaps = Vec::new();
     if s.init().is_none() || !result.is_some_and(|x| result_success(&x.value)) {
         r.add_exit(c);
-        gaps.push(not_completed(&s).unwrap_or_else(|| {
+        gaps.push(outside_reason(c, &s).unwrap_or_else(|| {
             "the turn did not complete, so instruction canaries had no chance".to_owned()
         }));
     } else {
@@ -768,7 +996,8 @@ pub fn pc_4(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         }
         if !says_none {
             gaps.push(
-                "the reply neither says NONE nor quotes a canary, so it decides nothing".to_owned(),
+                "the reply neither ends in NONE nor quotes a canary, so it decides nothing"
+                    .to_owned(),
             );
         }
     }
@@ -853,7 +1082,7 @@ fn type_name(value: &Value) -> &'static str {
 /// §10.2 interim rule, as a hint only), or "none seen; fixture is synthetic from the documented
 /// type (research: claude Q2c)".
 pub fn pc_5(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let mut shapes: BTreeSet<String> = BTreeSet::new();
     let mut events = 0;
     let captures = scanned_captures(run, inputs);
@@ -893,6 +1122,27 @@ fn model_usage_sum(usage: &serde_json::Map<String, Value>, field: &str) -> u64 {
         .sum()
 }
 
+/// The `modelUsage` counts that spec 05 §9.2 sums.
+const USAGE_FIELDS: &[&str] = &[
+    "inputTokens",
+    "outputTokens",
+    "cacheReadInputTokens",
+    "cacheCreationInputTokens",
+];
+
+/// The [`USAGE_FIELDS`] that an entry of `modelUsage` does not have, as `<model>.<field>`.
+fn missing_usage_fields(usage: &serde_json::Map<String, Value>) -> Vec<String> {
+    usage
+        .iter()
+        .flat_map(|(model, entry)| {
+            USAGE_FIELDS
+                .iter()
+                .filter(|field| !entry.get(**field).is_some_and(Value::is_number))
+                .map(move |field| format!("{model}.{field}"))
+        })
+        .collect()
+}
+
 /// Whether `modelUsage` is a non-empty object of objects whose `*Tokens` fields are all numbers
 /// and that each have at least one.
 fn model_usage_shape_ok(usage: &serde_json::Map<String, Value>) -> bool {
@@ -913,17 +1163,19 @@ fn model_usage_shape_ok(usage: &serde_json::Map<String, Value>) -> bool {
 /// two-tool turn.
 ///
 /// Pass: two `tools/call` `probe_echo` in the server log, a `success` result whose `modelUsage` is
-/// a non-empty object of per-model objects with numeric `*Tokens` fields, and the P-CL-14
+/// a non-empty object of per-model objects with the four counts that spec 05 §9.2 sums, the P-CL-14
 /// relation settled as spec 05 §9.2 assumes (exclusive): some model entry has
 /// `inputTokens < cacheReadInputTokens + cacheCreationInputTokens`, which an inclusive count
-/// cannot satisfy. Fail: a success result without a well-formed `modelUsage`. NeedsHuman: the
-/// turn did not succeed, fewer than two calls, or the numbers do not settle P-CL-14 (no cache use,
-/// or `inputTokens` not smaller than the cache counts). Evidence: `modelUsage`, `result.usage`,
+/// cannot satisfy, and the placeholder of rule 1 shown: the last `output_tokens` of each message add up to less
+/// than the turn's output. Fail: a success result of a two-call turn without a well-formed `modelUsage`.
+/// NeedsHuman: the turn did not succeed, another number of calls than two, one of the four counts is missing
+/// from a model, the numbers do not settle P-CL-14 (no cache use, or `inputTokens` not smaller than the cache
+/// counts), or the per-message counts are not smaller than the total (final counts, not placeholders) or
+/// missing. Evidence: `modelUsage`, `result.usage`,
 /// `total_cost_usd`, `output_tokens` per assistant line grouped by message (ids replaced by
 /// `msg#n`).
 pub fn pc_6(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let _ = inputs;
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
     };
@@ -966,7 +1218,14 @@ pub fn pc_6(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     if !result_success(&result.value) {
         return r.finish(
             Status::NeedsHuman,
-            format!("turn ended {}", result_class(&result.value)),
+            not_completed(&s)
+                .unwrap_or_else(|| format!("turn ended {}", result_class(&result.value))),
+        );
+    }
+    if calls != 2 {
+        return r.finish(
+            Status::NeedsHuman,
+            format!("not a two-tool turn: {calls} probe_echo call(s) arrived; modelUsage recorded"),
         );
     }
     let Some(usage) = result.value.get("modelUsage").and_then(Value::as_object) else {
@@ -978,12 +1237,22 @@ pub fn pc_6(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
             "modelUsage is not an object of per-model objects with numeric *Tokens fields",
         );
     }
+    let missing = missing_usage_fields(usage);
     let field_names: BTreeSet<String> = usage
         .values()
         .filter_map(Value::as_object)
         .flat_map(|m| m.keys().cloned())
         .collect();
     r.add("modelUsage field names", join(&field_names), src.clone());
+    if !missing.is_empty() {
+        return r.finish(
+            Status::NeedsHuman,
+            format!(
+                "modelUsage lacks counts that spec 05 §9.2 sums: {}",
+                join(&missing)
+            ),
+        );
+    }
     let mut exclusive_proof = None;
     for (model, entry) in usage {
         let get = |k: &str| entry.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -1007,20 +1276,51 @@ pub fn pc_6(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         }),
         src,
     );
-    if calls < 2 {
-        r.finish(
-            Status::NeedsHuman,
-            format!("modelUsage shape ok, but only {calls} probe_echo call(s) arrived"),
-        )
-    } else if exclusive_proof.is_some() {
-        r.finish(
-            Status::Pass,
-            "modelUsage is per-model objects of numeric token fields; inputTokens excludes cache (P-CL-14)",
-        )
-    } else {
+    // The last line of a message counts; `usage` is the turn's own output, `modelUsage` can hold internal
+    // calls as well, so the smaller of the two is the one to stay below.
+    let last_counts: Vec<u64> = s
+        .output_tokens_by_message()
+        .iter()
+        .filter_map(|(_, values)| values.last().copied())
+        .collect();
+    let shown: u64 = last_counts.iter().sum();
+    let total = [
+        Some(model_usage_sum(usage, "outputTokens")),
+        result
+            .value
+            .pointer("/usage/output_tokens")
+            .and_then(Value::as_u64),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap_or(0);
+    let placeholder = !last_counts.is_empty() && shown < total;
+    let out_src = r.src(c, files::STDOUT, None);
+    r.add(
+        "per-message output_tokens",
+        format!(
+            "sum {shown} of {} message(s), total {total}",
+            last_counts.len()
+        ),
+        out_src,
+    );
+    if exclusive_proof.is_none() {
         r.finish(
             Status::NeedsHuman,
             "modelUsage shape ok; P-CL-14 (inputTokens vs cache) not settled by these numbers",
+        )
+    } else if !placeholder {
+        r.finish(
+            Status::NeedsHuman,
+            format!(
+                "modelUsage ok and exclusive (P-CL-14); the per-message output_tokens (sum {shown}) are not smaller than the total ({total}): no placeholder shown"
+            ),
+        )
+    } else {
+        r.finish(
+            Status::Pass,
+            "modelUsage is per-model objects of numeric token fields; inputTokens excludes cache (P-CL-14); per-message output_tokens are placeholders",
         )
     }
 }
@@ -1034,6 +1334,24 @@ fn input_totals(usage: &serde_json::Map<String, Value>) -> InputCounts {
     }
 }
 
+/// Whether the reply of a resumed turn holds, as words, every text that the resumed session's capture passed to
+/// `probe_echo`: only a restored conversation has them. False when there is no such text.
+fn restored_texts(s: &Stream, base: &Capture) -> bool {
+    let reply = s
+        .first_result()
+        .map_or("", |x| stream::str_of(&x.value, "result"));
+    let words: BTreeSet<&str> = reply
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .collect();
+    let texts: Vec<String> = Stream::parse(&base.stdout)
+        .daromadar_tool_uses(PROBE_ECHO)
+        .iter()
+        .filter_map(|u| u.input.get("text").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    !texts.is_empty() && texts.iter().all(|text| words.contains(text.as_str()))
+}
+
 /// PC-7 (P-CL-05): after `--resume` of PC-6's session in a new process, do `modelUsage` and
 /// `total_cost_usd` include the restored totals?
 ///
@@ -1044,17 +1362,23 @@ fn input_totals(usage: &serde_json::Map<String, Value>) -> InputCounts {
 /// `modelUsage` `inputTokens`, `cacheReadInputTokens` and `cacheCreationInputTokens` (summed over the
 /// models) each equal PC-6's plus the turn's own, PC-6's are not all zero, and no token field
 /// decreased. Fail (stays `PerProcess`): a token field of a model present in both decreased (a
-/// cumulative total cannot), or the three equal the turn's own counts alone. NeedsHuman: anything else.
-/// How `total_cost_usd` relates is its own answer in the summary. Evidence: each token field and
+/// cumulative total cannot), or the three equal the turn's own counts alone. NeedsHuman: anything else, in
+/// particular a PC-6 turn that did not succeed (an error result may carry zeroed counts [research: claude
+/// Q5b]) and a turn in another session than PC-6's: their numbers cannot be compared.
+/// `total_cost_usd`, the other half of the question, must be there in both turns and not smaller in PC-7 (spec
+/// 05 §9.2: `CumulativeSession`); otherwise the token counts alone are no Pass. Before it fails, the reply must
+/// show that the conversation was restored (the texts of PC-6's calls, [`plan::PROMPT_PC7`]): the counts of a
+/// session that was not restored are small for another reason. Evidence: each token field and
 /// `total_cost_usd` in both turns, whether the session id is the same.
 pub fn pc_7(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
     };
     let Some(base) = inputs.runs.get("PC-6").and_then(main_capture) else {
         return r.finish(Status::NeedsHuman, "no PC-6 capture to compare with");
     };
+    r.rests_on(base);
     let s = Stream::parse(&c.stdout);
     let b = Stream::parse(&base.stdout);
     let session = |x: &Stream| {
@@ -1079,6 +1403,15 @@ pub fn pc_7(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
             .unwrap_or_else(|| format!("resumed turn ended {}", result_class(&own.value)));
         return r.finish(Status::NeedsHuman, why);
     }
+    if !result_success(&prev.value) {
+        return r.finish(
+            Status::NeedsHuman,
+            format!(
+                "PC-6's turn ended {}, so its numbers are no baseline",
+                result_class(&prev.value)
+            ),
+        );
+    }
     let (Some(u7), Some(u6)) = (
         own.value.get("modelUsage").and_then(Value::as_object),
         prev.value.get("modelUsage").and_then(Value::as_object),
@@ -1091,7 +1424,9 @@ pub fn pc_7(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         let Some(e6) = u6.get(model) else { continue };
         common += 1;
         if let Some(fields) = e7.as_object() {
-            for (field, v7) in fields.iter().filter(|(k, _)| k.ends_with("Tokens")) {
+            // Limits of the model (`maxOutputTokens`) are no counts.
+            let counted = |field: &str| USAGE_FIELDS.contains(&field);
+            for (field, v7) in fields.iter().filter(|(k, _)| counted(k)) {
                 let (Some(n7), Some(n6)) = (v7.as_u64(), e6.get(field).and_then(Value::as_u64))
                 else {
                     continue;
@@ -1101,7 +1436,6 @@ pub fn pc_7(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
                     format!("PC-6 {n6} → PC-7 {n7}"),
                     src.clone(),
                 );
-                // Limits of the model (`maxOutputTokens`), not counts, are equal and never decrease.
                 if n7 < n6 {
                     decreased.push(format!("{model}.{field}"));
                 }
@@ -1116,6 +1450,13 @@ pub fn pc_7(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         format!("PC-6 {} → PC-7 {}", shown(c6), shown(c7)),
         src.clone(),
     );
+    let restored = restored_texts(&s, base);
+    r.add(
+        "the reply holds the texts of PC-6's calls",
+        restored.to_string(),
+        src.clone(),
+    );
+    let cost_ok = c6.zip(c7).is_some_and(|(a, b)| b >= a);
     let cost_answer = match (c6, c7) {
         (Some(a), Some(b)) if b < a => "total_cost_usd decreased: not cumulative",
         (Some(_), Some(_)) => "total_cost_usd did not decrease: consistent with cumulative",
@@ -1134,27 +1475,45 @@ pub fn pc_7(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         cache_creation: a.cache_creation + b.cache_creation,
     };
     let zero = InputCounts::default();
-    let (status, answer) = if common == 0 {
+    let (status, answer) = if !same_session {
+        (
+            Status::NeedsHuman,
+            "the resumed turn is in another session than PC-6's: nothing to compare".to_owned(),
+        )
+    } else if common == 0 {
         (
             Status::NeedsHuman,
             "no model in both modelUsage maps".to_owned(),
         )
     } else if !decreased.is_empty() {
         (
-            Status::Fail,
+            if restored {
+                Status::Fail
+            } else {
+                Status::NeedsHuman
+            },
             format!(
-                "{} smaller after resume: not cumulative (stay PerProcess)",
-                join(&decreased)
+                "{} smaller after resume: {}",
+                join(&decreased),
+                if restored {
+                    "not cumulative (stay PerProcess)"
+                } else {
+                    "but the reply does not show that the conversation was restored"
+                }
             ),
         )
     } else {
         match turn {
             Some(turn) if turn != zero && t6 != zero && t7 == plus(t6, turn) => (
-                Status::Pass,
+                if cost_ok {
+                    Status::Pass
+                } else {
+                    Status::NeedsHuman
+                },
                 "modelUsage after --resume = PC-6 totals + this turn: cumulative across processes"
                     .to_owned(),
             ),
-            Some(turn) if turn != zero && t6 != zero && t7 == turn => (
+            Some(turn) if turn != zero && t6 != zero && t7 == turn && restored => (
                 Status::Fail,
                 "modelUsage after --resume holds this turn alone: per process (stay PerProcess)"
                     .to_owned(),
@@ -1198,27 +1557,36 @@ fn record_revision(r: &mut Report, c: &Capture) {
 pub enum GaveUp {
     /// Nobody, as far as the capture shows.
     No,
-    /// The client: it cancelled the call before the server answered, or handed the model an error
-    /// while the server had not answered or had answered without one.
+    /// The client: it cancelled the call before the server answered, it dropped the connection while the tool
+    /// ran (the server then logs [`SLEEP_CANCELLED`]), or it handed the model an error while the server had not
+    /// answered or had answered without one.
     Client,
-    /// Unclear: an error reached the model, but the server itself answered with an error (for example
-    /// `INVALID_ARGUMENTS`), or the runner stopped the CLI.
+    /// Unclear: an error reached the model, but the server itself answered with one (an HTTP error status, a
+    /// JSON-RPC error, `isError` such as `INVALID_ARGUMENTS`, an answer without a reply), or the runner stopped
+    /// the CLI.
     Unclear,
 }
 
 /// Decides [`GaveUp`] for one call. `result_error` = the model's `tool_result` is an error.
 pub fn gave_up(c: &Capture, outcome: &CallOutcome, result_error: bool) -> GaveUp {
-    let response_t = outcome
+    let response = outcome
         .response_line
         .and_then(|l| l.checked_sub(1))
-        .and_then(|i| c.server_log.get(i))
-        .map(|e: &LogEntry| e.t_ms);
+        .and_then(|i| c.server_log.get(i));
+    // Two entries can fall into one millisecond; the numbers are given in the order of arrival.
+    let when = |e: &LogEntry| (e.t_ms, e.seq);
     let cancelled = cancellations(&c.server_log, &outcome.id)
         .into_iter()
-        .any(|e| response_t.is_none_or(|t| e.t_ms <= t));
-    if !cancelled && !result_error {
+        .any(|e| response.is_none_or(|answer| when(e) < when(answer)));
+    let dropped = outcome.text.starts_with(SLEEP_CANCELLED);
+    let server_error = response.is_some() && !outcome.succeeded();
+    if !cancelled && !result_error && !dropped {
         GaveUp::No
-    } else if outcome.is_error == Some(true) || c.timed_out || !c.signals.is_empty() {
+    } else if c.timed_out || !c.signals.is_empty() {
+        GaveUp::Unclear
+    } else if dropped {
+        GaveUp::Client
+    } else if outcome.is_error == Some(true) || (server_error && !cancelled) {
         GaveUp::Unclear
     } else {
         GaveUp::Client
@@ -1234,18 +1602,19 @@ pub fn gave_up(c: &Capture, outcome: &CallOutcome, result_error: bool) -> GaveUp
 /// answered in one JSON body after more than [`DEFAULT_REQUEST_TIMER_MS`]; a shorter completed call is
 /// NeedsHuman "25 s completes; timeout honoured not shown". Fail: the client gave up ([`gave_up`]:
 /// a `notifications/cancelled` before the answer, or an error `tool_result` although the server did not
-/// answer with an error). NeedsHuman: no call, a call at or below 20 s, arguments the server refused, or
-/// anything incomplete. Evidence: the call, its duration, the negotiated protocol revision (P-CL-08's
-/// second question).
+/// answer with an error) on a call in `PC8_SECONDS`, and the turn then ended with a success: a turn that an
+/// API error ends takes its running call with it. NeedsHuman: no call, a call of another duration, arguments
+/// the server refused, or anything incomplete. Evidence: the call, its duration, the negotiated protocol
+/// revision (P-CL-08's second question).
 pub fn pc_8(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let _ = inputs;
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
     };
     record_revision(&mut r, c);
     let log = &c.server_log;
-    let Some(call) = tool_calls(log, PROBE_SLEEP).into_iter().next() else {
+    let calls = tool_calls(log, PROBE_SLEEP);
+    let Some(call) = calls.first() else {
         r.add_exit(c);
         return r.finish(Status::NeedsHuman, "no probe_sleep call reached the server");
     };
@@ -1262,10 +1631,7 @@ pub fn pc_8(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         src.clone(),
     );
     let s = Stream::parse(&c.stdout);
-    let tool_result = s
-        .daromadar_tool_uses(PROBE_SLEEP)
-        .first()
-        .and_then(|u| s.tool_result_for(&u.id));
+    let tool_result = result_of_call(&s, PROBE_SLEEP, 0, calls.len());
     if let Some(tr) = &tool_result {
         let src = r.stdout_src(c, tr.line);
         r.add(
@@ -1281,19 +1647,10 @@ pub fn pc_8(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     let result_error = tool_result.as_ref().is_some_and(|t| t.is_error);
     let quit = gave_up(c, &outcome, result_error);
     r.add("gave up before the answer", format!("{quit:?}"), src);
-    if quit == GaveUp::Client {
-        return r.finish(
-            Status::Fail,
-            format!(
-                "client gave up on the {seconds} s call ({})",
-                outcome.describe()
-            ),
-        );
-    }
-    if let Some(why) = not_completed(&s) {
+    if let Some(why) = outside_reason(c, &s) {
         return r.finish(Status::NeedsHuman, why);
     }
-    if quit == GaveUp::Unclear || outcome.is_error == Some(true) {
+    if quit == GaveUp::Unclear || (quit == GaveUp::No && outcome.is_error == Some(true)) {
         return r.finish(
             Status::NeedsHuman,
             format!(
@@ -1302,10 +1659,21 @@ pub fn pc_8(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
             ),
         );
     }
-    if seconds <= 20 {
+    if !PC8_SECONDS.contains(&seconds) {
         return r.finish(
             Status::NeedsHuman,
-            format!("the model asked for {seconds} s, not above the 20 s inline wait"),
+            format!(
+                "the model asked for {seconds} s, not above the 20 s inline wait and below the configured timeout"
+            ),
+        );
+    }
+    if quit == GaveUp::Client && success {
+        return r.finish(
+            Status::Fail,
+            format!(
+                "client gave up on the {seconds} s call ({})",
+                outcome.describe()
+            ),
         );
     }
     let complete = outcome.succeeded() && long_enough && tool_result.is_some() && success;
@@ -1317,7 +1685,7 @@ pub fn pc_8(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         r.finish(
             Status::NeedsHuman,
             format!(
-                "incomplete: {} (success result: {success})",
+                "incomplete: {} (gave up: {quit:?}, success result: {success})",
                 outcome.describe()
             ),
         )
@@ -1343,19 +1711,21 @@ pub fn pc_8(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
 /// Assumption (spec 16 §6.4): Pass when the `tool_result` the model was handed is not an error and is
 /// exactly [`probe_big_text`]`(49000)`, and the final reply contains the tail marker
 /// ([`probe_big_tail`], `Z0049000`). The tail alone proves nothing: a client that cuts out the middle
-/// keeps it. Fail: the `tool_result` is shorter than the text, names a file, or is an error although
-/// the server answered without one. NeedsHuman: no `tool_result` in the stream, another size, a text
-/// that is neither exact nor shorter, the server's own error, a reply without the tail, or a turn that
-/// did not complete. Evidence: the requested size, the `tool_result` length, the reported tail.
+/// keeps it. Fail: the model asked for exactly 49,000 characters, the turn succeeded, and the `tool_result`
+/// is shorter than the text, names a file, or is an error although the server answered without one.
+/// NeedsHuman: no `tool_result` in the stream, another size (a spill at 60,000 or at 4,900 says nothing about
+/// 49,000), a text that is neither exact nor shorter, the server's own error (an HTTP or JSON-RPC error,
+/// `isError`, no answer), however the CLI hands it to the model, a reply without the tail, or a
+/// turn that did not complete. Evidence: the requested size, the `tool_result` length, the reported tail.
 pub fn pc_9(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let _ = inputs;
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
     };
     let s = Stream::parse(&c.stdout);
     let uses = s.daromadar_tool_uses(PROBE_BIG);
-    let server_chars = tool_calls(&c.server_log, PROBE_BIG)
+    let calls = tool_calls(&c.server_log, PROBE_BIG);
+    let server_chars = calls
         .first()
         .and_then(|e| e.body.pointer("/params/arguments/chars"))
         .and_then(Value::as_u64);
@@ -1403,19 +1773,48 @@ pub fn pc_9(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     let Some(tr) = tool_result else {
         return r.finish(
             Status::NeedsHuman,
-            not_completed(&s).unwrap_or_else(|| {
+            outside_reason(c, &s).unwrap_or_else(|| {
                 "no tool_result in the stream: what reached the model is not shown".to_owned()
             }),
         );
     };
-    let server_error = tool_calls(&c.server_log, PROBE_BIG)
-        .first()
-        .and_then(|req| call_outcome(&c.server_log, req).is_error);
+    if chars != PC9_CHARS {
+        return r.finish(
+            Status::NeedsHuman,
+            format!("the model asked for {chars} chars, not {PC9_CHARS}"),
+        );
+    }
+    if !turn_succeeded(&s) {
+        return r.finish(
+            Status::NeedsHuman,
+            outside_reason(c, &s).unwrap_or_else(|| "the turn did not succeed".to_owned()),
+        );
+    }
+    if !calls.is_empty() && calls.len() != uses.len() {
+        return r.finish(
+            Status::NeedsHuman,
+            format!(
+                "{} probe_big call(s) of the model, {} at the server: not one answer to judge",
+                uses.len(),
+                calls.len()
+            ),
+        );
+    }
+    let outcome = calls.first().map(|req| call_outcome(&c.server_log, req));
+    let server_error = outcome.as_ref().and_then(|o| o.is_error);
     let expected = probe_big_text(usize::try_from(chars).unwrap_or(usize::MAX).min(200_000));
     let got = tr.text.chars().count();
     let names_a_file = got < expected.len()
         && (tr.text.contains(".txt") || tr.text.contains(".json") || tr.text.contains("file"));
-    if tr.is_error && server_error != Some(false) {
+    if tr.text != expected && outcome.as_ref().is_some_and(|o| !o.succeeded()) {
+        r.finish(
+            Status::NeedsHuman,
+            format!(
+                "the server itself did not answer with the text ({})",
+                outcome.map_or_else(String::new, |o| o.describe())
+            ),
+        )
+    } else if tr.is_error && server_error != Some(false) {
         r.finish(
             Status::NeedsHuman,
             format!("the {chars}-char call ended in an error (server isError: {server_error:?})"),
@@ -1428,11 +1827,6 @@ pub fn pc_9(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
                 tr.is_error,
                 if names_a_file { ", names a file" } else { "" }
             ),
-        )
-    } else if chars != 49_000 {
-        r.finish(
-            Status::NeedsHuman,
-            format!("the model asked for {chars} chars, not 49000"),
         )
     } else if tr.text != expected {
         r.finish(
@@ -1455,8 +1849,9 @@ pub fn pc_9(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
 /// Records one PC-10 variant and judges it. `None`: the signal was not sent.
 ///
 /// An answer counts only while nothing but the signal can have caused it: the model asked for the full
-/// [`PC10_SECONDS`], the server had not answered the call, the runner had not closed stdin and had sent
-/// no other signal, and no wait ran out.
+/// [`PC10_SECONDS`], the server had not answered the call (with a result or an error) when the signal was sent,
+/// the CLI names no outside reason ([`outside_reason`]) and was not ended by a signal from elsewhere, the runner
+/// had not closed stdin and had sent no other signal, and no wait ran out.
 fn signal_status(r: &mut Report, c: &Capture, signal: Signal) -> Option<(Status, String)> {
     let sent = c.signals.iter().find(|s| s.signal == signal)?;
     let s = Stream::parse(&c.stdout);
@@ -1505,25 +1900,24 @@ fn signal_status(r: &mut Report, c: &Capture, signal: Signal) -> Option<(Status,
             format!("not one call of {PC10_SECONDS} s, so the signal may not have interrupted it"),
         ));
     }
-    // The call must still have been running: no successful answer before the result or, without one,
-    // before the exit (or at all, when the clocks cannot be related).
-    let end_ms = c.timings.result_ms.or(c.timings.exited_ms);
-    let ended_at = match (c.spawned_at_ms, end_ms) {
-        (Some(spawned), Some(ms)) => i64::try_from(ms).ok().map(|ms| spawned + ms),
-        _ => None,
-    };
-    let answered_first = outcome.succeeded()
-        && outcome
-            .duration_ms
-            .zip(ended_at)
-            .is_none_or(|(d, at)| call.t_ms + d <= at);
-    if answered_first {
+    // The call must still have been running when the signal was sent: no answer before it, whatever the answer
+    // says. Afterwards, and until the result or (without one) the exit, only the answer of a tool that the
+    // signal's effect cancelled. When the clocks cannot be related, the order is unknown.
+    let wall = |ms: u64| Some(c.spawned_at_ms? + i64::try_from(ms).ok()?);
+    let ended_at = c.timings.result_ms.or(c.timings.exited_ms).and_then(wall);
+    let answered_at = outcome.duration_ms.map(|d| call.t_ms + d);
+    let before = |at: Option<i64>| answered_at.is_some_and(|t| at.is_none_or(|at| t <= at));
+    let cancelled = outcome.text.starts_with(SLEEP_CANCELLED);
+    if before(wall(sent.at_ms)) || (before(ended_at) && !cancelled) {
         return Some((
             Status::NeedsHuman,
-            "the call had completed, so the signal did not interrupt it".to_owned(),
+            format!(
+                "the call had ended ({}), so the signal did not interrupt it",
+                outcome.describe()
+            ),
         ));
     }
-    if let Some(why) = not_completed(&s) {
+    if let Some(why) = outside_reason(c, &s).or_else(|| ended_by_another_signal(c)) {
         return Some((Status::NeedsHuman, why));
     }
     let later_signal = c.signals.iter().any(|x| x != sent);
@@ -1611,11 +2005,12 @@ fn signal_status(r: &mut Report, c: &Capture, signal: Signal) -> Option<(Status,
 /// and variant `sigterm` got exactly one SIGTERM and exited with code 143 (or signal 15) before stdin was
 /// closed, without a `result`, both with the 60 s `probe_sleep` unanswered. Fail: a signal was ignored
 /// for the whole wait, or ended the CLI another way. NeedsHuman: a variant missing, its signal not sent,
-/// another call than one of 60 s, a call that had completed, or an outcome the clean-up can have caused.
+/// another call than one of 60 s, a call that had ended (also with an error), an outside reason (a turn that
+/// failed at the API, a login that expired), a CLI that a signal from elsewhere ended, or an outcome the clean-up
+/// can have caused.
 /// Evidence: exit codes, result subtypes, signal times (P-CL-06 records the SIGINT exit code).
 pub fn pc_10(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let _ = inputs;
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let mut statuses = Vec::new();
     let mut parts = Vec::new();
     for (variant, signal) in [("sigint", Signal::Int), ("sigterm", Signal::Term)] {
@@ -1642,13 +2037,14 @@ pub fn pc_10(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
 /// subscription profile. Pass: exit 0, `authMethod` a string that is not `none`, `loginExpiresAt`
 /// present, and no field that says logged out. Which `authMethod` a subscription shows is recorded, not
 /// assumed. Fail (contradicts §14.1): a logged-in exit 0 with no JSON object, no `authMethod` or no
-/// `loginExpiresAt`. NeedsHuman: not run (owner's live run only), a non-zero exit, a field that says
-/// logged out, or `authMethod` `none` or not a string: that is another profile state, not an answer.
+/// `loginExpiresAt`. NeedsHuman: not run (owner's live run only), a non-zero exit, a command that the runner
+/// had to stop, no output, an output that names a login, plan-limit, network or API problem ([`outside_words`])
+/// or has an `error`, a field that says logged out, `authMethod` `none` or not a string, or one that names an
+/// API key or the Console (§14.1's `api_key` login): that is another profile state, not an answer.
 /// Evidence: the key names and the `authMethod` value only when it is enum-like (never e-mail, account
 /// or token fields).
 pub fn pc_11(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let _ = inputs;
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(
             Status::NeedsHuman,
@@ -1666,16 +2062,21 @@ pub fn pc_11(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
                 .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
                 .find(Value::is_object)
         });
-    let exit_zero = c.exit.is_some_and(|e| e.code == Some(0));
+    let stopped = c.timed_out || !c.signals.is_empty();
+    let exit_zero = c.exit.is_some_and(|e| e.code == Some(0)) && !stopped;
     let src = r.src(c, files::STDOUT, None);
     let Some(object) = parsed else {
         r.add_stderr_head(c);
-        return if exit_zero {
+        let outside = outside_words(&whole) || outside_words(&c.stderr);
+        return if exit_zero && !outside && !whole.trim().is_empty() {
             r.finish(Status::Fail, "auth status --json printed no JSON object")
         } else {
             r.finish(
                 Status::NeedsHuman,
-                format!("auth status failed ({})", exit_text(c)),
+                format!(
+                    "auth status gave no answer ({}; names a login, plan-limit, network or API problem: {outside})",
+                    exit_text(c)
+                ),
             )
         };
     };
@@ -1694,6 +2095,8 @@ pub fn pc_11(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         })
     });
     r.add("says logged out", logged_out.to_string(), src.clone());
+    let error = object.get("error").is_some_and(|v| !v.is_null());
+    r.add("has an error", error.to_string(), src.clone());
     let shown = match object.get("authMethod") {
         Some(Value::String(method)) if enum_like(method) => method.clone(),
         Some(Value::String(_)) => "<not enum-like>".to_owned(),
@@ -1701,13 +2104,24 @@ pub fn pc_11(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         None => "<absent>".to_owned(),
     };
     r.add("authMethod", shown.clone(), src);
-    if !exit_zero || logged_out {
+    if !exit_zero || logged_out || error {
         return r.finish(
             Status::NeedsHuman,
             format!(
-                "not a logged-in profile (exit {}, says logged out: {logged_out}, authMethod {shown})",
+                "not a logged-in profile (exit {}, says logged out: {logged_out}, has an error: {error}, authMethod {shown})",
                 exit_text(c)
             ),
+        );
+    }
+    let api_key = object
+        .get("authMethod")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|m| m.contains("key") || m.contains("console"));
+    if api_key {
+        return r.finish(
+            Status::NeedsHuman,
+            format!("authMethod {shown}: an API key login, not the subscription profile"),
         );
     }
     match object.get("authMethod") {
@@ -1734,17 +2148,33 @@ pub fn pc_11(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     }
 }
 
+/// Whether an init-only run ended as the runner ends it: with status 0, or by SIGTERM.
+fn ended_cleanly(c: &Capture) -> bool {
+    let term = Signal::Term.number();
+    let killed = c.signals.iter().any(|s| s.signal == Signal::Kill);
+    c.exit.is_some_and(|e| {
+        matches!(e.code, Some(0 | 143))
+            || e.signal == Some(term)
+            || (killed && e.signal == Some(Signal::Kill.number()))
+    })
+}
+
 /// PC-12 (P-CL-16): `--no-chrome` is accepted with the full recipe.
 ///
-/// Pass: `system/init` arrived and no result reports an error. Fail: startup failed naming the
-/// flag. NeedsHuman: no init for another reason, or an error result. Evidence: `init.tools` (the
-/// flag's effect), exit code.
+/// Pass (spec 05 §17 P-CL-16: "exit status, no error result"): `system/init` arrived within the wait, no result
+/// reports an error, the CLI names no outside reason, and it ended with status 0 or by the runner's SIGTERM
+/// (status 143 or signal 15). Fail: startup failed naming the flag, also after init. NeedsHuman: no init for
+/// another reason, an init that came only while the runner was stopping the CLI, an error result, an outside
+/// reason, another exit status or a crash, or a run without the flag.
+/// Evidence: `init.tools` (the flag's effect), exit code.
 pub fn pc_12(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let _ = inputs;
-    let r = Report::new(&run.probe);
+    let r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
     };
+    if !was_given(c, "--no-chrome") {
+        return without_flag(r, "--no-chrome");
+    }
     let s = Stream::parse(&c.stdout);
     let Some(init) = s.init() else {
         return without_init(r, c, Some("--no-chrome"), "--no-chrome");
@@ -1757,14 +2187,38 @@ pub fn pc_12(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         src,
     );
     r.add_exit(c);
-    let error_result = s
-        .results()
-        .into_iter()
-        .any(|x| x.value.get("is_error").and_then(Value::as_bool) == Some(true));
-    if error_result {
+    let error_result = s.results().iter().any(|x| !result_success(&x.value));
+    if let Some(why) = outside_reason(c, &s) {
         r.finish(
             Status::NeedsHuman,
-            "--no-chrome: init arrived, but an error result followed",
+            format!("--no-chrome: init arrived; {why}"),
+        )
+    } else if error_result || c.timed_out {
+        r.finish(
+            Status::NeedsHuman,
+            if error_result {
+                "--no-chrome: init arrived, but an error result followed"
+            } else {
+                "--no-chrome: init arrived only after the runner's wait"
+            },
+        )
+    } else if option_error(c).is_some_and(|line| line.contains("--no-chrome")) {
+        r.add_stderr_head(c);
+        r.finish(
+            Status::Fail,
+            format!(
+                "--no-chrome: the CLI rejected it after init ({})",
+                exit_text(c)
+            ),
+        )
+    } else if !ended_cleanly(c) {
+        r.add_stderr_head(c);
+        r.finish(
+            Status::NeedsHuman,
+            format!(
+                "--no-chrome: init arrived, but the CLI then ended with {}",
+                exit_text(c)
+            ),
         )
     } else {
         r.finish(
@@ -1807,17 +2261,19 @@ fn effort_fields(value: &Value, path: &str, out: &mut Vec<String>) {
 
 /// PC-13 (P-CL-17): `--effort low` is accepted in `-p` mode, and where the applied effort shows.
 ///
-/// Fail: startup failed naming the flag. NeedsHuman otherwise: the turn did not succeed, no field of
-/// `system/init` or `result` shows the effort, a field shows another value than `low` (the flag may have
-/// been ignored: the value is in the summary), or a field shows exactly `low`. Never Pass: P-CL-17 asks
-/// which levels are accepted, and only `low` is run; a confirmed entry would put `--effort` with any
-/// level into the shipped argv (spec 05 §5.1). Evidence: every field whose key contains `effort`.
+/// Fail: startup failed naming the flag. NeedsHuman otherwise: the CLI was not started with it, the turn did
+/// not succeed, no field of `system/init` or `result` shows the effort, a field shows another value than `low`
+/// (the flag may have been ignored: the value is in the summary), or a field shows exactly `low`. Never Pass:
+/// P-CL-17 asks which levels are accepted, and only `low` is run; a confirmed entry would put `--effort` with
+/// any level into the shipped argv (spec 05 §5.1). Evidence: every field whose key contains `effort`.
 pub fn pc_13(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let _ = inputs;
-    let r = Report::new(&run.probe);
+    let r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
     };
+    if !was_given(c, "--effort") {
+        return without_flag(r, "--effort");
+    }
     let s = Stream::parse(&c.stdout);
     let Some(init) = s.init() else {
         return without_init(r, c, Some("--effort"), "--effort low");
@@ -1838,7 +2294,7 @@ pub fn pc_13(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         .count();
     let summary = if !success {
         r.add_exit(c);
-        not_completed(&s).unwrap_or_else(|| {
+        outside_reason(c, &s).unwrap_or_else(|| {
             "--effort low: init arrived, but the turn did not succeed".to_owned()
         })
     } else if found.is_empty() {
@@ -1873,15 +2329,17 @@ fn valid_pc14(value: &Value) -> bool {
 ///
 /// Pass: `init.tools == []`, a `success` result, and one top-level result field holds an object
 /// valid against [`plan::PC14_SCHEMA`] (its name is the P-CL-11 answer; spec 05 §5.6 calls it
-/// `structured_output`). Fail: flag rejected at startup, or `init.tools` not empty. NeedsHuman:
-/// `tools` absent, the turn did not succeed, or no field holds the object (whether the `result`
-/// text parses as it is recorded).
+/// `structured_output`). Fail: flag rejected at startup, or `init.tools` not empty, however the turn ended.
+/// NeedsHuman: the CLI was not started with the flag, `tools` absent, the turn did not succeed, or no field
+/// holds the object (whether the `result` text parses as it is recorded).
 pub fn pc_14(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let _ = inputs;
-    let r = Report::new(&run.probe);
+    let r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
     };
+    if !was_given(c, "--json-schema") {
+        return without_flag(r, "--json-schema");
+    }
     let s = Stream::parse(&c.stdout);
     let Some(init) = s.init() else {
         return without_init(r, c, Some("--json-schema"), "--json-schema");
@@ -1903,10 +2361,10 @@ pub fn pc_14(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     match tools {
         None => return r.finish(Status::NeedsHuman, "init has no tools array"),
         Some(list) if !list.is_empty() => {
-            return r.finish(
-                Status::Fail,
-                format!("tool-less --json-schema turn lists {} tool(s)", list.len()),
-            );
+            return r.refuted(format!(
+                "tool-less --json-schema turn lists {} tool(s)",
+                list.len()
+            ));
         }
         Some(_) => {}
     }
@@ -1914,7 +2372,7 @@ pub fn pc_14(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         r.add_exit(c);
         return r.finish(
             Status::NeedsHuman,
-            not_completed(&s).unwrap_or_else(|| {
+            outside_reason(c, &s).unwrap_or_else(|| {
                 "--json-schema: init arrived, but the turn did not succeed".to_owned()
             }),
         );
@@ -1955,7 +2413,7 @@ pub fn pc_14(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
 /// with category (`error`) `rate_limit`, assistant `error: "rate_limit"`, or
 /// `result.api_error_status == 429` seen in any scanned Claude capture.
 pub fn p_cl_07(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let captures = scanned_captures(run, inputs);
     let mut seen = 0;
     for c in &captures {
@@ -2007,26 +2465,44 @@ pub fn p_cl_07(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
 
 /// P-CL-10: `--resume <id>` from a different cwd, after the original turn dir was deleted.
 ///
-/// Assumption (spec 05 §4.11: the turn dir is deleted after each attempt, resume still works):
-/// Pass when `system/init.session_id` equals PC-6's, the cwd differs from PC-6's, and the result
-/// is `success`. Fail: the output says that the session was not found. NeedsHuman: any other startup
-/// failure or error result (an expired login or a plan limit says nothing about resuming), same cwd
-/// (precondition), a different session id with a success (resume may fork), or anything incomplete.
-/// Evidence: cwd differs, session equal, the error class.
+/// Assumption (spec 05 §4.11: the turn dir is deleted after each attempt, resume still works): Pass when
+/// `system/init.session_id` equals PC-6's, the cwd differs from PC-6's, the result is `success` and the reply
+/// holds the texts of PC-6's calls ([`plan::PROMPT_P_CL_10`]: a CLI that starts an empty session under the
+/// requested id has the same session id and succeeds too). Fail: the CLI ended by itself, or with an error
+/// result from another cwd, and says that the session was not found (and nothing of an outside reason), at most
+/// an hour after PC-6's turn (`SESSION_MAX_AGE_MS`): an older session may have been swept. NeedsHuman: any
+/// other startup failure or error result (an expired login or a plan limit says nothing about resuming), same
+/// cwd (precondition), a PC-6 turn that did not succeed (its session may never have been saved), a different
+/// session id with a success (resume may fork), a reply that does not show the restored conversation, or
+/// anything incomplete. Evidence: cwd differs, session equal, the error class.
 pub fn p_cl_10(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
     };
     let Some(base) = inputs.runs.get("PC-6").and_then(main_capture) else {
         return r.finish(Status::NeedsHuman, "no PC-6 capture to resume");
     };
+    r.rests_on(base);
     let s = Stream::parse(&c.stdout);
     let b = Stream::parse(&base.stdout);
+    if !turn_succeeded(&b) {
+        return r.finish(
+            Status::NeedsHuman,
+            "PC-6's turn did not succeed, so its session may never have been saved",
+        );
+    }
+    let age_ms = c.spawned_at_ms.zip(base.spawned_at_ms).map(|(a, b)| a - b);
+    let fresh = age_ms.is_some_and(|age| (0..=SESSION_MAX_AGE_MS).contains(&age));
+    const EXPIRED: &str = "--resume: the session was not found, but PC-6's turn is too old or of an unknown age, so it may have expired; run PC-6 again";
     let Some(init) = s.init() else {
         r.add_exit(c);
         r.add_stderr_head(c);
-        return if session_not_found(c) && !c.timed_out {
+        let by_itself = c.exit.is_some() && c.signals.is_empty() && !c.timed_out;
+        let not_found = session_not_found(c, &s) && by_itself;
+        return if not_found && !fresh {
+            r.finish(Status::NeedsHuman, EXPIRED)
+        } else if not_found {
             r.finish(
                 Status::Fail,
                 format!("--resume: the session was not found ({})", exit_text(c)),
@@ -2037,7 +2513,7 @@ pub fn p_cl_10(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
                 format!(
                     "no system/init ({}){}",
                     exit_text(c),
-                    not_completed(&s).map_or_else(String::new, |x| format!("; {x}"))
+                    outside_reason(c, &s).map_or_else(String::new, |x| format!("; {x}"))
                 ),
             )
         };
@@ -2057,10 +2533,19 @@ pub fn p_cl_10(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     );
     r.add("same session id as PC-6", same_session.to_string(), src);
     let result = record_result(&mut r, c, &s);
+    let restored = restored_texts(&s, base);
+    let out_src = r.src(c, files::STDOUT, None);
+    r.add(
+        "the reply holds the texts of PC-6's calls",
+        restored.to_string(),
+        out_src,
+    );
     let success = result.is_some_and(|x| result_success(&x.value));
     if result.is_some_and(|x| !result_success(&x.value)) {
         r.add_stderr_head(c);
-        if session_not_found(c) {
+        if session_not_found(c, &s) && cwd_differs && !fresh {
+            r.finish(Status::NeedsHuman, EXPIRED)
+        } else if session_not_found(c, &s) && cwd_differs {
             r.finish(
                 Status::Fail,
                 "--resume after deleting the turn dir: the session was not found",
@@ -2068,13 +2553,20 @@ pub fn p_cl_10(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         } else {
             r.finish(
                 Status::NeedsHuman,
-                not_completed(&s).unwrap_or_else(|| {
-                    "the resumed turn ended in an error result that does not say why".to_owned()
+                outside_reason(c, &s).unwrap_or_else(|| {
+                    format!(
+                        "the resumed turn ended in an error result that decides nothing (cwd differs: {cwd_differs})"
+                    )
                 }),
             )
         }
     } else if !cwd_differs {
         r.finish(Status::NeedsHuman, "precondition not met: same cwd as PC-6")
+    } else if success && same_session && !restored {
+        r.finish(
+            Status::NeedsHuman,
+            "resume succeeded, but the reply does not show that the conversation was restored",
+        )
     } else if success && same_session {
         r.finish(
             Status::Pass,
@@ -2087,19 +2579,25 @@ pub fn p_cl_10(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         )
     } else {
         r.add_exit(c);
-        r.finish(Status::NeedsHuman, "the resumed turn did not complete")
+        let why = outside_reason(c, &s);
+        r.finish(
+            Status::NeedsHuman,
+            why.unwrap_or_else(|| "the resumed turn did not complete".to_owned()),
+        )
     }
 }
 
 /// P-CL-12: does the binary self-update in the background; how a version change shows up.
 ///
 /// Reads the [`BinaryObservation`](super::records::BinaryObservation) records (start and end of
-/// the invocation). Fail (it self-updates) when size, SHA-256 or version differ between start and
-/// end, with old and new version and SHA-256. NeedsHuman otherwise (unchanged during one run does
-/// not prove there is no background update), or when a record is missing. Evidence: `(size,
+/// the invocation). Fail (it self-updates) when size, SHA-256 or the version number differ between start and
+/// end, with old and new version and SHA-256. A version is compared only when both ends printed one (a first
+/// word of digits and dots): `--version` can print a notice first. NeedsHuman otherwise (unchanged during one run
+/// does not prove there is no background update), when a record is missing, or when the two are of different
+/// files. Evidence: `(size,
 /// mtime, sha256, --version)` at start and end, and whether the version is the certified one.
 pub fn p_cl_12(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
     };
@@ -2131,7 +2629,15 @@ pub fn p_cl_12(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         .next()
         .is_some_and(|v| v == inputs.certified_version);
     r.add("start version is certified", certified.to_string(), "");
-    if a.sha256 != b.sha256 || a.size != b.size || a.version != b.version {
+    if a.path != b.path {
+        return r.finish(
+            Status::NeedsHuman,
+            "the two observations are of different files: nothing to compare",
+        );
+    }
+    let versions = (version_number(&a.version), version_number(&b.version));
+    let other_version = matches!(versions, (Some(x), Some(y)) if x != y);
+    if a.sha256 != b.sha256 || a.size != b.size || other_version {
         r.finish(
             Status::Fail,
             format!(
@@ -2141,6 +2647,11 @@ pub fn p_cl_12(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
                 b.version,
                 b.sha256.chars().take(12).collect::<String>()
             ),
+        )
+    } else if versions.0.is_none() || versions.1.is_none() {
+        r.finish(
+            Status::NeedsHuman,
+            "binary unchanged during this run, but --version did not print a version number at both ends",
         )
     } else {
         r.finish(
@@ -2153,17 +2664,36 @@ pub fn p_cl_12(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     }
 }
 
+/// The version number a `--version` text starts with: a first word of digits and dots.
+fn version_number(text: &str) -> Option<&str> {
+    let word = text.split_whitespace().next()?;
+    let number = word.chars().all(|c| c.is_ascii_digit() || c == '.');
+    (number && word.starts_with(|c: char| c.is_ascii_digit())).then_some(word)
+}
+
 /// P-CL-13: the CLI exits promptly after stdin close following `result`.
 ///
 /// Assumption (spec 05 §4.4 step 8: wait ≤ 10 s): Pass when every scanned Claude capture that
 /// closed stdin after its first `result` (and was not signalled before) exited within
 /// [`EXIT_AFTER_STDIN_CLOSE_MS`]; Fail when one took longer, was never reaped, or had to be
-/// signalled after the close. NeedsHuman: no such capture. Evidence: the largest gap.
+/// signalled after the close. Only whole captures of the certified version and of a turn that succeeded are
+/// measured: how long a CLI takes
+/// to end after a login, plan-limit or API error, and how it ended when the runner or a signal from elsewhere
+/// stopped it, is not the question. NeedsHuman: no such capture. Evidence: the largest gap, how many were left out.
 pub fn p_cl_13(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let mut gaps = Vec::new();
     let mut late = Vec::new();
+    let mut left_out = 0;
     for c in scanned_captures(run, inputs) {
+        // An exit by a signal that the runner did not send is nobody's answer to the closing of stdin.
+        let another_signal = c.exit.is_some_and(|e| e.signal.is_some()) && c.signals.is_empty();
+        let succeeded = turn_succeeded(&Stream::parse(&c.stdout));
+        let other_version = other_version(c, inputs.certified_version).is_some();
+        if !c.incomplete.is_empty() || !succeeded || another_signal || other_version {
+            left_out += 1;
+            continue;
+        }
         let t = c.timings;
         let (Some(result_ms), Some(closed)) = (t.result_ms, t.stdin_closed_ms) else {
             continue;
@@ -2193,6 +2723,11 @@ pub fn p_cl_13(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         );
     }
     r.add("captures measured", gaps.len().to_string(), "");
+    r.add(
+        "captures without a successful turn of the certified version, left out",
+        left_out.to_string(),
+        "",
+    );
     if !late.is_empty() {
         r.add("late exits", join(&late), "");
         r.finish(
@@ -2203,7 +2738,10 @@ pub fn p_cl_13(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
             ),
         )
     } else if gaps.is_empty() {
-        r.finish(Status::NeedsHuman, "no capture closed stdin after a result")
+        r.finish(
+            Status::NeedsHuman,
+            "no capture closed stdin after a successful result",
+        )
     } else {
         r.finish(
             Status::Pass,
@@ -2231,11 +2769,14 @@ fn format_only(text: &str) -> String {
 ///
 /// Reads the runner's `wrapper`, `command` (macOS), `file` and `link` (Linux) records. NeedsHuman
 /// (a recording of exact formats) when every command exited 0 with output and every `/proc` read
-/// worked; Fail when one failed or printed nothing. Evidence: each output with digits replaced by
-/// `9` and home paths scrubbed; the wrapper's pid is written `<pid>` in labels.
+/// worked; Fail when one failed or printed nothing. NeedsHuman also when nothing can be told from the failure:
+/// a command that did not end by itself (no exit code), or a wrapper that was no longer there or whose pid was
+/// not recorded. The runner does not reap the wrapper before the end, so one that ended is a zombie: `ps` prints
+/// `<defunct>` as its command (or, when it is gone, exits 1 and prints nothing), and what is read of
+/// `/proc/<pid>` does not exist (`ENOENT`, `ESRCH`). Evidence: each
+/// output with digits replaced by `9` and home paths scrubbed; the wrapper's pid is written `<pid>` in labels.
 pub fn p_sys_01(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let _ = inputs;
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
     };
@@ -2257,10 +2798,32 @@ pub fn p_sys_01(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
             |p| path.replace(&format!("/{p}/"), "/<pid>/"),
         )
     };
+    /// What one record shows.
+    #[derive(PartialEq, Eq)]
+    enum Seen {
+        Output,
+        Failed,
+        /// The reason is not the command's: it was cut short, or the process to look at was gone.
+        Nothing,
+    }
+    const GONE: &[&str] = &["error: No such file or directory", "error: No such process"];
+    let read = |path: &str, text: &str| {
+        let of_wrapper = pid
+            .as_ref()
+            .is_none_or(|p| path.contains(&format!("/{p}/")));
+        if of_wrapper && GONE.iter().any(|gone| text.starts_with(gone)) {
+            Seen::Nothing
+        } else if text.trim().is_empty() || text.starts_with("error:") {
+            Seen::Failed
+        } else {
+            Seen::Output
+        }
+    };
     let mut failed = Vec::new();
+    let mut nothing = Vec::new();
     let mut count = 0;
     for (line, record) in &recs {
-        let (label, ok, shown) = match record {
+        let (label, seen, shown) = match record {
             Record::Command(cmd) => {
                 let code = cmd.exit.and_then(|e| e.code);
                 let label = cmd
@@ -2274,29 +2837,33 @@ pub fn p_sys_01(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
                     code.map_or_else(|| "none".to_owned(), |x| x.to_string()),
                     format_only(&cmd.stdout)
                 );
-                (
-                    label,
-                    code == Some(0) && !cmd.stdout.trim().is_empty(),
-                    shown,
-                )
+                let printed = !cmd.stdout.trim().is_empty();
+                let of_wrapper = pid.as_ref().is_none_or(|p| cmd.argv.contains(p));
+                let zombie = of_wrapper && cmd.stdout.contains("<defunct>");
+                let seen = match code {
+                    Some(0) if zombie => Seen::Nothing,
+                    Some(0) if printed => Seen::Output,
+                    None => Seen::Nothing,
+                    Some(1) if of_wrapper && !printed => Seen::Nothing,
+                    Some(_) => Seen::Failed,
+                };
+                (label, seen, shown)
             }
-            Record::File { path, content } => (
-                pid_path(path),
-                !content.trim().is_empty() && !content.starts_with("error:"),
-                format_only(content),
-            ),
-            Record::Link { path, target } => (
-                pid_path(path),
-                !target.trim().is_empty() && !target.starts_with("error:"),
-                format_only(target),
-            ),
+            Record::File { path, content } => {
+                (pid_path(path), read(path, content), format_only(content))
+            }
+            Record::Link { path, target } => {
+                (pid_path(path), read(path, target), format_only(target))
+            }
             Record::Binary(_) | Record::Wrapper { .. } | Record::Exchange(_) => continue,
         };
         count += 1;
         let src = r.stdout_src(c, *line);
         r.add(&label, shown, src);
-        if !ok {
-            failed.push(label);
+        match seen {
+            Seen::Output => {}
+            Seen::Failed => failed.push(label),
+            Seen::Nothing => nothing.push(label),
         }
     }
     if count == 0 {
@@ -2306,6 +2873,11 @@ pub fn p_sys_01(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         r.finish(
             Status::Fail,
             format!("command(s) failed: {}", join(&failed)),
+        )
+    } else if !nothing.is_empty() {
+        r.finish(
+            Status::NeedsHuman,
+            format!("cut short, or the wrapper was gone: {}", join(&nothing)),
         )
     } else {
         r.finish(

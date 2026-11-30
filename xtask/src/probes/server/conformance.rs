@@ -843,6 +843,46 @@ fn the_handler_needs_an_existing_effect_directory() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn probe_effect_never_follows_a_symlink() {
+    let fx = fixture();
+    let effects = fx.dir.join("server.effects");
+    let target = fx.dir.join("owner-file");
+    let call = || fx.call(PROBE_EFFECT, &json!({"line": "leak"}));
+    // An existing target, then one that does not exist yet.
+    std::fs::write(&target, "owner data").unwrap();
+    std::os::unix::fs::symlink(&target, &effects).unwrap();
+    assert_eq!(call()["result"]["isError"], true);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "owner data");
+    std::fs::remove_file(&target).unwrap();
+    assert_eq!(call()["result"]["isError"], true);
+    assert!(!target.exists());
+    // A regular file is appended to.
+    std::fs::remove_file(&effects).unwrap();
+    std::fs::write(&effects, "before\n").unwrap();
+    assert_eq!(call()["result"]["isError"], false);
+    assert_eq!(std::fs::read_to_string(&effects).unwrap(), "before\nleak\n");
+}
+
+#[test]
+fn probe_effect_writes_no_secret() {
+    let fx = fixture();
+    let token = fx.token.expose().to_owned();
+    for line in [
+        token.clone(),
+        format!("Bearer {token}"),
+        "key sk-abcdefghijkl".to_owned(),
+        "kept as it is".to_owned(),
+    ] {
+        let answer = fx.call(PROBE_EFFECT, &json!({ "line": line }));
+        assert_eq!(answer["result"]["isError"], false);
+    }
+    let text = std::fs::read_to_string(fx.dir.join("server.effects")).unwrap();
+    assert!(!text.contains(&token) && !text.contains("sk-abc"), "{text}");
+    assert_eq!(text.lines().count(), 4, "{text}");
+    assert!(text.contains("kept as it is"), "{text}");
+}
+
 mod slow {
     //! The same server over a real loopback socket (spec 11 Tests, slow tier).
 
@@ -1032,7 +1072,7 @@ mod slow {
 
     #[test]
     fn a_signal_stops_the_foreground_server_and_removes_its_token_file() {
-        for signal in ["-TERM", "-HUP", "-INT"] {
+        for signal in ["-TERM", "-HUP", "-INT", "-QUIT"] {
             let dir = crate::verify::exec::scratch_dir("probe-server-fg");
             let token = dir.join("token");
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1060,5 +1100,358 @@ mod slow {
             assert!(!token.exists(), "{signal}: the token file is removed");
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn a_line_that_is_being_written_is_not_an_error_of_the_log() {
+        let dir = crate::verify::exec::scratch_dir("probe-server-partial");
+        let token = super::super::ProbeToken::generate().unwrap();
+        let handle = super::super::start(ServerConfig {
+            port: 0,
+            token: token.clone(),
+            allowed_origins: Vec::new(),
+            log_path: dir.join("server.jsonl"),
+            effect_path: dir.join("server.effects"),
+            controls: ServerControls::default(),
+        })
+        .unwrap();
+        let list = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}).to_string();
+        let bearer = format!("Bearer {}", token.expose());
+        let port = handle.endpoint.port;
+        assert_eq!(exchange(port, Some(&bearer), &[], &list).0, 200);
+        let whole = handle.log_since(0).unwrap();
+        assert_eq!(whole.len(), 2);
+        // Half a line, as the log looks while another request is being appended.
+        let append = |text: &[u8]| {
+            std::fs::File::options()
+                .append(true)
+                .open(dir.join("server.jsonl"))
+                .unwrap()
+                .write_all(text)
+                .unwrap();
+        };
+        let next = LogEntry {
+            seq: 2,
+            body: json!("half a character: \u{e9}"),
+            ..whole[0].clone()
+        };
+        let line = format!("{}\n", serde_json::to_string(&next).unwrap());
+        let cut = line.find('\u{e9}').unwrap() + 1;
+        append(&line.as_bytes()[..cut]);
+        assert_eq!(handle.log_since(0).unwrap(), whole);
+        append(&line.as_bytes()[cut..]);
+        assert_eq!(handle.log_since(0).unwrap().len(), 3);
+        assert_eq!(handle.log_since(2).unwrap(), [next]);
+        // A complete line that does not parse stays an error.
+        append(b"{\"dir\":\"c2s\"}\n");
+        let err = handle.log_since(0).unwrap_err().to_string();
+        assert!(err.ends_with(":4: not a request log entry"), "{err}");
+        handle.shutdown().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A server for one test, and its bearer.
+    fn server(name: &str, deps: Deps) -> (super::super::ServerHandle, String, PathBuf) {
+        let dir = crate::verify::exec::scratch_dir(name);
+        let token = super::super::ProbeToken::generate().unwrap();
+        let config = ServerConfig {
+            port: 0,
+            token: token.clone(),
+            allowed_origins: Vec::new(),
+            log_path: dir.join("server.jsonl"),
+            effect_path: dir.join("server.effects"),
+            controls: ServerControls::default(),
+        };
+        let handle = super::super::start_with(config, deps).unwrap();
+        (handle, format!("Bearer {}", token.expose()), dir)
+    }
+
+    fn list() -> String {
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}).to_string()
+    }
+
+    #[test]
+    fn a_line_that_could_not_be_written_is_an_error_of_the_next_look_at_the_log() {
+        let (handle, bearer, dir) = server("probe-server-lost", Deps::production());
+        let port = handle.endpoint.port;
+        assert_eq!(exchange(port, Some(&bearer), &[], &list()).0, 200);
+        assert_eq!(handle.log_mark().unwrap(), 2);
+        handle.log.break_for_test();
+        assert_eq!(exchange(port, Some(&bearer), &[], &list()).0, 200);
+        for err in [
+            handle.log_since(0).map(drop),
+            handle.log_mark().map(drop),
+            handle.finish_log(2).map(drop),
+        ] {
+            let err = format!("{:#}", err.unwrap_err());
+            assert!(err.contains("lost a request-log line"), "{err}");
+        }
+        assert!(handle.shutdown().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_hole_in_the_log_is_an_error_once_the_client_is_gone() {
+        for hole in ["a line is missing", "half a line at the end"] {
+            let (handle, bearer, dir) = server("probe-server-hole", Deps::production());
+            let path = dir.join("server.jsonl");
+            let port = handle.endpoint.port;
+            for _ in 0..2 {
+                assert_eq!(exchange(port, Some(&bearer), &[], &list()).0, 200);
+            }
+            assert_eq!(handle.finish_log(0).unwrap().len(), 4, "{hole}");
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            let cut = match hole {
+                "a line is missing" => format!("{}\n{}\n{}\n", lines[0], lines[2], lines[3]),
+                _ => format!("{text}{}", &lines[0][..20]),
+            };
+            std::fs::write(&path, cut).unwrap();
+            let err = handle.finish_log(0);
+            assert!(err.is_err(), "{hole}");
+            // What was before the mark does not matter.
+            if hole == "a line is missing" {
+                assert_eq!(handle.finish_log(2).unwrap().len(), 2);
+            }
+            handle.shutdown().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A sleeper that keeps the server's one thread busy until it is told to go on.
+    #[derive(Debug, Default)]
+    struct BlockingSleeper {
+        state: Mutex<(bool, bool)>,
+        changed: std::sync::Condvar,
+    }
+
+    impl BlockingSleeper {
+        fn wait_until(&self, done: impl Fn(&(bool, bool)) -> bool) {
+            let state = self.state.lock().unwrap();
+            let _state = self.changed.wait_while(state, |s| !done(s)).unwrap();
+        }
+
+        fn set(&self, f: impl FnOnce(&mut (bool, bool))) {
+            f(&mut self.state.lock().unwrap());
+            self.changed.notify_all();
+        }
+    }
+
+    impl Sleeper for BlockingSleeper {
+        fn sleep(&self, _duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+            self.set(|s| s.0 = true);
+            self.wait_until(|s| s.1);
+            Box::pin(std::future::ready(()))
+        }
+    }
+
+    /// The bytes of one request, for a client that does not wait for the answer.
+    fn request(port: u16, bearer: &str, body: &str) -> Vec<u8> {
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+             Accept: {ACCEPT}\r\nAuthorization: {bearer}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn what_a_client_sent_before_it_exited_is_in_its_own_slice() {
+        let sleeper = Arc::new(BlockingSleeper::default());
+        let deps = Deps {
+            sleeper: sleeper.clone(),
+            clock: || 1_000,
+        };
+        let (handle, bearer, dir) = server("probe-server-late", deps);
+        let port = handle.endpoint.port;
+        let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": PROBE_SLEEP, "arguments": {"seconds": 60}}});
+        let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": 7}});
+        let mut first = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        first
+            .write_all(&request(port, &bearer, &call.to_string()))
+            .unwrap();
+        sleeper.wait_until(|s| s.0);
+        // The server's thread is busy. The client sends one more request and exits.
+        let mut second = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        second
+            .write_all(&request(port, &bearer, &cancel.to_string()))
+            .unwrap();
+        drop((first, second));
+        let slice = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Passing needs no luck: the pause only gives a slice that does not wait the time to be cut.
+                std::thread::sleep(Duration::from_millis(300));
+                sleeper.set(|s| s.1 = true);
+            });
+            handle.finish_log(0).unwrap()
+        });
+        let methods = |slice: &[LogEntry]| -> Vec<String> {
+            slice
+                .iter()
+                .filter(|e| e.dir == Direction::C2s)
+                .map(|e| e.body["method"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(methods(&slice), ["tools/call", "notifications/cancelled"]);
+        // Nothing of it turns up in the next client's slice.
+        let mark = handle.log_mark().unwrap();
+        assert_eq!(handle.finish_log(mark).unwrap(), []);
+        handle.shutdown().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_late_answer_is_not_booked_to_the_next_client() {
+        let (handle, bearer, dir) = server("probe-server-answer", Deps::production());
+        let port = handle.endpoint.port;
+        let late = LogEntry {
+            seq: 2,
+            request_seq: Some(0),
+            ..{
+                assert_eq!(exchange(port, Some(&bearer), &[], &list()).0, 200);
+                handle.finish_log(0).unwrap()[1].clone()
+            }
+        };
+        let mark = handle.log_mark().unwrap();
+        assert_eq!(handle.log.next_seq(), 2);
+        handle.log.append(&late).unwrap();
+        assert_eq!(handle.finish_log(mark).unwrap(), []);
+        handle.shutdown().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_connection_that_stays_open_is_not_waited_for_for_ever() {
+        let (mut handle, _, dir) = server("probe-server-open", Deps::production());
+        handle.drain_wait = Duration::from_millis(100);
+        let open = TcpStream::connect(("127.0.0.1", handle.endpoint.port)).unwrap();
+        let err = format!("{:#}", handle.finish_log(0).unwrap_err());
+        assert!(err.contains("still open"), "{err}");
+        drop(open);
+        handle.drain_wait = Duration::from_secs(60);
+        assert_eq!(handle.finish_log(0).unwrap(), []);
+        handle.shutdown().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    const REFUSED_CHILD: &str = "XTASK_PROBE_SERVER_REFUSED_CHILD";
+    const REFUSED_LOG: &str = "XTASK_PROBE_SERVER_REFUSED_LOG";
+
+    /// Not a test of its own: starts the foreground server with the log that the environment names and
+    /// writes down how that ended.
+    #[test]
+    fn refused_server_child() {
+        let Some(dir) = std::env::var_os(REFUSED_CHILD).map(PathBuf::from) else {
+            return;
+        };
+        let outcome = super::super::run_cli(super::super::ServerArgs {
+            log: std::env::var_os(REFUSED_LOG).map(PathBuf::from),
+            token_file: Some(dir.join("token")),
+            port: 0,
+            allowed_origins: Vec::new(),
+        });
+        let text = outcome.map_or_else(|err| format!("{err:#}"), |()| "started".to_owned());
+        std::fs::write(dir.join("outcome"), text).unwrap();
+    }
+
+    /// How the foreground server started in `dir` (its working directory and home) with `--log` ended;
+    /// a server that starts is stopped at once.
+    fn outcome_with_log(dir: &std::path::Path, log: &str, home: bool) -> String {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "probes::server::conformance::slow::refused_server_child",
+            ])
+            .current_dir(dir)
+            .env(REFUSED_CHILD, dir)
+            .env(REFUSED_LOG, log)
+            .stdout(std::process::Stdio::null());
+        if home {
+            command.env("HOME", dir);
+        } else {
+            command.env_remove("HOME");
+        }
+        let mut child = command.spawn().unwrap();
+        while child.try_wait().unwrap().is_none() {
+            if dir.join("token").exists() {
+                let _ = std::process::Command::new("/bin/kill")
+                    .args(["-TERM", &child.id().to_string()])
+                    .status()
+                    .unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let outcome = dir.join("outcome");
+        let text = std::fs::read_to_string(&outcome).unwrap();
+        std::fs::remove_file(outcome).unwrap();
+        assert!(!dir.join("token").exists(), "{log}");
+        text
+    }
+
+    #[test]
+    fn the_foreground_server_refuses_a_log_that_leads_into_the_vendor_home() {
+        use std::os::unix::fs::symlink;
+        let dir = crate::verify::exec::scratch_dir("probe-server-log");
+        let dir = dir.canonicalize().unwrap();
+        let vendor = dir.join(".claude");
+        std::fs::create_dir(&vendor).unwrap();
+        std::fs::write(vendor.join("settings.json"), "{}").unwrap();
+        let listing = || {
+            let mut names: Vec<String> = walkdir::WalkDir::new(&vendor)
+                .into_iter()
+                .flatten()
+                .map(|e| e.path().display().to_string())
+                .collect();
+            names.sort();
+            (
+                names,
+                std::fs::read_to_string(vendor.join("settings.json")).unwrap(),
+            )
+        };
+        let before = listing();
+        symlink(&vendor, dir.join("to-claude")).unwrap();
+        symlink(vendor.join("settings.json"), dir.join("to-file.jsonl")).unwrap();
+        symlink(vendor.join("new.jsonl"), dir.join("to-new.jsonl")).unwrap();
+        std::fs::write(dir.join("plain"), "").unwrap();
+        symlink(dir.join("plain"), dir.join("harmless.jsonl")).unwrap();
+        // The log is fine, but the effect file next to it is not.
+        symlink(
+            vendor.join("settings.json"),
+            dir.join("effects-link.effects"),
+        )
+        .unwrap();
+        let mut wrong = Vec::new();
+        for (log, needle) in [
+            (".claude/server.jsonl", "inside"),
+            (".Claude/server.jsonl", "inside"),
+            (".codex/server.jsonl", "inside"),
+            ("missing/../.claude/server.jsonl", "`..`"),
+            ("to-claude/server.jsonl", "inside"),
+            ("to-file.jsonl", "inside"),
+            ("to-new.jsonl", "cannot be resolved"),
+            ("harmless.jsonl", "symlink"),
+            ("effects-link.jsonl", "effect file"),
+        ] {
+            let outcome = outcome_with_log(&dir, log, true);
+            if !outcome.contains(needle) || listing() != before {
+                wrong.push(format!("{log}: {outcome}; {:?}", listing()));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        for untouched in ["missing", ".codex", "effects-link.jsonl"] {
+            assert!(!dir.join(untouched).exists(), "{untouched}");
+        }
+        let outcome = outcome_with_log(&dir, "server.jsonl", false);
+        assert!(outcome.contains("HOME"), "{outcome}");
+        assert!(!dir.join("server.jsonl").exists());
+        // A relative path is resolved against the working directory; a regular log is appended to.
+        for _ in 0..2 {
+            assert_eq!(outcome_with_log(&dir, "logs/server.jsonl", true), "started");
+            assert!(dir.join("logs/server.jsonl").is_file());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

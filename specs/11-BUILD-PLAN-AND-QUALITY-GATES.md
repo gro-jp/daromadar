@@ -182,27 +182,42 @@ Tooling (in xtask, M0/P):
   The token and every credential-like value (secret-named headers, query parameters, form fields and JSON keys,
   `dmcp_` values, the credential shapes of §9) are replaced before anything is written.
   The token of a foreground server goes only to the 0600 `--token-file`, never to the terminal or argv. That file must
-  not exist, is never followed through a symlink, and is removed by the process that created it (also on SIGTERM and
-  SIGHUP); the default is one file per start.
+  not exist, is never followed through a symlink, and is removed by the process that created it (also on SIGTERM,
+  SIGHUP and SIGQUIT); the default is one file per start. The token file, the log and the effect file next to the log
+  (`.effects`) are checked before any of them is created or opened: the server refuses a path with `..`, one that
+  cannot be resolved, one that is or leads into the owner's real `~/.claude`, `~/.codex` or `~/.gemini`, and every
+  path while `HOME` is not set to an absolute path. A relative path is first resolved against the working directory.
+  An existing regular log is appended to; a symlink, a hard link or any other kind of file is refused. So are a log that another
+  server has open, an existing file that is not called `*.jsonl` and does not begin like a log, the name of a vendor
+  state or login file, a path in `<data>/providers`, and two of the three paths that name one file.
 - `cargo xtask probes run [<group>] [--only <id>]… [--milestone <id>] [--max-turns <n>] [--data-dir <dir>]
   [--cli-bin <file>] [--dry-run]` (a group, `--only`, or both): builds the per-turn directory and configs exactly
   as spec 05 prescribes, spawns the CLI with an explicit scrubbed environment, sends the probe prompt, captures
   stdout, stderr, exit code and the server log into `target/probes/raw/<id>/<timestamp>/`, and evaluates the
   automatic checks. The same runner is the vendor-CLI conformance check re-run after every CLI update (spec 05
-  startup self-test). `--dry-run` prints every argv, environment and file plus the total turn count; it spawns
-  nothing, writes nothing and does not read the profile directory. `--cli-bin` names the binary; if it is missing or
-  not executable the run fails, and the `claude` on `PATH` is never used in its place. Before anything is spawned the
-  run refuses a data directory with `..`, a symlink in `<data>/providers/claude/config` or `<data>/run`, and a
-  path that is, is inside or contains the owner's real `~/.claude`, `~/.codex` or `~/.gemini` (compared by device and
-  inode, stat calls only). One run at a time: it holds `target/probes/turns.lock` and, exclusively, the profile lock
-  `<data>/run/provider-claude.lock` (spec 05 §4.4). On SIGINT, SIGTERM or SIGHUP it stops the CLI's whole process group,
-  removes the token file and the canaries, keeps the capture so far and exits 130.
+  startup self-test). `--dry-run` prints every argv, environment and file plus the total turn count, with the turns
+  used so far; it spawns nothing, writes nothing and does not read the profile directory. `--cli-bin` names the
+  binary; if it is missing or not executable the run fails, and the `claude` on `PATH` is never used in its place.
+  Before anything is spawned the run refuses a data directory with `..`, a symlink in
+  `<data>/providers/claude/config`, `<data>/run` or `<data>/probes` (the ledger and its locks included), a path that
+  is, is inside or contains the owner's real `~/.claude`, `~/.codex` or `~/.gemini` (compared by device and inode,
+  stat calls only; `target/probes/raw` too, and the entries of the profile that the CLI writes), a symlink below
+  `target/probes/raw`, and a path that cannot be resolved. One run at a time: it holds
+  `<data>/probes/turns.lock`, `target/probes/run.lock` and, exclusively, the profile lock
+  `<data>/run/provider-claude.lock` (spec 05 §4.4). On SIGINT, SIGTERM, SIGHUP or SIGQUIT it stops the CLI's whole
+  process group, removes the token file and the canaries, keeps the capture so far and exits 130.
 - Quota cap: every model turn a probe run starts is counted per milestone label (`--milestone <id>`, default `P`;
-  re-runs after a CLI update use the milestone in progress) in `target/probes/turns.toml` (git-ignored). Before
-  spawning, `probes run` refuses with exit 1 if the count plus the probe's `turns` value would exceed `--max-turns`
-  (default 40 per milestone); only the owner raises it, explicitly on the command line. `--milestone` takes only `P`,
-  `M0` to `M8`, or a branch name that a registry entry lists in `consumers`. A probe never starts more prompt-bearing
-  children than its `turns`, and a ledger whose count is below its recorded runs is an error.
+  re-runs after a CLI update use the milestone in progress) in `<data>/probes/turns.toml`, beside the dedicated
+  profile whose quota it counts (decision 53), so that no other worktree and no `cargo clean` starts again at zero.
+  The directory is 0700 and the ledger and its locks (`turns.lock`, `turns.toml.lock`) are 0600; a directory that
+  other users may enter is refused, and a missing ledger is an empty one; an existing one that holds no count, or a key
+  that no ledger has, is an error. While a ledger of the old place
+  (`target/probes/turns.toml`) exists, `probes run` and its dry run refuse and say how to move or merge it: counted
+  turns are never ignored. Captures stay under `target/probes/raw/`. Before spawning, `probes run` refuses with exit 1
+  if the count plus the probe's `turns` value would exceed `--max-turns` (default 40 per milestone); only the owner
+  raises it, explicitly on the command line. `--milestone` takes only `P`, `M0` to `M8`, or a branch name that a
+  registry entry lists in `consumers`. A probe never starts more prompt-bearing children than its `turns`, and a
+  ledger whose count is below its recorded runs is an error.
 - `cargo xtask fixtures scrub <raw-dir> --out <fixture-dir>` (§9) then a human-readable result line in
   `xtask/probes.toml`.
 
@@ -1797,8 +1812,21 @@ Fast tier:
 - `probes run` quota cap: with a fake spawner, a run whose `turns` would push the milestone's count past
   `--max-turns` is refused with exit 1 and spawns nothing; the default cap is 40; counts are kept per `--milestone`; a
   made-up label is refused; concurrent reservations never pass the cap; a held run or profile lock refuses the run.
-- `probes run` path checks: a data directory, profile or run directory that leads to `~/.claude` through a symlink, `..`
-  or a case variant is refused, with nothing spawned and nothing written in the target.
+  The count of `<data>/probes/turns.toml` decides when there is no `target/probes` at all; a dry run reports it and
+  creates nothing; a ledger in the old place refuses the run and the dry run and stays as it is; the directory is 0700,
+  the files are 0600, and no ledger or lock is opened through a symlink.
+- `probes run` path checks: a data directory, profile, run or ledger directory that leads to `~/.claude` through a
+  symlink, `..` or a case variant is refused, with nothing spawned and nothing written in the target; so is a `target/`
+  that leads there.
+- `probes server` path checks: a token file, log or effect file that is not plain absolute after resolving, cannot be
+  resolved, leads to `~/.claude`, or has no known home to be compared with is refused, and nothing is created on the
+  way; a directory swapped for a symlink after the check gets no token; a log, effect file, ledger or lock that is a
+  symlink is never followed; the default paths work, also with `target/` on another disk.
+- `probes run` checks: every evaluator of groups C and M, over synthetic captures that it answers with `pass` or `fail`:
+  an authentication, quota, overload or API error, a CLI that never started, a run that was cut short and the right fact
+  with the wrong parameters give `needs-human`; the exceptions are listed in the test, each with its reason.
+- `probes server` log: an entry that is being appended is waited for, a last line without a newline is not an entry yet,
+  and a complete line that does not parse is an error.
 - `ci-images --check`: differing tag between `ci.yml` and the compose file detected; a compose digest missing from
   or different in CI, and a CI digest the compose file lacks, detected; a shared repository missing from `ci.yml`,
   `nightly.yml` or the compose file detected (also before the compose file exists); the compose-only collector
@@ -1822,7 +1850,8 @@ Slow tier:
   `SystemTime::UNIX_EPOCH.elapsed()` and `Instant::elapsed`.
 - `probes server` conformance: initialize (legacy and 2026-07-28), `tools/list`, `tools/call` for each probe tool,
   401 on bad bearer, 403 on foreign Origin — over a real loopback socket; a signal stops the foreground server and
-  removes its token file.
+  removes its token file; the foreground server refuses a `--log` that leads into the vendor home (or an effect file
+  next to it that does, or no `HOME`) before it creates its token file.
 - `probes run` interruption: SIGINT, SIGTERM and SIGHUP mid-turn against the fake CLI leave no process of its group, no
   `mcp.json` and no canary, and exit 130.
 
@@ -1974,7 +2003,7 @@ Integration tier:
     `M<n>: <summary>` pull request. `cargo xtask verify --full` on the dev machine remains the local gate before a code
     pull request is merged (Intel macOS and live tests are not in CI).
 24. Live quota for probes is capped by `cargo xtask probes run --max-turns <n>` (default 40 model turns per
-    milestone label, counted in `target/probes/turns.toml`); the per-milestone live-test quotas of §2 stay planning
+    milestone label, counted in `<data>/probes/turns.toml`); the per-milestone live-test quotas of §2 stay planning
     figures announced to the owner under G4.
 25. M6 ships Codex and agy vendor-session resume switched off (`[providers.codex|agy] resume = false`) until PX-5 /
     PA-6 are `confirmed`; Claude resume is on. The read-only `codex app-server` quota probe is optional
@@ -2203,6 +2232,27 @@ Integration tier:
       answering `needs-human` and naming them, and a registry `result` for PC-1 or PC-4 says that these two were not
       proven. Nothing in spec 05, spec 14 or SEC-LOCK-12 is narrowed; the question returns at M2 with SEC-LOCK-12.
     - PC-1 passes only on exactly one `probe_echo` call (§3.2: "one `probe_echo` call"); more than one is `needs-human`.
+    - Owner decision (2026-11-30), place of the turn ledger. Question: where should the turn counter live, since
+      `target/probes/turns.toml` restarts at zero in every worktree and after `cargo clean`? Owner's choice: "In the
+      data directory (Recommended)", that is `<data>/probes/turns.toml`, beside the dedicated profile whose quota it
+      counts. The ledger's two locks moved with it, so that two worktrees cannot run at once either; the captures did
+      not.
+    - The rule above about authentication, quota, overload and other API errors holds for both directions: such a turn is
+      neither a `fail` nor a `pass`, and neither is a CLI that did not start or was killed, a record with a gap, or a fact
+      probed with other parameters than its own (PC-9 at another size, PC-6 with another number of calls than two, PC-7 in
+      another session). A `fail` that `system/init`, a canary or the server log proves by itself stays one. A PC-1 gate
+      whose only violation is another version than the certified one is `needs-human`.
+    - The path checks fail closed: what cannot be compared with the owner's vendor directories (a path that is not plain
+      absolute, a path or vendor directory that cannot be resolved, an unknown home) is refused, not skipped.
+    - A run of another CLI version than the certified one is neither a `pass` nor a `fail` of a probe about the CLI (but
+      for a `fail` that `system/init`, a canary or the server log proves by itself, as above), and an error of the
+      probe server itself (an HTTP or JSON-RPC error, an answer that comes late or not at all) is nobody's answer but
+      the server's. A probe that resumes a session asks for something that only the restored conversation holds. A
+      dependent probe reads only runs of its own CLI binary and data directory.
+    - `probes run` and `probes server` also handle SIGQUIT, `probes run` also checks the profile's entries and the raw
+      directories, and an existing ledger must hold a count: they extend the lists of §3.2 and narrow none.
+    - A capture's part of the server log is cut only when the server has read and answered everything its client sent; a
+      line that could not be written, or a hole, ends the run before the next turn.
 
 ## Changes from the Gemini draft
 

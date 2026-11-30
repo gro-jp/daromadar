@@ -1,4 +1,4 @@
-//! Stopping a run early: Ctrl-C, SIGTERM and SIGHUP on `cargo xtask probes run` (or on
+//! Stopping a run early: Ctrl-C, Ctrl-\ (SIGQUIT), SIGTERM and SIGHUP on `cargo xtask probes run` (or on
 //! `probes server`).
 //!
 //! The vendor CLI runs in its own process group, so the terminal's Ctrl-C does not reach it. Without
@@ -59,7 +59,7 @@ pub struct Interrupted;
 impl fmt::Display for Interrupted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(
-            "probes run: interrupted; the CLI was stopped, and the token file and the canaries of the current probe were removed",
+            "probes run: interrupted; the CLI was stopped, and the token file and the canaries of the current probe were removed unless another message says otherwise",
         )
     }
 }
@@ -71,11 +71,12 @@ pub fn is_interrupted(err: &anyhow::Error) -> bool {
     err.downcast_ref::<Interrupted>().is_some()
 }
 
-/// The three signals, registered with the current tokio runtime.
+/// The four signals, registered with the current tokio runtime.
 struct Signals {
     int: Signal,
     term: Signal,
     hup: Signal,
+    quit: Signal,
 }
 
 impl Signals {
@@ -85,6 +86,7 @@ impl Signals {
             int: open(SignalKind::interrupt(), "SIGINT")?,
             term: open(SignalKind::terminate(), "SIGTERM")?,
             hup: open(SignalKind::hangup(), "SIGHUP")?,
+            quit: open(SignalKind::quit(), "SIGQUIT")?,
         })
     }
 
@@ -94,6 +96,7 @@ impl Signals {
             _ = self.int.recv() => {}
             _ = self.term.recv() => {}
             _ = self.hup.recv() => {}
+            _ = self.quit.recv() => {}
         }
     }
 }
@@ -124,7 +127,7 @@ impl Drop for Listener {
     }
 }
 
-/// Starts turning SIGINT, SIGTERM and SIGHUP into `interrupt`; returns once they are handled.
+/// Starts turning SIGINT, SIGTERM, SIGHUP and SIGQUIT into `interrupt`; returns once they are handled.
 ///
 /// # Errors
 ///

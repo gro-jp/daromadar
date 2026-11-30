@@ -13,6 +13,7 @@ use axum::http::{HeaderMap, HeaderValue, Request, Response, header};
 use rmcp::transport::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 
+use super::connections::Connections;
 use super::log::{
     Direction, LogEntry, Redactor, RequestLog, SseMechanism, body_value, redact_headers,
 };
@@ -39,9 +40,11 @@ pub(crate) struct Shared {
     pub mcp_sse: McpService,
     /// Cleans every entry before it is written.
     pub redactor: Redactor,
-    /// The first request-log write failure; [`super::ServerHandle::shutdown`] reports it, because
-    /// a missing log line would silently corrupt the evidence.
+    /// The first request-log write failure; every look at the log and [`super::ServerHandle::shutdown`] report it,
+    /// because a missing log line would silently corrupt the evidence.
     pub log_error: Arc<Mutex<Option<String>>>,
+    /// The connections that are open, and the streams whose handler still runs.
+    pub connections: Arc<Connections>,
 }
 
 /// Why a body could not be kept.
@@ -82,13 +85,16 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
 }
 
 impl Shared {
-    /// Redacts and appends an entry, keeping the first failure. The only writer of the log.
-    fn append(&self, entry: &LogEntry) {
-        if let Err(e) = self.log.append(&self.redactor.entry(entry))
+    /// Redacts and appends the entry that `build` makes of the next sequence number, keeping the first failure.
+    /// The only writer of the log. Returns the number.
+    fn append(&self, build: impl FnOnce(u64) -> LogEntry) -> u64 {
+        let (seq, written) = self.log.append_next(|seq| self.redactor.entry(&build(seq)));
+        if let Err(e) = written
             && let Ok(mut slot) = self.log_error.lock()
         {
             slot.get_or_insert_with(|| format!("{e:#}"));
         }
+        seq
     }
 
     /// The current switches.
@@ -104,10 +110,9 @@ impl Shared {
 pub(crate) async fn serve(shared: Arc<Shared>, request: Request<Body>) -> Response<Body> {
     let (mut parts, body) = request.into_parts();
     let read = read_body(body, shared.perimeter.max_request_bytes).await;
-    let request_seq = shared.log.next_seq();
-    shared.append(&LogEntry {
+    let request_seq = shared.append(|seq| LogEntry {
         dir: Direction::C2s,
-        seq: request_seq,
+        seq,
         request_seq: None,
         t_ms: shared.log.now_ms(),
         method: Some(parts.method.to_string()),
@@ -233,42 +238,46 @@ async fn log_response(
     let (head, body) = response.into_parts();
     let headers = redact_headers(&head.headers);
     let status = head.status.as_u16();
-    let entry = move |shared: &Shared, body: serde_json::Value, stream: bool| LogEntry {
-        dir: Direction::S2c,
-        seq: shared.log.next_seq(),
-        request_seq: Some(request_seq),
-        t_ms: shared.log.now_ms(),
-        method: None,
-        path: None,
-        status: Some(status),
-        headers: headers.clone(),
-        auth: None,
-        body,
-        stream,
-        sse,
-        head_ms,
-        oversize: false,
+    let log = move |shared: &Shared, body: serde_json::Value, stream: bool| {
+        shared.append(|seq| LogEntry {
+            dir: Direction::S2c,
+            seq,
+            request_seq: Some(request_seq),
+            t_ms: shared.log.now_ms(),
+            method: None,
+            path: None,
+            status: Some(status),
+            headers: headers.clone(),
+            auth: None,
+            body,
+            stream,
+            sse,
+            head_ms,
+            oversize: false,
+        });
     };
     if is_event_stream(&head.headers) {
         // With `ServiceMode` the stream opens before the handler has started.
         if record.is_armed() || sse == Some(SseMechanism::ServiceMode) {
+            let running = shared.connections.begin();
             tokio::spawn(async move {
+                let _running = running;
                 record.finished().await;
                 let messages = serde_json::Value::Array(record.messages());
-                shared.append(&entry(&shared, messages, true));
+                log(&shared, messages, true);
             });
         } else {
-            shared.append(&entry(&shared, serde_json::Value::Null, true));
+            log(&shared, serde_json::Value::Null, true);
         }
         return Response::from_parts(head, body);
     }
     match read_body(body, usize::MAX).await {
         Ok(bytes) => {
-            shared.append(&entry(&shared, body_value(&bytes), false));
+            log(&shared, body_value(&bytes), false);
             Response::from_parts(head, Body::from(bytes))
         }
         Err(_) => {
-            shared.append(&entry(&shared, serde_json::Value::Null, false));
+            log(&shared, serde_json::Value::Null, false);
             Response::from_parts(head, Body::empty())
         }
     }

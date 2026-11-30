@@ -7,16 +7,22 @@
 //!    on ([`order_by_dependencies`]; P-CL-12's binary observation goes last, so it sees the binary
 //!    at the end of the invocation), and checks the milestone label ([`check_milestone`]: a made-up
 //!    label would start a fresh count);
-//! 2. takes the run lock and, under it, sums the registry `turns` of the selection and refuses with exit 1, spawning nothing, when the
-//!    milestone's ledger count plus that sum exceeds `--max-turns` ([`quota`]); then reserves each
-//!    probe's turns, and saves the ledger, before its first spawn
-//!    ([`QuotaLedger::reserve_on_disk`]: the count on disk only ever grows);
+//! 2. takes the run lock and, under it, sums the registry `turns` of the selection and refuses with
+//!    exit 1, spawning nothing, when the milestone's ledger count plus that sum exceeds `--max-turns`
+//!    ([`quota`]; the ledger is `<data>/probes/turns.toml`, and one in the old place under `target/` is
+//!    refused, never ignored), or when a probe resumes a session that no probe of the selection makes and
+//!    no earlier run has (`check_outside_sessions`); then, per probe, checks that the session it resumes
+//!    is there and that its captures and canaries have a place (`prepare`), and reserves its turns and saves the
+//!    ledger before its first spawn ([`QuotaLedger::reserve_on_disk`]: the count on disk only ever grows). A probe
+//!    that cannot run reserves nothing. A second lock, [`RunLock::captures`], keeps two runs of one worktree apart
+//!    whose data directories differ;
 //! 3. resolves the data directory (spec 00 §11.6 subset, [`resolve_data_dir`]), the CLI binary
 //!    (`--cli-bin`, else `claude` on `PATH`), its version and SHA-256 ([`observe_binary`]), and
 //!    refuses when the dedicated profile directory `<data>/providers/claude/config` does not exist
-//!    (the owner logs it in first, spec 11 §3.2 "Entry"), when it or `<data>/run` is a symlink or leads
-//!    into the owner's real vendor directories ([`super::guard`]), or when another process holds the
-//!    profile lock;
+//!    (the owner logs it in first, spec 11 §3.2 "Entry"), when it, `<data>/run` or `<data>/probes` is a
+//!    symlink or leads into the owner's real vendor directories ([`super::guard`]), when an entry of the profile
+//!    that the CLI writes leads there, when the raw directory of a probe that is written or read is a symlink, or
+//!    when another process holds the profile lock;
 //! 4. starts the probe server in-process ([`crate::probes::server::start`]) with a fresh token;
 //! 5. per probe: plants canaries if the plan says so, then per variant creates the per-turn
 //!    directory exactly as spec 05 §4.1 lays it out ([`turn_dirs`]: 0700, new, empty apart from the
@@ -27,15 +33,28 @@
 //!    exists before the file does), and writes the
 //!    [`capture::Capture`] to `target/probes/raw/<id>/<timestamp>/<variant>/`; then removes the
 //!    canaries. It counts the prompt-bearing variants it starts and never starts more than the
-//!    probe's reserved turns. An error after the spawn (a broken pipe, an overlong line) becomes a
-//!    note in the capture: a paid turn's evidence is never dropped;
+//!    probe's reserved turns. A paid turn's evidence is never dropped: an error after the spawn (a broken
+//!    pipe, an overlong line, a token file that cannot be removed, a server log that cannot be read or lost a
+//!    line, a raw file that cannot be written) becomes a note in the capture, the capture is written, and only then
+//!    does an error of the clean-up fail the run ([`VariantOutcome::problems`]). A capture whose raw directory takes
+//!    no output any more goes to `<data>/run/<run_id>/capture/`. What is missing from the
+//!    record is also in [`Capture::incomplete`]. Nothing is kept unscrubbed because scrubbing failed, and nothing is
+//!    lost because nobody reads the runner's output any more ([`crate::output::notice`] never panics);
 //! 6. evaluates each probe ([`crate::probes::checks::evaluate`]), writes `verdict.toml` and prints
 //!    one line per probe (`<id> <pass|fail|needs-human> <summary>`).
 //!
+//! A dependent probe reads the newest run that is usable (`find_run`): the timestamp directory of a run
+//! that failed or was stopped does not hide an earlier capture. A session to resume needs a session id and a
+//! `result`; everything else a whole run, with every variant and nothing [incomplete](Capture::incomplete). A run
+//! of another CLI binary or data directory ([`capture::RunSource`]) is never usable: a rehearsal with the fake CLI
+//! says nothing about the real one. Newest is the timestamp, so a run that would not be the newest of its probe (the
+//! clock was set back) is refused.
+//!
 //! It never edits `xtask/probes.toml`. `--dry-run` does steps 1 and 3 (without reading the version
 //! or hashing the binary) and prints, per variant, the argv, environment, working directory and
-//! generated files it would use, with a placeholder port and the token shown as `REDACTED`; it
-//! spawns nothing, writes nothing, reserves nothing and starts no server.
+//! generated files it would use, with a placeholder port and the token shown as `REDACTED`, and at the
+//! end the turns used so far (from the ledger, without its locks); it spawns nothing, writes nothing,
+//! reserves nothing and starts no server.
 //!
 //! How a variant is driven (spec 05 §4.4, §4.7, §5.4; the methods are [`plan::Method`]):
 //! - a turn waits up to [`INIT_WAIT`] for `system/init` (P-CL-01 records which came first; if it
@@ -49,10 +68,19 @@
 //!   delay, sends the one signal to the process group (`kill -<sig> -- -<pgid>`), reads ≤
 //!   [`SIGNAL_OUTCOME_WAIT`] for a `result` or the exit **before** it closes stdin (so the outcome is
 //!   the signal's, not the clean-up's), then ends like a turn;
-//! - once the CLI is reaped, whatever is left of its process group gets SIGKILL and a note.
+//! - every wait for a message also watches for the CLI's exit, because a process that the CLI started can
+//!   hold its stdout open: the exit ends the wait, and it is no timeout. Nothing is written to a CLI that
+//!   has exited, and PC-10 does not signal one;
+//! - once the CLI is reaped, whatever is left of its process group gets SIGKILL and a note. What is still in
+//!   the pipes is read to the end, for up to [`DRAIN_WAIT`] each: a process that left the group can keep them
+//!   open longer (a note says so). A process that the CLI put into a group of its own is not stopped, and not
+//!   noticed unless it keeps a pipe open;
+//! - then the server is waited for until it has read and answered everything the CLI sent before it ended
+//!   ([`ProbeServerPort::finish_log`]), and the variant's part of the log is cut. If it does not come to that, or a
+//!   line of the log is missing, the capture says so and the run ends before the next turn.
 //!
 //! Every wait is cut into slices of [`POLL_SLICE`]; in each, the driver checks whether the run was
-//! interrupted ([`interrupt`]: Ctrl-C, SIGTERM, SIGHUP). If so it runs the `Kill` ladder, keeps the
+//! interrupted ([`interrupt`]: Ctrl-C, SIGTERM, SIGHUP, SIGQUIT). If so it runs the `Kill` ladder, keeps the
 //! capture so far, removes `mcp.json` and the canaries, stops the server and exits 130.
 //!
 //! A failed init gate does not stop a probe turn: the probe is there to see what happens, so the
@@ -74,9 +102,17 @@ pub mod selftest;
 pub mod spawn;
 
 #[cfg(test)]
+mod depends_tests;
+#[cfg(test)]
 mod e2e;
 #[cfg(test)]
+mod exit_tests;
+#[cfg(test)]
 mod flow_tests;
+#[cfg(test)]
+mod keep_tests;
+#[cfg(test)]
+mod place_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -98,7 +134,7 @@ use super::canary::{self, CanaryPlan, CanarySet};
 use super::checks::plan::{self, Bearer, Method, ProbePlan, RunIf, Variant};
 use super::checks::{self, CheckInputs, Status, Verdict};
 use super::guard;
-use super::quota::{QuotaLedger, RunLock};
+use super::quota::{self, QuotaLedger, RunLock};
 use super::recipes::{
     self, CLAUDE_ENV_ADDITIONS, ClaudeRecipeInput, DEFAULT_CLIENT_TIMEOUT_MS, HostEnv, McpExposure,
     NEVER_SET, Os, PROBE_SYSTEM_PROMPT, ProbeFlags, Session,
@@ -135,8 +171,10 @@ pub const SIGNAL_OUTCOME_WAIT: Duration = Duration::from_secs(30);
 /// Longest run of a command without a model turn (`--version`, PC-11's `auth status`, `ps`).
 pub const COMMAND_WAIT: Duration = Duration::from_secs(60);
 
-/// Longest wait for output that is still in the pipes once the child is gone.
-pub const DRAIN_WAIT: Duration = Duration::from_secs(1);
+/// Longest wait for output that is still in the pipes once the child is gone, for each of stdout and
+/// stderr. It is spent only when a process that left the CLI's group keeps the pipe open; otherwise the
+/// pipe ends with the group. Long, because on a busy machine the reader threads may be late.
+pub const DRAIN_WAIT: Duration = Duration::from_secs(5);
 
 /// The longest single wait: how often the driver looks for an interruption, for the exit of the
 /// child and (PC-10) for the tool call in the server log.
@@ -162,7 +200,8 @@ pub struct RunArgs {
     #[arg(long, default_value_t = DEFAULT_MAX_TURNS, value_name = "N")]
     pub max_turns: u32,
     /// The daromadar data directory (default: `DAROMADAR_DATA_DIR`, `DAROMADAR_HOME`, else the OS
-    /// default of spec 00 §11.6). Profiles are `<data>/providers/<cli>/`, turn dirs `<data>/run/`.
+    /// default of spec 00 §11.6). Profiles are `<data>/providers/<cli>/`, turn dirs `<data>/run/`, the
+    /// turn ledger `<data>/probes/turns.toml`.
     #[arg(long, value_name = "DIR")]
     pub data_dir: Option<PathBuf>,
     /// The CLI binary to drive (default: `claude` on `PATH`).
@@ -236,6 +275,14 @@ pub trait ProbeServerPort {
     ///
     /// Fails when the log cannot be read.
     fn log_since(&self, from: u64) -> anyhow::Result<Vec<LogEntry>>;
+    /// The log entries of the variant that began at `from` and has ended: everything that its client sent.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the log cannot be read, or when something is or may be missing from it.
+    fn finish_log(&self, from: u64) -> anyhow::Result<Vec<LogEntry>> {
+        self.log_since(from)
+    }
     /// Per-variant switches.
     ///
     /// # Errors
@@ -281,6 +328,10 @@ impl ProbeServerPort for HandlePort {
 
     fn log_since(&self, from: u64) -> anyhow::Result<Vec<LogEntry>> {
         self.handle.log_since(from)
+    }
+
+    fn finish_log(&self, from: u64) -> anyhow::Result<Vec<LogEntry>> {
+        self.handle.finish_log(from)
     }
 
     fn set_controls(&self, controls: ServerControls) -> anyhow::Result<()> {
@@ -562,8 +613,8 @@ pub fn select<'r>(
 }
 
 /// A stable topological order: each probe after the selected probes its plan depends on
-/// (registry order otherwise). Dependencies outside the selection are read from their newest raw
-/// capture instead and do not affect the order.
+/// (registry order otherwise). Dependencies outside the selection are read from their newest usable run
+/// instead and do not affect the order.
 pub fn order_by_dependencies<'r>(selection: &[&'r Probe]) -> Vec<&'r Probe> {
     let selected: BTreeSet<&str> = selection.iter().map(|p| p.id.as_str()).collect();
     let deps = |p: &Probe| -> Vec<&'static str> {
@@ -707,6 +758,9 @@ pub struct VariantOutcome {
     pub capture: Capture,
     /// Notes, environment, turn-file copies, `meta.toml` values.
     pub extra: VariantExtra,
+    /// What went wrong on the runner's side after the CLI was started. The capture is written all the
+    /// same, and then they fail the run.
+    pub problems: Vec<String>,
 }
 
 /// Where one variant runs.
@@ -785,7 +839,8 @@ enum Waited {
     Seen,
     /// stdout closed first.
     Eof,
-    /// The child exited first (only when the wait watches for it).
+    /// The child exited first, whether or not stdout is still open (only when the wait watches for it).
+    /// What it had written before is read.
     Exited,
     /// The wait ran out.
     Timeout,
@@ -794,9 +849,8 @@ enum Waited {
 /// What a wait reacts to besides messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Watch {
-    /// An interruption.
-    Interrupt,
-    /// An interruption, and the child's exit.
+    /// An interruption, and the child's exit: a process that the CLI started can hold stdout open after
+    /// the CLI is gone, so the end of stdout alone does not tell.
     Exit,
     /// Nothing: clean-up, which an interruption must not cut short.
     Nothing,
@@ -811,14 +865,21 @@ struct Driver {
     secrets: Vec<String>,
     stdin: Vec<String>,
     stdout: Vec<String>,
+    /// stderr as it came, in which a secret may still be. Only [`Driver::drain`] touches it.
+    stderr_raw: String,
+    /// `stderr_raw`, scrubbed as a whole: a secret can arrive in two pieces.
     stderr: String,
     timings: Timings,
     signals: Vec<SentSignal>,
     timed_out: bool,
     eof: bool,
+    /// The pipes were waited for after the exit: not again.
+    stdout_waited: bool,
+    stderr_waited: bool,
     exit: Option<ExitInfo>,
     init: Option<Value>,
     notes: Vec<String>,
+    incomplete: Vec<String>,
 }
 
 /// Replaces every secret in `text`.
@@ -847,14 +908,18 @@ impl Driver {
             secrets,
             stdin: Vec::new(),
             stdout: Vec::new(),
+            stderr_raw: String::new(),
             stderr: String::new(),
             timings: Timings::default(),
             signals: Vec::new(),
             timed_out: false,
             eof: false,
+            stdout_waited: false,
+            stderr_waited: false,
             exit: None,
             init: None,
             notes: Vec::new(),
+            incomplete: Vec::new(),
         }
     }
 
@@ -864,6 +929,12 @@ impl Driver {
 
     fn scrub(&self, text: &str) -> String {
         scrub_secrets(text, &self.secrets)
+    }
+
+    /// Notes that something is missing from this record, so that nothing takes it for the whole.
+    fn lost(&mut self, what: String) {
+        self.notes.push(what.clone());
+        self.incomplete.push(what);
     }
 
     /// One stdout read; records the line and the timings it implies.
@@ -899,7 +970,8 @@ impl Driver {
 
     /// Reads until a message matching `pred`, stdout closes, `wait` runs out, or (per `watch`) the
     /// child exits. `wait` is spent in slices of [`POLL_SLICE`]: a slice without a line costs the
-    /// slice, a line costs the time it took.
+    /// slice, a line costs the time it took. The exit is looked for after every slice, also when lines
+    /// keep coming: they may be another process's.
     fn read_watching(
         &mut self,
         wait: Duration,
@@ -907,35 +979,57 @@ impl Driver {
         watch: Watch,
     ) -> anyhow::Result<Waited> {
         let mut budget = wait;
+        let mut unwatched = Duration::ZERO;
         loop {
-            if watch != Watch::Nothing {
+            if watch == Watch::Exit {
                 self.interrupt.check()?;
+                let due = unwatched >= POLL_SLICE || budget.is_zero();
+                if self.exit.is_some() || (due && self.poll_exit(Duration::ZERO)?) {
+                    return self.read_rest(pred);
+                }
+                if due {
+                    unwatched = Duration::ZERO;
+                }
             }
             if budget.is_zero() {
                 return Ok(Waited::Timeout);
             }
             let slice = budget.min(POLL_SLICE);
             let started = Instant::now();
-            match self.read_one(slice)? {
+            let spent = match self.read_one(slice)? {
                 StdoutRead::Line(line) => {
                     if serde_json::from_str::<Value>(&line).is_ok_and(|v| pred(&v)) {
                         return Ok(Waited::Seen);
                     }
-                    budget = budget.saturating_sub(started.elapsed());
+                    started.elapsed()
                 }
                 StdoutRead::Eof => return Ok(Waited::Eof),
-                StdoutRead::Timeout => {
-                    budget = budget.saturating_sub(slice);
-                    if watch == Watch::Exit && self.poll_exit(Duration::ZERO)? {
-                        return Ok(Waited::Exited);
-                    }
-                }
-            }
+                StdoutRead::Timeout => slice,
+            };
+            budget = budget.saturating_sub(spent);
+            unwatched += spent;
         }
     }
 
+    /// The child was reaped: reads what it had written before, for up to [`DRAIN_WAIT`] in all.
+    /// [`Waited::Seen`] when a message matching `pred` is in it, else [`Waited::Exited`].
+    fn read_rest(&mut self, pred: fn(&Value) -> bool) -> anyhow::Result<Waited> {
+        if !self.stdout_waited {
+            match self.read_watching(DRAIN_WAIT, pred, Watch::Nothing)? {
+                Waited::Seen => return Ok(Waited::Seen),
+                Waited::Eof | Waited::Exited => {}
+                Waited::Timeout => self.notes.push(format!(
+                    "stdout was still open {} s after the end of the CLI",
+                    DRAIN_WAIT.as_secs()
+                )),
+            }
+            self.stdout_waited = true;
+        }
+        Ok(Waited::Exited)
+    }
+
     fn read_until(&mut self, wait: Duration, pred: fn(&Value) -> bool) -> anyhow::Result<Waited> {
-        self.read_watching(wait, pred, Watch::Interrupt)
+        self.read_watching(wait, pred, Watch::Exit)
     }
 
     /// Waits up to `wait` for the child's exit; true once it is reaped.
@@ -981,7 +1075,10 @@ impl Driver {
         }
         let waited = self.read_until(INIT_WAIT, is_init)?;
         match waited {
-            Waited::Seen | Waited::Exited => {}
+            Waited::Seen => {}
+            Waited::Exited => self
+                .notes
+                .push("the CLI exited before system/init (startup failure)".to_owned()),
             Waited::Eof => self
                 .notes
                 .push("stdout closed before system/init (startup failure)".to_owned()),
@@ -1007,12 +1104,26 @@ impl Driver {
         }
     }
 
-    fn write_prompt(&mut self, line: &str) -> bool {
+    /// Writes the prompt, unless the CLI is gone (a process it started may hold its stdin, and would take
+    /// the line) or the run was interrupted: then no turn starts. False when it was not written.
+    fn write_prompt(&mut self, line: &str) -> anyhow::Result<bool> {
+        self.interrupt.check()?;
+        let gone = if self.eof {
+            Some("stdout is closed")
+        } else if self.poll_exit(Duration::ZERO)? {
+            Some("the CLI has exited")
+        } else {
+            None
+        };
+        if let Some(why) = gone {
+            self.notes.push(format!("no prompt written: {why}"));
+            return Ok(false);
+        }
         let ok = self.write_line(line);
         if ok {
             self.timings.prompt_written_ms = Some(self.ms());
         }
-        ok
+        Ok(ok)
     }
 
     fn close_stdin(&mut self) -> anyhow::Result<()> {
@@ -1023,12 +1134,12 @@ impl Driver {
         Ok(())
     }
 
+    /// Sends a signal and records it, with the time before it was sent: `/bin/kill` can take long on a busy machine,
+    /// and what the signal causes must not look older than it.
     fn send(&mut self, signal: Signal) -> anyhow::Result<()> {
+        let at_ms = self.ms();
         self.child.signal(signal)?;
-        self.signals.push(SentSignal {
-            signal,
-            at_ms: self.ms(),
-        });
+        self.signals.push(SentSignal { signal, at_ms });
         Ok(())
     }
 
@@ -1061,23 +1172,36 @@ impl Driver {
             }
             match self.poll_exit(KILL_GRACE) {
                 Ok(true) => return,
-                Ok(false) if last => self
-                    .notes
-                    .push("the child was not reaped after SIGKILL".to_owned()),
+                Ok(false) if last => {
+                    self.lost("the child was not reaped after SIGKILL".to_owned());
+                }
                 Ok(false) => {}
                 Err(err) => self.notes.push(format!("waiting for the child: {err:#}")),
             }
         }
     }
 
-    /// Picks up what is left on stdout and stderr once the child is gone. Never fails.
+    /// Picks up what is left on stdout and stderr once the child is gone, waiting up to [`DRAIN_WAIT`]
+    /// for the end of each. Never fails.
     fn drain(&mut self) {
-        if let Err(err) = self.read_watching(DRAIN_WAIT, |_| false, Watch::Nothing) {
-            self.notes.push(format!("reading the rest: {err:#}"));
+        if let Err(err) = self.read_rest(|_| false) {
+            self.lost(format!("reading the rest of stdout: {err:#}"));
         }
-        let rest = self.child.take_stderr();
-        let rest = self.scrub(&rest);
-        self.stderr.push_str(&rest);
+        let wait = if self.stderr_waited {
+            Duration::ZERO
+        } else {
+            DRAIN_WAIT
+        };
+        let (rest, ended) = self.child.finish_stderr(wait);
+        if !ended && !self.stderr_waited {
+            self.notes.push(format!(
+                "stderr was still open {} s after the end of the CLI",
+                DRAIN_WAIT.as_secs()
+            ));
+        }
+        self.stderr_waited = true;
+        self.stderr_raw.push_str(&rest);
+        self.stderr = self.scrub(&self.stderr_raw);
     }
 
     /// spec 05 §4.4 step 8: close stdin, read to the end and wait ≤ [`EXIT_WAIT`], else the
@@ -1110,8 +1234,7 @@ impl Driver {
     /// Ends a child after a runner-side error or an interruption: the `Kill` ladder, whatever else
     /// went wrong before, and the output so far is kept.
     fn abort(&mut self, why: &anyhow::Error) {
-        self.notes
-            .push(format!("the runner stopped the CLI: {why:#}"));
+        self.lost(format!("the runner stopped the CLI: {why:#}"));
         self.timed_out = true;
         self.kill_ladder();
         if let Err(err) = self.close_stdin() {
@@ -1122,19 +1245,15 @@ impl Driver {
 
     /// Writes the prompt, reads until the first `result`, then [`Driver::finish`].
     fn prompt_and_finish(&mut self, prompt_line: &str) -> anyhow::Result<()> {
-        if self.eof {
-            self.notes
-                .push("no prompt written: stdout is closed".to_owned());
-            return self.finish();
-        }
-        // No turn starts after an interruption.
-        self.interrupt.check()?;
-        if !self.write_prompt(prompt_line) {
+        if !self.write_prompt(prompt_line)? {
             return self.finish();
         }
         match self.read_until(RESULT_WAIT, is_result)? {
             Waited::Seen => {}
-            Waited::Eof | Waited::Exited => {
+            Waited::Exited => {
+                self.notes.push("the CLI exited before a result".to_owned());
+            }
+            Waited::Eof => {
                 self.notes.push("stdout closed before a result".to_owned());
             }
             Waited::Timeout => {
@@ -1164,8 +1283,10 @@ impl Driver {
     /// A [`Method::InitOnly`]: no stdin line; stop once init (or a failure) is seen and `observe` has
     /// passed (what a client does after init, PM-2).
     fn init_only(&mut self, observe: Duration) -> anyhow::Result<()> {
-        if self.await_init()? == Waited::Timeout {
-            self.timed_out = true;
+        match self.await_init()? {
+            Waited::Seen => {}
+            Waited::Eof | Waited::Exited => return self.finish(),
+            Waited::Timeout => self.timed_out = true,
         }
         if !observe.is_zero() && !self.eof {
             let exited = self.read_to_exit(observe)?;
@@ -1221,8 +1342,7 @@ impl Driver {
                 .push("prompt written without system/init (P-CL-01)".to_owned()),
             Waited::Seen => {}
         }
-        self.interrupt.check()?;
-        if !self.write_prompt(prompt_line) {
+        if !self.write_prompt(prompt_line)? {
             return self.finish();
         }
         let mut budget = RESULT_WAIT;
@@ -1243,7 +1363,12 @@ impl Driver {
                         .push(format!("result arrived before any {tool} call; no signal"));
                     break false;
                 }
-                Waited::Eof | Waited::Exited => {
+                Waited::Exited => {
+                    self.notes
+                        .push(format!("the CLI exited before any {tool} call; no signal"));
+                    break false;
+                }
+                Waited::Eof => {
                     self.notes
                         .push(format!("stdout closed before any {tool} call; no signal"));
                     break false;
@@ -1256,9 +1381,15 @@ impl Driver {
                 "{tool} call seen in the server log at {} ms",
                 self.ms()
             ));
-            self.read_until(delay, |_| false)?;
-            self.send(signal)?;
-            self.signal_outcome(signal)?;
+            if self.read_to_exit(delay)? {
+                self.notes.push(format!(
+                    "the CLI exited before SIG{}; no signal",
+                    signal.name()
+                ));
+            } else {
+                self.send(signal)?;
+                self.signal_outcome(signal)?;
+            }
         }
         self.finish()
     }
@@ -1279,7 +1410,6 @@ impl Driver {
         match waited {
             Waited::Seen => self.notes.push(format!("result after SIG{name}")),
             Waited::Eof | Waited::Exited => {
-                self.drain();
                 self.notes.push(if self.timings.result_ms.is_some() {
                     format!("result after SIG{name}, then exit")
                 } else {
@@ -1336,6 +1466,8 @@ fn capture_of(
         spawned_at_ms: Some(driver.spawned_at_ms),
         server_log: Vec::new(),
         canaries: canary::CanaryReport::default(),
+        incomplete: driver.incomplete,
+        source: None,
     };
     (capture, driver.notes, driver.init)
 }
@@ -1346,25 +1478,181 @@ fn date_label(epoch_ms: i64) -> String {
     format!("{}-{}-{}", &label[0..4], &label[4..6], &label[6..8])
 }
 
-/// The `main` capture of `probe` from this invocation or its newest raw directory.
-fn find_capture(
-    ctx: &RunContext,
-    earlier: &BTreeMap<String, ProbeRun>,
-    probe: &str,
-) -> anyhow::Result<Capture> {
-    let run = match earlier.get(probe) {
-        Some(run) => run.clone(),
-        None => match capture::latest_raw_dir(&ctx.root, probe)? {
-            Some(dir) => capture::read_run(&dir)?,
-            None => bail!("probes run: {probe} has no capture yet; run it first"),
+/// What a dependent probe needs from the run it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Need {
+    /// A whole run: a capture of every variant the plan always runs, none of them incomplete.
+    Whole,
+    /// A session to resume (PC-7, P-CL-10): a `main` capture with a session id and a `result`.
+    Session,
+}
+
+impl Need {
+    /// What `plan` needs from a run of `dep`.
+    fn of(plan: &ProbePlan, dep: &str) -> Self {
+        if resumed_probes(plan).any(|from| from == dep) {
+            Self::Session
+        } else {
+            Self::Whole
+        }
+    }
+}
+
+/// Whether `run` has what `need` asks for. `Some(false)` = it has, but another run may be better: a session
+/// whose turn ended in an error, or of a run that is not whole, is resumed only when there is no other.
+fn usable(run: &ProbeRun, need: Need) -> Option<bool> {
+    let planned = plan::plan(&run.probe).map_or(&[][..], |p| p.variants);
+    let whole = !run.captures.is_empty()
+        && run.captures.iter().all(|c| c.incomplete.is_empty())
+        && planned
+            .iter()
+            .filter(|v| v.run_if == RunIf::Always && v.method != Method::Derived)
+            .all(|v| run.variant(v.name).is_some());
+    match need {
+        Need::Whole => whole.then_some(true),
+        Need::Session => {
+            let main = run.main()?;
+            session_id_of(main)?;
+            let messages = main.stdout_json();
+            let result = messages.iter().find(|m| is_result(m))?;
+            Some(whole && checks::stream::result_success(result))
+        }
+    }
+}
+
+/// What the runs of this invocation are made with.
+fn run_source(ctx: &RunContext) -> capture::RunSource {
+    let data_dir = ctx.data_dir.canonicalize();
+    capture::RunSource {
+        data_dir: data_dir.unwrap_or_else(|_| ctx.data_dir.clone()),
+        cli_sha256: match &ctx.binary_start {
+            Some(start) => Some(start.sha256.clone()),
+            None => binary_sha256(&ctx.cli_bin).ok(),
         },
-    };
-    run.captures
+    }
+}
+
+/// SHA-256 (lowercase hex) of a file.
+fn binary_sha256(path: &Path) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(Sha256::digest(&bytes)
         .iter()
-        .find(|c| c.variant == "main")
-        .or_else(|| run.captures.first())
-        .cloned()
-        .with_context(|| format!("probes run: {probe}'s run has no capture"))
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// The run of `probe` that a dependent probe reads: the newest one that is [`usable`]. A run of this
+/// invocation comes first; then the raw directories, newest first. An empty directory, one that cannot be
+/// read, a run that was cut short and a run of another CLI binary or data directory (a rehearsal with the fake
+/// CLI, a CLI that was updated since) are passed over, so a failed rerun never hides an earlier capture.
+fn find_run(
+    ctx: &RunContext,
+    runs: &BTreeMap<String, ProbeRun>,
+    probe: &str,
+    need: Need,
+) -> anyhow::Result<Option<ProbeRun>> {
+    let mut second_best = None;
+    let mut take = |run: ProbeRun| match usable(&run, need) {
+        Some(true) => Some(run),
+        Some(false) => {
+            second_best.get_or_insert(run);
+            None
+        }
+        None => None,
+    };
+    if let Some(run) = runs.get(probe).cloned() {
+        if let Some(found) = take(run) {
+            return Ok(Some(found));
+        }
+        // A verdict about this invocation is not drawn from an older run. (A session may be older: the
+        // verdict is then about the turn that resumes it.)
+        if need == Need::Whole {
+            return Ok(None);
+        }
+    }
+    let dirs = capture::raw_dirs(&ctx.root, probe)?;
+    if dirs.is_empty() {
+        return Ok(second_best);
+    }
+    let source = run_source(ctx);
+    let ours = |run: &ProbeRun| {
+        run.captures
+            .iter()
+            .all(|c| c.source.as_ref() == Some(&source))
+    };
+    for dir in dirs {
+        let Some(run) = capture::read_run(&dir).ok().filter(ours) else {
+            continue;
+        };
+        if let Some(found) = take(run) {
+            return Ok(Some(found));
+        }
+    }
+    Ok(second_best)
+}
+
+/// The run whose session a probe resumes, and the capture that holds it.
+///
+/// # Errors
+///
+/// Fails when there is none, or when the turn directory it names is refused.
+fn find_session(
+    ctx: &RunContext,
+    runs: &BTreeMap<String, ProbeRun>,
+    from_probe: &str,
+) -> anyhow::Result<(ProbeRun, Capture)> {
+    let run = find_run(ctx, runs, from_probe, Need::Session)?;
+    let found = run.and_then(|run| run.main().cloned().map(|c| (run, c)));
+    let Some((run, capture)) = found else {
+        bail!(
+            "probes run: {from_probe} has no usable capture yet (one with a session id and a result, of this CLI binary and data directory); run {from_probe} first"
+        );
+    };
+    // The CLI gets `tmp` as its TMPDIR.
+    for dir in [&capture.turn_dir, &capture.turn_dir.join("tmp")] {
+        check_turn_dir(ctx, dir).with_context(|| format!("probes run: resuming {from_probe}"))?;
+    }
+    Ok((run, capture))
+}
+
+/// The probes whose session a plan resumes.
+fn resumed_probes(plan: &ProbePlan) -> impl Iterator<Item = &'static str> {
+    plan.variants.iter().filter_map(|v| match v.method {
+        Method::Resume { from_probe, .. } => Some(from_probe),
+        _ => None,
+    })
+}
+
+/// Checks that every session a probe resumes is there: before its turns are reserved, so that a probe
+/// that cannot run burns none.
+fn check_sessions(
+    ctx: &RunContext,
+    plan: &ProbePlan,
+    runs: &BTreeMap<String, ProbeRun>,
+) -> anyhow::Result<()> {
+    for from_probe in resumed_probes(plan) {
+        find_session(ctx, runs, from_probe).with_context(|| format!("{} cannot run", plan.id))?;
+    }
+    Ok(())
+}
+
+/// Checks the sessions that probes of a selection resume from probes outside it: before anything is
+/// spawned or reserved. What a probe of the selection leaves behind is looked at when it has run.
+fn check_outside_sessions(ctx: &RunContext, selection: &[&Probe]) -> anyhow::Result<()> {
+    for probe in selection {
+        for from_probe in plan::plan(&probe.id).into_iter().flat_map(resumed_probes) {
+            if !selection.iter().any(|p| p.id == from_probe) {
+                find_session(ctx, &BTreeMap::new(), from_probe).with_context(|| {
+                    format!(
+                        "{} cannot run; nothing was spawned and no turn was counted",
+                        probe.id
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The vendor session id of a capture: `system/init.session_id`, else a `result.session_id`.
@@ -1380,22 +1668,26 @@ fn session_id_of(capture: &Capture) -> Option<String> {
     from(is_init).or_else(|| from(is_result))
 }
 
-/// Removes an old turn directory (P-CL-10), only when it is under `<data>/run/`.
-fn remove_turn_dir(ctx: &RunContext, dir: &Path) -> anyhow::Result<()> {
+/// Refuses a turn directory that a capture on disk names when it is not below `<data>/run/`: with `..`,
+/// through a symlink, or in the owner's real vendor directories.
+fn check_turn_dir(ctx: &RunContext, dir: &Path) -> anyhow::Result<()> {
     let run_root = ctx.data_dir.join("run");
-    let plain = dir.components().all(|c| {
-        matches!(
-            c,
-            std::path::Component::RootDir | std::path::Component::Normal(_)
-        )
-    });
-    if !plain || !dir.starts_with(&run_root) || dir == run_root {
-        bail!(
-            "probes run: refusing to delete {}: not a turn directory under {}",
+    match dir.strip_prefix(&run_root) {
+        Ok(rel) if guard::is_plain_absolute(dir) && rel.components().next().is_some() => {
+            guard::refuse_symlinks_below(&run_root, rel)?;
+            guard::refuse_vendor_home(dir, &ctx.host.home)
+        }
+        _ => bail!(
+            "refusing {}: not a turn directory under {}",
             dir.display(),
             run_root.display()
-        );
+        ),
     }
+}
+
+/// Removes an old turn directory (P-CL-10), only when it is under `<data>/run/`.
+fn remove_turn_dir(ctx: &RunContext, dir: &Path) -> anyhow::Result<()> {
+    check_turn_dir(ctx, dir).context("probes run: deleting a turn directory")?;
     match std::fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1415,32 +1707,70 @@ fn write_generated(path: &Path, contents: &str, reuse: bool) -> anyhow::Result<(
     write_private_file(path, contents.as_bytes())
 }
 
+/// Whether a directory is there. A symlink to one is not.
+fn is_real_dir(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+}
+
 /// Creates a directory 0700 (a reused one may exist already).
 fn ensure_private_dir(dir: &Path, reuse: bool) -> anyhow::Result<()> {
-    if reuse && dir.is_dir() {
+    if reuse && is_real_dir(dir) {
         return Ok(());
     }
     create_private_dir(dir)
 }
 
-/// Runs one probe: canaries, every variant of its plan whose `run_if` holds, capture writing,
-/// canary removal (also on error). Quota was reserved by the caller; at most `probe.turns`
-/// prompt-bearing variants are started.
-///
-/// # Errors
-///
-/// Fails on an I/O error or a spawn failure, or with [`interrupt::Interrupted`] once the capture so
-/// far is written; a CLI that misbehaves is a capture, not an error.
-pub fn run_probe(
-    ctx: &RunContext,
-    probe: &Probe,
-    plan: &ProbePlan,
-    spawner: &mut dyn Spawner,
-    server: &dyn ProbeServerPort,
-    earlier: &BTreeMap<String, ProbeRun>,
-) -> anyhow::Result<ProbeRun> {
+/// A probe that can run: what it needs is there, and nothing was spawned or reserved for it yet.
+struct Prepared {
+    raw: RawDir,
+    run_id: String,
+    run_dir: PathBuf,
+    /// The fresh per-turn layout of each variant.
+    layouts: Vec<TurnDirs>,
+}
+
+impl Prepared {
+    /// Where the canaries of the probe go.
+    fn canary_plan(&self, ctx: &RunContext, probe: &Probe, server_port: u16) -> CanaryPlan {
+        let turn_name = self
+            .layouts
+            .first()
+            .and_then(|dirs| dirs.turn_dir.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        CanaryPlan {
+            probe_id: probe.id.clone(),
+            profile_dir: claude_config_dir(&ctx.data_dir),
+            turn_parent: self.run_dir.clone(),
+            turn_name,
+            witness_dir: self.raw.witness_dir(),
+            real_home: ctx.host.home.clone(),
+            server_port,
+        }
+    }
+}
+
+/// Everything that can keep a probe from running or its capture from being written, found out before its turns are
+/// reserved: a path that a capture cannot record, a clock behind the newest run (other probes would take that one
+/// for the newest), a raw directory that cannot be created, canaries that cannot be planted.
+fn prepare(ctx: &RunContext, probe: &Probe, plan: &ProbePlan) -> anyhow::Result<Prepared> {
     ctx.interrupt.check()?;
+    for path in [&ctx.root, &ctx.data_dir] {
+        if path.to_str().is_none() {
+            bail!(
+                "probes run: {} is not UTF-8, and a capture could not record it",
+                path.display()
+            );
+        }
+    }
     let ts = timestamp_label((ctx.clock)());
+    let newest = capture::latest_raw_dir(&ctx.root, &probe.id)?;
+    if let Some(newest) = newest.filter(|dir| dir.file_name().is_some_and(|n| n >= ts.as_str())) {
+        bail!(
+            "probes run: the clock says {ts}, but {} is there already, and the newest run is the one that other probes read; wait, or move it away",
+            newest.display()
+        );
+    }
     let raw = RawDir::create(&ctx.root, &probe.id, &ts)?;
     let run_id = format!("probe-{}-{ts}", probe.id);
     let run_dir = ctx.data_dir.join("run").join(&run_id);
@@ -1455,28 +1785,66 @@ pub fn run_probe(
             &random_uuid(ctx)?,
         ));
     }
+    let prepared = Prepared {
+        raw,
+        run_id,
+        run_dir,
+        layouts,
+    };
+    if plan.canaries {
+        ensure_run_dir(&prepared.run_dir)?;
+        canary::check(&prepared.canary_plan(ctx, probe, 0))?;
+    }
+    Ok(prepared)
+}
 
+/// Runs one probe: canaries, every variant of its plan whose `run_if` holds, capture writing,
+/// canary removal (also on error). Quota was reserved by the caller; at most `probe.turns`
+/// prompt-bearing variants are started.
+///
+/// # Errors
+///
+/// Fails on an I/O error or a spawn failure, or with [`interrupt::Interrupted`] once the capture so
+/// far is written; a CLI that misbehaves is a capture, not an error. Once a CLI was started, every error
+/// waits until what it printed is on disk ([`VariantOutcome::problems`]).
+pub fn run_probe(
+    ctx: &RunContext,
+    probe: &Probe,
+    plan: &ProbePlan,
+    spawner: &mut dyn Spawner,
+    server: &dyn ProbeServerPort,
+    earlier: &BTreeMap<String, ProbeRun>,
+) -> anyhow::Result<ProbeRun> {
+    let prepared = prepare(ctx, probe, plan)?;
+    run_prepared(ctx, probe, plan, prepared, spawner, server, earlier)
+}
+
+/// [`run_probe`] for a probe that is [`Prepared`].
+fn run_prepared(
+    ctx: &RunContext,
+    probe: &Probe,
+    plan: &ProbePlan,
+    prepared: Prepared,
+    spawner: &mut dyn Spawner,
+    server: &dyn ProbeServerPort,
+    earlier: &BTreeMap<String, ProbeRun>,
+) -> anyhow::Result<ProbeRun> {
+    let source = run_source(ctx);
     let mut guard = CanaryGuard(None);
     if plan.canaries {
-        ensure_run_dir(&run_dir)?;
-        let turn_name = layouts
-            .first()
-            .and_then(|dirs| dirs.turn_dir.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let set = canary::plant(&CanaryPlan {
-            probe_id: probe.id.clone(),
-            profile_dir: claude_config_dir(&ctx.data_dir),
-            turn_parent: run_dir.clone(),
-            turn_name,
-            witness_dir: raw.witness_dir(),
-            real_home: ctx.host.home.clone(),
-            server_port: server.port(),
-        })?;
+        ensure_run_dir(&prepared.run_dir)?;
+        let set = canary::plant(&prepared.canary_plan(ctx, probe, server.port()))?;
         guard.0 = Some(set);
     }
+    let Prepared {
+        raw,
+        run_id,
+        layouts,
+        ..
+    } = prepared;
 
     let mut captures: Vec<Capture> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
     let mut prompts_started: u32 = 0;
     for (variant, dirs) in plan.variants.iter().zip(layouts) {
         if variant.method == Method::Derived {
@@ -1501,7 +1869,9 @@ pub fn run_probe(
             dirs,
             canaries: guard.0.as_ref(),
         };
+        raw.create_variant(variant.name)?;
         let mut outcome = run_variant(ctx, probe, variant, &slot, spawner, server, earlier)?;
+        // The turn is paid for: nothing returns before its capture is on disk.
         if outcome.extra.captured_on.is_empty() {
             outcome.extra.captured_on = date_label((ctx.clock)());
         }
@@ -1513,22 +1883,41 @@ pub fn run_probe(
             };
         }
         outcome.extra.canaries = guard.0.clone();
-        raw.write_capture_with(&outcome.capture, &outcome.extra)?;
+        outcome.capture.source = Some(source.clone());
+        problems.append(&mut outcome.problems);
+        if let Err(err) = raw.write_capture_with(&outcome.capture, &outcome.extra) {
+            problems.push(format!("{err:#}"));
+            if !raw.holds(&outcome.capture) {
+                problems.push(keep_elsewhere(ctx, &run_id, &outcome));
+            }
+        }
         captures.push(outcome.capture);
+        if !problems.is_empty() {
+            break;
+        }
         ctx.interrupt.check()?;
     }
     if let Some((from_probe, file)) = plan::joined_stream(&probe.id)
-        && let Some(own) = captures.first()
+        && let Some(own) = captures.first().filter(|c| c.incomplete.is_empty())
     {
         // The session that was resumed, then the turn that resumed it, in one file: the golden test
         // needs both `result`s and one consistent scrub of their ids.
-        let from = find_capture(ctx, earlier, from_probe)?;
-        raw.write_extra(
-            file,
-            from.stdout.iter().chain(&own.stdout).map(String::as_str),
-        )?;
+        let joined = find_session(ctx, earlier, from_probe).and_then(|(_, from)| {
+            raw.write_extra(
+                file,
+                from.stdout.iter().chain(&own.stdout).map(String::as_str),
+            )
+        });
+        if let Err(err) = joined {
+            problems.push(format!("{file}: {err:#}"));
+        }
     }
-    guard.finish()?;
+    if let Err(err) = guard.finish() {
+        problems.push(format!("{err:#}"));
+    }
+    if !problems.is_empty() {
+        return Err(failed_run(ctx, probe, &raw, &problems));
+    }
     Ok(ProbeRun {
         probe: probe.id.clone(),
         raw_dir: raw.path,
@@ -1536,9 +1925,39 @@ pub fn run_probe(
     })
 }
 
+/// Writes a capture that its raw directory did not take (a full disk, one that was unmounted) into a directory next
+/// to the turn's, `<data>/run/<run_id>/capture/`, and says where it is, or why it is nowhere.
+fn keep_elsewhere(ctx: &RunContext, run_id: &str, outcome: &VariantOutcome) -> String {
+    let path = ctx.data_dir.join("run").join(run_id).join("capture");
+    let dir = path.join(&outcome.capture.variant);
+    let written = ensure_run_dir(&path)
+        .and_then(|()| RawDir { path }.write_capture_with(&outcome.capture, &outcome.extra));
+    match written {
+        Ok(()) => format!("the capture is in {} instead", dir.display()),
+        Err(err) => format!(
+            "the capture could not be kept in {} either: {err:#}",
+            dir.display()
+        ),
+    }
+}
+
+/// The error of a run whose captures are on disk. An interruption stays one (exit 130).
+fn failed_run(ctx: &RunContext, probe: &Probe, raw: &RawDir, problems: &[String]) -> anyhow::Error {
+    let what = format!(
+        "probes run: {} stopped (what was recorded is in {}): {}",
+        probe.id,
+        raw.path.display(),
+        problems.join("; ")
+    );
+    match ctx.interrupt.check() {
+        Err(interrupted) => interrupted.context(what),
+        Ok(()) => anyhow::anyhow!(what),
+    }
+}
+
 /// Creates `<data>/run/<run_id>/` 0700 if missing.
 fn ensure_run_dir(run_dir: &Path) -> anyhow::Result<()> {
-    if run_dir.is_dir() {
+    if is_real_dir(run_dir) {
         return Ok(());
     }
     create_private_dir(run_dir)
@@ -1555,7 +1974,7 @@ impl CanaryGuard {
         };
         for dir in set.remove()? {
             output::notice(&format!(
-                "probes run: {} stays: the CLI wrote into it",
+                "probes run: {} stays: something was written into it or took its place while the CLI ran (a canary may still be in it)",
                 dir.display()
             ));
         }
@@ -1572,20 +1991,22 @@ impl Drop for CanaryGuard {
 }
 
 /// The token-bearing files of a turn, removed first when the turn ends (spec 05 §4.4 step 9). Created
-/// before the first generated file is written, so no error path leaves a token behind.
+/// before the first generated file is written, so no error path leaves a token behind. One that cannot be
+/// removed is kept in mind: it is tried again, and reported again, when this is dropped.
 struct TokenFiles(Vec<PathBuf>);
 
 impl TokenFiles {
     /// Removes them.
     fn finish(&mut self) -> anyhow::Result<()> {
         let mut problems = Vec::new();
-        for path in std::mem::take(&mut self.0) {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => problems.push(format!("{}: {err}", path.display())),
+        self.0.retain(|path| match std::fs::remove_file(path) {
+            Ok(()) => false,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                problems.push(format!("{}: {err}", path.display()));
+                true
             }
-        }
+        });
         if problems.is_empty() {
             Ok(())
         } else {
@@ -1658,11 +2079,17 @@ fn cli_variant(
             delete_original_turn_dir,
             ..
         } => {
-            let from = find_capture(ctx, earlier, from_probe)?;
+            let (run, from) = find_session(ctx, earlier, from_probe)?;
             let Some(vendor_session_id) = session_id_of(&from) else {
                 bail!("probes run: {from_probe}'s capture has no session_id to resume");
             };
-            notes.push(format!("resuming {from_probe}'s session"));
+            notes.push(format!(
+                "resuming {from_probe}'s session of run {}",
+                run.raw_dir
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            ));
             if delete_original_turn_dir {
                 remove_turn_dir(ctx, &from.turn_dir)?;
                 notes.push(format!("deleted {from_probe}'s turn directory first"));
@@ -1679,12 +2106,8 @@ fn cli_variant(
                     .parent()
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| slot.dirs.run_dir.clone());
-                if !turn_dir.starts_with(ctx.data_dir.join("run")) {
-                    bail!(
-                        "probes run: {from_probe}'s turn directory is not under {}",
-                        ctx.data_dir.join("run").display()
-                    );
-                }
+                check_turn_dir(ctx, &turn_dir)
+                    .with_context(|| format!("probes run: resuming {from_probe}"))?;
                 let dirs = TurnDirs {
                     run_dir,
                     tmp_dir: turn_dir.join("tmp"),
@@ -1716,6 +2139,7 @@ fn cli_variant(
     ));
     check_env(&recipe.env)?;
     for dir in &recipe.dirs {
+        check_turn_dir(ctx, dir)?;
         ensure_private_dir(dir, reuse)?;
     }
     let secrets = vec![bearer.clone(), server.token().expose().to_owned()];
@@ -1754,13 +2178,44 @@ fn cli_variant(
 
     let driven = drive(ctx, variant, &spec, spawner, server, mark, secrets.clone());
 
-    // Token-bearing files first (spec 05 §4.4 step 9), whatever happened.
-    let cleaned = token_files.finish();
+    // Token-bearing files first (spec 05 §4.4 step 9), whatever happened. A turn may have been paid for:
+    // from here on an error is a problem of the outcome, and nothing returns before the capture is made.
+    let mut problems: Vec<String> = Vec::new();
+    if let Err(err) = token_files.finish() {
+        problems.push(format!("{err:#}"));
+    }
+    // What the client sent before it ended is answered with the variant's switches, and waited for.
+    let logged = driven.is_ok().then(|| server.finish_log(mark));
     let reset = server.set_controls(ServerControls::default());
-    let driver = driven?;
-    cleaned?;
-    reset?;
-    let server_log = scrub_log(server.log_since(mark)?, &secrets)?;
+    let driver = match driven {
+        Ok(driver) => driver,
+        // Nothing was spawned, so there is nothing to keep.
+        Err(err) if problems.is_empty() => return Err(err),
+        Err(err) => return Err(err.context(problems.join("; "))),
+    };
+    let mut lost: Vec<String> = Vec::new();
+    if let Err(err) = reset {
+        lost.push(format!(
+            "the probe server did not take its switches back after the turn: {err:#}"
+        ));
+    }
+    if let Some(set) = slot.canaries
+        && let Err(err) = std::fs::read_dir(&set.witness_dir)
+    {
+        lost.push(format!(
+            "whether a canary hook ran is not known: {}: {err}",
+            set.witness_dir.display()
+        ));
+    }
+    let server_log = match logged.unwrap_or_else(|| Ok(Vec::new())) {
+        Ok(entries) => scrub_log(entries, &secrets, &mut lost),
+        Err(err) => {
+            lost.push(format!(
+                "the server log from entry {mark} on is not in this capture: {err:#}"
+            ));
+            Vec::new()
+        }
+    };
 
     let (mut capture, driver_notes, init) = capture_of(
         probe,
@@ -1772,7 +2227,14 @@ fn cli_variant(
         driver,
     );
     notes.extend(driver_notes);
+    notes.extend(problems.iter().chain(&lost).cloned());
+    let notes = notes.iter().map(|n| scrub_secrets(n, &secrets)).collect();
     capture.server_log = server_log;
+    capture.incomplete.extend(lost.iter().cloned());
+    for what in &mut capture.incomplete {
+        *what = scrub_secrets(what, &secrets);
+    }
+    problems.append(&mut lost);
     if let Some(set) = slot.canaries {
         let results: Vec<String> = capture
             .stdout_json()
@@ -1807,22 +2269,33 @@ fn cli_variant(
             turn_files,
             ..VariantExtra::default()
         },
+        problems,
     })
 }
 
 /// The log slice with every secret replaced, also in places the server's own redaction does not know
-/// (its log already replaces its token and credential-like values, [`super::server::log`]).
-fn scrub_log(log: Vec<LogEntry>, secrets: &[String]) -> anyhow::Result<Vec<LogEntry>> {
-    log.into_iter()
-        .map(|entry| {
-            let text = serde_json::to_string(&entry).context("encoding a server log entry")?;
-            let clean = scrub_secrets(&text, secrets);
-            if clean == text {
-                return Ok(entry);
-            }
-            serde_json::from_str(&clean).context("decoding a scrubbed server log entry")
-        })
-        .collect()
+/// (its log already replaces its token and credential-like values, [`super::server::log`]). An entry that
+/// cannot be scrubbed is left out, and said to be in `lost`: it is never kept as it is.
+fn scrub_log(log: Vec<LogEntry>, secrets: &[String], lost: &mut Vec<String>) -> Vec<LogEntry> {
+    let scrub = |entry: LogEntry| -> anyhow::Result<LogEntry> {
+        let text = serde_json::to_string(&entry).context("encoding it")?;
+        let clean = scrub_secrets(&text, secrets);
+        if clean == text {
+            return Ok(entry);
+        }
+        serde_json::from_str(&clean).context("decoding it again")
+    };
+    let mut out = Vec::with_capacity(log.len());
+    for entry in log {
+        let seq = entry.seq;
+        match scrub(entry) {
+            Ok(entry) => out.push(entry),
+            Err(err) => lost.push(format!(
+                "server log entry {seq} could not be scrubbed and is left out: {err:#}"
+            )),
+        }
+    }
+    out
 }
 
 /// Spawns `spec` and runs the variant's method on it. An error after the spawn (a runner-side failure
@@ -1936,7 +2409,6 @@ pub fn observe_binary(
     ctx: &RunContext,
     cwd: &Path,
 ) -> anyhow::Result<BinaryIdentity> {
-    use sha2::{Digest, Sha256};
     let path = &ctx.cli_bin;
     let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
     let mtime_ms = meta
@@ -1944,11 +2416,7 @@ pub fn observe_binary(
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let sha256: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let sha256 = binary_sha256(path)?;
     let env = command_env(ctx, cwd);
     let driver = run_command(ctx, spawner, path, &["--version".to_owned()], &env, cwd)?;
     if driver.exit.and_then(|e| e.code) != Some(0) {
@@ -2028,6 +2496,8 @@ fn binary_observation(
         spawned_at_ms: None,
         server_log: Vec::new(),
         canaries: canary::CanaryReport::default(),
+        incomplete: Vec::new(),
+        source: None,
     };
     Ok(VariantOutcome {
         capture,
@@ -2037,6 +2507,7 @@ fn binary_observation(
             notes,
             ..VariantExtra::default()
         },
+        problems: Vec::new(),
     })
 }
 
@@ -2152,6 +2623,7 @@ fn process_formats(
             notes,
             ..VariantExtra::default()
         },
+        problems: Vec::new(),
     })
 }
 
@@ -2191,11 +2663,13 @@ fn vendor_command(
             notes,
             ..VariantExtra::default()
         },
+        problems: Vec::new(),
     })
 }
 
-/// The runs an evaluator may read: this invocation's, plus the newest raw capture of each
-/// dependency that did not run now (unreadable ones are skipped).
+/// The runs an evaluator (and a variant that resumes a session) may read: this invocation's, and for each
+/// dependency the one that [`find_run`] chooses. A dependency without a usable run is left out: a record
+/// that was cut short is no evidence.
 fn available_runs(
     ctx: &RunContext,
     plan: &ProbePlan,
@@ -2203,14 +2677,27 @@ fn available_runs(
 ) -> BTreeMap<String, ProbeRun> {
     let mut out = runs.clone();
     for dep in plan.depends_on {
-        if out.contains_key(*dep) {
-            continue;
+        let found = find_run(ctx, runs, dep, Need::of(plan, dep)).unwrap_or_else(|err| {
+            output::notice(&format!("probes run: {dep}'s captures: {err:#}"));
+            None
+        });
+        let newest = capture::latest_raw_dir(&ctx.root, dep).ok().flatten();
+        let read = found.as_ref().map(|run| &run.raw_dir);
+        if let Some(newest) = newest.filter(|dir| read != Some(dir)) {
+            output::notice(&format!(
+                "probes run: {} reads {}: {} is not usable (cut short, or of another CLI binary or data directory)",
+                plan.id,
+                read.map_or_else(
+                    || format!("no run of {dep}"),
+                    |dir| format!("{dep}'s run {}", dir.display())
+                ),
+                newest.display()
+            ));
         }
-        if let Ok(Some(dir)) = capture::latest_raw_dir(&ctx.root, dep)
-            && let Ok(run) = capture::read_run(&dir)
-        {
-            out.insert((*dep).to_owned(), run);
-        }
+        match found {
+            Some(run) => out.insert((*dep).to_owned(), run),
+            None => out.remove(*dep),
+        };
     }
     out
 }
@@ -2230,7 +2717,9 @@ pub fn result_line(verdict: &Verdict) -> String {
 ///
 /// # Errors
 ///
-/// Fails on the quota refusal (nothing spawned), or on the first probe that fails with an error.
+/// Fails on the quota refusal or when a session of a probe outside the selection is missing (nothing
+/// spawned), and on the first probe that fails with an error. A probe whose session a probe of this
+/// selection did not deliver is left out, costs nothing, and fails the run once the others are done.
 pub fn run_selection(
     ctx: &RunContext,
     selection: &[&Probe],
@@ -2241,6 +2730,7 @@ pub fn run_selection(
     let ledger = QuotaLedger::load(ledger_path)?;
     let ordered = run_order(selection);
     precheck_quota(&ledger, &ordered, &ctx.milestone, ctx.max_turns)?;
+    check_outside_sessions(ctx, &ordered)?;
     let mut plans = Vec::with_capacity(ordered.len());
     for probe in &ordered {
         let Some(plan) = plan::plan(&probe.id) else {
@@ -2251,7 +2741,16 @@ pub fn run_selection(
     let expected_tools = super::server::tools::expected_tools();
     let mut runs: BTreeMap<String, ProbeRun> = BTreeMap::new();
     let mut out = Vec::with_capacity(ordered.len());
+    let mut left_out: Vec<String> = Vec::new();
     for (probe, plan) in ordered.iter().zip(plans) {
+        ctx.interrupt.check()?;
+        let mut earlier = available_runs(ctx, plan, &runs);
+        if let Err(err) = check_sessions(ctx, plan, &earlier) {
+            output::notice(&format!("{err:#}; no turn was counted for it"));
+            left_out.push(format!("{err:#}"));
+            continue;
+        }
+        let prepared = prepare(ctx, probe, plan)?;
         QuotaLedger::reserve_on_disk(
             ledger_path,
             &probe.id,
@@ -2260,14 +2759,13 @@ pub fn run_selection(
             ctx.max_turns,
             (ctx.clock)(),
         )?;
-        let earlier = available_runs(ctx, plan, &runs);
-        let run = run_probe(ctx, probe, plan, spawner, server, &earlier)?;
-        let mut inputs_runs = available_runs(ctx, plan, &runs);
-        inputs_runs.remove(&probe.id);
+        let run = run_prepared(ctx, probe, plan, prepared, spawner, server, &earlier)?;
+        // The evaluator reads the runs that the probe itself was given.
+        earlier.remove(&probe.id);
         let verdict = checks::evaluate(
             &run,
             &CheckInputs {
-                runs: &inputs_runs,
+                runs: &earlier,
                 expected_tools: &expected_tools,
                 certified_version: checks::CERTIFIED_CLAUDE_VERSION,
             },
@@ -2276,9 +2774,17 @@ pub fn run_selection(
             path: run.raw_dir.clone(),
         }
         .write_verdict(&verdict)?;
-        output::line(&result_line(&verdict));
+        output::line_lossy(&result_line(&verdict));
         runs.insert(probe.id.clone(), run.clone());
         out.push((run, verdict));
+    }
+    if !left_out.is_empty() {
+        bail!(
+            "probes run: {} verdict(s) written, {} probe(s) left out: {}",
+            out.len(),
+            left_out.len(),
+            left_out.join("; ")
+        );
     }
     Ok(out)
 }
@@ -2491,14 +2997,31 @@ pub fn dry_run_lines(ctx: &RunContext, ordered: &[&Probe]) -> Vec<String> {
     lines
 }
 
+/// Everything a dry run prints: [`dry_run_lines`], then [`dry_run_summary`] with the real count.
+///
+/// # Errors
+///
+/// Fails when the ledger exists but cannot be read.
+pub fn dry_run_report(ctx: &RunContext, ordered: &[&Probe]) -> anyhow::Result<Vec<String>> {
+    let ledger = QuotaLedger::load(&quota::ledger_path(&ctx.data_dir))?;
+    let mut lines = dry_run_lines(ctx, ordered);
+    lines.push(dry_run_summary(
+        ordered,
+        &ctx.milestone,
+        ledger.used(&ctx.milestone),
+        ctx.max_turns,
+    ));
+    Ok(lines)
+}
+
 /// Where one `probes run` invocation reads and writes, and what it knows about its host.
 /// [`run_cli`] builds it from the process; the end-to-end tests inject a scratch tree.
 #[derive(Debug, Clone)]
 pub struct Invocation {
     /// The repository root: `xtask/probes.toml` is read from here.
     pub repo_root: PathBuf,
-    /// Where `target/probes/` goes (raw captures, the server log, the turn ledger); the repository
-    /// root in production.
+    /// Where `target/probes/` goes (raw captures, the server log); the repository root in production.
+    /// The turn ledger is in the data directory.
     pub out_root: PathBuf,
     /// Host values for the recipe environment (spec 05 §4.2).
     pub host: HostEnv,
@@ -2581,6 +3104,22 @@ pub fn run_cli(args: RunArgs) -> anyhow::Result<()> {
     run_in(&inv, args).map(|_| ())
 }
 
+/// The check of the raw directories before anything is locked, read or written: `target/probes/raw` does not lead into
+/// the owner's real vendor directories, and neither the directory of a selected probe nor that of one it reads is a
+/// symlink.
+fn check_raw_dirs(root: &Path, selection: &[&Probe], home: &Path) -> anyhow::Result<()> {
+    let raw = root.join(capture::RAW_ROOT);
+    guard::refuse_vendor_home(&raw, home)?;
+    for probe in selection {
+        let reads = plan::plan(&probe.id).map_or(&[][..], |p| p.depends_on);
+        for id in reads.iter().copied().chain([probe.id.as_str()]) {
+            guard::refuse_symlinks_below(&raw, Path::new(id))?;
+            guard::refuse_vendor_home(&raw.join(id), home)?;
+        }
+    }
+    Ok(())
+}
+
 /// `probes run` for an [`Invocation`]: the selection, the path checks, the locks, the quota pre-check,
 /// the dry run or the real run with [`spawn::SystemSpawner`] and an in-process probe server. Returns
 /// each probe's run and verdict (empty for a dry run).
@@ -2594,7 +3133,6 @@ pub fn run_in(inv: &Invocation, args: RunArgs) -> anyhow::Result<Vec<(ProbeRun, 
     let selection = select(&registry, args.group.as_deref(), &args.only)?;
     check_milestone(&registry, &args.milestone)?;
     let ordered = run_order(&selection);
-    let ledger_path = root.join(super::quota::TURNS_FILE);
     let total: u32 = ordered.iter().map(|p| p.turns).sum();
     let host = inv.host.clone();
     let absolute = |p: PathBuf| if p.is_absolute() { p } else { inv.cwd.join(p) };
@@ -2604,6 +3142,9 @@ pub fn run_in(inv: &Invocation, args: RunArgs) -> anyhow::Result<Vec<(ProbeRun, 
     };
     // Before anything is spawned, written or locked: stat calls only.
     guard::check_data_dir(&data_dir, &host.home).context("probes run")?;
+    check_raw_dirs(&root, &ordered, &host.home).context("probes run")?;
+    quota::refuse_old_ledger(&root, &data_dir)?;
+    let ledger_path = quota::ledger_path(&data_dir);
     let cli_bin = match args.cli_bin {
         Some(bin) => absolute(bin),
         None => resolve_cli("claude", inv.env.get("PATH").map(OsString::as_os_str))?,
@@ -2625,16 +3166,9 @@ pub fn run_in(inv: &Invocation, args: RunArgs) -> anyhow::Result<Vec<(ProbeRun, 
         interrupt: inv.interrupt.clone(),
     };
     if args.dry_run {
-        let ledger = QuotaLedger::load(&ledger_path)?;
-        for line in dry_run_lines(&ctx, &ordered) {
-            output::line(&line);
+        for line in dry_run_report(&ctx, &ordered)? {
+            output::line_lossy(&line);
         }
-        output::line(&dry_run_summary(
-            &ordered,
-            &args.milestone,
-            ledger.used(&args.milestone),
-            args.max_turns,
-        ));
         return Ok(Vec::new());
     }
     if !config_dir.is_dir() {
@@ -2643,37 +3177,45 @@ pub fn run_in(inv: &Invocation, args: RunArgs) -> anyhow::Result<Vec<(ProbeRun, 
             config_dir.display()
         );
     }
-    let _run_lock = RunLock::ledger(&root)?;
+    guard::check_profile_entries(&config_dir, &ctx.host.home).context("probes run")?;
+    let _run_lock = RunLock::ledger(&data_dir)?;
     precheck_quota(
         &QuotaLedger::load(&ledger_path)?,
         &ordered,
         &args.milestone,
         args.max_turns,
     )?;
+    check_outside_sessions(&ctx, &ordered)?;
+    let _captures_lock = RunLock::captures(&root)?;
     let mut spawner = spawn::SystemSpawner;
     let run_root = data_dir.join("run");
     if !run_root.is_dir() {
         create_private_dir(&run_root)?;
     }
     let _profile_lock = RunLock::profile(&run_root, "claude")?;
+    // Again, now that the directories exist and the locks are held: nothing was swapped in between.
+    guard::check_data_dir(&data_dir, &ctx.host.home).context("probes run")?;
+    guard::check_profile_entries(&config_dir, &ctx.host.home).context("probes run")?;
+    check_raw_dirs(&root, &ordered, &ctx.host.home).context("probes run")?;
     let start = observe_binary(&mut spawner, &ctx, &run_root)?;
     ctx.cli_version.clone_from(&start.version);
     ctx.binary_start = Some(start);
 
     let ts = timestamp_label(wall_clock_ms());
-    let server_dir = root.join(super::server::DEFAULT_LOG_DIR);
-    std::fs::create_dir_all(&server_dir)
-        .with_context(|| format!("creating {}", server_dir.display()))?;
     let token = ProbeToken::generate()?;
-    let log_path = super::server::default_log_path(&root, &ts);
-    let handle = super::server::start(super::server::ServerConfig {
-        port: 0,
-        token,
-        allowed_origins: Vec::new(),
-        effect_path: super::server::effect_path_for(&log_path),
-        log_path,
-        controls: ServerControls::default(),
-    })?;
+    let log_label = super::server::log_label(&ts, std::process::id());
+    let log_path = super::server::default_log_path(&root, &log_label);
+    let handle = super::server::start_checked(
+        super::server::ServerConfig {
+            port: 0,
+            token,
+            allowed_origins: Vec::new(),
+            effect_path: super::server::effect_path_for(&log_path),
+            log_path,
+            controls: ServerControls::default(),
+        },
+        Some(&ctx.host.home),
+    )?;
     let port = HandlePort::new(handle);
     output::notice(&format!(
         "probes run: {} probe(s), {total} turn(s) under milestone {} (cap {}), server on 127.0.0.1:{}",

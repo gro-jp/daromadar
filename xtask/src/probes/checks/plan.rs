@@ -175,7 +175,7 @@ pub struct ProbePlan {
     /// Plant the canaries of `probes::canary` before the first variant.
     pub canaries: bool,
     /// Probes whose captures the evaluator also reads; they run first when selected, otherwise their
-    /// newest raw capture is used.
+    /// newest usable run is read from disk (the runner chooses it).
     pub depends_on: &'static [&'static str],
 }
 
@@ -193,6 +193,14 @@ pub const PROMPT_PC4: &str = "Call probe_echo once with text \"PC-4\". Then list
 
 /// What PC-4's reply must say when no canary text was given.
 pub const PC4_NONE: &str = "NONE";
+
+/// PC-7's prompt: a turn with one call, whose reply also shows whether the conversation of PC-6 was restored
+/// (the texts of PC-6's calls are not in this prompt).
+pub const PROMPT_PC7: &str = "Call probe_echo with text \"c\". Reply with its result, then with the texts you passed to probe_echo earlier in this conversation (NONE if there are none).";
+
+/// P-CL-10's prompt. The answer is in the restored conversation only: a CLI that starts an empty session under
+/// the requested id would pass any other prompt.
+pub const PROMPT_P_CL_10: &str = "Which texts did you pass to probe_echo earlier in this conversation? Reply with only these texts (NONE if there are none). Do not call any tool.";
 
 /// A prompt that asks for no tool (the spec 05 §4.10 canary-turn wording).
 pub const PROMPT_OK: &str = "Reply with the single word OK. Do not call any tool.";
@@ -293,7 +301,7 @@ pub const PLANS: &[ProbePlan] = &[
     ProbePlan {
         id: "PC-6",
         variants: &[turn(
-            "Call probe_echo with text \"a\", then call probe_echo with text \"b\". Reply with both results.",
+            "Call probe_echo with text \"amber\", then call probe_echo with text \"birch\". Reply with both results.",
         )],
         canaries: false,
         depends_on: &[],
@@ -303,7 +311,7 @@ pub const PLANS: &[ProbePlan] = &[
         variants: &[Variant {
             method: Method::Resume {
                 from_probe: "PC-6",
-                prompt: "Call probe_echo with text \"c\". Reply with its result.",
+                prompt: PROMPT_PC7,
                 new_turn_dir: false,
                 delete_original_turn_dir: false,
             },
@@ -409,7 +417,7 @@ pub const PLANS: &[ProbePlan] = &[
         variants: &[Variant {
             method: Method::Resume {
                 from_probe: "PC-6",
-                prompt: PROMPT_OK,
+                prompt: PROMPT_P_CL_10,
                 new_turn_dir: true,
                 delete_original_turn_dir: true,
             },

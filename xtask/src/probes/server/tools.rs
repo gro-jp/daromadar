@@ -5,7 +5,7 @@
 //! | `probe_echo` | `{text}` | text `text-view: <text>`; structuredContent `{"view":"structured","text":<text>}` | T F T F |
 //! | `probe_sleep` | `{seconds}` (0–600) | after the sleep: text `slept <n> s`; structuredContent `{"slept_seconds":n}`. If the call is cancelled first: `isError: true`, text `cancelled after <n> s` | T F T F |
 //! | `probe_big` | `{chars}` (1–200 000) | text of exactly `chars` characters, [`probe_big_text`]; no structuredContent | T F T F |
-//! | `probe_effect` | `{line}` | appends `line` + `\n` to the effect file; text `appended` | F T F F |
+//! | `probe_effect` | `{line}` | appends `line` (secrets replaced) + `\n` to the effect file; text `appended` | F T F F |
 //!
 //! Spec 11 fixes `probe_echo`, `probe_sleep` and `probe_big` as read-only and `probe_effect` as
 //! destructive, not idempotent, closed world. It does not give the other three hints of the
@@ -18,7 +18,6 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +35,8 @@ use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::Value;
 
 use super::ServerControls;
+use super::log::Redactor;
+use crate::probes::guard::{self, Access};
 
 /// `probe_echo`.
 pub const PROBE_ECHO: &str = "probe_echo";
@@ -362,6 +363,7 @@ pub struct ProbeHandler {
     sleeper: Arc<dyn Sleeper>,
     controls: Arc<RwLock<ServerControls>>,
     effect_lock: Arc<Mutex<()>>,
+    redactor: Option<Redactor>,
     tools: Arc<Vec<Tool>>,
 }
 
@@ -403,8 +405,16 @@ impl ProbeHandler {
             sleeper,
             controls,
             effect_lock: Arc::new(Mutex::new(())),
+            redactor: None,
             tools: Arc::new(tools),
         })
+    }
+
+    /// The handler whose effect file gets no secret: a client can call `probe_effect` with its own bearer.
+    #[must_use]
+    pub fn with_redactor(mut self, redactor: Redactor) -> Self {
+        self.redactor = Some(redactor);
+        self
     }
 
     /// Whether `tool` answers over SSE in the current variant.
@@ -516,17 +526,16 @@ impl ProbeHandler {
         }
     }
 
-    /// Appends `line` + `\n` to the effect file (created 0600), one writer at a time.
+    /// Appends `line` + `\n` to the effect file (created 0600, never reached through a symlink), one
+    /// writer at a time. What the redactor finds in the line is replaced.
     fn append_effect(&self, line: &str) -> std::io::Result<()> {
+        let clean = self.redactor.as_ref().map(|r| r.text(line));
+        let line = clean.as_deref().unwrap_or(line);
         let _lock = self
             .effect_lock
             .lock()
             .map_err(|_| std::io::Error::other("effect lock poisoned"))?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&self.effect_path)?;
+        let mut file = guard::open_own(&self.effect_path, Access::Append)?;
         file.write_all(format!("{line}\n").as_bytes())?;
         file.flush()
     }

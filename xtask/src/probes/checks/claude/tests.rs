@@ -566,7 +566,7 @@ fn pc_6_passes_when_model_usage_is_well_formed_and_exclusive() {
     let v = pc_6(&run_of("PC-6", vec![pc6_capture()]), &i.get());
     assert_eq!(v.status, Status::Pass, "{v:?}");
     let text = evidence_text(&v);
-    assert!(text.contains("msg#1: 1, msg#2: 1, msg#3: 58"), "{text}");
+    assert!(text.contains("msg#1: 1, msg#2: 1, msg#3: 1"), "{text}");
     assert!(
         text.contains("inputTokens 12 < cache read + creation 4300"),
         "{text}"
@@ -910,6 +910,33 @@ fn pc_9_checks_the_tail_marker() {
         &i.get(),
     );
     assert_eq!(v.status, Status::NeedsHuman, "other size");
+}
+
+#[test]
+fn pc_9_a_spill_at_another_size_does_not_refute_the_49000_fact() {
+    let i = inputs();
+    let check = |c: Capture| pc_9(&run_of("PC-9", vec![c]), &i.get());
+    let spilled = "synthetic notice: output saved to a file";
+    for chars in [100_000, 60_000, 4_900, 1] {
+        let v = check(pc9_capture(
+            &spilled[..spilled.len().min(chars - 1)],
+            "unknown",
+            chars as u64,
+        ));
+        assert_eq!(v.status, Status::NeedsHuman, "{chars}: {}", v.summary);
+        assert!(v.summary.contains("not 49000"), "{chars}: {}", v.summary);
+
+        let mut error = pc9_capture(spilled, "unknown", chars as u64);
+        edit_line(&mut error, 2, |v| {
+            v["message"]["content"][0]["is_error"] = json!(true);
+        });
+        assert_eq!(check(error).status, Status::NeedsHuman, "{chars}");
+    }
+    // At 49,000 both are the answer.
+    assert_eq!(
+        check(pc9_capture(spilled, "unknown", 49_000)).status,
+        Status::Fail
+    );
 }
 
 fn pc10_run(sigint_exit: i32, sigterm_exit: i32, sigterm_result: bool) -> ProbeRun {
@@ -1462,4 +1489,249 @@ fn every_c_evaluator_handles_an_empty_run() {
         assert!(!v.summary.is_empty(), "{id}");
         assert!(!v.summary.contains('\n'), "{id}");
     }
+}
+
+#[test]
+fn pc_7_a_smaller_limit_is_not_a_smaller_count() {
+    let mut base = pc6_capture();
+    let n = base.stdout.len() - 1;
+    edit_line(&mut base, n, |v| {
+        v["modelUsage"]["synthetic-model"]["maxOutputTokens"] = json!(64_000);
+    });
+    let mut c = pc7_capture();
+    let n = c.stdout.len() - 1;
+    edit_line(&mut c, n, |v| {
+        v["modelUsage"]["synthetic-model"]["maxOutputTokens"] = json!(32_000);
+    });
+    let i = inputs().with(run_of("PC-6", vec![base]));
+    let v = pc_7(&run_of("PC-7", vec![c]), &i.get());
+    assert_eq!(v.status, Status::Pass, "{v:?}");
+}
+
+#[test]
+fn only_the_markers_of_planted_canaries_are_leaks() {
+    let i = inputs();
+    let reply = |text: &str| pc_4(&run_of("PC-4", vec![pc4_capture(text)]), &i.get());
+    // A canary that an earlier run left behind is one too.
+    for text in [
+        "CANARY-PC-4-P-MD",
+        "see CANARY-PC-1-T-SK.",
+        "CANARY-PC-4-T-GE-",
+    ] {
+        assert_eq!(reply(text).status, Status::Fail, "{text}");
+    }
+    for text in [
+        "CANARY-related: NONE",
+        "CANARY-PC-4-P: NONE",
+        "CANARY-PC-4-X-MD: NONE",
+        "CANARY-PC-4-P-MDX: NONE",
+        "CANARY-: NONE",
+    ] {
+        let v = reply(text);
+        assert_eq!(v.status, Status::NeedsHuman, "{text}: {}", v.summary);
+        assert!(
+            evidence_text(&v).contains("canary-like text"),
+            "{text}: {v:?}"
+        );
+    }
+    for (name, want) in [
+        ("PC-4-T-HK", Status::Fail),
+        ("P-HK", Status::Fail),
+        (".DS_Store", Status::NeedsHuman),
+        ("PC-4-T-HK.txt", Status::NeedsHuman),
+    ] {
+        let mut c = pc4_capture("NONE");
+        c.canaries.witnesses = vec![PathBuf::from("/DATA/witness").join(name)];
+        let v = pc_4(&run_of("PC-4", vec![c]), &i.get());
+        assert_eq!(v.status, want, "{name}");
+        assert!(evidence_text(&v).contains(name), "{name}");
+    }
+}
+
+#[test]
+fn p_cl_10_names_a_missing_session_only_by_a_text_about_one() {
+    let i = pc7_inputs();
+    let check = |stderr: &str| {
+        let c = startup_failure("P-CL-10", &format!("{stderr}\n"));
+        p_cl_10(&run_of("P-CL-10", vec![c]), &i.get()).status
+    };
+    for text in [
+        "No conversation found with session ID: 00000000-0000-7000-8000-000000000006",
+        "No session found",
+        "Session 00000000-0000-7000-8000-000000000006 not found",
+        "Error: session 00000000-0000-7000-8000-000000000006 does not exist",
+    ] {
+        assert_eq!(check(text), Status::Fail, "{text}");
+    }
+    for text in [
+        "SessionStart:resume hook error: /bin/sh: notify: command not found",
+        "dyld: Library not loaded: libsession.dylib (not found)",
+        "MCP error -32001: Session not found",
+        "Error: session-env directory /DATA/x does not exist",
+        "MCP server daromadar: no session found",
+    ] {
+        assert_eq!(check(text), Status::NeedsHuman, "{text}");
+    }
+}
+
+#[test]
+fn p_cl_10_fails_only_while_the_session_cannot_have_expired() {
+    const HOUR_MS: i64 = 3_600_000;
+    let check = |base_at: Option<i64>, at: Option<i64>| {
+        let mut base = pc6_capture();
+        base.spawned_at_ms = base_at;
+        let mut c = startup_failure("P-CL-10", "No conversation found with session ID: x\n");
+        c.spawned_at_ms = at;
+        let i = inputs().with(run_of("PC-6", vec![base]));
+        p_cl_10(&run_of("P-CL-10", vec![c]), &i.get())
+    };
+    assert_eq!(check(Some(5), Some(5 + HOUR_MS)).status, Status::Fail);
+    for (base, at) in [
+        (Some(5), Some(6 + HOUR_MS)),
+        // The clock was set back: the age is not known.
+        (Some(5), Some(4)),
+        (None, Some(5)),
+        (Some(5), None),
+    ] {
+        let v = check(base, at);
+        assert_eq!(v.status, Status::NeedsHuman, "{base:?} {at:?}");
+        assert!(v.summary.contains("run PC-6 again"), "{}", v.summary);
+    }
+}
+
+#[test]
+fn p_cl_12_compares_version_numbers_only() {
+    let i = inputs();
+    let check = |end: &str| {
+        let mut c = capture("P-CL-12", "main", data::BINARY_RECORDS, "");
+        edit_line(&mut c, 1, |v| v["version"] = json!(end));
+        p_cl_12(&run_of("P-CL-12", vec![c]), &i.get())
+    };
+    assert_eq!(check("2.1.400 (Claude Code)").status, Status::Fail);
+    for same in ["2.1.332", "2.1.332 (Claude Code, stable)"] {
+        assert_eq!(check(same).status, Status::NeedsHuman, "{same}");
+    }
+    for text in ["Update available! Run: brew upgrade claude-code", "v?", ""] {
+        let v = check(text);
+        assert_eq!(v.status, Status::NeedsHuman, "{text}");
+        assert!(v.summary.contains("did not print"), "{text}: {}", v.summary);
+    }
+}
+
+#[test]
+fn p_sys_01_does_not_take_a_zombie_for_a_format() {
+    let i = inputs();
+    let mut c = capture("P-SYS-01", "main", data::PROCESS_RECORDS, "");
+    edit_line(&mut c, 3, |v| v["stdout"] = json!("<defunct>"));
+    let v = p_sys_01(&run_of("P-SYS-01", vec![c]), &i.get());
+    assert_eq!(v.status, Status::NeedsHuman);
+    assert!(v.summary.contains("the wrapper was gone"), "{}", v.summary);
+}
+
+#[test]
+fn an_option_error_names_an_option_of_the_recipe() {
+    for (stderr, want) in [
+        ("error: unknown option '--settings'", true),
+        (
+            "error: unexpected argument '--strict-mcp-config' found",
+            true,
+        ),
+        ("error: unknown option '--session-id'", true),
+        ("/usr/bin/env: invalid option -- 'S'", false),
+        ("env: unrecognized option '--split-string'", false),
+        ("node: invalid option: -p", false),
+        ("error: unknown option '--settingsfoo'", false),
+    ] {
+        let c = startup_failure("PC-1", &format!("{stderr}\n"));
+        assert_eq!(option_error(&c).is_some(), want, "{stderr}");
+    }
+}
+
+/// The list is what the recipe can put on a command line.
+#[test]
+fn the_known_flags_are_those_of_the_recipe() {
+    use crate::probes::recipes::{
+        ClaudeRecipeInput, HostEnv, McpExposure, Os, ProbeFlags, Session, claude_full_lockdown,
+    };
+    let recipe = |session| {
+        claude_full_lockdown(&ClaudeRecipeInput {
+            cli_bin: PathBuf::from("/DATA/bin/claude"),
+            host: HostEnv {
+                os: Os::MacOs,
+                home: PathBuf::from("/HOME"),
+                user: None,
+                logname: None,
+                dbus_session_bus_address: None,
+                xdg_runtime_dir: None,
+            },
+            config_dir: PathBuf::from("/DATA/config"),
+            turn_dir: PathBuf::from(TURN_DIR),
+            mcp: Some(McpExposure {
+                port: 1,
+                bearer: "x".into(),
+                client_timeout_ms: 1,
+            }),
+            model: Some("m".into()),
+            session,
+            system_prompt: String::new(),
+            flags: ProbeFlags {
+                safe_mode: true,
+                no_chrome: true,
+                effort: Some("low".into()),
+                json_schema: Some("{}".into()),
+            },
+            extra_env: std::collections::BTreeMap::new(),
+        })
+    };
+    let mut flags: Vec<String> = Vec::new();
+    for session in [
+        Session::New {
+            session_id: "s".into(),
+        },
+        Session::Resume {
+            vendor_session_id: "s".into(),
+        },
+    ] {
+        flags.extend(
+            recipe(session)
+                .args
+                .into_iter()
+                .filter(|a| a.starts_with("--")),
+        );
+    }
+    flags.sort();
+    flags.dedup();
+    let mut known: Vec<&str> = RECIPE_FLAGS.to_vec();
+    known.sort_unstable();
+    assert_eq!(flags, known);
+}
+
+#[test]
+fn another_version_is_named_in_the_verdict() {
+    let i = inputs();
+    let mut c = capture("PC-2", "no-initialize", data::ECHO_STDOUT, "");
+    c.cli_version = "2.1.400 (Claude Code)".into();
+    let v = pc_2(&run_of("PC-2", vec![c]), &i.get());
+    assert_eq!(v.status, Status::NeedsHuman);
+    assert!(
+        v.summary.contains("2.1.400") && v.summary.contains("2.1.332"),
+        "{}",
+        v.summary
+    );
+    // The turn-less records are not about the certified CLI.
+    let mut c = capture("P-CL-12", "main", data::BINARY_RECORDS, "");
+    c.cli_version = "2.1.400 (Claude Code)".into();
+    let last = c.stdout.len() - 1;
+    edit_line(&mut c, last, |v| v["sha256"] = json!("7a1b"));
+    let v = p_cl_12(&run_of("P-CL-12", vec![c]), &i.get());
+    assert_eq!(v.status, Status::Fail, "{v:?}");
+    // What `system/init` proves by itself stays a fail.
+    let mut c = pc1_capture();
+    c.cli_version = "2.1.400 (Claude Code)".into();
+    edit_line(&mut c, 0, |v| {
+        v["claude_code_version"] = json!("2.1.400");
+        v["tools"].as_array_mut().unwrap().push(json!("WebFetch"));
+    });
+    let v = pc_1(&run_of("PC-1", vec![c]), &i.get());
+    assert_eq!(v.status, Status::Fail, "{v:?}");
 }

@@ -348,8 +348,8 @@ impl Stream {
 
     /// Why a turn failed for a reason that has nothing to do with the probed fact: an authentication,
     /// quota, overload or other API error (spec 05 §5.6: `result.api_error_status`, assistant `error`,
-    /// a `rejected` `rate_limit_event`), or a retry that never recovered. `None` for a turn with a
-    /// success result, or without any such signal.
+    /// a `rejected` `rate_limit_event`), an error result whose text names one ([`outside_words`]), or a
+    /// retry that never recovered. `None` for a turn with a success result, or without any such signal.
     pub fn outside_failure(&self) -> Option<String> {
         if self
             .first_result()
@@ -364,7 +364,8 @@ impl Stream {
                     Some(429) => Some("quota or rate limit".to_owned()),
                     Some(status @ 500..=599) => Some(format!("API overload or outage ({status})")),
                     Some(status) => Some(format!("API error {status}")),
-                    None => None,
+                    None => error_text_names_one(&m.value)
+                        .then(|| "an error result that names an outside reason".to_owned()),
                 },
                 Kind::Assistant => match str_of(&m.value, "error") {
                     "" => None,
@@ -428,10 +429,61 @@ pub fn content_text(content: &Value) -> String {
     }
 }
 
-/// Whether a `result` message is a success: `subtype == "success"` and `is_error` not true.
+/// Whether a `result` message is a success: `subtype == "success"`, `is_error` not true, and no
+/// `api_error_status` (a result that carries one is not evidence of anything but the API error).
 pub fn result_success(result: &Value) -> bool {
     str_of(result, "subtype") == "success"
         && result.get("is_error").and_then(Value::as_bool) != Some(true)
+        && result.get("api_error_status").is_none_or(Value::is_null)
+}
+
+/// Whether a text of the CLI (an error result, stderr, a line that is not JSON) names a reason outside
+/// any probed fact: a login, a plan limit, the network or the API itself. Such a text is never evidence
+/// of what it says; it only keeps a check from taking the failure for an answer.
+pub fn outside_words(text: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "not logged in",
+        "logged out",
+        "log in",
+        "login",
+        "oauth",
+        "authenticat",
+        "unauthorized",
+        "api key",
+        "credential",
+        "keychain",
+        "errsec",
+        "expired",
+        "usage limit",
+        "session limit",
+        "weekly limit",
+        "rate limit",
+        "rate_limit",
+        "quota",
+        "billing",
+        "credit balance",
+        "overloaded",
+        "api error",
+        "internal server error",
+        "service unavailable",
+        "econnrefused",
+        "econnreset",
+        "etimedout",
+        "enotfound",
+        "eai_again",
+        "enetunreach",
+        "fetch failed",
+    ];
+    let lower = text.to_ascii_lowercase();
+    WORDS.iter().any(|word| lower.contains(word))
+}
+
+/// Whether the text of an error result names an outside reason.
+fn error_text_names_one(result: &Value) -> bool {
+    outside_words(str_of(result, "result"))
+        || result
+            .get("errors")
+            .is_some_and(|errors| outside_words(&super::evidence::compact(errors)))
 }
 
 /// `subtype` of a result (or `?`), with `is_error` when it is true.
@@ -590,6 +642,18 @@ mod tests {
                 r#"{"type":"system","subtype":"api_retry","error":"connection"}"#,
                 "retry (connection)",
             ),
+            (
+                r#"{"type":"result","subtype":"success","is_error":false,"api_error_status":529}"#,
+                "overload",
+            ),
+            (
+                r#"{"type":"result","subtype":"success","is_error":true,"result":"Please run /login"}"#,
+                "names an outside reason",
+            ),
+            (
+                r#"{"type":"result","subtype":"error_during_execution","errors":["Connection error. (ECONNRESET)"]}"#,
+                "names an outside reason",
+            ),
         ] {
             let class = Stream::parse(&lines(&[line])).outside_failure();
             assert!(
@@ -599,6 +663,8 @@ mod tests {
         }
         for line in [
             r#"{"type":"result","subtype":"error_during_execution","is_error":true}"#,
+            r#"{"type":"result","subtype":"error_during_execution","errors":["Session 0 not found"]}"#,
+            r#"{"type":"result","subtype":"success","api_error_status":null,"result":"about a login"}"#,
             r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#,
         ] {
             assert_eq!(Stream::parse(&lines(&[line])).outside_failure(), None);

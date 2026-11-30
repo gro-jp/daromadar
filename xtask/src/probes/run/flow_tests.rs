@@ -11,7 +11,7 @@ use super::spawn::fake::{FakeChild, FakeSpawner};
 use super::*;
 use crate::probes::quota::QuotaRefusal;
 
-const NOW_MS: i64 = 1_764_460_800_000;
+pub(super) const NOW_MS: i64 = 1_764_460_800_000;
 
 fn fixed_clock() -> i64 {
     NOW_MS
@@ -26,7 +26,7 @@ fn counter_entropy(buf: &mut [u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn exit(code: i32) -> Option<ExitInfo> {
+pub(super) fn exit(code: i32) -> Option<ExitInfo> {
     Some(ExitInfo {
         code: Some(code),
         signal: None,
@@ -34,25 +34,31 @@ fn exit(code: i32) -> Option<ExitInfo> {
 }
 
 /// The probe server stand-in: a scripted log and a record of the controls.
-struct FakeServer {
-    token: ProbeToken,
-    log: RefCell<Vec<LogEntry>>,
+pub(super) struct FakeServer {
+    pub(super) token: ProbeToken,
+    pub(super) log: RefCell<Vec<LogEntry>>,
     controls: RefCell<Vec<ServerControls>>,
     /// Setting the controls fails.
     broken: bool,
+    /// Setting the controls back to the defaults, after a variant, fails.
+    pub(super) reset_fails: bool,
+    /// The log cannot be read.
+    pub(super) log_unreadable: bool,
 }
 
 impl FakeServer {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             token: ProbeToken::from_bytes(&[7; 32]),
             log: RefCell::new(Vec::new()),
             controls: RefCell::new(Vec::new()),
             broken: false,
+            reset_fails: false,
+            log_unreadable: false,
         }
     }
 
-    fn with_tool_call(tool: &str) -> Self {
+    pub(super) fn with_tool_call(tool: &str) -> Self {
         let server = Self::new();
         server.log.borrow_mut().push(
             serde_json::from_value(json!({
@@ -78,6 +84,9 @@ impl ProbeServerPort for FakeServer {
         Ok(0)
     }
     fn log_since(&self, from: u64) -> anyhow::Result<Vec<LogEntry>> {
+        if self.log_unreadable {
+            bail!("fake server: the log cannot be read");
+        }
         Ok(self
             .log
             .borrow()
@@ -87,7 +96,8 @@ impl ProbeServerPort for FakeServer {
             .collect())
     }
     fn set_controls(&self, controls: ServerControls) -> anyhow::Result<()> {
-        if self.broken {
+        let reset = !self.controls.borrow().is_empty();
+        if self.broken || (reset && self.reset_fails) {
             bail!("fake server: gone");
         }
         self.controls.borrow_mut().push(controls);
@@ -97,13 +107,13 @@ impl ProbeServerPort for FakeServer {
 
 /// A scratch tree: `<base>/home` plays the owner's home (the data dir is under it, as on macOS),
 /// `<base>/repo` the repository root.
-struct Env {
-    base: PathBuf,
-    ctx: RunContext,
+pub(super) struct Env {
+    pub(super) base: PathBuf,
+    pub(super) ctx: RunContext,
 }
 
 impl Env {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let base = std::env::temp_dir().join(format!("xtask-run-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
@@ -137,11 +147,11 @@ impl Env {
         Self { base, ctx }
     }
 
-    fn ledger(&self) -> PathBuf {
-        self.ctx.root.join(crate::probes::quota::TURNS_FILE)
+    pub(super) fn ledger(&self) -> PathBuf {
+        crate::probes::quota::ledger_path(&self.ctx.data_dir)
     }
 
-    fn raw(&self, probe: &str) -> PathBuf {
+    pub(super) fn raw(&self, probe: &str) -> PathBuf {
         self.ctx
             .root
             .join(capture::RAW_ROOT)
@@ -150,7 +160,7 @@ impl Env {
     }
 
     /// Every file under `dir`, as text, for "the token is nowhere" checks.
-    fn all_text(dir: &Path) -> String {
+    pub(super) fn all_text(dir: &Path) -> String {
         walkdir::WalkDir::new(dir)
             .into_iter()
             .flatten()
@@ -168,7 +178,7 @@ impl Drop for Env {
 }
 
 /// The repository's registry, parsed once per test process.
-fn registry() -> &'static Registry {
+pub(super) fn registry() -> &'static Registry {
     static REGISTRY: std::sync::LazyLock<Registry> = std::sync::LazyLock::new(|| {
         let root = crate::verify::exec::workspace_root();
         crate::probes::load_registry(&root.join(crate::probes::REGISTRY_PATH)).unwrap()
@@ -176,7 +186,7 @@ fn registry() -> &'static Registry {
     &REGISTRY
 }
 
-fn init_line(session: &str, cwd: &str, connected: bool) -> String {
+pub(super) fn init_line(session: &str, cwd: &str, connected: bool) -> String {
     json!({
         "type": "system", "subtype": "init", "session_id": session, "cwd": cwd,
         "claude_code_version": "2.1.332", "apiKeySource": "none",
@@ -187,14 +197,14 @@ fn init_line(session: &str, cwd: &str, connected: bool) -> String {
     .to_string()
 }
 
-fn result_line_json(session: &str) -> String {
+pub(super) fn result_line_json(session: &str) -> String {
     json!({"type": "result", "subtype": "success", "is_error": false, "result": "OK",
            "session_id": session})
     .to_string()
 }
 
 /// A child that prints init, waits for the prompt, answers and exits 0.
-fn turn_child(session: &str) -> FakeChild {
+pub(super) fn turn_child(session: &str) -> FakeChild {
     FakeChild {
         stdout: vec![
             init_line(session, "/x", true),
@@ -207,7 +217,7 @@ fn turn_child(session: &str) -> FakeChild {
     }
 }
 
-fn run_one(
+pub(super) fn run_one(
     env: &Env,
     id: &str,
     spawner: &mut FakeSpawner,
@@ -861,7 +871,7 @@ fn pc_10_verdict(name: &str, sigint: FakeChild, sigterm: FakeChild) -> (ProbeRun
     (run, verdict)
 }
 
-const TOOL_USE: &str = r#"{"type":"assistant","message":{"content":[]}}"#;
+pub(super) const TOOL_USE: &str = r#"{"type":"assistant","message":{"content":[]}}"#;
 const INTERRUPTED_RESULT: &str =
     r#"{"type":"result","subtype":"error_during_execution","is_error":true}"#;
 
@@ -1244,6 +1254,39 @@ fn p_cl_10_resumes_from_a_new_turn_dir_after_deleting_the_old_one() {
     assert!(remove_turn_dir(&env.ctx, &env.ctx.data_dir.join("run")).is_err());
 }
 
+/// The turn directory of a resume comes from a capture on disk.
+#[test]
+fn a_recorded_turn_dir_that_leads_out_of_the_run_directory_is_never_used_or_deleted() {
+    use std::os::unix::fs::symlink;
+    let env = Env::new("resume-out");
+    let (pc6_dir, mut earlier) = pc6_run(&env);
+    let vendor = env.ctx.host.home.join(".claude");
+    let settings = vendor.join("1-1-x/settings.json");
+    fs::create_dir_all(vendor.join("1-1-x")).unwrap();
+    fs::write(&settings, "owner data").unwrap();
+    let run_root = env.ctx.data_dir.join("run");
+    symlink(&vendor, run_root.join("link")).unwrap();
+    symlink(vendor.join("1-1-x"), run_root.join("last")).unwrap();
+    let dotdot = run_root.join("../../../../.claude/1-1-x");
+    assert!(dotdot.join("settings.json").is_file());
+    check_turn_dir(&env.ctx, &pc6_dir).unwrap();
+    for bad in ["link/1-1-x", "last", "../../../../.claude/1-1-x", ""] {
+        let dir = run_root.join(bad);
+        assert!(check_turn_dir(&env.ctx, &dir).is_err(), "{bad}");
+        assert!(remove_turn_dir(&env.ctx, &dir).is_err(), "{bad}");
+    }
+    for (probe, recorded) in [("PC-7", dotdot), ("P-CL-10", run_root.join("link/1-1-x"))] {
+        earlier.get_mut("PC-6").unwrap().captures[0].turn_dir = recorded;
+        let mut spawner = FakeSpawner::new(vec![turn_child("sess-6")]);
+        let outcome = run_one(&env, probe, &mut spawner, &FakeServer::new(), &earlier);
+        let err = format!("{:#}", outcome.unwrap_err());
+        assert!(err.contains("refusing"), "{probe}: {err}");
+        assert!(spawner.snapshot().spawned.is_empty(), "{probe}");
+    }
+    assert_eq!(fs::read_to_string(&settings).unwrap(), "owner data");
+    assert_eq!(fs::read_dir(vendor.join("1-1-x")).unwrap().count(), 1);
+}
+
 #[test]
 fn a_resume_without_a_pc_6_capture_is_an_error_not_a_fresh_session() {
     let env = Env::new("resume-missing");
@@ -1508,4 +1551,35 @@ fn host_values_come_from_the_injected_environment() {
 fn result_lines_name_the_status() {
     let verdict = Verdict::needs_human("PC-5", "none seen");
     assert_eq!(result_line(&verdict), "PC-5 needs-human none seen");
+}
+
+#[test]
+fn a_dry_run_reports_the_count_of_the_data_directory_and_creates_nothing() {
+    let env = Env::new("dry-count");
+    let pc10 = registry().resolve("PC-10").unwrap();
+    let ledger = env.ctx.data_dir.join("probes/turns.toml");
+    let last = || {
+        let lines = dry_run_report(&env.ctx, &[pc10]).unwrap();
+        lines.last().unwrap().clone()
+    };
+    // No ledger is an empty ledger, and stays absent.
+    assert!(last().contains("0 of 40 used: would fit"), "{}", last());
+    assert!(!env.ctx.data_dir.join("probes").exists());
+    fs::create_dir(env.ctx.data_dir.join("probes")).unwrap();
+    fs::write(&ledger, "[counts]\nP = 39\nM2 = 1\n").unwrap();
+    assert!(
+        last().contains("39 of 40 used: would be refused"),
+        "{}",
+        last()
+    );
+    assert_eq!(
+        fs::read_dir(env.ctx.data_dir.join("probes"))
+            .unwrap()
+            .count(),
+        1,
+        "no lock"
+    );
+    // A ledger that cannot be read is an error, not a count of 0.
+    fs::write(&ledger, "counts = 3\n").unwrap();
+    assert!(dry_run_report(&env.ctx, &[pc10]).is_err());
 }

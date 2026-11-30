@@ -31,6 +31,8 @@ A probe run does four things:
    file and an MCP server entry that an unlocked CLI would load and that name themselves when they are loaded. They go
    into the dedicated profile directory and the turn directory's parent, never into your real home. Existing files are
    never read or overwritten; their canary is skipped and the verdict says so. The canaries are removed afterwards.
+   A file that took the place of a canary meanwhile (the CLI or you saved one over it), or that was written to, is
+   not deleted: the run names it, and you look whether canary text is still in it.
    Two canaries cannot be planted without writing the vendor's own state files: an MCP server in the profile's
    `.claude.json`, and a plugin. They are always listed as skipped, so PC-1 and PC-4 always end in `needs-human`, and
    you decide what their silence is worth.
@@ -48,13 +50,32 @@ turns count against your plan's limits.
 | group C (19 probes) | 16 |
 | group M (13 probes) | 1 |
 
-Every turn is counted in `target/probes/turns.toml` under a milestone label (`--milestone`, default `P`). The count is
-written **before** the CLI starts, so a crash counts too much and never too little. If the count plus the selected
-probes would pass `--max-turns` (default 40 per label), the command exits with status 1 and starts nothing. Only you
-raise the cap, on the command line. Some probes reserve a turn they do not use (P-CL-07, P-CL-13, usually the second
-one of PC-2), so the real number of turns is at most the reserved one. `--milestone` accepts only real labels (`P`,
-`M0` to `M8`, or a branch that the registry names), because every label has a count of its own. Two runs cannot go on
-at the same time: the second one is refused.
+Every turn is counted in `<data>/probes/turns.toml` under a milestone label (`--milestone`, default `P`). `<data>` is
+daromadar's data directory (step 1), so the count stays with the profile whose quota it counts: every worktree uses
+the same one, and `cargo clean` does not reset it. The count is written **before** the CLI starts, so a crash counts
+too much and never too little. If the count plus the selected probes would pass `--max-turns` (default 40 per label),
+the command exits with status 1 and starts nothing. Only you raise the cap, on the command line. Some probes reserve a
+turn they do not use (P-CL-07, P-CL-13, usually the second one of PC-2), so the real number of turns is at most the
+reserved one. `--milestone` accepts only real labels (`P`, `M0` to `M8`, or a branch that the registry names), because
+every label has a count of its own. Two runs cannot go on at the same time, not even from two worktrees: the second
+one is refused. A run with another data directory (a rehearsal) is refused too while one of the same worktree goes on,
+because the captures of both are in `target/probes/`.
+
+Earlier versions counted in `target/probes/turns.toml` of the repository. If that file still exists, `probes run`
+refuses, also with `--dry-run`, because its turns would be forgotten. Move it:
+
+```bash
+mkdir -p -m 700 "$DATA/probes"                         # $DATA: see step 1
+mv target/probes/turns.toml "$DATA/probes/turns.toml"
+rm -f target/probes/turns.lock target/probes/turns.toml.lock
+```
+
+If `$DATA/probes/turns.toml` exists already (from another worktree), do not overwrite it. Add the old file's numbers
+under `[counts]` to it, copy its `[[run]]` entries over, and delete the old file. The directory must have mode 0700; a
+run refuses it if other users can enter it.
+
+A missing ledger counts as 0. An existing one must hold a count: an empty file, an empty `[counts]` and a key that a
+ledger does not have (a typo such as `[count]`) are errors, so that a slip of the editor does not start again at zero.
 
 Using a subscription CLI through tooling also carries vendor-terms risk. Read
 [spec 14 §9](../../specs/14-THREAT-MODEL.md) first.
@@ -75,8 +96,11 @@ CLAUDE_CONFIG_DIR="$DATA/providers/claude/config" claude
 In the CLI, type `/login`, finish the login in the browser, then `/exit`. This is the vendor's own login. It creates
 its own credentials for this profile, and on macOS its own Keychain entry. daromadar and xtask never read, copy or
 print them; they only pass `CLAUDE_CONFIG_DIR`. Do not copy credentials from another profile, and do not make the
-directory a symlink to `~/.claude`: a run refuses symlinks in `providers/claude/config` and `run`, and every path that
-leads into your real `~/.claude`, `~/.codex` or `~/.gemini`.
+directory a symlink to `~/.claude`: a run refuses symlinks in `providers/claude/config`, `run` and `probes`, and every
+path that leads into your real `~/.claude`, `~/.codex` or `~/.gemini`. That goes for the entries of the profile too
+(`projects`, `settings.json`, `skills`, `plugins`, `todos`, `.claude.json`, `.credentials.json`), because the CLI writes
+there, and for the directories below `target/probes/raw/`, which may not be symlinks at all. A run also refuses what it
+cannot compare: a path with `..`, a symlink that leads nowhere, and everything while `HOME` is not set.
 
 Then check the version. The specs are written for 2.1.332:
 
@@ -91,8 +115,8 @@ cargo xtask probes run C --dry-run
 ```
 
 This prints every command line, every environment variable and every file of the group, and at the end the number of
-turns and whether the cap allows them. It starts nothing, writes nothing, counts nothing and does not look into the
-profile directory. Read the output and check:
+turns, how many are used already and whether the cap allows them. It starts nothing, writes nothing, counts nothing and
+does not look into the profile directory. Read the output and check:
 
 - the first word of each `argv:` line is the `claude` you expect. By default it is the first `claude` on your `PATH`;
   `--cli-bin <file>` names another one. A path that is missing or not executable is an error. Nothing else is tried.
@@ -113,7 +137,21 @@ One probe alone, or a few:
 ```bash
 cargo xtask probes run --only PC-1 --milestone P
 cargo xtask probes run --only PC-6 --only PC-7 --milestone P     # PC-7 resumes PC-6's session
+cargo xtask probes run --only PC-7 --milestone P                 # the session of an earlier PC-6 run
 ```
+
+PC-7 and P-CL-10 need a PC-6 run with a session id and a result. They take the newest one that ended well; a run that
+failed, was stopped or left an empty directory does not hide an earlier good one. If there is none, the command refuses
+before it starts or counts anything. If PC-6 is part of the same command and fails, PC-7 and P-CL-10 are left out, no
+turn is counted for them, the other probes run, and the command ends with status 1. The probes without a turn of their
+own (PC-5, PM-1, PR-16-01 and others) read the run that this command made of each probe they depend on, or else the
+newest whole run. The command says so when that is not the newest run, or when there is none. Only runs of the same CLI
+binary (its SHA-256) and the same data directory count: after an update of the CLI, or after a rehearsal with a fake
+one, run PC-1 or PC-6 again. The newest run is the one with the latest time in its name, so a run is refused when the
+clock is behind the newest one.
+
+A probe that cannot run costs nothing: that its captures have a place, that its canaries can be planted and that the
+session is there is checked before its turns are counted.
 
 Do not use the same profile in another `claude` while a run is in progress. The run holds the profile's lock
 (`<data>/run/provider-claude.lock`), which daromadar respects, but a `claude` you start yourself does not.
@@ -128,10 +166,47 @@ PC-12 pass --no-chrome accepted with the full recipe (init arrived)
 |---|---|
 | `pass` | the recording answers the question and matches the spec |
 | `fail` | the recording answers the question and contradicts the spec. This is a result, not an error of the tool |
-| `needs-human` | a recording you have to read, an incomplete run, or a question one run cannot answer. `turn not completed: …` means a login, plan-limit or server problem: run the probe again |
+| `needs-human` | a recording you have to read, an incomplete run, or a question one run cannot answer. `turn not completed: …` means a login, plan-limit, network or server problem, or a CLI that something else killed: run the probe again |
 
-You can stop a run with Ctrl-C (or SIGTERM, or by closing the terminal). It stops the CLI and everything the CLI started,
-removes the token file and the canaries, keeps what was recorded, and exits with status 130. The turn stays counted.
+A verdict is never `pass` or `fail` because of something outside the question. These are always `needs-human`:
+
+- The turn failed for a login, a plan limit, an overload or another API error, also when the tool call had run.
+- The CLI did not start, or something stopped it, also a signal from elsewhere in PC-10. A record with a gap
+  (`incomplete` in `exit.toml`) is named in the summary.
+- The probe server answered with an error of its own, not in time or not at all: a tool call in PC-8, PC-9 and PR-16-04,
+  the connection in PC-1 and PR-16-01.
+- The model chose other parameters than the prompt asked for: another size in PC-9, another duration in PC-8, PC-10
+  or PR-16-04, not two calls in PC-6, no call in PR-16-01. The summary says which. Run the probe again.
+- The run is of another version of the CLI than 2.1.332, by `--version` or by `system/init`. The summary names it.
+- PC-7 or P-CL-10 resumed a PC-6 session whose turn had failed, or another session, or the reply does not show that the
+  conversation was restored (the prompts ask for the texts of PC-6's calls). P-CL-10 calls a session missing only within
+  an hour of PC-6's turn, because the CLI deletes old ones.
+- Something only looks like an answer: the word CANARY in a compound (PC-1, PC-4), a `NONE` that is not the end of the
+  reply (PC-4), a request without the client's token (PM-1, PM-2: any program on your machine can send one).
+
+A `fail` stays a `fail` when what was seen before the turn went wrong proves it: a violation in `system/init` (PC-1,
+PC-3, PC-14, PM-2), a canary that was loaded (PC-1, PC-4), or requests in the server log (an `Origin` header in PM-1,
+a retry loop that goes on in PM-2).
+
+You can stop a run with Ctrl-C (or Ctrl-\, SIGTERM, or by closing the terminal). It stops the CLI and every process of
+the CLI's process group, removes the token file and the canaries, keeps what was recorded, and exits with status 130.
+The turn stays counted. A process that the CLI started in a process group of its own (a detached helper or an updater)
+is not stopped, at the normal end of a run as well, and the run does not notice it. If you want to be sure, look for it
+with `ps ax | grep <data>`.
+
+What a turn printed is kept, whatever goes wrong after it, and also when nobody reads the command's output any more
+(`probes run ... | head`). If the token file cannot be removed, the request log cannot be read or lost a line, the
+server is gone or a file cannot be written, the recording is written first. Then the command stops with that error and
+names the directory. If `target/` takes no files any more (a full disk, one that was unmounted), the recording goes to
+`<data>/run/probe-<id>-<timestamp>/capture/`, and the error names that place. Read it:
+
+- `could not remove the token-bearing file`: delete the file yourself. Its token is worthless once the command has ended.
+- `canary: could not remove`: delete the files it names.
+- `the capture is in … instead`: move that directory to `target/probes/raw/<id>/<timestamp>/`.
+- Anything else: something is missing from the recording, and `exit.toml` lists it under `incomplete`. Other probes do not
+  take such a recording for a whole one.
+
+In all these cases no verdict was written. Run the probe again if you need one.
 
 Only `kill -9` or a power loss leaves something behind: a running `claude`, `mcp.json` in the turn directory (its token is
 worthless once the run has ended, because the server is gone) and the canaries. The canaries of PC-1 and PC-4 are the files
@@ -140,19 +215,21 @@ the dry run lists; delete the ones whose text contains `canary` (in any case), a
 
 ## Step 4: where the output is
 
-Everything lands under `target/probes/`, which git ignores.
+Everything but the turn count (`<data>/probes/turns.toml`) lands under `target/probes/`, which git ignores.
 
 ```text
 target/probes/
-├── turns.toml                        the turn count per milestone label
-├── server/server-<timestamp>.jsonl   the MCP server's request log
+├── run.lock                          one run of this worktree at a time
+├── server/server-<timestamp>-<pid>.jsonl   the MCP server's request log
 └── raw/<id>/<timestamp>/
     ├── verdict.toml                  verdict, summary, evidence
     ├── claude_resume_cumulative_usage.jsonl   (PC-7 only) PC-6's stdout, then PC-7's
     ├── meta.toml
     └── <variant>/                    one started CLI ("main", "sigint", …)
         ├── argv.json  env.json  stdin.jsonl  stdout.jsonl  stderr.log
-        ├── exit.toml                 exit, signals, timings, notes of the runner
+        ├── exit.toml                 exit, signals, timings, notes of the runner, under `incomplete` what
+        │                             is missing (normally nothing), under `source` the CLI binary's
+        │                             SHA-256 and the data directory
         ├── server.jsonl              the MCP requests of this variant
         ├── canaries.toml             planted, skipped, and what was seen
         ├── turn-files/               the generated files, the token replaced by REDACTED
@@ -235,6 +312,7 @@ Things a verdict does not cover:
   Antigravity groups have run.
 - PM-1, PR-16-02, PR-16-03 and PR-16-09 stay `needs-human` until the Codex and Antigravity captures exist.
 - PC-5, PC-11, P-CL-07, P-CL-12 and P-SYS-01 record formats or events. Read the evidence in `verdict.toml`.
+- P-CL-13 measures only captures whose turn succeeded. How many it left out is in the evidence.
 
 Then run the checks and open a pull request with the fixtures, the registry entries and any spec changes:
 
@@ -245,11 +323,16 @@ cargo xtask fixtures check
 
 ## How the tooling itself is tested
 
-No test starts a vendor CLI. Unit tests use a scripted process spawner. The end-to-end tests
+No test starts a vendor CLI. Unit tests use a scripted process spawner. The checks are tested on synthetic captures:
+`xtask/src/probes/checks/outside_tests.rs` damages the captures of every check with login, plan-limit and API errors,
+CLIs that do not start and interrupted runs, and requires `needs-human`. It also holds the right facts with the wrong
+parameters, and for the probes that answer in their summary it requires that a damaged capture does not give that
+answer. A new check needs its rows in that table, and an exception needs its reason there. The end-to-end tests
 (`xtask/src/probes/run/e2e.rs`, slow tier) run `probes run` against the shell script
 `xtask/testdata/probes-fake-cli/claude`, which talks to the real probe server with `curl`. The script is always passed
 with `--cli-bin`, the data directory is temporary, and the only `claude` on the test's `PATH` is a decoy that must never
-run. One of them stops a run in the middle of a turn with each signal and checks that nothing is left behind.
+run. One of them stops a run in the middle of a turn with each signal and checks that nothing is left behind, another
+one runs with nobody reading the output.
 
 ```bash
 cargo nextest run -p xtask --lib                  # fast tier

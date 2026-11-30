@@ -12,29 +12,43 @@
 //! present or absent; every other header by name. `Authorization` is `REDACTED` in the log already.
 //!
 //! Each evaluator's doc states the assumption Pass confirms; where the spec leaves the outcome open
-//! (a recording) the evaluator never passes and returns NeedsHuman with what it saw.
+//! (a recording) the evaluator never passes and returns NeedsHuman with what it saw. As in group C, an
+//! outside reason (a login, plan-limit or API error, a CLI that did not start, a run that was cut short, a
+//! parameter the model chose differently) is never the probed fact.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::claude::{GaveUp, gave_up, not_completed};
+use super::claude::{GaveUp, gave_up, outside_reason, result_of_call, turn_succeeded};
 use super::evidence::{Report, compact, enum_like};
 use super::records::{Exchange, Record, records};
 use super::stream::{self, Stream};
 use super::{CheckInputs, Status, Verdict, combine};
 use crate::probes::run::capture::{Capture, ProbeRun};
-use crate::probes::run::selftest::SSE_SLEEP_SECONDS;
+use crate::probes::run::selftest::{self, SSE_SLEEP_SECONDS};
 use crate::probes::run::spawn::Signal;
 use crate::probes::server::PROTOCOL_VERSIONS;
-use crate::probes::server::log::{Direction, LogEntry, SseMechanism};
+use crate::probes::server::log::{AuthSeen, Direction, LogEntry, SseMechanism};
 use crate::probes::server::tools::{PROBE_ECHO, PROBE_SLEEP, SLEEP_CANCELLED, SLEEP_DONE, TOOLS};
+
+/// An `initialize` that our server answered later than this (a loaded machine) may have met the client's
+/// connect timeout, 5 s by default [research: claude Q6b]: then a client that gave up says nothing about the
+/// version.
+const MAX_INITIALIZE_MS: i64 = 1_000;
+
+/// `probe_sleep.seconds` of PR-16-04's prompt.
+const PR_16_04_SECONDS: u64 = 90;
 
 /// The modern protocol revision (spec 16 §3.3).
 pub const MODERN_VERSION: &str = "2026-07-28";
 
 /// The most `/mcp` requests one PM-2 variant may send before it counts as a retry loop.
 pub const PM2_MAX_MCP_REQUESTS: usize = 5;
+
+/// Over how long more than [`PM2_MAX_MCP_REQUESTS`] requests of a client that shows the server as `failed` must be
+/// spread to count as a loop that goes on: half of the time the runner watches it.
+pub const PM2_LOOP_SPAN_MS: i64 = super::plan::PM2_OBSERVE_MS as i64 / 2;
 
 /// The most requests to one `/.well-known/*` path before it counts as a discovery loop.
 pub const PM2_MAX_WELL_KNOWN_REPEATS: usize = 3;
@@ -217,6 +231,49 @@ pub fn served_revision(log: &[LogEntry]) -> Option<String> {
         .then(|| MODERN_VERSION.to_owned())
 }
 
+/// Whether the server answered `request` with an error: an HTTP error status, a JSON-RPC error, or nothing at
+/// all. (A GET or DELETE is answered 405 by design, spec 16 §2.3, and is none of these.)
+fn server_error_to(log: &[LogEntry], request: &LogEntry) -> bool {
+    if request.method.as_deref() != Some("POST") {
+        return false;
+    }
+    match response_to(log, request.seq) {
+        None => true,
+        Some(answer) => {
+            answer.status.is_none_or(|status| status >= 400) || answer.body.get("error").is_some()
+        }
+    }
+}
+
+/// Whether the server's log shows that the server did its part of a connection: an `initialize` or
+/// `server/discover` was answered with a result, within `MAX_INITIALIZE_MS` and (when the clocks can be
+/// related) before the CLI printed `system/init`, and no request of the connection was answered with an error or
+/// not at all. A client that is not connected then gave up by itself.
+pub fn server_answered_well(c: &Capture) -> bool {
+    let log = &c.server_log;
+    let init_at = match (c.spawned_at_ms, c.timings.init_ms) {
+        (Some(spawned), Some(ms)) => i64::try_from(ms).ok().map(|ms| spawned + ms),
+        _ => None,
+    };
+    let in_time = |request: &LogEntry| {
+        response_to(log, request.seq).is_some_and(|answer| {
+            answer.t_ms - request.t_ms <= MAX_INITIALIZE_MS
+                && answer.body.get("result").is_some()
+                && init_at.is_none_or(|at| answer.t_ms <= at)
+        })
+    };
+    let opened = ["initialize", "server/discover"]
+        .into_iter()
+        .flat_map(|method| requests_with_method(log, method))
+        .any(in_time);
+    let of_connection =
+        |e: &LogEntry| e.dir == Direction::C2s && rpc_method(e) != Some("tools/call");
+    opened
+        && !log
+            .iter()
+            .any(|e| of_connection(e) && server_error_to(log, e))
+}
+
 /// The distinct values of request header `name` (lowercase).
 pub fn header_values(log: &[LogEntry], name: &str) -> BTreeSet<String> {
     log.iter()
@@ -340,7 +397,9 @@ fn record_protocol(r: &mut Report, prefix: &str, c: &Capture) {
 }
 
 /// PM-1's per-client check: no `Origin`, a served revision, and a `tools/call` that succeeded
-/// without any session id from the server (the server never mints one).
+/// without any session id from the server (the server never mints one), in a turn that nothing cut short.
+/// (Only Claude's stream is known to end with a `result`; an outside reason, an error result and a wait that
+/// ran out count for every client.)
 fn pm1_client(r: &mut Report, client: &str, c: &Capture) -> Status {
     let prefix = format!("{client} {}", c.variant);
     let log = &c.server_log;
@@ -350,7 +409,16 @@ fn pm1_client(r: &mut Report, client: &str, c: &Capture) -> Status {
         return Status::NeedsHuman;
     }
     record_protocol(r, &prefix, c);
-    let origin = !header_values(log, "origin").is_empty();
+    // Only a request with the client's bearer is known to be the client's: another program on the machine (a
+    // page that scans local ports) has an `Origin` too.
+    let origins = |of_client: bool| {
+        log.iter().any(|e| {
+            e.dir == Direction::C2s
+                && e.headers.contains_key("origin")
+                && (e.auth == Some(AuthSeen::Valid)) == of_client
+        })
+    };
+    let (origin, foreign_origin) = (origins(true), origins(false));
     let served = served_revision(log);
     let served_ok = served
         .as_deref()
@@ -373,9 +441,28 @@ fn pm1_client(r: &mut Report, client: &str, c: &Capture) -> Status {
         },
         source,
     );
+    let s = Stream::parse(&c.stdout);
+    let cut_short = outside_reason(c, &s)
+        .or_else(|| c.timed_out.then(|| "the runner's wait ran out".to_owned()))
+        .or_else(|| {
+            let ends_with_a_result = client == "claude" || s.first_result().is_some();
+            (ends_with_a_result && !turn_succeeded(&s)).then(|| "no successful result".to_owned())
+        });
+    if let Some(why) = &cut_short {
+        let source = r.exit_src(c);
+        r.add(&format!("{prefix} cut short"), why, source);
+    }
+    if foreign_origin {
+        let source = r.src(c, crate::probes::run::capture::files::SERVER, None);
+        r.add(
+            &format!("{prefix} Origin without the client's bearer"),
+            "seen: not known to be the client's",
+            source,
+        );
+    }
     if origin {
         Status::Fail
-    } else if served_ok && call_ok {
+    } else if served_ok && call_ok && cut_short.is_none() && !foreign_origin {
         Status::Pass
     } else {
         Status::NeedsHuman
@@ -385,14 +472,16 @@ fn pm1_client(r: &mut Report, client: &str, c: &Capture) -> Status {
 /// PM-1: protocol revision and headers each client sends: `initialize.protocolVersion`,
 /// `MCP-Protocol-Version`, `Mcp-Session-Id`, `Origin` presence, DELETE at the end.
 ///
-/// Assumption (spec 16 §2.1, §3): no client sends `Origin` (so perimeter check 4 passes), no client
-/// needs a session id (the server is stateless and mints none; a `tools/call` succeeds), and the
-/// revision the exchange runs under is one of [`PROTOCOL_VERSIONS`]. Per client: Fail when it sends
-/// `Origin`, Pass when the other two hold, NeedsHuman otherwise. The verdict is Pass only when the
-/// Claude (PC-1), Codex (PX-1) and agy (PA-3) logs all exist and pass, NeedsHuman while one is
-/// missing, Fail when one contradicts. Evidence per client: the five items and the request sequence.
+/// Assumption (spec 16 §2.1, §3): no client sends `Origin` (so perimeter check 4 passes), no client needs a
+/// session id (the server is stateless and mints none; a `tools/call` succeeds), and the revision the exchange
+/// runs under is one of [`PROTOCOL_VERSIONS`]. Per client: Fail when it sends `Origin` on a request with its
+/// bearer (however its turn ended), NeedsHuman when only a request without it has one (any program on the
+/// machine can have sent that), Pass when the other two hold and the turn was not cut short, NeedsHuman
+/// otherwise. The verdict is Pass only when the Claude (PC-1), Codex (PX-1) and agy (PA-3) logs all exist and
+/// pass, NeedsHuman while one is missing, Fail when one contradicts. Evidence per client: the five items and
+/// the request sequence.
 pub fn pm_1(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let mut statuses = Vec::new();
     let mut missing = Vec::new();
     for (client, id) in [("claude", "PC-1"), ("codex", "PX-1"), ("agy", "PA-3")] {
@@ -406,6 +495,9 @@ pub fn pm_1(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
             statuses.push(Status::NeedsHuman);
             continue;
         }
+        for c in &captures {
+            r.rests_on(c);
+        }
         let client_status = combine(captures.iter().map(|c| pm1_client(&mut r, client, c)));
         statuses.push(client_status);
     }
@@ -418,7 +510,42 @@ pub fn pm_1(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         }
         Status::NeedsHuman => "recorded; a client's exchange is incomplete".to_owned(),
     };
-    r.finish(status, summary)
+    if status == Status::Fail {
+        r.refuted(summary)
+    } else {
+        r.finish(status, summary)
+    }
+}
+
+/// The requests of the client under test in a PM-2 log, and how many others there are: any program on this
+/// machine can send one.
+/// The client's are those that carry a bearer (its own or the wrong one), and those with the user agent of such
+/// a request; a `/.well-known/*` request of a client without a user agent is its own when it has none either
+/// (a discovery request never carries the bearer).
+fn pm2_requests(log: &[LogEntry]) -> (Vec<&LogEntry>, usize) {
+    let requests: Vec<&LogEntry> = log.iter().filter(|e| e.dir == Direction::C2s).collect();
+    let bearer = |e: &LogEntry| matches!(e.auth, Some(AuthSeen::Wrong | AuthSeen::Valid));
+    let agent = |e: &LogEntry| e.headers.get("user-agent").cloned();
+    let agents: BTreeSet<Option<String>> = requests
+        .iter()
+        .filter(|e| bearer(e))
+        .map(|e| agent(e))
+        .collect();
+    let well_known = |e: &LogEntry| {
+        e.path
+            .as_deref()
+            .is_some_and(|p| p.starts_with("/.well-known/"))
+    };
+    let all = requests.len();
+    let own: Vec<&LogEntry> = requests
+        .into_iter()
+        .filter(|e| {
+            let named = agent(e);
+            bearer(e) || (agents.contains(&named) && (named.is_some() || well_known(e)))
+        })
+        .collect();
+    let foreign = all - own.len();
+    (own, foreign)
 }
 
 /// One PM-2 variant: `expected` is the status the server answers (401 or the forced 403).
@@ -426,12 +553,19 @@ fn pm2_variant(r: &mut Report, c: &Capture, expected: u16) -> Status {
     let log = &c.server_log;
     let name = c.variant.clone();
     let source = r.src(c, crate::probes::run::capture::files::SERVER, None);
-    let requests: Vec<&LogEntry> = log.iter().filter(|e| e.dir == Direction::C2s).collect();
+    let (requests, foreign) = pm2_requests(log);
     r.add(
         &format!("{name} exchange"),
         join(exchange(log)),
         source.clone(),
     );
+    if foreign > 0 {
+        r.add(
+            &format!("{name} not known to be the client's"),
+            format!("{foreign} request(s) with neither its bearer nor its user agent"),
+            source.clone(),
+        );
+    }
     let path_of = |e: &LogEntry| e.path.clone().unwrap_or_default();
     let mcp: Vec<&&LogEntry> = requests
         .iter()
@@ -449,9 +583,20 @@ fn pm2_variant(r: &mut Report, c: &Capture, expected: u16) -> Status {
         })
         .collect();
     let got_expected = mcp_statuses.contains(&expected.to_string());
+    let accepted_one = mcp.iter().any(|e| {
+        response_to(log, e.seq)
+            .and_then(|x| x.status)
+            .is_some_and(|s| (200..300).contains(&s))
+    });
+    let times = || mcp.iter().map(|e| e.t_ms);
+    let span_ms = times().max().unwrap_or(0) - times().min().unwrap_or(0);
     r.add(
         &format!("{name} /mcp requests"),
-        format!("{} (statuses {})", mcp.len(), join(&mcp_statuses)),
+        format!(
+            "{} (statuses {}), over {span_ms} ms",
+            mcp.len(),
+            join(&mcp_statuses)
+        ),
         source.clone(),
     );
     let mut well_known: BTreeMap<String, usize> = BTreeMap::new();
@@ -512,11 +657,25 @@ fn pm2_variant(r: &mut Report, c: &Capture, expected: u16) -> Status {
             .any(|(name, status)| name == "daromadar" && status == "failed")
     });
     let ended_by_itself = init.is_none() && c.exit.is_some() && c.signals.is_empty();
-    if requests.is_empty() {
+    // A bounded number of tries that ends in `failed` is no loop, however many they were.
+    let many = mcp.len() > PM2_MAX_MCP_REQUESTS;
+    let goes_on = many && (!failed || span_ms >= PM2_LOOP_SPAN_MS);
+    let outside = outside_reason(c, &s);
+    if let Some(why) = &outside {
+        let src = r.exit_src(c);
+        r.add(&format!("{name} outside reason"), why, src);
+    }
+    if requests.is_empty() || !got_expected || accepted_one {
         Status::NeedsHuman
-    } else if connected || mcp.len() > PM2_MAX_MCP_REQUESTS || discovery_loop {
+    } else if connected || goes_on || discovery_loop {
         Status::Fail
-    } else if !got_expected || well_known_not_404 || prompt_written || c.timed_out {
+    } else if well_known_not_404
+        || prompt_written
+        || c.timed_out
+        || many
+        || foreign > 0
+        || outside.is_some()
+    {
         Status::NeedsHuman
     } else if failed || ended_by_itself {
         Status::Pass
@@ -529,10 +688,14 @@ fn pm2_variant(r: &mut Report, c: &Capture, expected: u16) -> Status {
 ///
 /// Assumption (spec 16 §2.3 check 5, §2.1 "not offered: OAuth metadata"): the client fails
 /// cleanly. Per variant (`wrong-token` → 401, `forbidden` → forced 403): Fail when `system/init`
-/// shows `daromadar` connected, more than [`PM2_MAX_MCP_REQUESTS`] `/mcp` requests arrive, or one
-/// `/.well-known/*` path is requested more than [`PM2_MAX_WELL_KNOWN_REPEATS`] times (a loop);
-/// NeedsHuman when no request arrived, the server never answered the variant's status, a
-/// `/.well-known/*` request did not get 404, a prompt was written, or init shows another status than
+/// shows `daromadar` connected, more than [`PM2_MAX_MCP_REQUESTS`] `/mcp` requests arrive and go on (over
+/// [`PM2_LOOP_SPAN_MS`], or while init does not show the server `failed`), or one `/.well-known/*` path is
+/// requested more than [`PM2_MAX_WELL_KNOWN_REPEATS`] times (a loop), although the server answered the variant's
+/// status and accepted nothing. Only the client's own requests count (`pm2_requests`). NeedsHuman when no
+/// request arrived, the server never answered the variant's status or accepted a request (the variant then
+/// asked something else), a `/.well-known/*` request did not get 404, a prompt was written, another program sent
+/// requests, a burst of more requests ended in `failed` (it is counted in the evidence), the CLI names an outside
+/// reason ([`outside_reason`]: an expired login also ends a CLI before init), or init shows another status than
 /// `failed` (a `pending` server may still retry). A variant is clean when init shows the server `failed`
 /// (the runner keeps watching for [`super::plan::PM2_OBSERVE_MS`] after init, so a loop that starts later
 /// is in the log), or startup ended by itself. The question is about **every** client and this run
@@ -540,8 +703,7 @@ fn pm2_variant(r: &mut Report, c: &Capture, expected: u16) -> Status {
 /// entry is settled when the Codex and agy captures exist (PR-16-02, PR-16-03). Evidence: request paths
 /// and statuses, the init `mcp_servers` entry, `mcp_server_errors`.
 pub fn pm_2(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let _ = inputs;
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let mut statuses = Vec::new();
     for (variant, expected) in [("wrong-token", 401), ("forbidden", 403)] {
         match run.variant(variant) {
@@ -557,10 +719,7 @@ pub fn pm_2(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
             Status::NeedsHuman,
             "claude fails cleanly on 401 and 403 (no OAuth loop, server failed); no codex or agy capture yet",
         ),
-        Status::Fail => r.finish(
-            Status::Fail,
-            "claude connected or looped after 401/403 (see evidence)",
-        ),
+        Status::Fail => r.refuted("claude connected or looped after 401/403 (see evidence)"),
         Status::NeedsHuman => r.finish(
             Status::NeedsHuman,
             "claude 401/403 behaviour recorded; not decidable automatically",
@@ -629,30 +788,57 @@ fn record_exchange_items(r: &mut Report, prefix: &str, c: &Capture) -> bool {
 /// send `server/discover` first; negotiated revision; `MCP-Protocol-Version`, `Mcp-Method`,
 /// `Mcp-Name` headers; `_meta` keys including any per-call tool-use id and `progressToken`.
 ///
-/// NeedsHuman (a recording for spec 16 §3 and §7.4 step 5), Fail only when the exchange never
-/// reached `tools/call`. Evidence: the request sequence (methods, statuses), header names and the
-/// version values, `_meta` key names.
+/// NeedsHuman (a recording for spec 16 §3 and §7.4 step 5). Fail only when PC-1's turn started with `daromadar`
+/// connected, called `probe_echo` and succeeded, the server answered no request with an error, and the exchange
+/// in the server log never reached `tools/call` (or no request arrived at all). A turn that ended for an
+/// outside reason (a login, plan-limit or API error), that has no `system/init` or no successful result, whose
+/// client had no connection, or whose model did not call the tool says nothing about the exchange: NeedsHuman.
+/// Evidence: the request sequence (methods, statuses), header names and the version values, `_meta` key names.
 pub fn pr_16_01(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let Some(c) = inputs.runs.get("PC-1").and_then(main_capture) else {
         return r.finish(Status::NeedsHuman, "no PC-1 capture: run PC-1 first");
     };
+    r.rests_on(c);
+    let s = Stream::parse(&c.stdout);
+    let connected = s
+        .init()
+        .is_some_and(|i| stream::daromadar_connected(&i.value));
+    let server_error = c
+        .server_log
+        .iter()
+        .filter(|e| e.dir == Direction::C2s)
+        .any(|e| server_error_to(&c.server_log, e));
+    let undecided = outside_reason(c, &s)
+        .or_else(|| s.init().is_none().then(|| "no system/init".to_owned()))
+        .or_else(|| (!turn_succeeded(&s)).then(|| "no successful result".to_owned()))
+        .or_else(|| {
+            (!connected).then(|| "system/init does not show the server connected".to_owned())
+        })
+        .or_else(|| {
+            server_error.then(|| "the probe server answered a request with an error".to_owned())
+        })
+        .or_else(|| {
+            s.daromadar_tool_uses(PROBE_ECHO)
+                .is_empty()
+                .then(|| "the model did not call probe_echo".to_owned())
+        });
+    let judge = |r: Report, what: &str| match undecided {
+        Some(why) => r.finish(Status::NeedsHuman, format!("{what}, but {why}")),
+        None => r.finish(Status::Fail, what),
+    };
     if c.server_log.is_empty() {
         r.add_exit(c);
-        return r.finish(
-            Status::Fail,
-            "PC-1's client sent no request to the probe server",
-        );
+        return judge(r, "PC-1's client sent no request to the probe server");
     }
     if record_exchange_items(&mut r, "claude", c) {
         let revision = served_revision(&c.server_log).unwrap_or_else(|| "none".to_owned());
-        r.finish(
+        return r.finish(
             Status::NeedsHuman,
             format!("claude exchange recorded (revision {revision}); owner reads the _meta keys and headers"),
-        )
-    } else {
-        r.finish(Status::Fail, "claude's exchange never reached tools/call")
+        );
     }
+    judge(r, "claude's exchange never reached tools/call")
 }
 
 /// PR-16-01b: Claude with `MCP_SDK_GENERATION=v1`: the `initialize` version sent.
@@ -662,12 +848,15 @@ pub fn pr_16_01(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
 /// first stdin line (P-CL-01 is open) and this run writes none; an init that shows `daromadar`
 /// connected counts too. Pass when an `initialize` arrived, was answered, and the client accepted:
 /// its `protocolVersion` is served (spec 16 §3.2), or it accepted the 2025-11-25 fallback. Fail when the
-/// version is not served, the server answered, the client sent nothing more, and init shows the server
-/// `failed` or the CLI ended by itself. NeedsHuman otherwise, with the version sent in the summary.
+/// version is not served, the server answered within `MAX_INITIALIZE_MS`, the client sent nothing more, and
+/// init shows the server `failed` within the wait, or the CLI ended by itself with status 0 and without a
+/// word. NeedsHuman otherwise, with the version sent in the summary: in particular when the CLI names an
+/// outside reason ([`outside_reason`]), crashed, or ended with an error of its own, and when a
+/// `server/discover` request or a 2026-07-28 header shows that the v2 runtime was in force (only that one sends
+/// them [research: mcp Q1b]), so that the variant did not ask its question.
 /// Evidence: the version, the exchange, init `mcp_servers`.
 pub fn pr_16_01b(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let _ = inputs;
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
     };
@@ -718,11 +907,36 @@ pub fn pr_16_01b(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
             .iter()
             .any(|(name, status)| name == "daromadar" && status == "failed")
     });
-    let ended_by_itself = c.exit.is_some() && c.signals.is_empty() && !c.timed_out;
+    let silent = c.stderr.trim().is_empty() && s.non_json_lines.is_empty();
+    let ended_by_itself =
+        c.exit.is_some_and(|e| e.code == Some(0)) && c.signals.is_empty() && silent;
+    let in_time = requests_with_method(log, "initialize")
+        .first()
+        .and_then(|req| response_to(log, req.seq).map(|resp| resp.t_ms - req.t_ms))
+        .is_some_and(|ms| ms <= MAX_INITIALIZE_MS);
     let src = r.src(c, crate::probes::run::capture::files::SERVER, None);
+    r.add(
+        "initialize answered in time",
+        in_time.to_string(),
+        src.clone(),
+    );
     r.add("requests after the initialize answer", join(&later), src);
     let answer = answered.unwrap_or_else(|| "none".to_owned());
-    if accepted && answered_seq.is_some() {
+    let v2 = !requests_with_method(log, "server/discover").is_empty()
+        || header_values(log, "mcp-protocol-version").contains(MODERN_VERSION);
+    if v2 {
+        r.finish(
+            Status::NeedsHuman,
+            format!(
+                "the v2 runtime answered: MCP_SDK_GENERATION=v1 was not in force (initialize {sent}, answered {answer})"
+            ),
+        )
+    } else if let Some(why) = outside_reason(c, &s) {
+        r.finish(
+            Status::NeedsHuman,
+            format!("v1 sends initialize {sent} (served: {served}, answered {answer}); {why}"),
+        )
+    } else if accepted && answered_seq.is_some() {
         r.finish(
             Status::Pass,
             if served {
@@ -734,6 +948,8 @@ pub fn pr_16_01b(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     } else if !served
         && answered_seq.is_some()
         && later.is_empty()
+        && in_time
+        && !c.timed_out
         && (server_failed || ended_by_itself)
     {
         r.finish(
@@ -752,7 +968,7 @@ pub fn pr_16_01b(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
 
 /// A recording of another client's exchange (PR-16-02, PR-16-03), or "no <client> capture".
 fn other_client(run: &ProbeRun, inputs: &CheckInputs<'_>, client: &str, id: &str) -> Verdict {
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let captures: Vec<&Capture> = inputs
         .runs
         .get(id)
@@ -790,34 +1006,36 @@ pub fn pr_16_03(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
 /// PR-16-04: a 90 s SSE `probe_sleep` call with the generated `timeout` succeeds; does a keep-alive
 /// comment or SSE header count as the first byte or as idle activity.
 ///
-/// Fail when the client gave up ([`gave_up`]): a `notifications/cancelled` for the call before its
-/// response, or an error `tool_result` although the server's own answer was not an error. A failed turn
-/// for another reason (plan limit, overload, login, the server's `INVALID_ARGUMENTS`) is NeedsHuman, and
-/// so is a give-up on a stream that was opened with a notification no client knows
-/// ([`SseMechanism::Notification`]): the notification itself may be the reason. Otherwise NeedsHuman: the
+/// Fail when the client gave up ([`gave_up`]) on the 90 s call over a stream that the server opened
+/// ([`SseMechanism`]), and the turn then ended with a success: a `notifications/cancelled` for the call before
+/// its response, or an error `tool_result` although the server's own answer was not an error. A failed turn
+/// for another reason (plan limit, overload, login, the server's `INVALID_ARGUMENTS`) is NeedsHuman (such a
+/// turn takes its running call with it), and so are a call of another duration, a call for which the log shows
+/// no attempt at a stream (spec 11 decision 53: without an attempt there is no answer), and a give-up on a
+/// stream that was opened with a notification no client knows ([`SseMechanism::Notification`]): the
+/// notification itself may be the reason. Otherwise NeedsHuman: the
 /// server may have answered in JSON, or have opened the stream only with the result, and even a
 /// completed SSE call does not show whether a keep-alive counted as the first byte (the log drops
 /// comments, and the 600 s timeout covers 90 s either way), so the second half of the question stays
 /// open. Evidence: the mechanism and when the response head went out, duration, status, the model's
 /// `tool_result`, the result subtype.
 pub fn pr_16_04(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let _ = inputs;
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
     };
     let log = &c.server_log;
     let calls = tool_calls(log, PROBE_SLEEP);
-    let Some(call) = calls
+    let seconds_of = |e: &LogEntry| {
+        e.body
+            .pointer("/params/arguments/seconds")
+            .and_then(Value::as_u64)
+    };
+    let index = calls
         .iter()
-        .find(|e| {
-            e.body
-                .pointer("/params/arguments/seconds")
-                .and_then(Value::as_u64)
-                == Some(90)
-        })
-        .or_else(|| calls.first())
-    else {
+        .position(|e| seconds_of(e) == Some(PR_16_04_SECONDS))
+        .unwrap_or(0);
+    let Some(call) = calls.get(index) else {
         r.add_exit(c);
         return r.finish(Status::NeedsHuman, "no probe_sleep call reached the server");
     };
@@ -838,10 +1056,7 @@ pub fn pr_16_04(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         src.clone(),
     );
     let s = Stream::parse(&c.stdout);
-    let tool_result = s
-        .daromadar_tool_uses(PROBE_SLEEP)
-        .first()
-        .and_then(|u| s.tool_result_for(&u.id));
+    let tool_result = result_of_call(&s, PROBE_SLEEP, index, calls.len());
     if let Some(tr) = &tool_result {
         let src = r.stdout_src(c, tr.line);
         r.add(
@@ -865,7 +1080,25 @@ pub fn pr_16_04(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         && outcome.duration_ms.is_some_and(|d| d >= 89_000)
         && tool_result.as_ref().is_some_and(|t| !t.is_error)
         && result.is_some_and(|x| stream::result_success(&x.value));
-    if quit == GaveUp::Client && outcome.sse == Some(SseMechanism::Notification) {
+    if let Some(why) = outside_reason(c, &s) {
+        r.finish(Status::NeedsHuman, why)
+    } else if seconds_of(call) != Some(PR_16_04_SECONDS) {
+        r.finish(
+            Status::NeedsHuman,
+            format!(
+                "the model asked for {}, not {PR_16_04_SECONDS} s",
+                compact(&outcome.arguments)
+            ),
+        )
+    } else if quit == GaveUp::Client && outcome.sse.is_none() {
+        r.finish(
+            Status::NeedsHuman,
+            format!(
+                "claude gave up, but the log shows no attempt to open a stream ({})",
+                outcome.describe()
+            ),
+        )
+    } else if quit == GaveUp::Client && outcome.sse == Some(SseMechanism::Notification) {
         r.finish(
             Status::NeedsHuman,
             format!(
@@ -873,13 +1106,11 @@ pub fn pr_16_04(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
                 outcome.describe()
             ),
         )
-    } else if quit == GaveUp::Client {
+    } else if quit == GaveUp::Client && turn_succeeded(&s) {
         r.finish(
             Status::Fail,
             format!("claude gave up on the long call ({})", outcome.describe()),
         )
-    } else if let Some(why) = not_completed(&s) {
-        r.finish(Status::NeedsHuman, why)
     } else if !outcome.stream && outcome.status.is_some() {
         r.finish(
             Status::NeedsHuman,
@@ -952,6 +1183,17 @@ fn catalog_ok(result: &Value) -> bool {
     names == expected && result.get("nextCursor").is_none()
 }
 
+/// The §2.5 item that a self-test step belongs to, when it has no answer.
+fn item_of_step(step: &str) -> char {
+    match step {
+        s if s.starts_with("modern") => 'd',
+        "sse-forced-sleep" | "sse-forced-modern" => 'b',
+        "sse-closed-early" => 'e',
+        "legacy-tools-list" | "legacy-tools-call-echo" => 'a',
+        _ => 'c',
+    }
+}
+
 /// Judges one self-test exchange against spec 16 §3 (and §2.5's items). `log` is the server's own
 /// slice, needed for item (e).
 fn judge_exchange(x: &Exchange, log: &[LogEntry]) -> Vec<StepFact> {
@@ -978,13 +1220,14 @@ fn judge_exchange(x: &Exchange, log: &[LogEntry]) -> Vec<StepFact> {
         code.map_or_else(String::new, |c| format!(" error {c}")),
     );
     let error_is = |status: u16, expected: i64| x.status == Some(status) && code == Some(expected);
-    if let Some(error) = &x.error {
-        let item = match x.step.as_str() {
-            s if s.starts_with("modern") => 'd',
-            "sse-forced-sleep" | "sse-forced-modern" => 'b',
-            "sse-closed-early" => 'e',
-            _ => 'c',
-        };
+    // 401 and 403 are the perimeter's answers: rmcp never saw the request.
+    let refused = match x.status {
+        None => Some("no status"),
+        Some(401 | 403) => Some("the probe server's perimeter refused it"),
+        Some(_) => None,
+    };
+    if let Some(error) = x.error.as_deref().or(refused) {
+        let item = item_of_step(&x.step);
         if item != 'e' {
             return vec![(item, None, format!("exchange failed: {error}"))];
         }
@@ -1066,14 +1309,27 @@ fn judge_exchange(x: &Exchange, log: &[LogEntry]) -> Vec<StepFact> {
                 (None, _) | (_, None) => None,
                 (Some(_), Some(early)) => Some(streamed && done && early),
             };
-            vec![(
+            let mut facts = vec![(
                 'b',
                 ok,
                 format!(
                     "{seen}; stream: {streamed}, head after {:?} ms (tried: {tried_text})",
                     x.head_ms
                 ),
-            )]
+            )];
+            if x.step == "sse-forced-modern" {
+                // spec 16 §3.3: the result of a modern `tools/call` carries it.
+                let kind = result.map(|r| r.get("resultType").and_then(Value::as_str));
+                facts.push((
+                    'd',
+                    kind.map(|kind| kind == Some("complete")),
+                    format!(
+                        "resultType of the modern tools/call: {}",
+                        kind.flatten().unwrap_or("none")
+                    ),
+                ));
+            }
+            facts
         }
         "sse-closed-early" => {
             let id = x
@@ -1114,7 +1370,8 @@ fn judge_exchange(x: &Exchange, log: &[LogEntry]) -> Vec<StepFact> {
 /// `MCP-Protocol-Version` header gets 400 `-32600`; (d) 2026-07-28 `server/discover` returns
 /// `resultType: "complete"`, `ttlMs: 3600000`, `cacheScope: "private"` and the served versions,
 /// header, method and name mismatches get 400 `-32020`, an unsupported modern version 400
-/// `-32022`, and modern `tools/list` carries the cache fields. Fail when any (a), (c) or (d) step
+/// `-32022`, modern `tools/list` carries the cache fields, and the result of the modern `tools/call` has
+/// `resultType: "complete"` (§3.3). Fail when any (a), (c) or (d) step
 /// deviates (each deviation becomes `RmcpServer` wrapper work, spec 16 §2.5). (b) whether a handler
 /// can force SSE before it has anything to send and (e) whether the handler's cancellation token
 /// fires when an SSE stream closes are recorded answers: spec 16 has a fallback for (b) (§3.5:
@@ -1122,15 +1379,16 @@ fn judge_exchange(x: &Exchange, log: &[LogEntry]) -> Vec<StepFact> {
 /// an answer only when the server tried a mechanism ([`SseMechanism`], in its log) for a request
 /// without a `progressToken`, once as a legacy and once as a modern request; a step for which nothing
 /// was tried is undecided. "Forced" means the response started while the tool still slept.
-/// NeedsHuman also when a step is missing, failed, or (e) cannot be read; Pass otherwise, with the
-/// (b) and (e) answers in the summary.
+/// NeedsHuman also when a step of [`selftest::steps`] is missing (the summary names it), failed, has no status or was
+/// refused by the probe server's own
+/// perimeter (401, 403), or (e) cannot be read; Pass otherwise, with the (b) and (e) answers in the summary.
 pub fn pr_16_06(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let _ = inputs;
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
         return r.finish(Status::NeedsHuman, "no capture: the self-test did not run");
     };
     let mut facts: BTreeMap<char, Vec<(Option<bool>, String)>> = BTreeMap::new();
+    let mut judged: BTreeSet<String> = BTreeSet::new();
     for (line, record) in records(c) {
         let Record::Exchange(x) = record else {
             continue;
@@ -1148,6 +1406,7 @@ pub fn pr_16_06(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
                 src.clone(),
             );
             facts.entry(item).or_default().push((ok, seen));
+            judged.insert(x.step.clone());
         }
     }
     let has = |item: char, want: Option<bool>| {
@@ -1160,11 +1419,17 @@ pub fn pr_16_06(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         .filter(|i| has(*i, Some(false)))
         .map(String::from)
         .collect();
-    let missing: Vec<String> = ['a', 'b', 'c', 'd', 'e']
+    let absent: Vec<&str> = selftest::steps()
+        .iter()
+        .map(|step| step.name)
+        .filter(|name| !judged.contains(*name))
+        .collect();
+    let mut missing: BTreeSet<String> = ['a', 'b', 'c', 'd', 'e']
         .into_iter()
         .filter(|i| !facts.contains_key(i))
         .map(String::from)
         .collect();
+    missing.extend(absent.iter().map(|step| item_of_step(step).to_string()));
     let undecided: Vec<String> = ['a', 'b', 'c', 'd', 'e']
         .into_iter()
         .filter(|i| has(*i, None))
@@ -1205,8 +1470,13 @@ pub fn pr_16_06(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         r.finish(
             Status::NeedsHuman,
             format!(
-                "self-test incomplete (missing: {}; undecided: {})",
+                "self-test incomplete (missing: {}{}; undecided: {})",
                 join(&missing),
+                if absent.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", join(&absent))
+                },
                 join(&undecided)
             ),
         )
@@ -1226,13 +1496,15 @@ pub fn pr_16_06(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
 }
 
 /// Which views a text shows: `text` for the `text-view:` prefix of `probe_echo`'s text content,
-/// `structured` for its structuredContent (`"view":"structured"`).
+/// `structured` for its structuredContent (the field `"view":"structured"`; the word alone, for example in an
+/// error about structured content, is none).
 fn views_in(text: &str) -> BTreeSet<&'static str> {
     let mut out = BTreeSet::new();
     if text.contains("text-view:") {
         out.insert("text");
     }
-    if text.to_ascii_lowercase().contains("structured") {
+    let dense: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if dense.contains(r#""view":"structured""#) || dense.contains(r#"\"view\":\"structured\""#) {
         out.insert("structured");
     }
     out
@@ -1241,13 +1513,14 @@ fn views_in(text: &str) -> BTreeSet<&'static str> {
 /// PR-16-07: which view (text or structuredContent) each client gives the model.
 ///
 /// From PC-1 and PC-6: `probe_echo` returns text `text-view: <t>` and structuredContent
-/// `{"view":"structured",…}`. The `tool_result` blocks of the stream (what Claude handed the model)
-/// and the model's reply are searched for either view. Always NeedsHuman: the question is about each
-/// client, and only Claude's captures exist. The summary holds Claude's answer ("text" or "structured"
-/// when every capture shows exactly the same one view); Codex and agy are read from the PX-* and PA-*
-/// captures.
+/// `{"view":"structured",…}`. The `tool_result` blocks of the stream (what Claude handed the model) and the
+/// model's reply are searched for either view. A call that failed gave the model no view: an error
+/// `tool_result` is left out, and so is the reply of a turn that did not succeed or whose calls all failed.
+/// Always NeedsHuman: the question is about each client, and only Claude's captures exist. The summary holds
+/// Claude's answer ("text" or "structured" when every capture shows exactly the same one view); Codex and agy
+/// are read from the PX-* and PA-* captures.
 pub fn pr_16_07(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let mut answers: BTreeSet<Vec<&'static str>> = BTreeSet::new();
     let mut seen = 0;
     for id in ["PC-1", "PC-6"] {
@@ -1258,8 +1531,10 @@ pub fn pr_16_07(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         seen += 1;
         let s = Stream::parse(&c.stdout);
         let mut views: BTreeSet<&'static str> = BTreeSet::new();
+        let mut answered = false;
         for u in s.daromadar_tool_uses(PROBE_ECHO) {
-            if let Some(tr) = s.tool_result_for(&u.id) {
+            if let Some(tr) = s.tool_result_for(&u.id).filter(|tr| !tr.is_error) {
+                answered = true;
                 let found = views_in(&tr.text);
                 let src = r.stdout_src(c, tr.line);
                 r.add(
@@ -1270,7 +1545,7 @@ pub fn pr_16_07(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
                 views.extend(found);
             }
         }
-        if let Some(res) = s.first_result() {
+        if let Some(res) = s.first_result().filter(|_| answered && turn_succeeded(&s)) {
             let found = views_in(stream::str_of(&res.value, "result"));
             let src = r.stdout_src(c, res.line);
             r.add(
@@ -1332,7 +1607,7 @@ fn probe_schema_keywords() -> BTreeSet<String> {
 /// whether all four tools appear in PC-1's `init.tools` with no `mcp_server_errors`. Always
 /// NeedsHuman overall: the real catalog's schemas (`propertyNames`, `format`) exist only from M2.
 pub fn pr_16_08(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     r.add("probe schema keywords", join(probe_schema_keywords()), "");
     let Some(c) = inputs.runs.get("PC-1").and_then(main_capture) else {
         return r.finish(Status::NeedsHuman, "no PC-1 capture: run PC-1 first");
@@ -1383,7 +1658,7 @@ pub fn pr_16_09(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
 /// capture. NeedsHuman (no reconnect is provoked in P, and the log has no connection ids); evidence
 /// lists each repeat with its JSON-RPC ids and `_meta` keys.
 pub fn pr_16_11(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let mut scanned = 0;
     let mut repeats = 0;
     for c in super::claude::scanned_captures(run, inputs) {
@@ -1437,9 +1712,10 @@ pub fn pr_16_11(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
 /// NeedsHuman with the evidence: per signal, whether `notifications/cancelled` arrived, its
 /// `requestId` and whether it names the `probe_sleep` call, its time after the call arrived and its
 /// time after the signal (both clocks are the runner host's; a capture without a spawn time, and a
-/// signal that was not sent, leave the second out).
+/// signal that was not sent, leave the second out). A variant whose signal was not sent, or that has no
+/// `probe_sleep` call, was not interrupted: that no notification came says nothing then.
 pub fn pr_16_12(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let mut r = Report::new(&run.probe);
+    let mut r = Report::of(run, inputs);
     let Some(pc10) = inputs.runs.get("PC-10") else {
         return r.finish(Status::NeedsHuman, "no PC-10 capture: run PC-10 first");
     };
@@ -1463,7 +1739,11 @@ pub fn pr_16_12(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         let call = tool_calls(log, PROBE_SLEEP).into_iter().next();
         let cancels = requests_with_method(log, "notifications/cancelled");
         if cancels.is_empty() {
-            parts.push(format!("{variant}: no notifications/cancelled"));
+            parts.push(if sent.is_some() && call.is_some() {
+                format!("{variant}: no notifications/cancelled")
+            } else {
+                format!("{variant}: not interrupted")
+            });
         }
         for cancel in cancels {
             let request_id = cancel

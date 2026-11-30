@@ -81,7 +81,7 @@ impl World {
     }
 
     fn used(&self) -> u32 {
-        QuotaLedger::load(&self.inv.out_root.join(crate::probes::quota::TURNS_FILE))
+        QuotaLedger::load(&quota::ledger_path(&self.data))
             .unwrap()
             .used(DEFAULT_MILESTONE)
     }
@@ -180,7 +180,7 @@ fn a_made_up_milestone_label_is_refused() {
 #[test]
 fn a_second_run_is_refused_before_anything_spawns() {
     let w = World::new("locks");
-    let _held = RunLock::ledger(&w.inv.out_root).unwrap();
+    let _held = RunLock::ledger(&w.data).unwrap();
     let err = run_in(&w.inv, w.args(Some("C"), &["PC-1"], fake_claude())).unwrap_err();
     assert!(err.to_string().contains("in progress"), "{err}");
     assert!(!w.data.join("run").exists());
@@ -208,6 +208,175 @@ fn a_busy_profile_is_refused_before_anything_spawns() {
             .exists()
     );
     assert_eq!(fs::read_dir(&run_root).unwrap().count(), 1, "only the lock");
+}
+
+/// A ledger at `path` that has `used` turns under the default label.
+fn write_ledger(path: &Path, used: u32) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, format!("[counts]\nP = {used}\n")).unwrap();
+}
+
+#[test]
+fn the_turns_counted_in_the_data_directory_decide_whatever_the_repository_holds() {
+    let w = World::new("data-ledger");
+    let ledger = w.data.join("probes/turns.toml");
+    write_ledger(&ledger, DEFAULT_MAX_TURNS);
+    fs::set_permissions(w.data.join("probes"), fs::Permissions::from_mode(0o700)).unwrap();
+    let before = fs::read_to_string(&ledger).unwrap();
+    // A fresh worktree, or one after `cargo clean`: there is no `target/probes` at all.
+    let err = run_in(&w.inv, w.args(Some("C"), &["PC-1"], fake_claude())).unwrap_err();
+    let refusal = err
+        .downcast_ref::<crate::probes::quota::QuotaRefusal>()
+        .unwrap_or_else(|| panic!("{err:#}"));
+    assert_eq!(refusal.used, DEFAULT_MAX_TURNS);
+    assert_eq!(fs::read_to_string(&ledger).unwrap(), before);
+    assert!(!w.inv.out_root.exists() && !w.data.join("run").exists() && !w.decoy_ran());
+}
+
+#[test]
+fn turns_counted_in_the_old_place_are_never_ignored() {
+    let w = World::new("legacy-ledger");
+    let old = w.inv.out_root.join("target/probes/turns.toml");
+    let new = w.data.join("probes/turns.toml");
+    write_ledger(&old, 12);
+    let before = fs::read_to_string(&old).unwrap();
+    for dry_run in [true, false] {
+        let mut args = w.args(Some("C"), &["PC-1"], fake_claude());
+        args.dry_run = dry_run;
+        let err = format!("{:#}", run_in(&w.inv, args).unwrap_err());
+        for needle in [
+            old.to_str().unwrap(),
+            new.to_str().unwrap(),
+            "move",
+            "nothing was spawned",
+        ] {
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+    }
+    assert_eq!(fs::read_to_string(&old).unwrap(), before);
+    assert!(!w.data.join("probes").exists() && !w.data.join("run").exists());
+    // A ledger in the new place does not make the old one go away.
+    write_ledger(&new, 3);
+    let mut args = w.args(Some("C"), &["PC-1"], fake_claude());
+    args.dry_run = true;
+    let err = format!("{:#}", run_in(&w.inv, args).unwrap_err());
+    assert!(err.contains("add"), "{err}");
+    // Not a regular file either: a dangling link may stand for a ledger on a disk that is not there.
+    fs::remove_file(&old).unwrap();
+    std::os::unix::fs::symlink(w.base.join("gone"), &old).unwrap();
+    let mut args = w.args(Some("C"), &["PC-1"], fake_claude());
+    args.dry_run = true;
+    assert!(run_in(&w.inv, args).is_err());
+}
+
+#[test]
+fn a_probe_that_resumes_a_session_that_is_not_there_is_refused_before_anything_spawns() {
+    let w = World::new("no-session");
+    fs::create_dir_all(
+        w.inv
+            .out_root
+            .join(capture::RAW_ROOT)
+            .join("PC-6/20261130T120000Z"),
+    )
+    .unwrap();
+    for only in [&["PC-7"][..], &["PC-13", "P-CL-10"]] {
+        let err = run_in(&w.inv, w.args(None, only, fake_claude())).unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("run PC-6 first") && err.contains("nothing was spawned"),
+            "{err}"
+        );
+    }
+    assert_eq!(w.used(), 0);
+    assert!(!w.data.join("run").exists() && !w.decoy_ran());
+}
+
+/// The other names of the ledger are in `guard`.
+#[test]
+fn a_symlink_in_the_place_of_the_ledger_is_refused_before_anything_spawns() {
+    for (link, dry_run) in [("probes", false), ("probes/turns.toml", true)] {
+        let w = World::new("ledger-link");
+        let elsewhere = w.base.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let path = w.data.join(link);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        let mut args = w.args(Some("C"), &["PC-1"], fake_claude());
+        args.dry_run = dry_run;
+        let err = format!("{:#}", run_in(&w.inv, args).unwrap_err());
+        assert!(err.contains("symlink"), "{link}: {err}");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "{link}");
+        assert!(!w.inv.out_root.exists() && !w.data.join("run").exists());
+    }
+}
+
+/// `target/` may be a symlink to another disk, but not to a vendor directory.
+#[test]
+fn captures_and_logs_never_land_in_the_vendor_home() {
+    let w = World::new("target-link");
+    let real = w.inv.host.home.join(".claude");
+    fs::create_dir(&real).unwrap();
+    fs::create_dir(&w.inv.out_root).unwrap();
+    std::os::unix::fs::symlink(&real, w.inv.out_root.join("target")).unwrap();
+    let err = run_in(&w.inv, w.args(Some("C"), &["PC-1"], fake_claude())).unwrap_err();
+    assert!(format!("{err:#}").contains("inside"), "{err:#}");
+    assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+    assert!(!w.data.join("run").exists() && !w.data.join("probes").exists());
+}
+
+/// Runs `only` with `link` in `target/probes/raw` leading into the owner's real `~/.claude`.
+fn refuses_a_raw_link(link: &str, only: &str, dry_run: bool) {
+    let w = World::new("raw-link");
+    let real = w.inv.host.home.join(".claude/projects");
+    fs::create_dir_all(&real).unwrap();
+    let raw = w.inv.out_root.join(capture::RAW_ROOT);
+    fs::create_dir_all(&raw).unwrap();
+    std::os::unix::fs::symlink(&real, raw.join(link)).unwrap();
+    let mut args = w.args(None, &[only], fake_claude());
+    args.dry_run = dry_run;
+    let err = format!("{:#}", run_in(&w.inv, args).unwrap_err());
+    assert!(err.contains("symlink"), "{link}, {only}: {err}");
+    assert_eq!(fs::read_dir(&real).unwrap().count(), 0, "{link}");
+    assert!(!w.data.join("run").exists() && !w.data.join("probes").exists());
+}
+
+/// One level below `target/probes/raw`. The other forms are in [`slow`].
+#[test]
+fn a_raw_directory_of_a_probe_that_is_a_symlink_is_refused_before_anything_spawns() {
+    refuses_a_raw_link("PC-12", "PC-12", false);
+}
+
+#[test]
+fn a_raw_directory_of_a_probe_that_is_only_read_is_refused_too() {
+    refuses_a_raw_link("PC-6", "PC-7", false);
+}
+
+/// The CLI writes its transcripts there, and it is started with this profile.
+#[test]
+fn a_profile_entry_that_leads_into_the_vendor_home_is_refused_before_anything_spawns() {
+    let w = World::new("profile-entry");
+    let real = w.inv.host.home.join(".claude/projects");
+    fs::create_dir_all(&real).unwrap();
+    let link = claude_config_dir(&w.data).join("projects");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let err = run_in(&w.inv, w.args(Some("C"), &["PC-12"], fake_claude())).unwrap_err();
+    assert!(format!("{err:#}").contains("inside"), "{err:#}");
+    assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+    assert!(!w.inv.out_root.exists() && !w.data.join("run").exists());
+}
+
+/// Two data directories have two ledgers, but one worktree has one `target/probes`.
+#[test]
+fn two_runs_of_one_worktree_are_exclusive_whatever_their_data_directories_are() {
+    let w = World::new("captures-lock");
+    let dir = w.inv.out_root.join("target/probes");
+    fs::create_dir_all(&dir).unwrap();
+    let held = fs::File::create(dir.join("run.lock")).unwrap();
+    held.try_lock().unwrap();
+    let err = run_in(&w.inv, w.args(Some("C"), &["PC-1"], fake_claude())).unwrap_err();
+    assert!(err.to_string().contains("in progress"), "{err}");
+    assert!(!w.data.join("run").exists(), "nothing was spawned");
+    assert_eq!(w.used(), 0);
 }
 
 mod slow {
@@ -550,6 +719,118 @@ mod slow {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn no_raw_directory_that_is_written_or_read_is_a_symlink() {
+        for (link, only) in [
+            ("PC-12", "PC-12"),
+            ("PC-6", "PC-7"),
+            ("PC-1", "PM-1"),
+            ("PC-12", "P-CL-13"),
+        ] {
+            for dry_run in [true, false] {
+                refuses_a_raw_link(link, only, dry_run);
+            }
+        }
+    }
+
+    /// The process of the next tests: one probe against the scratch tree named in the environment.
+    #[test]
+    fn unread_run_child() {
+        let Some(base) = std::env::var_os(UNREAD_CHILD).map(PathBuf::from) else {
+            return;
+        };
+        let home = base.join("home");
+        let inv = World::invocation(&base, home.clone(), base.join("decoy"));
+        let outcome = run_in(
+            &inv,
+            RunArgs {
+                group: None,
+                only: vec!["PC-1".to_owned()],
+                milestone: DEFAULT_MILESTONE.to_owned(),
+                max_turns: DEFAULT_MAX_TURNS,
+                data_dir: Some(home.join("data")),
+                cli_bin: Some(base.join("bin/claude")),
+                dry_run: false,
+            },
+        );
+        crate::output::notice("the end");
+        std::process::exit(if outcome.is_ok() { 0 } else { 1 });
+    }
+
+    const UNREAD_CHILD: &str = "XTASK_PROBE_UNREAD_CHILD";
+
+    /// A fake CLI in `bin/claude` that does `first` and then what the fake does.
+    fn wrapper(w: &World, first: &str) {
+        fs::create_dir(w.base.join("bin")).unwrap();
+        let path = w.base.join("bin/claude");
+        let fake = fake_claude();
+        fs::write(
+            &path,
+            format!("#!/bin/sh\n{first}\nexec '{}' \"$@\"\n", fake.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        check_cli_bin(&path).unwrap();
+    }
+
+    /// Runs the child above with nobody reading its standard error. (Its standard output is the test harness's,
+    /// which panics itself when nobody reads it.)
+    fn run_unread(w: &World) -> std::process::ExitStatus {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "probes::run::e2e::slow::unread_run_child",
+                "--nocapture",
+            ])
+            .env(UNREAD_CHILD, &w.base)
+            .stdout(std::process::Stdio::null())
+            .stderr(writer)
+            .status()
+            .unwrap()
+    }
+
+    /// `probes run ... 2>&1 | head -1`: the reader is gone before the turn has ended. The CLI leaves a transcript
+    /// in the profile, which is something the runner says.
+    const TRANSCRIPT: &str = "if [ \"$1\" != --version ]; then for dir in \"$CLAUDE_CONFIG_DIR\"/projects/*; do echo '{}' > \"$dir/session.jsonl\"; done; fi";
+
+    #[test]
+    fn a_run_whose_output_nobody_reads_ends_like_any_other() {
+        let w = World::new("unread");
+        wrapper(&w, TRANSCRIPT);
+        let status = run_unread(&w);
+        assert_eq!(status.code(), Some(0), "{status:?}");
+        let verdicts = files_under(&w.inv.out_root)
+            .into_iter()
+            .filter(|p| p.ends_with("verdict.toml"))
+            .count();
+        assert_eq!(verdicts, 1);
+        assert_eq!(w.used(), 1);
+    }
+
+    /// With a token file that cannot be removed there is something to say in a drop guard as well: a second panic
+    /// there would end the process before the capture is written and the canaries are removed.
+    #[test]
+    fn a_clean_up_that_fails_unread_keeps_the_capture_and_removes_the_canaries() {
+        let w = World::new("unread-token");
+        let block =
+            "if [ \"$1\" != --version ]; then rm -f mcp.json; mkdir mcp.json; : > mcp.json/x; fi";
+        wrapper(&w, &format!("{TRANSCRIPT}\n{block}"));
+        let status = run_unread(&w);
+        assert_eq!(status.code(), Some(1), "{status:?}");
+        let exit_toml = files_under(&w.inv.out_root)
+            .into_iter()
+            .find(|p| p.ends_with("main/exit.toml"))
+            .expect("the capture");
+        assert!(read(&exit_toml).contains("token-bearing file"));
+        let left: Vec<PathBuf> = files_under(&claude_config_dir(&w.data));
+        assert!(
+            left.iter().all(|p| p.ends_with("session.jsonl")),
+            "only the transcript stays: {left:?}"
+        );
+    }
+
     const RUN_CHILD: &str = "XTASK_PROBE_RUN_CHILD";
 
     /// Not a test of its own: the process that the next test starts and signals. It is
@@ -594,7 +875,7 @@ mod slow {
 
     #[test]
     fn a_signal_mid_turn_leaves_no_process_no_token_and_no_canary_behind() {
-        for signal in ["-INT", "-TERM", "-HUP"] {
+        for signal in ["-INT", "-TERM", "-HUP", "-QUIT"] {
             let w = World::new(&format!("interrupt{signal}"));
             fs::create_dir(w.base.join("bin")).unwrap();
             let wrapper = w.base.join("bin/claude");
@@ -659,7 +940,7 @@ mod slow {
             assert_eq!(w.used(), 1, "the turn stays counted");
             assert!(!w.decoy_ran());
             // The locks are free again.
-            drop(RunLock::ledger(&w.inv.out_root).unwrap());
+            drop(RunLock::ledger(&w.data).unwrap());
             drop(RunLock::profile(&w.data.join("run"), "claude").unwrap());
         }
     }

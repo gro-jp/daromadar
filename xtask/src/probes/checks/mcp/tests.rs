@@ -203,6 +203,7 @@ fn pm_2_fails_on_a_loop_or_a_connected_server() {
     for n in 0..6u64 {
         let mut req = first.clone();
         req.seq = 200 + n;
+        req.t_ms += 2_000 * i64::try_from(n + 1).unwrap();
         retries.server_log.push(req);
     }
     let run = run_of("PM-2", vec![retries, pm2_capture("forbidden", 403)]);
@@ -293,6 +294,79 @@ fn pr_16_01_records_and_fails_only_without_tools_call() {
         pr_16_01(&run_of("PR-16-01", vec![]), &Inputs::new().get()).status,
         Status::NeedsHuman
     );
+}
+
+/// PC-1's run whose log is empty, or ends before the first `tools/call`.
+fn pc1_without(log_lines: usize) -> ProbeRun {
+    let mut run = pc1_run();
+    run.captures[0].server_log.truncate(log_lines);
+    run
+}
+
+#[test]
+fn pr_16_01_a_turn_that_failed_for_another_reason_refutes_nothing() {
+    let check = |run: ProbeRun| {
+        let i = Inputs::new().with(run);
+        pr_16_01(&run_of("PR-16-01", vec![]), &i.get())
+    };
+    for log_lines in [0, 8] {
+        // The turn is the one thing that decides: without a failure of it, both are a Fail.
+        assert_eq!(check(pc1_without(log_lines)).status, Status::Fail);
+
+        for (status, needle) in [
+            (401, "authentication"),
+            (429, "quota"),
+            (529, "overload"),
+            (500, "outage"),
+        ] {
+            let mut run = pc1_without(log_lines);
+            let lines = &mut run.captures[0].stdout;
+            lines.pop();
+            lines.push(
+                json!({"type": "result", "subtype": "success", "is_error": true,
+                    "api_error_status": status, "result": "synthetic"})
+                .to_string(),
+            );
+            let v = check(run);
+            assert_eq!(v.status, Status::NeedsHuman, "{status}: {}", v.summary);
+            assert!(v.summary.contains(needle), "{status}: {}", v.summary);
+        }
+
+        let mut no_result = pc1_without(log_lines);
+        no_result.captures[0].stdout.pop();
+        let v = check(no_result);
+        assert_eq!(v.status, Status::NeedsHuman, "{}", v.summary);
+
+        let mut error = pc1_without(log_lines);
+        error.captures[0].stdout.pop();
+        error.captures[0]
+            .stdout
+            .push(r#"{"type":"result","subtype":"error_during_execution","is_error":true}"#.into());
+        assert_eq!(check(error).status, Status::NeedsHuman);
+
+        let mut no_init = pc1_without(log_lines);
+        no_init.captures[0].stdout.remove(0);
+        let v = check(no_init);
+        assert_eq!(v.status, Status::NeedsHuman);
+        assert!(v.summary.contains("system/init"), "{}", v.summary);
+
+        let mut startup = pc1_without(log_lines);
+        startup.captures[0].stdout.clear();
+        startup.captures[0].stderr = "Please run /login\n".into();
+        assert_eq!(check(startup).status, Status::NeedsHuman);
+    }
+
+    // The turn succeeded, but the model answered without calling the tool.
+    let mut no_use = pc1_without(8);
+    no_use.captures[0].stdout.drain(2..4);
+    let v = check(no_use);
+    assert_eq!(v.status, Status::NeedsHuman, "{}", v.summary);
+    assert!(v.summary.contains("did not call"), "{}", v.summary);
+
+    // The log is missing, not empty.
+    let mut lost = pc1_without(0);
+    lost.captures[0].incomplete = vec!["the server log is not in this capture".into()];
+    assert_eq!(check(lost).status, Status::NeedsHuman);
 }
 
 fn v1_capture(version: &str, connected: bool) -> Capture {
@@ -683,7 +757,7 @@ fn pr_16_12_records_cancellations_per_signal() {
     assert_eq!(v.status, Status::NeedsHuman);
     assert_eq!(
         v.summary,
-        "sigint: cancelled sent (names call: true); sigterm: no notifications/cancelled"
+        "sigint: cancelled sent (names call: true); sigterm: not interrupted"
     );
     let text = evidence_text(&v);
     assert!(
@@ -701,4 +775,254 @@ fn pr_16_12_records_cancellations_per_signal() {
         text.contains("2050 ms after the call arrived, reason"),
         "{text}"
     );
+}
+
+#[test]
+fn pm_2_an_expired_login_is_no_clean_failure() {
+    let i = Inputs::new();
+    let of = |variant, status| {
+        let mut c = pm2_capture(variant, status);
+        c.stdout.clear();
+        c.stderr = "OAuth token has expired. Please run /login\n".into();
+        c.exit = Some(ExitInfo {
+            code: Some(1),
+            signal: None,
+        });
+        c
+    };
+    let run = run_of("PM-2", vec![of("wrong-token", 401), of("forbidden", 403)]);
+    let v = pm_2(&run, &i.get());
+    assert_eq!(v.status, Status::NeedsHuman);
+    assert!(v.summary.contains("not decidable"), "{}", v.summary);
+    assert!(evidence_text(&v).contains("login"), "{v:?}");
+}
+
+#[test]
+fn pm_2_a_record_with_a_gap_says_so_in_its_summary() {
+    let i = Inputs::new();
+    let mut gap = pm2_capture("forbidden", 403);
+    gap.incomplete = vec!["the server log is not in this capture".into()];
+    let run = run_of("PM-2", vec![pm2_capture("wrong-token", 401), gap]);
+    let v = pm_2(&run, &i.get());
+    assert_eq!(v.status, Status::NeedsHuman);
+    assert!(
+        v.summary.starts_with("the record has a gap"),
+        "{}",
+        v.summary
+    );
+}
+
+/// `count` more requests of the client, `every_ms` apart.
+fn pm2_retries(count: u64, every_ms: i64) -> Capture {
+    let mut c = pm2_capture("wrong-token", 401);
+    let first = c.server_log[0].clone();
+    for n in 0..count {
+        let mut req = first.clone();
+        req.seq = 200 + n;
+        req.t_ms += every_ms * i64::try_from(n + 1).unwrap();
+        c.server_log.push(req);
+    }
+    c
+}
+
+#[test]
+fn pm_2_a_loop_is_one_that_goes_on_and_a_burst_is_counted() {
+    let i = Inputs::new();
+    let check = |c: Capture| {
+        pm_2(
+            &run_of("PM-2", vec![c, pm2_capture("forbidden", 403)]),
+            &i.get(),
+        )
+    };
+    let burst = check(pm2_retries(5, 10));
+    assert_eq!(burst.status, Status::NeedsHuman, "{burst:?}");
+    assert!(burst.summary.contains("not decidable"), "{}", burst.summary);
+    let text = evidence_text(&burst);
+    assert!(
+        text.contains("wrong-token /mcp requests: 6 (statuses"),
+        "{text}"
+    );
+    assert_eq!(check(pm2_retries(5, 2_500)).status, Status::Fail);
+    // A client that never says `failed` has not stopped, however short the burst was.
+    let mut pending = pm2_retries(5, 10);
+    pending.stdout[0] = pending.stdout[0].replace("\"failed\"", "\"pending\"");
+    assert_eq!(check(pending).status, Status::Fail);
+}
+
+#[test]
+fn pm_2_counts_the_requests_of_the_client_under_test() {
+    let i = Inputs::new();
+    let with = |agent: Option<&str>| {
+        let mut c = pm2_capture("wrong-token", 401);
+        for e in &mut c.server_log {
+            e.headers
+                .insert("user-agent".into(), "claude-code/2".into());
+        }
+        for n in 0..8u64 {
+            let mut req = c.server_log[0].clone();
+            req.seq = 300 + n;
+            req.t_ms += 2_000 * i64::try_from(n).unwrap();
+            req.auth = Some(crate::probes::server::log::AuthSeen::Missing);
+            req.headers.remove("user-agent");
+            if let Some(agent) = agent {
+                req.headers.insert("user-agent".into(), agent.into());
+            }
+            c.server_log.push(req);
+        }
+        pm_2(
+            &run_of("PM-2", vec![c, pm2_capture("forbidden", 403)]),
+            &i.get(),
+        )
+    };
+    // The client itself, without its bearer.
+    assert_eq!(with(Some("claude-code/2")).status, Status::Fail);
+    for other in [None, Some("Mozilla/5.0")] {
+        let v = with(other);
+        assert_eq!(v.status, Status::NeedsHuman, "{other:?}");
+        assert!(v.summary.contains("not decidable"), "{}", v.summary);
+        assert!(
+            evidence_text(&v).contains("8 request(s) with neither its bearer nor its user agent"),
+            "{v:?}"
+        );
+    }
+}
+
+#[test]
+fn pm_1_an_origin_of_another_program_is_not_the_clients() {
+    let mut run = pc1_run();
+    let mut scan = run.captures[0].server_log[0].clone();
+    scan.seq = 80;
+    scan.method = Some("GET".into());
+    scan.path = Some("/".into());
+    scan.auth = Some(crate::probes::server::log::AuthSeen::Missing);
+    scan.headers
+        .insert("origin".into(), "http://example.invalid".into());
+    run.captures[0].server_log.push(scan);
+    let i = Inputs::new().with(run);
+    let v = pm_1(&run_of("PM-1", vec![]), &i.get());
+    assert_eq!(v.status, Status::NeedsHuman, "{v:?}");
+    assert!(
+        evidence_text(&v).contains("http://example.invalid"),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn pr_16_06_names_the_steps_that_are_missing() {
+    let mut c = capture(
+        "PR-16-06",
+        "main",
+        data::SELF_TEST_RECORDS,
+        data::SELF_TEST_SERVER,
+    );
+    c.stdout.remove(13);
+    let v = pr_16_06(&run_of("PR-16-06", vec![c]), &Inputs::new().get());
+    assert_eq!(v.status, Status::NeedsHuman, "{v:?}");
+    assert!(v.summary.contains("sse-forced-modern"), "{}", v.summary);
+}
+
+#[test]
+fn pr_16_07_a_failed_call_shows_no_view() {
+    let failed = |id: &str, stdout: &str, server: &str| {
+        let mut c = capture(id, "main", stdout, server);
+        for line in &mut c.stdout {
+            let mut v: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+            let blocks = v.pointer_mut("/message/content");
+            for block in blocks.and_then(Value::as_array_mut).into_iter().flatten() {
+                if block["type"] == "tool_result" {
+                    block["is_error"] = json!(true);
+                    block["content"] = json!(
+                        "MCP error -32602: structuredContent does not match the output schema"
+                    );
+                }
+            }
+            if v["type"] == "result" {
+                v["result"] = json!("The tool reported a structured output error.");
+            }
+            if !v.is_null() {
+                *line = v.to_string();
+            }
+        }
+        run_of(id, vec![c])
+    };
+    let pc1 = failed("PC-1", data::ECHO_STDOUT, data::ECHO_SERVER);
+    let pc6 = failed("PC-6", data::TWO_ECHO_STDOUT, data::TWO_ECHO_SERVER);
+    for i in [
+        Inputs::new().with(pc1.clone()),
+        Inputs::new().with(pc1).with(pc6),
+    ] {
+        let v = pr_16_07(&run_of("PR-16-07", vec![]), &i.get());
+        assert!(v.summary.contains("not unambiguous"), "{}", v.summary);
+    }
+    // A word in an answer is no view either: only the payload is.
+    let mut word = pc1_run();
+    word.captures[0].stdout[3] =
+        word.captures[0].stdout[3].replace("text-view: PC-1", "structured data");
+    word.captures[0].stdout[8] =
+        word.captures[0].stdout[8].replace("text-view: PC-1", "structured data");
+    let i = Inputs::new().with(word);
+    let v = pr_16_07(&run_of("PR-16-07", vec![]), &i.get());
+    assert!(v.summary.contains("not unambiguous"), "{}", v.summary);
+}
+
+#[test]
+fn pr_16_12_a_turn_that_was_not_interrupted_is_no_answer() {
+    let of = |variant: &str| {
+        let mut c = capture("PC-10", variant, "", "");
+        c.exit = Some(ExitInfo {
+            code: Some(1),
+            signal: None,
+        });
+        c
+    };
+    let i = Inputs::new().with(run_of("PC-10", vec![of("sigint"), of("sigterm")]));
+    let v = pr_16_12(&run_of("PR-16-12", vec![]), &i.get());
+    assert_eq!(v.status, Status::NeedsHuman);
+    assert_eq!(
+        v.summary,
+        "sigint: not interrupted; sigterm: not interrupted"
+    );
+    // The signal was sent, but no call was running.
+    let mut idle = of("sigint");
+    idle.signals = vec![SentSignal {
+        signal: Signal::Int,
+        at_ms: 5_000,
+    }];
+    let i = Inputs::new().with(run_of("PC-10", vec![idle]));
+    let v = pr_16_12(&run_of("PR-16-12", vec![]), &i.get());
+    assert!(
+        v.summary.contains("sigint: not interrupted"),
+        "{}",
+        v.summary
+    );
+}
+
+/// The record of a real server whose client closed the stream after 3 s, with and without a notification.
+#[test]
+fn pr_16_04_a_client_that_closes_the_stream_gave_up() {
+    let i = Inputs::new();
+    let mut c = sse_capture(true, false);
+    c.server_log[3].t_ms = c.server_log[2].t_ms + 3_014;
+    c.server_log[3].body = json!([{"jsonrpc": "2.0", "id": 2, "result": {
+        "content": [{"type": "text", "text": "cancelled after 0 s"}], "isError": true}}]);
+    let mut v: Value = serde_json::from_str(&c.stdout[2]).unwrap();
+    v["message"]["content"][0]["is_error"] = json!(true);
+    c.stdout[2] = v.to_string();
+    let check = |c: &Capture| pr_16_04(&run_of("PR-16-04", vec![c.clone()]), &i.get());
+    let verdict = check(&c);
+    assert_eq!(verdict.status, Status::Fail, "{verdict:?}");
+    let mut cancelled = c.clone();
+    let mut cancel = cancelled.server_log[2].clone();
+    cancel.seq = 4;
+    cancel.t_ms = cancelled.server_log[3].t_ms - 1;
+    cancel.body =
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}});
+    cancelled.server_log.insert(3, cancel);
+    assert_eq!(check(&cancelled).status, Status::Fail);
+    // The runner stopped the CLI, so the stream closed because of that.
+    c.signals = vec![SentSignal {
+        signal: Signal::Term,
+        at_ms: 3_000,
+    }];
+    assert_eq!(check(&c).status, Status::NeedsHuman);
 }
