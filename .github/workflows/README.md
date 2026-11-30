@@ -17,7 +17,7 @@ None of them runs live vendor-CLI tests, spends quota, or uses any secret other 
 | CI job | local command |
 |---|---|
 | `lint`, `test`, `coverage` together | `cargo xtask verify --ci` |
-| `test` only | `cargo nextest run --workspace --lib --locked`, then `cargo xtask test-budget --max-ms 300 --total-s 0` |
+| `test` only | `RUST_BACKTRACE=0 cargo nextest run --workspace --lib --locked` (CI times this run without backtraces), then `cargo xtask test-budget --max-ms 300 --total-s 0` |
 | doctests | `cargo test --workspace --doc --exclude tijori-cli --locked && cargo test -p tijori-cli --doc --locked` |
 | `coverage` | `cargo xtask coverage fast` |
 | `integration` | set the `DAROMADAR_IT_*` variables of spec 11 §5.3 (for example in `.config/it.env`), then `cargo xtask it-setup` and `cargo xtask coverage-merged-ci` |
