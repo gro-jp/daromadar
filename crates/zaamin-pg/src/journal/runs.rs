@@ -122,7 +122,7 @@ pub(crate) async fn enqueue_child(
 ) -> Result<RunId, TxError> {
     let args = expect_kind(entry, EntryKind::Child)
         .and_then(|()| limits::check_entry_output(entry.output.as_ref()))
-        .and_then(|()| req.validate_child(&lease.run_id, payload_max));
+        .and_then(|()| req.validate_child(&lease.run_id, &entry.name, payload_max));
     let f = fence_and_locals(tx, lease, locals, args).await?;
     if let Some(x) = prior_entry(tx, lease.run_id, entry).await? {
         // A retry: the recorded child, whatever became of it; never a second one.

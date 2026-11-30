@@ -12,11 +12,14 @@ mod tests_engine;
 mod tests_scenarios;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use futures::future::Either;
 
 use crate::cancel::CancelSignal;
 use crate::context::{EngineDeps, RunSignals};
-use crate::error::ZaaminError;
+use crate::error::{StoreError, ZaaminError};
 use crate::ids::{LeaseToken, WorkerId};
 use crate::inject::{Clock, Entropy, IdGen, Sleeper};
 use crate::limits::DEFAULT_PAYLOAD_MAX_BYTES;
@@ -165,8 +168,8 @@ struct Inner {
     periodic: Mutex<Periodic>,
     /// Executions spawned by `run`, by a local counter.
     inflight: Mutex<InFlightSet>,
-    /// Signalled whenever a spawned execution ends (a slot was freed).
-    slot_freed: tokio::sync::Notify,
+    /// Wakes the loop before its wait ends: a spawned execution ended (a slot was freed), or a beat requeued runs.
+    wake_loop: tokio::sync::Notify,
 }
 
 #[derive(Debug, Default)]
@@ -244,7 +247,7 @@ impl Worker {
                 config,
                 periodic: Mutex::new(Periodic::default()),
                 inflight: Mutex::new(InFlightSet::default()),
-                slot_freed: tokio::sync::Notify::new(),
+                wake_loop: tokio::sync::Notify::new(),
             }),
         })
     }
@@ -263,7 +266,11 @@ impl Worker {
     /// continues after the next wait. Executions are spawned on the current tokio runtime.
     pub async fn run(&self, shutdown: CancelSignal) -> Result<(), ZaaminError> {
         let inner = &self.inner;
-        inner.heartbeat().await?;
+        inner
+            .deps
+            .store
+            .heartbeat_worker(&inner.worker_info())
+            .await?;
         let mut sub = inner.wake.subscribe().await?;
         let requeued = inner
             .deps
@@ -273,44 +280,56 @@ impl Worker {
         if requeued > 0 {
             tracing::info!(requeued, "zaamin requeued version_missing runs");
         }
-        loop {
-            if shutdown.is_cancelled() {
-                break;
-            }
-            // Before the pass: what becomes due while it runs is not the pass's business any more.
-            let began = inner.deps.store.store_now_ms().await.ok();
-            match inner.pass(Mode::Spawn).await {
-                Ok(report) if report.loop_immediately() => {
-                    tokio::task::yield_now().await;
-                    continue;
+        let work = async {
+            loop {
+                if shutdown.is_cancelled() {
+                    break;
                 }
-                Ok(_) => {}
-                Err(e) => tracing::warn!(error = %e, "zaamin worker pass failed"),
-            }
-            let wait_ms = inner.wait_ms(began).await;
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => break,
-                () = inner.slot_freed.notified() => {}
-                ev = sub.wait(wait_ms) => {
-                    if ev == WakeEvent::Gap {
-                        tracing::info!("zaamin wake subscription reported a gap; rescanning");
+                // Before the pass: what becomes due while it runs is not the pass's business any more.
+                let began = inner.deps.store.store_now_ms().await.ok();
+                match inner.loop_pass().await {
+                    Ok(report) if report.loop_immediately() => {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "zaamin worker pass failed"),
+                }
+                let wait_ms = inner.wait_ms(began).await;
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    () = inner.wake_loop.notified() => {}
+                    ev = sub.wait(wait_ms) => {
+                        if ev == WakeEvent::Gap {
+                            tracing::info!("zaamin wake subscription reported a gap; rescanning");
+                        }
                     }
                 }
             }
-        }
-        inner.shutdown_inflight().await;
+            inner.shutdown_inflight().await;
+        };
+        // Beside everything else until the last run has ended; a beat that requeued runs wakes the loop.
+        let beats = inner.keep_beating(inner.config.heartbeat_every_ms, |_| {
+            inner.wake_loop.notify_one()
+        });
+        futures::future::select(std::pin::pin!(work), std::pin::pin!(beats)).await;
         inner.deps.store.stop_worker(&inner.config.worker_id).await
     }
 
     /// One claim + execute + maintenance pass, without waiting for wake events: claims up to
     /// `min(free slots, claim_batch)` due runs, executes them concurrently until each parks, finishes or loses its
-    /// lease (heartbeating meanwhile), then sweeps expired promises, marks due runs `version_missing` whose key no
-    /// live worker registers, materializes due cron ticks, and runs retention when its period has passed. The
-    /// heartbeat (with `requeue_version_missing` of this worker's keys) follows when its period has passed, also when
-    /// one of these steps failed; the first failure is returned.
+    /// lease, then sweeps expired promises, marks due runs `version_missing` whose key no live worker registers,
+    /// materializes due cron ticks, and runs retention when its period has passed. The heartbeat (with
+    /// `requeue_version_missing` of this worker's keys) goes on while the pass works and follows at its end when its
+    /// period has passed, also when one of these steps failed; the first failure is returned.
+    ///
+    /// For tests and tools. A worker that is driven by `run_once` heartbeats only while it is in a pass, and for the
+    /// first time at the end of its first pass (or after `heartbeat_every_ms`). Until then, and between passes, other
+    /// workers may take it for dead and park its due runs `version_missing`; its next beat requeues them. With
+    /// several workers, use [`Worker::run`].
     pub async fn run_once(&self) -> Result<PassReport, ZaaminError> {
-        self.inner.pass(Mode::Inline).await
+        self.inner.single_pass().await
     }
 
     /// Startup lease takeover (spec 01 §9.5): expires the leases of runs held by `previous` workers of a crashed
@@ -339,67 +358,75 @@ impl Inner {
         }
     }
 
-    async fn heartbeat(&self) -> Result<(), ZaaminError> {
-        self.deps
-            .store
-            .heartbeat_worker(&self.worker_info())
-            .await?;
-        guard(&self.periodic).last_heartbeat_ms = Some(self.deps.clock.now_ms());
-        Ok(())
+    /// One beat: the heartbeat and the requeue of this worker's `version_missing` runs, so that a run which another
+    /// worker parked (this worker's heartbeat had lapsed, or it started after the sweep) goes on while this worker
+    /// is already running (spec 01 §9.2). Returns how many were requeued. A beat that fails or does not answer
+    /// within a heartbeat period stays due.
+    async fn beat(&self) -> Result<u64, ZaaminError> {
+        let began = self.deps.clock.now_ms();
+        let calls = async {
+            let store = &self.deps.store;
+            store.heartbeat_worker(&self.worker_info()).await?;
+            store.requeue_version_missing(&self.registry.keys()).await
+        };
+        let patience = self.deps.sleeper.sleep_ms(self.config.heartbeat_every_ms);
+        let result = match futures::future::select(std::pin::pin!(calls), patience).await {
+            Either::Left((r, _)) => r,
+            Either::Right(((), _)) => Err(ZaaminError::Store(StoreError {
+                transient: true,
+                message: "the heartbeat did not answer".into(),
+            })),
+        };
+        let requeued = result?;
+        guard(&self.periodic).last_heartbeat_ms = Some(began);
+        if requeued > 0 {
+            tracing::info!(requeued, "zaamin requeued version_missing runs");
+        }
+        Ok(requeued)
     }
 
-    /// The heartbeat, if its period has passed, and the requeue of this worker's `version_missing` runs: a run that
-    /// another worker parked (this worker's heartbeat had lapsed, or it started after the sweep) goes on while this
-    /// worker is already running (spec 01 §9.2). A heartbeat that fails is due again at once.
-    async fn beat_if_due(&self, report: &mut PassReport) -> Result<(), ZaaminError> {
-        if !self.period_due(|p| &mut p.last_heartbeat_ms, self.config.heartbeat_every_ms) {
-            return Ok(());
-        }
-        let store = &self.deps.store;
-        if let Err(e) = store.heartbeat_worker(&self.worker_info()).await {
-            guard(&self.periodic).last_heartbeat_ms = None;
-            return Err(e);
-        }
-        report.requeued = store.requeue_version_missing(&self.registry.keys()).await?;
-        Ok(())
-    }
-
-    /// Heartbeats for ever (while a pass executes its runs): other workers must not take this one for dead because
-    /// a step is long.
-    async fn keep_beating(&self) {
+    /// Beats for ever, first after `wait` ms, then every `heartbeat_every_ms`; a failed beat is repeated after at
+    /// most that time. It runs beside the worker's other work, so nothing that work does can delay it: other workers
+    /// park the runs of a worker whose heartbeat lapses (spec 01 §9.4). `requeued` is told of requeued runs.
+    async fn keep_beating(&self, mut wait: u64, requeued: impl Fn(u64)) {
+        let every = self.config.heartbeat_every_ms;
         loop {
-            self.deps
-                .sleeper
-                .sleep_ms(self.config.heartbeat_every_ms)
-                .await;
-            if let Err(e) = self.heartbeat().await {
-                tracing::warn!(error = %e, "zaamin heartbeat failed");
-            }
+            self.deps.sleeper.sleep_ms(wait).await;
+            wait = match self.beat().await {
+                Ok(n) => {
+                    if n > 0 {
+                        requeued(n);
+                    }
+                    every
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "zaamin heartbeat failed");
+                    every.min(self.config.poll_interval_ms)
+                }
+            };
         }
     }
 
-    /// Milliseconds until the next heartbeat is due by the worker clock; none known (the last one failed) is the
-    /// poll interval's business.
-    fn until_heartbeat_ms(&self) -> Option<u64> {
-        let last = guard(&self.periodic).last_heartbeat_ms?;
-        let every = i64::try_from(self.config.heartbeat_every_ms).unwrap_or(i64::MAX);
-        let left = last
-            .saturating_add(every)
-            .saturating_sub(self.deps.clock.now_ms());
-        Some(u64::try_from(left).unwrap_or(0))
+    /// Milliseconds until the next beat is due by the worker clock, counted from the last one that succeeded: 0 when
+    /// there is none, or when the clock was set back behind it.
+    fn until_beat_ms(&self) -> u64 {
+        let now = self.deps.clock.now_ms();
+        let last = guard(&self.periodic).last_heartbeat_ms;
+        last.map_or(0, |last| {
+            let age = u64::try_from(now.saturating_sub(last)).unwrap_or(u64::MAX);
+            self.config.heartbeat_every_ms.saturating_sub(age)
+        })
     }
 
-    /// True (and the period restarts) when `last` is unset, `every_ms` has passed by the worker clock, or the clock
-    /// was set back behind `last`.
-    fn period_due(&self, pick: fn(&mut Periodic) -> &mut Option<i64>, every_ms: u64) -> bool {
+    /// True (and the period restarts) when the last retention pass is unknown, `retention_every_ms` has passed since
+    /// by the worker clock, or the clock was set back behind it.
+    fn retention_due(&self) -> bool {
         let now = self.deps.clock.now_ms();
-        let mut p = guard(&self.periodic);
-        let slot = pick(&mut p);
-        let due = slot.is_none_or(|last| {
-            now < last || now.saturating_sub(last) >= i64::try_from(every_ms).unwrap_or(i64::MAX)
-        });
+        let every = i64::try_from(self.config.retention_every_ms).unwrap_or(i64::MAX);
+        let last = &mut guard(&self.periodic).last_retention_ms;
+        let due = last.is_none_or(|at| now < at || now.saturating_sub(at) >= every);
         if due {
-            *slot = Some(now);
+            *last = Some(now);
         }
         due
     }
@@ -409,13 +436,42 @@ impl Inner {
         guard(&self.inflight).runs.len()
     }
 
-    /// One pass. Its heartbeat does not depend on the rest: other workers park the runs of a worker whose heartbeat
-    /// lapses (spec 01 §9.4), so a step that keeps failing must not stop it. The first failure is returned.
-    async fn pass(self: &Arc<Self>, mode: Mode) -> Result<PassReport, ZaaminError> {
+    /// One pass of `run_once`: the work, beats beside it while it takes longer than a heartbeat period, and the beat
+    /// at its end if it is due, also when the work failed. The first failure is returned.
+    async fn single_pass(self: &Arc<Self>) -> Result<PassReport, ZaaminError> {
         let mut report = PassReport::default();
-        let work = self.work(mode, &mut report).await;
-        let beat = self.beat_if_due(&mut report).await;
-        work.and(beat).map(|()| report)
+        let meanwhile = AtomicU64::new(0);
+        let work = {
+            let never = guard(&self.periodic).last_heartbeat_ms.is_none();
+            let first = if never {
+                self.config.heartbeat_every_ms
+            } else {
+                self.until_beat_ms()
+            };
+            let beats = self.keep_beating(first, |n| {
+                meanwhile.fetch_add(n, Ordering::Relaxed);
+            });
+            let work = self.work(Mode::Inline, &mut report);
+            match futures::future::select(std::pin::pin!(work), std::pin::pin!(beats)).await {
+                Either::Left((r, _)) => r,
+                Either::Right(((), _)) => Ok(()), // it beats for ever
+            }
+        };
+        let beat = if self.until_beat_ms() == 0 {
+            self.beat().await
+        } else {
+            Ok(0)
+        };
+        work?;
+        report.requeued = beat?.saturating_add(meanwhile.into_inner());
+        Ok(report)
+    }
+
+    /// One pass of `run`, whose heartbeats go their own way.
+    async fn loop_pass(self: &Arc<Self>) -> Result<PassReport, ZaaminError> {
+        let mut report = PassReport::default();
+        self.work(Mode::Spawn, &mut report).await?;
+        Ok(report)
     }
 
     /// Claims and executes, then does the maintenance.
@@ -449,11 +505,7 @@ impl Inner {
                         let inner = Arc::clone(self);
                         async move { inner.execute(c, signals).await }
                     });
-                    let runs = futures::future::join_all(runs);
-                    let beats = self.keep_beating();
-                    if report.claimed > 0 {
-                        futures::future::select(std::pin::pin!(runs), std::pin::pin!(beats)).await;
-                    }
+                    futures::future::join_all(runs).await;
                 }
                 Mode::Spawn => {
                     for c in claimed {
@@ -485,7 +537,7 @@ impl Inner {
         let handle = tokio::spawn(async move {
             inner.execute(claimed, signals).await;
             guard(&inner.inflight).runs.remove(&key);
-            inner.slot_freed.notify_one();
+            inner.wake_loop.notify_one();
         });
         if let Some(run) = guard(&self.inflight).runs.get_mut(&key) {
             run.handle = Some(handle);
@@ -513,7 +565,7 @@ impl Inner {
                 .saturating_add(u64::try_from(t.fired.len()).unwrap_or(u64::MAX));
         }
         if let Some(retention_ms) = self.config.retention_ms
-            && self.period_due(|p| &mut p.last_retention_ms, self.config.retention_every_ms)
+            && self.retention_due()
         {
             let now = store.store_now_ms().await?;
             let cutoff = now.saturating_sub(i64::try_from(retention_ms).unwrap_or(i64::MAX));
@@ -525,13 +577,8 @@ impl Inner {
     /// `clamp(next_due_at(began) − store_now, 0, poll_interval_ms)`, where `began` is the store time before the last
     /// pass; the poll interval if nothing becomes due later, or if a store call failed. What was due by `began` and
     /// is still due could not be taken by that pass (slots full, rows locked elsewhere, schedules left due): it does
-    /// not make the loop spin, and it does not hide the next due time. Never longer than until the next heartbeat.
+    /// not make the loop spin, and it does not hide the next due time.
     async fn wait_ms(&self, began: Option<i64>) -> u64 {
-        let due = self.due_wait_ms(began).await;
-        self.until_heartbeat_ms().map_or(due, |beat| due.min(beat))
-    }
-
-    async fn due_wait_ms(&self, began: Option<i64>) -> u64 {
         let poll = self.config.poll_interval_ms;
         let store = &self.deps.store;
         let Some(began) = began else {
@@ -553,7 +600,7 @@ impl Inner {
     async fn shutdown_inflight(&self) {
         let all_done = async {
             while self.inflight_count() > 0 {
-                self.slot_freed.notified().await;
+                self.wake_loop.notified().await;
             }
         };
         let grace = self.deps.sleeper.sleep_ms(self.config.shutdown_grace_ms);

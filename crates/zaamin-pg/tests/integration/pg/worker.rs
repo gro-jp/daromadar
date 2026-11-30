@@ -3,14 +3,15 @@
 //! still runs; and with no notifications at all the poll interval alone keeps runs moving.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use zaamin_core::system::{OsEntropy, SystemClock, TokioSleeper, UuidV7Gen};
 use zaamin_core::{
     CancelSignal, Deadline, EnqueueRequest, JournalStore, MemWake, Registry, ResolveOutcome, RunId,
-    RunStatus, Settlement, WaitKind, WakeSignal, Worker, WorkerConfig, WorkerId, Workflow,
-    WorkflowContext, WorkflowError, WorkflowKey,
+    RunStatus, Settlement, WaitKind, WakeEvent, WakeHint, WakeSignal, WakeSubscription, Worker,
+    WorkerConfig, WorkerId, Workflow, WorkflowContext, WorkflowError, WorkflowKey, ZaaminError,
 };
 use zaamin_pg::{LISTENER_APPLICATION_NAME, PgWakeSignal};
 
@@ -96,6 +97,80 @@ async fn listener_pids(env: &PgEnv) -> Vec<i32> {
     .unwrap()
 }
 
+/// A wake signal that knows whether the worker loop waits for an event right now.
+#[derive(Debug)]
+struct WatchedWake {
+    inner: PgWakeSignal,
+    waits: Arc<Waits>,
+}
+
+/// The number of the wait that is under way (0: none), and of the waits so far.
+#[derive(Debug, Default)]
+struct Waits {
+    current: AtomicU64,
+    count: AtomicU64,
+}
+
+impl Waits {
+    /// Waits until the loop has waited for one second without a break, and returns that wait. The loop starts one
+    /// more pass when an execution ends, and that pass is still to come when the run already shows as parked.
+    async fn idle(&self) -> u64 {
+        let (mut seen, mut polls) = (0, 0);
+        for _ in 0..6_000 {
+            let now = self.current.load(Ordering::SeqCst);
+            polls = if now != 0 && now == seen {
+                polls + 1
+            } else {
+                0
+            };
+            seen = now;
+            if polls == 100 {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the worker loop does not become idle");
+    }
+}
+
+struct WatchedSubscription {
+    inner: Box<dyn WakeSubscription>,
+    waits: Arc<Waits>,
+}
+
+/// Ends the wait, also when the loop drops it (a slot was freed).
+struct Waiting<'a>(&'a Waits);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.current.store(0, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl WakeSignal for WatchedWake {
+    async fn subscribe(&self) -> Result<Box<dyn WakeSubscription>, ZaaminError> {
+        Ok(Box::new(WatchedSubscription {
+            inner: self.inner.subscribe().await?,
+            waits: Arc::clone(&self.waits),
+        }))
+    }
+
+    async fn publish(&self, hint: &WakeHint) -> Result<(), ZaaminError> {
+        self.inner.publish(hint).await
+    }
+}
+
+#[async_trait::async_trait]
+impl WakeSubscription for WatchedSubscription {
+    async fn wait(&mut self, max_wait_ms: u64) -> WakeEvent {
+        let n = self.waits.count.fetch_add(1, Ordering::SeqCst) + 1;
+        self.waits.current.store(n, Ordering::SeqCst);
+        let _waiting = Waiting(&self.waits);
+        self.inner.wait(max_wait_ms).await
+    }
+}
+
 async fn connection_limit(env: &PgEnv, limit: i32) {
     let sql = format!("ALTER DATABASE {} CONNECTION LIMIT {limit}", env.db.name);
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
@@ -106,7 +181,12 @@ async fn connection_limit(env: &PgEnv, limit: i32) {
 
 pg_test!(listen_drop_reconnects_rescans_and_loses_no_wake, |env| {
     // Polling is effectively off (one hour): only a hint or a gap's rescan can wake the parked run.
-    let w = worker(&env, Arc::new(PgWakeSignal::from_pool(&env.app)), 3_600_000);
+    let waits = Arc::new(Waits::default());
+    let wake = WatchedWake {
+        inner: PgWakeSignal::from_pool(&env.app),
+        waits: Arc::clone(&waits),
+    };
+    let w = worker(&env, Arc::new(wake), 3_600_000);
     let (src, shutdown) = CancelSignal::pair();
     let loop_task = {
         let w = Arc::clone(&w);
@@ -118,6 +198,8 @@ pg_test!(listen_drop_reconnects_rescans_and_loses_no_wake, |env| {
         r.wait_kind == Some(WaitKind::Promise)
     })
     .await;
+    // Only the gap may wake the loop, so its last pass must be over first.
+    let idle = waits.idle().await;
     // Keep idle connections in the store's pool, then refuse new connections to the database and kill the
     // listener: its reconnect attempts now fail.
     let mut warm = Vec::new();
@@ -150,6 +232,11 @@ pg_test!(listen_drop_reconnects_rescans_and_loses_no_wake, |env| {
         ResolveOutcome::Settled
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        waits.current.load(Ordering::SeqCst),
+        idle,
+        "the loop has waited all the time"
+    );
     assert_eq!(
         env.status(id).await,
         RunStatus::Queued,

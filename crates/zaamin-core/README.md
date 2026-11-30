@@ -453,15 +453,15 @@ task.await??;
 `Worker::run` heartbeats, subscribes to the wake signal *before* its first scan (so no hint is lost), requeues
 `version_missing` runs whose version is registered again, and then loops: claim up to the free slots, execute each
 claimed run on its own task, run maintenance (promise deadline sweep, version sweep, cron ticks, retention every
-`retention_every_ms`, heartbeat plus a second requeue of `version_missing` runs every `heartbeat_every_ms`), and wait
-for a hint, a freed slot, the next heartbeat or the next due time of a run or schedule (at most `poll_interval_ms`).
-A maintenance step that fails does not stop the heartbeat. Work that was due
+`retention_every_ms`), and wait for a hint, a freed slot or the next due time of a run or schedule (at most
+`poll_interval_ms`). Beside the loop, every `heartbeat_every_ms`, it heartbeats and requeues its `version_missing` runs
+again; nothing a pass does can delay that, because other workers take a worker without a heartbeat for dead. Work that was due
 before the pass and that the pass could not take (all slots full, a schedule left due) does not count as the next due
 time, so it cannot delay what comes after it. On shutdown it stops claiming, gives in-flight runs `shutdown_grace_ms` to park or finish, then
 fires their cancel signals, releases their leases (they become `queued` again) and marks the worker stopped.
 
-`Worker::run_once` is a single pass that awaits the runs it claimed (and heartbeats meanwhile): use it in tests and
-tools.
+`Worker::run_once` is a single pass that awaits the runs it claimed: use it in tests and tools. It heartbeats while the
+pass works and at its end, not before and not between passes; with several workers on one store, use `Worker::run`.
 `Worker::take_over_leases(&previous_ids)` expires the leases of a crashed previous process on the same host so its
 runs are claimable at once; call it only while you hold your application's single-instance lock.
 
@@ -528,8 +528,8 @@ store.set_schedule_enabled(&id, false).await?;
 - Creating, changing or enabling a schedule sends a wake hint, and the worker's wait ends at the next tick: a schedule
   that fires every second also works with a longer `poll_interval_ms`.
 - A schedule whose workflow is not registered stays due and fires by its misfire policy once it is.
-- A schedule whose stored row cannot be read (after an upgrade or a change by SQL) stays due and is logged
-  (`cron_schedule_unreadable`); the other schedules fire.
+- A schedule whose stored row cannot be read (after an upgrade or a change by SQL) stays due and is logged once
+  (`cron_schedule_unreadable`); the other schedules fire. Switch it off, save it again under its name, or delete it.
 - `plan_ticks` walks at most `TICK_WALK_CAP` (100 000) missed ticks; beyond that the skip count is a lower bound and
   `cron_skip_count_saturated` is logged.
 

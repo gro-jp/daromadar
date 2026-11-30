@@ -106,23 +106,37 @@ impl EnqueueRequest {
         limits::check_storable("labels", &self.labels)
     }
 
-    /// The store's checks of an `enqueue_child` under a lease of `parent`: [`Self::validate`], and links that name that
-    /// run only. A parent link to another run (`InvalidName { what: "parent" }`) or a child's key of another run
-    /// (`ReservedName`) would make a child that the other run's journal does not know.
-    pub fn validate_child(&self, parent: &RunId, payload_max: u32) -> Result<(), ZaaminError> {
+    /// The store's checks of an `enqueue_child` under a lease of `parent` with the entry name `name`:
+    /// [`Self::validate`], and links that are those of that child. A parent link must name that run and the promise
+    /// `child:{name}` (`InvalidName { what: "parent" }`); an idempotency key that starts with `child:` must be this
+    /// child's (`ReservedName`) and needs the link. Any other would settle a promise, or take a key, of another child
+    /// or another run.
+    pub fn validate_child(
+        &self,
+        parent: &RunId,
+        name: &str,
+        payload_max: u32,
+    ) -> Result<(), ZaaminError> {
         self.validate(payload_max)?;
-        if let Some(link) = &self.parent
-            && link.parent_run_id != *parent
-        {
-            return Err(ZaaminError::InvalidName { what: "parent" });
-        }
-        if let Some(k) = &self.idempotency_key
-            && k.starts_with(limits::CHILD_KEY_PREFIX)
-            && !k.starts_with(&crate::handles::child_idempotency_key(parent, ""))
-        {
+        let child_key = self
+            .idempotency_key
+            .as_ref()
+            .filter(|k| k.starts_with(limits::CHILD_KEY_PREFIX));
+        if child_key.is_some_and(|k| *k != crate::handles::child_idempotency_key(parent, name)) {
             return Err(ZaaminError::ReservedName);
         }
-        Ok(())
+        let linked = match &self.parent {
+            Some(link) => {
+                link.parent_run_id == *parent
+                    && link.promise_name == crate::handles::child_promise_name(name)
+            }
+            None => child_key.is_none(),
+        };
+        if linked {
+            Ok(())
+        } else {
+            Err(ZaaminError::InvalidName { what: "parent" })
+        }
     }
 
     /// The store's checks of an `enqueue` from outside a run: [`Self::validate`], and nothing that makes the run a

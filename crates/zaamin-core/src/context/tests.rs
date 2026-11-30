@@ -1876,3 +1876,36 @@ async fn marker_found_at_the_start_write_is_reconciled_not_invoked() {
     assert_eq!(calls.load(SeqCst), 0);
     assert_eq!(h.journal(id).await[0].state, EntryState::Indeterminate);
 }
+
+/// A step signal that is neither a cancel nor a lease loss (shutdown stops the closures) does not cut an inline
+/// backoff short, and the worker clock, which may be set back meanwhile, does not make it longer.
+#[tokio::test]
+async fn a_backoff_sleeps_its_time_whatever_the_wall_clock_does() {
+    struct SetBack(std::sync::atomic::AtomicI64);
+    impl crate::inject::Clock for SetBack {
+        fn now_ms(&self) -> i64 {
+            self.0
+                .fetch_sub(60_000, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    let h = Harness::new(|_| {});
+    let mut ctx = crate::context::test_support::context_with_journal(Vec::new(), false);
+    ctx.deps = Arc::new(crate::context::runtime::EngineDeps {
+        store: Arc::clone(&ctx.deps.store),
+        clock: Arc::new(SetBack(T0.into())),
+        ids: Arc::clone(&ctx.deps.ids),
+        entropy: Arc::clone(&ctx.deps.entropy),
+        sleeper: h.clock.clone(),
+        payload_max_bytes: ctx.deps.payload_max_bytes,
+        inline_backoff_max_ms: ctx.deps.inline_backoff_max_ms,
+    });
+    let signals = Arc::clone(&ctx.signals);
+    let mut backoff = std::pin::pin!(ctx.backoff(2_000));
+    assert!(futures::poll!(backoff.as_mut()).is_pending());
+    signals.fire_step_cancel();
+    assert!(futures::poll!(backoff.as_mut()).is_pending());
+    h.clock.advance_ms(1_999);
+    assert!(futures::poll!(backoff.as_mut()).is_pending());
+    h.clock.advance_ms(1);
+    assert!(futures::poll!(backoff.as_mut()).is_ready());
+}

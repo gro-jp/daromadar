@@ -102,7 +102,7 @@ pub(crate) async fn upsert(
 /// `set_schedule_enabled`; a change recomputes `next_tick_ms` from now.
 pub(crate) async fn set_enabled(tx: &mut Tx, id: ScheduleId, enabled: bool) -> Result<(), TxError> {
     let row = sqlx::query(
-        "SELECT cron_expr, time_zone, enabled FROM zaamin.schedules WHERE schedule_id = $1 FOR UPDATE",
+        "SELECT cron_expr, time_zone, enabled, next_tick_ms FROM zaamin.schedules WHERE schedule_id = $1 FOR UPDATE",
     )
     .bind(id.0)
     .fetch_optional(tx.conn())
@@ -114,14 +114,20 @@ pub(crate) async fn set_enabled(tx: &mut Tx, id: ScheduleId, enabled: bool) -> R
     let expr = CronExpr::parse(
         &row.try_get::<String, _>("cron_expr")?,
         &row.try_get::<String, _>("time_zone")?,
-    )?;
+    );
     let now = store_now(tx).await?;
+    let next = match expr {
+        Ok(e) => e.next_after(now),
+        // A schedule that cannot be read can still be switched off (its next tick stays); not on.
+        Err(_) if !enabled => row.try_get("next_tick_ms")?,
+        Err(e) => return Err(e.into()),
+    };
     sqlx::query(
         "UPDATE zaamin.schedules SET enabled = $2, next_tick_ms = $3, updated_at_ms = $4 WHERE schedule_id = $1",
     )
     .bind(id.0)
     .bind(enabled)
-    .bind(expr.next_after(now))
+    .bind(next)
     .bind(now)
     .execute(tx.conn())
     .await?;
@@ -144,19 +150,30 @@ pub(crate) async fn delete(tx: &mut Tx, id: ScheduleId) -> Result<(), TxError> {
     Ok(())
 }
 
-/// `list_schedules`, ordered by name.
+/// `list_schedules`, ordered by name. A row that cannot be read is left out and logged.
 pub(crate) async fn list(tx: &mut Tx) -> Result<Vec<ScheduleRecord>, TxError> {
     let sql = format!("SELECT {SCHEDULE_COLS} FROM zaamin.schedules ORDER BY name");
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .fetch_all(tx.conn())
         .await?;
-    rows.iter().map(rows::schedule_record).collect()
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        match rows::schedule_record(row) {
+            Ok(rec) => out.push(rec),
+            Err(e) => {
+                let id = ScheduleId(row.try_get("schedule_id")?);
+                zaamin_core::cron::log_unreadable(&id, &e.into_zaamin("list_schedules"));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// A due schedule that [`take_due`] locked.
 pub(crate) struct Due {
     pub(crate) id: ScheduleId,
     pub(crate) next_tick_ms: Option<i64>,
+    pub(crate) updated_at_ms: i64,
     /// The record with its parsed expression; an error when the row cannot be read. That is this schedule's problem
     /// only: the others go on (spec 01 §12).
     pub(crate) schedule: Result<(ScheduleRecord, CronExpr), TxError>,
@@ -169,20 +186,26 @@ fn readable(row: &PgRow) -> Result<(ScheduleRecord, CronExpr), TxError> {
 }
 
 /// Locks and reads the oldest enabled schedule that is due by the store clock, whose workflow is in `names`, that no
-/// other transaction holds and that is not in `seen`.
+/// other transaction holds, that is not in `seen` and that is not a row of `unreadable` unchanged since (its id and
+/// `updated_at_ms`).
 pub(crate) async fn take_due(
     tx: &mut Tx,
     names: &[String],
     seen: &[uuid::Uuid],
+    unreadable: &[(uuid::Uuid, i64)],
 ) -> Result<Option<Due>, TxError> {
+    let (ids, updated): (Vec<uuid::Uuid>, Vec<i64>) = unreadable.iter().copied().unzip();
     let sql = format!(
         "SELECT {SCHEDULE_COLS} FROM zaamin.schedules WHERE enabled AND next_tick_ms <= zaamin.now_ms() \
          AND workflow_name = ANY($1) AND schedule_id <> ALL($2) \
+         AND (schedule_id, updated_at_ms) NOT IN (SELECT * FROM unnest($3::uuid[], $4::bigint[])) \
          ORDER BY next_tick_ms, schedule_id LIMIT 1 FOR UPDATE SKIP LOCKED"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(names)
         .bind(seen)
+        .bind(&ids)
+        .bind(&updated)
         .fetch_optional(tx.conn())
         .await?;
     let Some(row) = row else {
@@ -191,6 +214,7 @@ pub(crate) async fn take_due(
     Ok(Some(Due {
         id: ScheduleId(row.try_get("schedule_id")?),
         next_tick_ms: row.try_get("next_tick_ms")?,
+        updated_at_ms: row.try_get("updated_at_ms")?,
         schedule: readable(&row),
     }))
 }

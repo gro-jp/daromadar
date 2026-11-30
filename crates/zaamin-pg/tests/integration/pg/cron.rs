@@ -315,7 +315,7 @@ pg_test!(unreadable_schedules_do_not_block_the_others, |env| {
             .await
             .unwrap();
     }
-    let reports = s.materialize_due_ticks(&registered(), 1).await.unwrap();
+    let reports = s.materialize_due_ticks(&registered(), 4).await.unwrap();
     let seen: Vec<(ScheduleId, bool, usize)> = reports
         .iter()
         .map(|r| (r.schedule_id, r.left_due, r.fired.len()))
@@ -327,15 +327,83 @@ pg_test!(unreadable_schedules_do_not_block_the_others, |env| {
             (ids[1], true, 0),
             (ids[2], true, 0),
             (ids[3], false, 1),
+            (ids[4], false, 1),
         ]
     );
     assert_eq!(reports[0].next_tick_ms, Some(START_MS + 60_000));
-    // They stay where they were; the rest goes on.
+    // They stay where they were, and are neither read nor reported again.
+    let reports = s.materialize_due_ticks(&registered(), 4).await.unwrap();
+    assert!(reports.is_empty(), "{reports:?}");
+    // The owner can see the ones whose fields are there, and can switch them off, repair or delete every one.
+    let listed: Vec<String> = s
+        .list_schedules()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.spec.name)
+        .collect();
+    assert_eq!(
+        listed,
+        ["s1", "s2", "s4", "s5"],
+        "the input of s3 cannot be read"
+    );
+    s.set_schedule_enabled(&ids[0], false).await.unwrap();
+    assert!(s.set_schedule_enabled(&ids[0], true).await.is_err());
+    assert_eq!(s.upsert_schedule(spec("s2")).await.unwrap(), ids[1]);
+    s.delete_schedule(&ids[2]).await.unwrap();
+    env.advance(60_000).await;
     let reports = s.materialize_due_ticks(&registered(), 10).await.unwrap();
-    let fired: Vec<ScheduleId> = reports
+    let mut fired: Vec<ScheduleId> = reports
         .iter()
         .filter(|r| !r.fired.is_empty())
         .map(|r| r.schedule_id)
         .collect();
-    assert_eq!(fired, vec![ids[4]]);
+    fired.sort();
+    let mut want = vec![ids[1], ids[3], ids[4]];
+    want.sort();
+    assert_eq!(fired, want, "s2 was repaired");
+});
+
+// Many unreadable rows: a call looks at `limit` new ones at most, remembers them, and the readable ones behind them
+// fire all the same. A row that was changed is read again.
+pg_test!(many_unreadable_schedules_are_bounded_per_call, |env| {
+    let s = env.store.as_ref();
+    let mut bad = Vec::new();
+    for n in 0..5 {
+        bad.push(s.upsert_schedule(spec(&format!("bad{n}"))).await.unwrap());
+    }
+    env.advance(1).await;
+    let good = s.upsert_schedule(spec("good")).await.unwrap();
+    sqlx::query(
+        "UPDATE zaamin.schedules SET time_zone = 'Mars/Olympus', next_tick_ms = next_tick_ms - 1 \
+         WHERE name LIKE 'bad%'",
+    )
+    .execute(&env.owner)
+    .await
+    .unwrap();
+    env.advance(60_000).await;
+    let mut calls = Vec::new();
+    for _ in 0..4 {
+        let reports = s.materialize_due_ticks(&registered(), 2).await.unwrap();
+        calls.push((
+            reports.iter().filter(|r| r.left_due).count(),
+            reports
+                .iter()
+                .any(|r| r.schedule_id == good && !r.fired.is_empty()),
+        ));
+    }
+    assert_eq!(calls, [(2, false), (2, false), (1, true), (0, false)]);
+    // Repaired behind the store's back, with a new `updated_at_ms` as every writer sets it.
+    sqlx::query(
+        "UPDATE zaamin.schedules SET time_zone = 'UTC', updated_at_ms = updated_at_ms + 1 WHERE name = 'bad0'",
+    )
+    .execute(&env.owner)
+    .await
+    .unwrap();
+    let reports = s.materialize_due_ticks(&registered(), 2).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        (reports[0].schedule_id, reports[0].fired.len()),
+        (bad[0], 1)
+    );
 });

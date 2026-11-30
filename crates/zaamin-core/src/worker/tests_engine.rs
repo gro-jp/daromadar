@@ -1464,3 +1464,162 @@ async fn a_child_input_is_measured_in_stored_form() {
     let r = h.run(id).await;
     assert_eq!(r.status, RunStatus::Completed, "{:?}", r.failure);
 }
+
+/// Polls `fut` while the clock moves on in steps of 100 ms, for `ms`; returns whether it ended.
+async fn run_while<F: std::future::Future>(h: &Harness, ms: u64, fut: F) -> bool {
+    let clock = async {
+        for _ in 0..ms / 100 {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            h.clock.advance_ms(100);
+        }
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    };
+    matches!(
+        futures::future::select(std::pin::pin!(fut), std::pin::pin!(clock)).await,
+        futures::future::Either::Left(_)
+    )
+}
+
+/// A step of the pass that does not answer (a long delete, a lock) does not stop the heartbeat: not of the loop, and
+/// not of a single pass.
+#[tokio::test]
+async fn a_step_that_does_not_answer_does_not_stop_the_heartbeat() {
+    for method in ["claim", "sweep_expired_promises", "materialize_due_ticks"] {
+        for looping in [true, false] {
+            let (h, flaky) = Harness::flaky(
+                |r| r.register(echo()).unwrap(),
+                |c| c.heartbeat_every_ms = 500,
+            );
+            h.pass().await;
+            flaky.stall_next(method, u32::MAX);
+            let (_src, shutdown) = CancelSignal::pair();
+            let ended = if looping {
+                run_while(&h, 2_100, h.worker.run(shutdown)).await
+            } else {
+                run_while(&h, 2_100, h.worker.run_once()).await
+            };
+            assert!(!ended, "{method} stalls");
+            assert_eq!(last_seen(&h), T0 + 2_000, "{method}, looping = {looping}");
+        }
+    }
+}
+
+/// A heartbeat that does not answer is given up after a period and sent again.
+#[tokio::test]
+async fn a_heartbeat_that_does_not_answer_is_sent_again() {
+    let (h, flaky) = Harness::flaky(
+        |r| r.register(echo()).unwrap(),
+        |c| c.heartbeat_every_ms = 500,
+    );
+    let (_src, shutdown) = CancelSignal::pair();
+    let run = h.worker.run(shutdown);
+    let stall = async {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        flaky.stall_next("heartbeat_worker", 1);
+    };
+    let (ended, ()) = tokio::join!(run_while(&h, 1_700, run), stall);
+    assert!(!ended);
+    assert!(last_seen(&h) >= T0 + 1_000, "{}", last_seen(&h) - T0);
+}
+
+/// One failed heartbeat does not outlast the time that other workers wait for one, whatever the poll interval.
+#[tokio::test]
+async fn one_failed_heartbeat_is_made_up_for_within_a_period() {
+    let (h, flaky) = Harness::flaky(
+        |r| r.register(echo()).unwrap(),
+        |c| {
+            c.poll_interval_ms = 60_000;
+            c.heartbeat_every_ms = 500;
+        },
+    );
+    let (_src, shutdown) = CancelSignal::pair();
+    let run = h.worker.run(shutdown);
+    let fail = async {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        flaky.fail_next("heartbeat_worker", 1);
+    };
+    let (ended, ()) = tokio::join!(run_while(&h, 1_100, run), fail);
+    assert!(!ended);
+    assert_eq!(last_seen(&h), T0 + 1_000);
+}
+
+/// The heartbeats of a long pass requeue this worker's parked runs too, and the pass reports it.
+#[tokio::test]
+async fn a_long_pass_requeues_its_parked_runs() {
+    let clock: Arc<Mutex<Option<Arc<crate::testkit::SimulatedClock>>>> = Arc::default();
+    let c = Arc::clone(&clock);
+    let h = Harness::new(move |r| {
+        r.register(script(move |ctx, _input| {
+            let c = Arc::clone(&c);
+            Box::pin(async move {
+                let v = ctx
+                    .step("s", &(), StepOptions::default(), |_st| {
+                        let clock = c.lock().unwrap().clone().unwrap();
+                        async move {
+                            crate::inject::Sleeper::sleep_ms(&*clock, 12_000).await;
+                            Ok::<_, AttemptError>(1u8)
+                        }
+                    })
+                    .await?;
+                Ok(json!(v.unwrap()))
+            })
+        }))
+        .unwrap();
+    });
+    *clock.lock().unwrap() = Some(Arc::clone(&h.clock));
+    let parked = h.start::<Script>(&json!(0)).await;
+    assert_eq!(h.store.mark_version_missing(&[], 1, 10).await.unwrap(), 1);
+    assert_eq!(h.run(parked).await.status, RunStatus::VersionMissing);
+    h.start::<Script>(&json!(1)).await;
+    let first = h.pass().await;
+    assert_eq!((first.claimed, first.requeued), (1, 1));
+    assert!(first.loop_immediately());
+    assert_eq!(h.run(parked).await.status, RunStatus::Queued);
+}
+
+/// A requeue that failed is tried again in the next pass, like a heartbeat that failed.
+#[tokio::test]
+async fn a_failed_requeue_is_tried_again_in_the_next_pass() {
+    let (h, flaky) = Harness::flaky(|r| r.register(echo()).unwrap(), |_| {});
+    let parked = h.start::<Script>(&json!(0)).await;
+    assert_eq!(h.store.mark_version_missing(&[], 1, 10).await.unwrap(), 1);
+    flaky.fail_next("requeue_version_missing", 1);
+    assert!(h.worker.run_once().await.is_err());
+    assert_eq!(h.run(parked).await.status, RunStatus::VersionMissing);
+    assert_eq!(h.pass().await.requeued, 1);
+}
+
+/// The heartbeat goes on while the worker shuts down: its runs have `shutdown_grace_ms` to end.
+#[tokio::test]
+async fn the_heartbeat_goes_on_during_the_shutdown_grace() {
+    let slot = Arc::new(Mutex::new(None));
+    let h = Harness::with_config(
+        |r| r.register(waits_for_cancel(Arc::clone(&slot))).unwrap(),
+        |c| {
+            c.heartbeat_every_ms = 500;
+            c.shutdown_grace_ms = 60_000;
+        },
+    );
+    h.start::<Script>(&json!(null)).await;
+    let (src, shutdown) = CancelSignal::pair();
+    let stop = async {
+        for _ in 0..1_000 {
+            if slot.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        src.fire();
+    };
+    let (ended, ()) = tokio::join!(run_while(&h, 2_100, h.worker.run(shutdown)), stop);
+    assert!(!ended, "the grace has not passed");
+    assert_eq!(last_seen(&h), T0 + 2_000);
+}

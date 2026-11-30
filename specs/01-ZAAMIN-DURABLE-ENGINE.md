@@ -731,7 +731,8 @@ Rules for every implementation:
   and a `schedule` link (`InvalidSchedule { field: "schedule" }`): only cron materialization (§12) inserts tick runs.
   `enqueue` also refuses a `parent` link (`InvalidName { what: "parent" }`) and an idempotency key that starts with
   `child:` (`ReservedName`): only `enqueue_child` makes a child run, and only one of the leased run: a `parent` link to
-  another run or a `child:` key of another run is refused the same way, after the fence.
+  another run or to another promise than `child:{entry name}`, a `child:` key that is not this child's, and a `child:`
+  key without a link are refused the same way, after the fence.
 - `enqueue_child` writes the child's run id as the entry's output; an output given by the caller must name that run
   (else `JournalConflict`). A call that finds its entry recorded (same kind, name and input hash) is a retry: it
   flushes the locals and returns the recorded id without looking at the runs, also when the request has neither id
@@ -896,15 +897,18 @@ impl Worker {
       Then maintenance: `sweep_expired_promises`, `mark_version_missing(registry.keys(), 3 × heartbeat_every_ms,
       sweep_batch)`, `materialize_due_ticks`; every `retention_every_ms`: `delete_terminal_before(store_now −
       retention_ms)`; every `heartbeat_every_ms`: heartbeat, then `requeue_version_missing(registry.keys())` (a run
-      another worker parked while this worker's heartbeat had lapsed resumes without a restart). The heartbeat does
-      not depend on the other steps: it follows also when one of them failed (the pass then returns the first
-      failure), a failed one is due again in the next pass, a worker clock that was set back makes it due, and
-      `run_once`, which executes its runs inside the pass, goes on heartbeating while they execute. Other workers park
-      the runs of a worker whose heartbeat lapses (§9.4), so nothing but a dead worker may let it lapse.
+      another worker parked while this worker's heartbeat had lapsed resumes without a restart). The heartbeat
+      is not a step of the pass, because other workers park the runs of a worker whose heartbeat lapses (§9.4): it has
+      its own loop, timed by the sleeper and not by the worker clock, beside the passes and the shutdown grace, so a
+      step that fails, takes long or does not answer cannot delay it, as long as the store answers the heartbeat
+      itself (with a used-up connection pool it does not). A heartbeat (with its requeue) that fails, or
+      does not answer within a period, is repeated after at most `min(heartbeat_every_ms, poll_interval_ms)`; one
+      that requeued runs wakes the loop. `run_once`, for tests and tools, beats while its pass works and at its end if
+      a beat is due, also when a step failed (it returns the first failure); it has no heartbeat before the end of its
+      first pass (or `heartbeat_every_ms`) nor between passes, and its next beat requeues what was parked meanwhile.
    b. If the claim returned a full batch or maintenance woke or requeued runs, loop immediately.
    c. Else `wait_ms = clamp(next_due_at(began) − store_now, 0, poll_interval_ms)`, where `began` is `store_now_ms()`
-      read before the pass (nothing due later → `poll_interval_ms`), and never longer than until the next heartbeat is
-      due; `sub.wait(wait_ms)`; on any event
+      read before the pass (nothing due later → `poll_interval_ms`); `sub.wait(wait_ms)`; on any event
       (`Hint`, `Timeout`, `Gap`) go to (a). `Gap` is logged at info level. Hints are never used to pick a run.
       Due times up to `began` were the pass's business: work it could not take (slots full, rows locked elsewhere, a
       schedule left due) neither makes the loop spin nor hides a later due time. A freed slot also ends the wait.
@@ -1548,8 +1552,11 @@ pub fn plan_ticks(expr: &CronExpr, next_tick_ms: i64, now_ms: i64, policy: Misfi
   publish a wake hint without a run id.
 - A schedule row that cannot be read (its expression, zone, policy or input does not parse, for example after an
   upgrade or a change by direct SQL) is left due: `TickReport { left_due: true }`, log event
-  `cron_schedule_unreadable` with the schedule id and the error code. It does not count against `limit`, and the
-  schedules behind it fire.
+  `cron_schedule_unreadable` with the schedule id and the error code. The schedules behind it fire. A call takes at
+  most `limit` such rows besides the ones it fires, and the store remembers them (id and `updated_at_ms`) and does not
+  read, report or log them again until they change, so they cost a pass nothing. `list_schedules` leaves out (and logs)
+  a row whose record cannot be built; `set_schedule_enabled(false)`, `upsert_schedule` and `delete_schedule` work on
+  such a row.
 - A schedule whose workflow name is not in the worker's `current` keys is left due (not advanced) and logged; it
   fires according to its misfire policy once registered.
 - `upsert_schedule` (and `RunAdmin::schedule`) is keyed by `name`: a new name inserts a row with a fresh
@@ -2034,25 +2041,33 @@ Integration tier (`crates/zaamin-pg/tests/`, gated by `DAROMADAR_IT_PG_URL`; Pos
       idempotency key. A forged child was not in the parent's journal and, inserted while the parent ended, outlived
       it; a taken key made the real `enqueue_child` fail. Both stores refuse them (§8, `validate_external`). Contract
       case `external_child_links_rejected`.
-  30. Heartbeats (code review of these fixes). Entry 5 made the heartbeat decide whether a version is served, but
-      the heartbeat was the last statement of a pass, after steps that can fail; nothing woke an idle worker for it;
-      `run_once` had none while its runs executed; and a worker clock that was set back stopped it. A live worker
-      could so be taken for dead and its runs parked `version_missing`. §9.2 states the rules; the heartbeat stays at
-      the end of the pass (at its start it cost the simulator more than half of its zombie writes). Tests
-      `a_failing_step_of_the_pass_does_not_stop_the_heartbeat`, `a_failed_heartbeat_is_tried_again_in_the_next_pass`,
-      `an_idle_worker_heartbeats_between_its_polls`, `a_heartbeat_that_keeps_failing_does_not_make_the_loop_spin`,
-      `a_long_pass_heartbeats_while_its_runs_execute`, `a_clock_set_back_does_not_stop_the_heartbeat`.
+  30. Heartbeats (two code reviews of these fixes). Entry 5 made the heartbeat decide whether a version is served, but
+      the heartbeat was the last step of a pass: an earlier step that failed skipped it, one that took long or did not
+      answer delayed it, nothing woke an idle worker for it, `run_once` had none while its runs executed, and a worker
+      clock that was set back stopped it. A live worker could so be taken for dead and its runs parked
+      `version_missing`. A first fix patched each of these in the pass and left gaps; §9.2 now gives the heartbeat its
+      own loop. `run_once` keeps its call order (a beat at its start cost the simulator more than half of its zombie
+      writes in the fast tier), so its limits are stated instead. Tests of `worker::tests_engine` with `heartbeat`,
+      `requeue` or `long_pass` in their names.
   31. Cancel before the reclaim limit (code review). `execute` checked the limit first, so a crash-looping run whose
       cancel had been accepted ended `failed`. Test `a_cancelled_run_over_the_reclaim_limit_ends_cancelled`.
-  32. Foreign child links (code review). Entry 29 left `enqueue_child` open: it took a parent link or a child's key of
-      a run that the lease does not name. Contract case `child_links_name_the_leased_run`.
-  33. Unreadable schedules (code review). One schedule row that does not parse ended every materialization, and with
-      it cron for every schedule. Integration test `unreadable_schedules_do_not_block_the_others`.
+  32. Foreign child links (code reviews). Entry 29 left `enqueue_child` open: it took a parent link or a child's key of
+      a run that the lease does not name, or of another child of the same run. Contract case
+      `child_links_name_the_leased_run`.
+  33. Unreadable schedules (code reviews). One schedule row that does not parse ended every materialization, and with
+      it cron for every schedule; it also failed `list_schedules`, and could not be switched off. Integration tests
+      `unreadable_schedules_do_not_block_the_others`, `many_unreadable_schedules_are_bounded_per_call`.
   34. Child inputs (code review). `enqueue_child` measured the input before normalization, so it refused one that fits
       in stored form (entry 24). Test `a_child_input_is_measured_in_stored_form`.
   35. Inline backoff (code review). After a wake-up that was neither a cancel nor a lease loss, the rest of the
       backoff was computed from the wall clock, so a clock that was set back made it longer. The original sleep is
-      waited for instead. No test of its own.
+      waited for instead. Test `a_backoff_sleeps_its_time_whatever_the_wall_clock_does`.
+  36. Listener exit test (CI). `listen_drop_reconnects_rescans_and_loses_no_wake` failed once on CI and once in 60 local
+      runs. The end of an execution starts one more pass, which the test did not wait for; that pass could claim the
+      run, or hang on a connection and claim it later, although only the gap's rescan should. With a pause of 400 ms
+      planted in the pass the old test failed 15 times in 15. The test now watches the loop's waits: it goes on once
+      the loop has waited for a second without a break, and asserts that this wait lasted until connections were
+      allowed again. Every assertion is kept. 15 of 15 with the planted pause, 60 of 60 without.
 - M1 changed expectations, approved by the owner on 2026-11-30 (spec 11 G3). Each question named the test and the old
   and new behaviour; the answers are quoted. An approval covers the tests it names and nothing else.
   1. `cancel_cascades_to_children` (contract) and `children_settle_parent_and_cascade` (PostgreSQL): a terminal

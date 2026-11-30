@@ -219,10 +219,16 @@ pub async fn enqueue_child_retry_returns_recorded_child(env: &dyn ContractEnv) {
     assert_eq!(fx.all_runs().await.len(), 1, "no second child");
     // The same with a caller-chosen id and key, which retention freed too.
     let c = child_id(4);
-    let req = || EnqueueRequest {
-        idempotency_key: Some(child_idempotency_key(&p, "d")),
-        ..child_req(p, c)
+    let named = |name: &str, id: RunId| EnqueueRequest {
+        idempotency_key: Some(child_idempotency_key(&p, name)),
+        parent: Some(ParentLink {
+            parent_run_id: p,
+            promise_name: format!("child:{name}"),
+            cancel_with_parent: true,
+        }),
+        ..child_req(p, id)
     };
+    let req = || named("d", c);
     for _ in 0..2 {
         let got = fx
             .store
@@ -246,9 +252,9 @@ pub async fn enqueue_child_retry_returns_recorded_child(env: &dyn ContractEnv) {
     // Another operation, or another child, at the recorded position is a conflict.
     let conflict = ZaaminError::JournalConflict { seq: 2 };
     for (entry, req) in [
-        (child_entry(2, "e", c), req()),
+        (child_entry(2, "e", c), named("e", c)),
         (child_entry(2, "d", child_id(5)), req()),
-        (child_entry(2, "d", c), child_req(p, child_id(5))),
+        (child_entry(2, "d", c), named("d", child_id(5))),
     ] {
         assert_err(
             fx.store.enqueue_child(&lp, &[], entry, req).await,
@@ -359,9 +365,26 @@ pub async fn child_links_name_the_leased_run(env: &dyn ContractEnv) {
         idempotency_key: Some(child_idempotency_key(&other, "c")),
         ..child_req(p, c)
     };
+    // The same within one run: the key and the promise are those of the entry's name.
+    let mut siblings_promise = child_req(p, c);
+    if let Some(link) = &mut siblings_promise.parent {
+        link.promise_name = "child:sibling".to_owned();
+    }
+    let siblings_key = EnqueueRequest {
+        idempotency_key: Some(child_idempotency_key(&p, "sibling")),
+        ..child_req(p, c)
+    };
+    let key_without_link = EnqueueRequest {
+        parent: None,
+        ..child_req(p, c)
+    };
+    let bad_parent = ZaaminError::InvalidName { what: "parent" };
     for (r, want) in [
-        (foreign_link, ZaaminError::InvalidName { what: "parent" }),
+        (foreign_link, bad_parent.clone()),
+        (siblings_promise, bad_parent.clone()),
         (foreign_key, ZaaminError::ReservedName),
+        (siblings_key, ZaaminError::ReservedName),
+        (key_without_link, bad_parent),
     ] {
         assert_err(
             fx.store

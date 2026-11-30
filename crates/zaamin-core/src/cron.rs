@@ -220,12 +220,7 @@ impl TickReport {
         next_tick_ms: Option<i64>,
         error: &ZaaminError,
     ) -> Self {
-        tracing::error!(
-            event = "cron_schedule_unreadable",
-            schedule_id = %schedule_id,
-            code = error.code(),
-            "zaamin schedule left due: its row cannot be read"
-        );
+        log_unreadable(&schedule_id, error);
         Self::left(schedule_id, next_tick_ms, None)
     }
 
@@ -263,6 +258,16 @@ impl TickReport {
             blocked_by,
         }
     }
+}
+
+/// Logs a schedule row that a store cannot read (event `cron_schedule_unreadable`), by id and error code only.
+pub fn log_unreadable(schedule_id: &ScheduleId, error: &ZaaminError) {
+    tracing::error!(
+        event = "cron_schedule_unreadable",
+        schedule_id = %schedule_id,
+        code = error.code(),
+        "zaamin schedule row cannot be read; it does not fire until it is repaired"
+    );
 }
 
 /// The idempotency key of the run materialized for one tick: `cron:{schedule_id}:{tick_ms}` (spec 01 §12, G9).

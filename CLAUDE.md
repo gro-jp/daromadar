@@ -132,7 +132,7 @@ integration tier, merged coverage and more; spec 11 G1, §7.2, W3). It stays the
 cannot run the Intel-Mac build (GitHub has no free Intel macOS runners) or the live tests. Before a milestone closes,
 from M2 on, also run `cargo xtask verify --release` (spec 11 §7.3, §7.4).
 
-CI (GitHub Actions) and the automatic release flow arrive with M0 (owner decision D11, spec 11 §8), as three
+CI (GitHub Actions) and the automatic release flow exist since M0 (owner decision D11, spec 11 §8), as three
 workflows. `.github/workflows/ci.yml` runs on every pull request and push to `main` (lint, fast tier on Linux and
 macOS arm64, coverage; integration from M1/M2 on). `.github/workflows/nightly.yml` runs on a daily schedule and on
 `workflow_dispatch` (slow tier, and `integration-full` with a fresh advisory database). `.github/workflows/release.yml`
@@ -179,7 +179,7 @@ from being deleted or moved (spec 11 §4):
 4. Open the PR with `gh pr create --base main --head <branch>`.
 5. Self-review the PR: read the whole diff (`gh pr diff`), then run `/code-review` at a normal effort level for
    code (`max` or `ultra` only when the owner asks). Fix what it finds, run the loop again and push.
-6. Once reviewed and CI is green (when CI exists), merge with `gh pr merge <branch> --squash`; GitHub deletes the
+6. Once reviewed and CI is green, merge with `gh pr merge <branch> --squash`; GitHub deletes the
    head branch. Then remove the worktree if there is one (`git worktree remove <path>`) and delete the local branch
    with `git branch -D <branch>` (`-D` because git sees a squash-merged branch as unmerged). Do not use
    `--delete-branch`: in a worktree it fails after the merge, because `main` is checked out in the main worktree.
@@ -208,7 +208,7 @@ vulnerability"), never in a public issue or PR.
 
 ## 6. Where things live
 
-The tree below is the planned layout from spec 00 §1; M0 creates it.
+The tree below is the layout from spec 00 §1; M0 created it, and later milestones fill it in.
 
 | path | contents |
 |---|---|
