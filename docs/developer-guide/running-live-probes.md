@@ -209,7 +209,7 @@ Edit the probe's entry in `xtask/probes.toml`:
 
 ```toml
 status = "confirmed"      # confirmed | refuted | changed | not-run
-result = "2026-12-01: init gate passes under the full recipe; canaries silent; baseline recorded"
+result = "2026-12-01: init gate passes under the full recipe; planted canaries silent; baseline recorded; profile MCP server and plugin not proven"
 ```
 
 `verdict.toml` has a one-line summary you can start from. A verdict never sets a status: you do.
@@ -223,7 +223,8 @@ Things a verdict does not cover:
 
 - PC-1 and PC-4: read `canaries.toml`. The instruction-file and skill canaries mean something only in PC-4, where the model
   is asked to quote them. The memory canary's file name (`MEMORY.md`) is not in the research record, so its silence is weak
-  evidence. For the profile's MCP server and a plugin there is no canary at all.
+  evidence. For the profile's MCP server and a plugin there is no canary at all: write in `result` that these two were not
+  proven (owner decision, spec 11 decision 53).
 - PC-3: the summary says whether `--safe-mode` drops the `--mcp-config` server. Whether it drops `--settings` hooks is not
   tested.
 - PC-8: a 25 s call shows that a call above the inline wait completes. It does not show that the per-server `timeout` is

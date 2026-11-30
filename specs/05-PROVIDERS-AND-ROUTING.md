@@ -596,7 +596,9 @@ version moves the provider to `uncertified` (§10) and triggers §4.10.
    `auth.json` at a time (spec 14 decision 8). Then take the provider's profile lock
    `<data>/run/provider-<name>.lock` (created 0600; `std::fs::File` locks through `ProfileLocks`, §3.2; opened
    O_CLOEXEC so the vendor child never inherits it): shared (`try_lock_shared`) for a claude or agy turn, self-test
-   command or status probe (including agy `/usage`), and exclusive (`try_lock`) for every codex process. Poll every
+   command or status probe (including agy `/usage`), and exclusive (`try_lock`) for every codex process. The step P
+   runner `cargo xtask probes run` (spec 11 §3.2, decision 53) is not a daemon turn and takes the claude lock
+   exclusively, because it plants canaries in the profile. Poll every
    250 ms within the same `defaults.slot_wait` budget, else `Busy`. A lock held by another process (a `providers
    login`) is not a routing skip; the turn waits like a slot wait. The lock serializes against processes outside
    this daemon (a `providers login` in the owner's terminal, a second daemon instance, a restart); the in-memory
@@ -2740,6 +2742,8 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
 49. Codex `login status` is mapped from its stderr text and exit code, parsed in memory only (the API-key line holds
     key fragments); the §6.8 probe speaks `initialize` → `initialized` → `account/rateLimits/read` and checks
     `codexHome`.
+50. Owner decision (2026-11-30): the step P runner `cargo xtask probes run` takes the claude profile lock exclusively
+    (§4.4 step 1), because it plants canaries in the profile. Claude turns stay shared. Record: spec 11 decision 53.
 
 ## Changes from the Gemini draft
 

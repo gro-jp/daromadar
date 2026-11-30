@@ -2193,8 +2193,16 @@ Integration tier:
     - PR-16-06 (b) and PR-16-04: without a `progressToken` the probe server tries an rmcp service with
       `json_response = false` for legacy requests and a notification that needs no token for modern ones, and logs which
       one it tried and when the response head went out. Without an attempt there is no answer.
-    - The profile lock is taken exclusively, although spec 05 §4.4 gives a claude turn a shared one: canaries in the
-      profile would be loaded by every other process that uses it.
+    - Owner decision (2026-11-30), profile lock. Question: spec 05 §4.4 gives a claude turn a shared lock on the
+      dedicated profile, while the probe runner takes an exclusive one, because canaries in the profile would be loaded
+      by every other process that uses it; which rule should the runner follow? Owner's choice: "Exclusive, note it in
+      spec 05 (Recommended)". Spec 05 §4.4 step 1 says so.
+    - Owner decision (2026-11-30), the two canaries a create-new file cannot plant (the profile's MCP server entry and a
+      profile plugin). Options offered: judge PC-1 and PC-4 by hand, plant the MCP server with the vendor's own command,
+      or drop both slots from the specs. Owner's choice: "Judge by hand, mark unproven (Recommended)". The runner keeps
+      answering `needs-human` and naming them, and a registry `result` for PC-1 or PC-4 says that these two were not
+      proven. Nothing in spec 05, spec 14 or SEC-LOCK-12 is narrowed; the question returns at M2 with SEC-LOCK-12.
+    - PC-1 passes only on exactly one `probe_echo` call (§3.2: "one `probe_echo` call"); more than one is `needs-human`.
 
 ## Changes from the Gemini draft
 
