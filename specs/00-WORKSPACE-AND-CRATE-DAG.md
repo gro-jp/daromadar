@@ -576,6 +576,9 @@ opt-level = 2                    # slow-tier recall matrix (spec 02 §22); "*" a
 [profile.dev.package.nuqta-hnsw]
 opt-level = 2
 
+[profile.dev.package.xtask]
+opt-level = 1                    # the fast tier's 100 ms per test (spec 11 §5.2); measured in spec 00's decisions
+
 [profile.release]
 lto = "thin"
 ```
@@ -1941,7 +1944,10 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   (resolution B1).
 - `[profile.dev.package."*"] opt-level = 2`, plus `opt-level = 2` for the workspace members `nuqta-core` and
   `nuqta-hnsw` so the slow-tier recall matrix (spec 02 §22) runs in reasonable time; their fast-tier coverage is
-  measured on that optimised build.
+  measured on that optimised build. `xtask` has `opt-level = 1` (2026-11-30): on the dev machine (8 physical cores) the
+  test that checks the probe registry against all specs takes 35 ms of CPU instead of 55 (it took 102 ms of wall time
+  alone at a load of 37, against the fast tier's 100 ms). Most other tests of `xtask` gain little. No coverage gate
+  covers `xtask`.
 - `age` is a default-off feature of `tijori-core`; `tijori-cli` enables it by default, `daromadar-daemon` forwards
   it as its own default-off feature `age`, and `daromadar-cli` enables `daromadar-daemon/age` by default for
   encrypted backups (resolutions B4, B10). The `age` crate stays wrapped to `tijori-core` in `[bans]`, so backup
