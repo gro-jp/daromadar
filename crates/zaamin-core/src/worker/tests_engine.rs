@@ -1141,6 +1141,10 @@ async fn cron_ticks_are_materialized_by_the_pass() {
     assert_eq!(runs[0].output, Some(json!(["tick", true])));
 }
 
+/// How often the tests below let the loop go on between two steps of the clock. Four is enough. With 50 and 20 the
+/// tests took twice the CPU, and up to 147 ms alone at a load of 53.
+const TURNS: usize = 12;
+
 /// Runs the worker loop for `ms` of simulated time in steps of 100 ms, with every wake hint dropped.
 async fn run_for(h: &Harness, ms: u64) {
     h.wake.set_drop_hints(true);
@@ -1148,12 +1152,12 @@ async fn run_for(h: &Harness, ms: u64) {
     let run = h.worker.run(shutdown);
     let test = async {
         for _ in 0..ms / 100 {
-            for _ in 0..50 {
+            for _ in 0..TURNS {
                 tokio::task::yield_now().await;
             }
             h.clock.advance_ms(100);
         }
-        for _ in 0..50 {
+        for _ in 0..TURNS {
             tokio::task::yield_now().await;
         }
         src.fire();
@@ -1475,12 +1479,12 @@ async fn a_child_input_is_measured_in_stored_form() {
 async fn run_while<F: std::future::Future>(h: &Harness, ms: u64, fut: F) -> bool {
     let clock = async {
         for _ in 0..ms / 100 {
-            for _ in 0..20 {
+            for _ in 0..TURNS {
                 tokio::task::yield_now().await;
             }
             h.clock.advance_ms(100);
         }
-        for _ in 0..20 {
+        for _ in 0..TURNS {
             tokio::task::yield_now().await;
         }
     };
