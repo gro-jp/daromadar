@@ -113,7 +113,9 @@ look slow. So `cargo xtask test-budget` does not fail a test for one slow parall
   it builds anything, and prints it. A busy machine turns the total into a `NOT MEASURABLE` warning instead of a
   failure. Right after another heavy build, the load can still count as busy; re-run on a quiet machine to check
   the total.
-- In CI (`CI` set) none of this applies: raw times against 300 ms, no re-run, and CI does not check the total.
+- In CI (`CI` set) none of this applies: raw times against 300 ms, no re-run, and CI does not check the total. The
+  timed run has `RUST_BACKTRACE=0`, because a test that panics on purpose takes ten times as long when it prints a
+  backtrace. Do the same when you set the variable yourself.
 
 A test that is over budget moves to a module named `slow` or gets faster; there is no allowlist
 ([spec 11 §5.2](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)).

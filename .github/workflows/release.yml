@@ -235,6 +235,9 @@ jobs:
         run: cargo xtask set-version "$VERSION"
 
       - name: CI gates (lint, fast tier, budgets, doctests, coverage)
+        env:
+          # As in ci.yml's fast tier: the time budget must not measure the printing of backtraces.
+          RUST_BACKTRACE: "0"
         run: cargo xtask verify --ci
 
       - name: Release check (a stub before M2)

@@ -1352,7 +1352,7 @@ jobs:
       - run: rustup show
       - <cache>
       - run: cargo xtask install-tools
-      - run: cargo nextest run --workspace --lib --locked
+      - run: cargo nextest run --workspace --lib --locked    # env RUST_BACKTRACE "0" for this step (decision 52)
       - run: cargo xtask test-budget --max-ms 300 --total-s 0
       - run: cargo test --workspace --doc --exclude tijori-cli --locked && cargo test -p tijori-cli --doc --locked
       - run: cargo xtask verify --release        # §7.4, spec 00 §3.4 (from M2 on; a stub before)
@@ -2124,6 +2124,16 @@ Integration tier:
       reading and no load exemption. CI's 300 ms already absorbs runner noise, and CI does not check the total
       (`--total-s 0`), so CI is not weakened. `verify --ci` run outside CI (no `CI` variable) uses CI's flags with
       the local rules.
+    - Backtraces in the timed run (2026-11-30). Pull request #7, which changed one Markdown file, failed on the macOS
+      runner: `context::tests::amo_records_result_failure_and_indeterminate` took 561 ms. The workflows set
+      `RUST_BACKTRACE=1`, and that test panics on purpose. The six macOS reports since M1's branch (five CI runs, one
+      of them with a re-run) show it as the slowest or second slowest test each time (125 to 561 ms), next to the other tests that panic. On the
+      dev machine it takes 21 ms without a backtrace (median of 12 runs) and 215 ms with one; a test that does not panic
+      takes 21 ms either way. So the timed run has `RUST_BACKTRACE=0` in ci.yml (the fast tier step) and in release.yml
+      (the gates step, which runs the fast tier inside `verify --ci`). The budget and its rules are unchanged. The
+      owner was first asked to let CI re-run slow tests alone, with a cause that was not checked (the first start of a
+      fresh binary), and agreed; told of the mistake, the owner chose "Turn backtraces off there (Recommended)", and
+      the first change was dropped.
     - Owner answers (2026-11-30). Asked to "approve the change to the local fast-test timing gate" (the question
       named it spec 11 exit item 9: the 100 ms per-test and 5 s total budgets of decision 9 and §5.2, now
       enforced as above), the owner answered "Approve the change (Recommended)". Asked "when local verify skips

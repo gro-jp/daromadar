@@ -199,6 +199,10 @@ jobs:
         run: cargo xtask install-tools
 
       - name: Fast tier
+        env:
+          # The next step judges these times. A test that panics on purpose takes 20 ms, and 150 to 600 ms when it
+          # prints a backtrace (spec 11, decision 52). The other steps keep their backtraces.
+          RUST_BACKTRACE: "0"
         run: cargo nextest run --workspace --lib --locked
 
       - name: Per-test time budget (CI flags absorb shared-runner noise)
