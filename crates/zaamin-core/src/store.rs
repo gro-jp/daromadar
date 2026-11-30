@@ -106,6 +106,25 @@ impl EnqueueRequest {
         limits::check_storable("labels", &self.labels)
     }
 
+    /// The store's checks of an `enqueue_child` under a lease of `parent`: [`Self::validate`], and links that name that
+    /// run only. A parent link to another run (`InvalidName { what: "parent" }`) or a child's key of another run
+    /// (`ReservedName`) would make a child that the other run's journal does not know.
+    pub fn validate_child(&self, parent: &RunId, payload_max: u32) -> Result<(), ZaaminError> {
+        self.validate(payload_max)?;
+        if let Some(link) = &self.parent
+            && link.parent_run_id != *parent
+        {
+            return Err(ZaaminError::InvalidName { what: "parent" });
+        }
+        if let Some(k) = &self.idempotency_key
+            && k.starts_with(limits::CHILD_KEY_PREFIX)
+            && !k.starts_with(&crate::handles::child_idempotency_key(parent, ""))
+        {
+            return Err(ZaaminError::ReservedName);
+        }
+        Ok(())
+    }
+
     /// The store's checks of an `enqueue` from outside a run: [`Self::validate`], and nothing that makes the run a
     /// child: no parent link (`InvalidName { what: "parent" }`) and no child's idempotency key (`ReservedName`). Only
     /// `enqueue_child`, fenced by the parent's lease and recorded in its journal, makes a child.

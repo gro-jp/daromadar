@@ -342,3 +342,38 @@ pub async fn external_child_links_rejected(env: &dyn ContractEnv) {
         .must("enqueue_child");
     assert_eq!(fx.run(c).await.parent_run_id, Some(p));
 }
+
+/// `enqueue_child` makes a child of the leased run only: a parent link to another run, or a child's key of another
+/// run, is refused and nothing is written.
+pub async fn child_links_name_the_leased_run(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    let (p, lp) = fx.running(json!("parent")).await;
+    let other = fx.start(json!("other")).await;
+    let c = child_id(1);
+    let before = fx.snapshot().await;
+    let foreign_link = EnqueueRequest {
+        parent: child_req(other, c).parent,
+        ..child_req(p, c)
+    };
+    let foreign_key = EnqueueRequest {
+        idempotency_key: Some(child_idempotency_key(&other, "c")),
+        ..child_req(p, c)
+    };
+    for (r, want) in [
+        (foreign_link, ZaaminError::InvalidName { what: "parent" }),
+        (foreign_key, ZaaminError::ReservedName),
+    ] {
+        assert_err(
+            fx.store
+                .enqueue_child(&lp, &[], child_entry(0, "c", c), r)
+                .await,
+            &want,
+            "another run's child",
+        );
+    }
+    assert_eq!(fx.snapshot().await, before);
+    fx.store
+        .enqueue_child(&lp, &[], child_entry(0, "c", c), child_req(p, c))
+        .await
+        .must("its own child");
+}

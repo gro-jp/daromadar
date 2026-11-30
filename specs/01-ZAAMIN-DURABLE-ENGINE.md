@@ -730,7 +730,8 @@ Rules for every implementation:
 - Caller requests. `enqueue` and `enqueue_child` refuse an idempotency key that starts with `cron:` (`ReservedName`)
   and a `schedule` link (`InvalidSchedule { field: "schedule" }`): only cron materialization (§12) inserts tick runs.
   `enqueue` also refuses a `parent` link (`InvalidName { what: "parent" }`) and an idempotency key that starts with
-  `child:` (`ReservedName`): only `enqueue_child` makes a child run.
+  `child:` (`ReservedName`): only `enqueue_child` makes a child run, and only one of the leased run: a `parent` link to
+  another run or a `child:` key of another run is refused the same way, after the fence.
 - `enqueue_child` writes the child's run id as the entry's output; an output given by the caller must name that run
   (else `JournalConflict`). A call that finds its entry recorded (same kind, name and input hash) is a retry: it
   flushes the locals and returns the recorded id without looking at the runs, also when the request has neither id
@@ -895,10 +896,15 @@ impl Worker {
       Then maintenance: `sweep_expired_promises`, `mark_version_missing(registry.keys(), 3 × heartbeat_every_ms,
       sweep_batch)`, `materialize_due_ticks`; every `retention_every_ms`: `delete_terminal_before(store_now −
       retention_ms)`; every `heartbeat_every_ms`: heartbeat, then `requeue_version_missing(registry.keys())` (a run
-      another worker parked while this worker's heartbeat had lapsed resumes without a restart).
+      another worker parked while this worker's heartbeat had lapsed resumes without a restart). The heartbeat does
+      not depend on the other steps: it follows also when one of them failed (the pass then returns the first
+      failure), a failed one is due again in the next pass, a worker clock that was set back makes it due, and
+      `run_once`, which executes its runs inside the pass, goes on heartbeating while they execute. Other workers park
+      the runs of a worker whose heartbeat lapses (§9.4), so nothing but a dead worker may let it lapse.
    b. If the claim returned a full batch or maintenance woke or requeued runs, loop immediately.
    c. Else `wait_ms = clamp(next_due_at(began) − store_now, 0, poll_interval_ms)`, where `began` is `store_now_ms()`
-      read before the pass (nothing due later → `poll_interval_ms`); `sub.wait(wait_ms)`; on any event
+      read before the pass (nothing due later → `poll_interval_ms`), and never longer than until the next heartbeat is
+      due; `sub.wait(wait_ms)`; on any event
       (`Hint`, `Timeout`, `Gap`) go to (a). `Gap` is logged at info level. Hints are never used to pick a run.
       Due times up to `began` were the pass's business: work it could not take (slots full, rows locked elsewhere, a
       schedule left due) neither makes the loop spin nor hides a later due time. A freed slot also ends the wait.
@@ -906,9 +912,9 @@ impl Worker {
    `CancelSignal`s, drop them and `release_lease` each; `stop_worker`.
 
 `execute(claimed)`:
-1. If `reclaim_count > max_reclaims` → `fail(code "reclaim_limit")`.
-2. If `cancel_requested` → `finish_cancelled` (the body is not replayed; see §5.6). If `unreadable` →
-   `fail(code "input_decode")`.
+1. If `cancel_requested` → `finish_cancelled` (the body is not replayed; see §5.6). It comes first: a cancel that was
+   accepted ends the run `cancelled`, also over the reclaim limit.
+2. If `reclaim_count > max_reclaims` → `fail(code "reclaim_limit")`. If `unreadable` → `fail(code "input_decode")`.
 3. `entries = load_journal(lease)`; build `WorkflowContext` (replay cursor, local buffer, lock set from journal).
 4. Spawn the renewal task: every `renew_every_ms`, `renew`; on `cancel_requested` set the context flag and fire
    `StepCtx::cancel`; on `LeaseLost` fire cancel and mark the context `LeaseLost`. The lease is presumed lost (fire
@@ -1540,6 +1546,10 @@ pub fn plan_ticks(expr: &CronExpr, next_tick_ms: i64, now_ms: i64, policy: Misfi
 - The schedule input has the limit of run inputs (§3), applied at `upsert_schedule` by the store and before it by
   `RunAdmin::schedule`. `upsert_schedule` of an enabled schedule and `set_schedule_enabled(true)` that changes it
   publish a wake hint without a run id.
+- A schedule row that cannot be read (its expression, zone, policy or input does not parse, for example after an
+  upgrade or a change by direct SQL) is left due: `TickReport { left_due: true }`, log event
+  `cron_schedule_unreadable` with the schedule id and the error code. It does not count against `limit`, and the
+  schedules behind it fire.
 - A schedule whose workflow name is not in the worker's `current` keys is left due (not advanced) and logged; it
   fires according to its misfire policy once registered.
 - `upsert_schedule` (and `RunAdmin::schedule`) is keyed by `name`: a new name inserts a row with a fresh
@@ -1612,7 +1622,7 @@ version reading `zaamin_test.fake_clock`, so time-dependent cases run against Po
 | locks | `lock_free_granted`, `lock_contended_parks`, `lock_fifo_three_waiters`, `release_hands_off_and_wakes`, `release_on_complete`, `release_on_fail`, `release_on_cancel`, `waiter_cancel_removed`, `reentry_rejected`, `release_not_held_rejected`, `await_with_lock_rejected`, `lock_survives_reclaim` |
 | cancellation | `cancel_queued_finalizes`, `cancel_waiting_finalizes_cancels_promises`, `cancel_running_sets_flag`, `cancel_terminal_noop`, `cancel_cascades_to_children`, `cancel_then_promise_park_no_deadline_returns_cancelled`, `cancel_then_timer_park_returns_cancelled`, `cancel_then_lock_contended_returns_cancelled_no_waiter`, `cancel_then_retry_park_returns_cancelled`, `park_then_cancel_finalizes_directly`, `cancel_then_amo_start_not_started`, `complete_after_cancel_request_completes`, `parent_terminal_child_lock_waiter_removed` (a `cancel_with_parent` child that is a key's first waiter is finalized with its parent; the holder's release hands the key to the second waiter), `cancel_then_block_finalizes_cancelled`, `cancel_requested_run_claimed_whatever_its_version` (cancel of a running run of an unregistered version, worker dead: the sweep leaves it, a worker without the version claims and finalizes it, its key is handed on) |
 | versions | `unregistered_due_run_marked_version_missing`, `version_missing_not_replayed`, `requeue_version_missing_on_register`, `requeue_blocked_nondeterministic`, `version_served_by_live_worker_not_marked_missing` (live, stopped and stale worker rows), `workflow_version_above_i32_max_rejected` (enqueue, every key-list method and schedules refuse `i32::MAX + 1`; `i32::MAX` round-trips) |
-| children | `enqueue_child_idempotent_on_replay`, `child_completion_settles_parent_promise`, `child_failure_rejects_parent_promise`, `enqueue_child_retry_returns_recorded_child` (no id and no key; after retention deleted the child), `enqueue_child_records_the_child_it_returns`, `external_child_links_rejected` |
+| children | `enqueue_child_idempotent_on_replay`, `child_completion_settles_parent_promise`, `child_failure_rejects_parent_promise`, `enqueue_child_retry_returns_recorded_child` (no id and no key; after retention deleted the child), `enqueue_child_records_the_child_it_returns`, `external_child_links_rejected`, `child_links_name_the_leased_run` |
 | cron | `upsert_same_name_returns_same_id`, `set_enabled_false_stops_ticks`, `tick_materialized_once`, `concurrent_materializers_one_run_per_tick`, `misfire_skip_within_grace`, `misfire_skip_beyond_grace`, `misfire_skip_beyond_grace_keeps_last_tick_ms`, `misfire_run_once`, `misfire_run_all_capped`, `disabled_schedule_not_fired`, `unregistered_workflow_tick_left_due`, `dst_gap_and_overlap` (America/New_York, 2026-03-08 and 2026-11-01), `schedule_input_payload_limit`, `schedule_changes_publish_a_hint` |
 | maintenance | `retention_deletes_only_old_terminal`, `retention_detaches_children`, `next_due_at_reports_min`, `next_due_at_includes_schedules` |
 | worker scenarios (full `Worker` over the store, test workflows from `testkit`) | `replay_after_crash_between_steps`, `determinism_violation_by_name`, `determinism_violation_by_input_hash`, `determinism_violation_by_kind`, `trailing_entries_violation`, `at_most_once_crash_after_effect_indeterminate` (fake recipient counter = 1), `at_most_once_crash_before_marker_reexecutes_once`, `approval_flow_resolve_after_restart`, `quota_sleep_until_survives_restart`, `lock_held_across_await_fails_run`, `reclaim_limit_fails_run`, `panic_in_body_fails_run`, `panic_in_step_retried`, `cancel_signal_reaches_step_closure`, `amo_cancel_during_closure_records_result` (cancel requested while the closure runs; the closure returns `Ok` after the signal fires → entry `completed` with that value, then the run is `cancelled`), `amo_cancel_then_crash_finalizes_indeterminate` (cancel requested, worker killed before the closure returns → after restart the run is `cancelled` without replay and the entry is `indeterminate`), `cancel_between_renewal_and_park_finalizes` (a `Deadline::None` promise that is never resolved, all hints dropped, `renew_every_ms` longer than the test; cancel requested after the claim and before the await → the run is `cancelled` after one claim pass with no Resolve), `graceful_shutdown_releases_leases`, `cancel_of_unregistered_version_finalized_by_worker` (run_once passes only, no hints), `version_missing_requeued_by_running_worker` (a worker without the version parks the run while no live worker has it; the worker that has it requeues it at its first heartbeat period and runs it; while that worker is live the other one sweeps nothing), `step_numbers_replay_identically`, `undecodable_step_output_is_a_step_failure`, `journal_hole_blocks_before_running_code`, `determinism_checked_before_lock_misuse` |
@@ -2024,6 +2034,25 @@ Integration tier (`crates/zaamin-pg/tests/`, gated by `DAROMADAR_IT_PG_URL`; Pos
       idempotency key. A forged child was not in the parent's journal and, inserted while the parent ended, outlived
       it; a taken key made the real `enqueue_child` fail. Both stores refuse them (§8, `validate_external`). Contract
       case `external_child_links_rejected`.
+  30. Heartbeats (code review of these fixes). Entry 5 made the heartbeat decide whether a version is served, but
+      the heartbeat was the last statement of a pass, after steps that can fail; nothing woke an idle worker for it;
+      `run_once` had none while its runs executed; and a worker clock that was set back stopped it. A live worker
+      could so be taken for dead and its runs parked `version_missing`. §9.2 states the rules; the heartbeat stays at
+      the end of the pass (at its start it cost the simulator more than half of its zombie writes). Tests
+      `a_failing_step_of_the_pass_does_not_stop_the_heartbeat`, `a_failed_heartbeat_is_tried_again_in_the_next_pass`,
+      `an_idle_worker_heartbeats_between_its_polls`, `a_heartbeat_that_keeps_failing_does_not_make_the_loop_spin`,
+      `a_long_pass_heartbeats_while_its_runs_execute`, `a_clock_set_back_does_not_stop_the_heartbeat`.
+  31. Cancel before the reclaim limit (code review). `execute` checked the limit first, so a crash-looping run whose
+      cancel had been accepted ended `failed`. Test `a_cancelled_run_over_the_reclaim_limit_ends_cancelled`.
+  32. Foreign child links (code review). Entry 29 left `enqueue_child` open: it took a parent link or a child's key of
+      a run that the lease does not name. Contract case `child_links_name_the_leased_run`.
+  33. Unreadable schedules (code review). One schedule row that does not parse ended every materialization, and with
+      it cron for every schedule. Integration test `unreadable_schedules_do_not_block_the_others`.
+  34. Child inputs (code review). `enqueue_child` measured the input before normalization, so it refused one that fits
+      in stored form (entry 24). Test `a_child_input_is_measured_in_stored_form`.
+  35. Inline backoff (code review). After a wake-up that was neither a cancel nor a lease loss, the rest of the
+      backoff was computed from the wall clock, so a clock that was set back made it longer. The original sleep is
+      waited for instead. No test of its own.
 - M1 changed expectations, approved by the owner on 2026-11-30 (spec 11 G3). Each question named the test and the old
   and new behaviour; the answers are quoted. An approval covers the tests it names and nothing else.
   1. `cancel_cascades_to_children` (contract) and `children_settle_parent_and_cascade` (PostgreSQL): a terminal

@@ -203,7 +203,8 @@ pub struct TickReport {
     pub next_tick_ms: Option<i64>,
     /// The skip count is a lower bound (the walk hit [`TICK_WALK_CAP`]; logged as `cron_skip_count_saturated`).
     pub saturated: bool,
-    /// The schedule was left due and not advanced: its workflow is not registered, or [`TickReport::blocked_by`].
+    /// The schedule was left due and not advanced: its workflow is not registered, its row cannot be read, or
+    /// [`TickReport::blocked_by`].
     pub left_due: bool,
     /// A run that is not this tick's (another schedule, another tick, or none) has the key of a tick to fire. Keys
     /// of that form are reserved, so such a row was not written through the store.
@@ -211,6 +212,23 @@ pub struct TickReport {
 }
 
 impl TickReport {
+    /// The report of a schedule whose row cannot be read (its expression, zone, policy or input does not parse): it
+    /// is left due at `next_tick_ms` and the other schedules go on. Logs it, by schedule id and error only.
+    #[must_use]
+    pub fn unreadable(
+        schedule_id: ScheduleId,
+        next_tick_ms: Option<i64>,
+        error: &ZaaminError,
+    ) -> Self {
+        tracing::error!(
+            event = "cron_schedule_unreadable",
+            schedule_id = %schedule_id,
+            code = error.code(),
+            "zaamin schedule left due: its row cannot be read"
+        );
+        Self::left(schedule_id, next_tick_ms, None)
+    }
+
     /// The report of a schedule that was left due at `next_tick_ms`, with the run in the way, if that is the reason.
     /// Logs it.
     #[must_use]
@@ -231,6 +249,10 @@ impl TickReport {
                 "zaamin schedule left due: workflow not registered"
             ),
         }
+        Self::left(schedule_id, next_tick_ms, blocked_by)
+    }
+
+    fn left(schedule_id: ScheduleId, next_tick_ms: Option<i64>, blocked_by: Option<RunId>) -> Self {
         Self {
             schedule_id,
             fired: Vec::new(),

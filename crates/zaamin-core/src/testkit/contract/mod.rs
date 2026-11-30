@@ -243,6 +243,7 @@ macro_rules! assert_journal_contract {
             enqueue_child_idempotent_on_replay, child_completion_settles_parent_promise,
             child_failure_rejects_parent_promise, enqueue_child_retry_returns_recorded_child,
             enqueue_child_records_the_child_it_returns, external_child_links_rejected,
+            child_links_name_the_leased_run,
             // cron
             upsert_same_name_returns_same_id, set_enabled_false_stops_ticks, tick_materialized_once,
             concurrent_materializers_one_run_per_tick, misfire_skip_within_grace, misfire_skip_beyond_grace,

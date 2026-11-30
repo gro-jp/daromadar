@@ -454,12 +454,14 @@ task.await??;
 `version_missing` runs whose version is registered again, and then loops: claim up to the free slots, execute each
 claimed run on its own task, run maintenance (promise deadline sweep, version sweep, cron ticks, retention every
 `retention_every_ms`, heartbeat plus a second requeue of `version_missing` runs every `heartbeat_every_ms`), and wait
-for a hint, a freed slot or the next due time of a run or schedule (at most `poll_interval_ms`). Work that was due
+for a hint, a freed slot, the next heartbeat or the next due time of a run or schedule (at most `poll_interval_ms`).
+A maintenance step that fails does not stop the heartbeat. Work that was due
 before the pass and that the pass could not take (all slots full, a schedule left due) does not count as the next due
 time, so it cannot delay what comes after it. On shutdown it stops claiming, gives in-flight runs `shutdown_grace_ms` to park or finish, then
 fires their cancel signals, releases their leases (they become `queued` again) and marks the worker stopped.
 
-`Worker::run_once` is a single pass that awaits the runs it claimed: use it in tests and tools.
+`Worker::run_once` is a single pass that awaits the runs it claimed (and heartbeats meanwhile): use it in tests and
+tools.
 `Worker::take_over_leases(&previous_ids)` expires the leases of a crashed previous process on the same host so its
 runs are claimable at once; call it only while you hold your application's single-instance lock.
 
@@ -472,7 +474,7 @@ Each execution keeps its lease alive with a renewal every `renew_every_ms`. The 
 abandoned (a hung database connection cannot keep the run), and after a failed renewal the worker stops as soon as
 the next try would come too late (with the defaults, after two failures). It drops the run without writing; another
 worker reclaims it after expiry. A run whose lease expired more than `max_reclaims` times fails with `reclaim_limit`
-instead of crashing workers forever. A panic in a body fails the run with code `panic`; a panic in a step closure is
+instead of crashing workers forever; if it was cancelled meanwhile, it ends `cancelled`. A panic in a body fails the run with code `panic`; a panic in a step closure is
 a retryable attempt.
 
 ## Configuration
@@ -526,6 +528,8 @@ store.set_schedule_enabled(&id, false).await?;
 - Creating, changing or enabling a schedule sends a wake hint, and the worker's wait ends at the next tick: a schedule
   that fires every second also works with a longer `poll_interval_ms`.
 - A schedule whose workflow is not registered stays due and fires by its misfire policy once it is.
+- A schedule whose stored row cannot be read (after an upgrade or a change by SQL) stays due and is logged
+  (`cron_schedule_unreadable`); the other schedules fire.
 - `plan_ticks` walks at most `TICK_WALK_CAP` (100 000) missed ticks; beyond that the skip count is a lower bound and
   `cron_skip_count_saturated` is logged.
 

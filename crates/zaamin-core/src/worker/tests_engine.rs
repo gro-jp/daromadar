@@ -1255,3 +1255,205 @@ async fn admin_schedule_limit_and_hint() {
     assert_eq!(admin.schedule(spec).await.unwrap(), id);
     assert_eq!(signal.hints_published(), 1);
 }
+
+fn echo() -> Script {
+    script(|_ctx, input| Box::pin(async move { Ok(input) }))
+}
+
+/// When the worker row of `w1` was last refreshed.
+fn last_seen(h: &Harness) -> i64 {
+    h.mem
+        .worker_row(&WorkerId("w1".into()))
+        .unwrap()
+        .last_seen_at_ms
+}
+
+/// Other workers take a worker without a fresh heartbeat for dead and park the runs only it serves (spec 01 §9.4).
+/// So the heartbeat does not depend on any other step of the pass: not on one that keeps failing.
+#[tokio::test]
+async fn a_failing_step_of_the_pass_does_not_stop_the_heartbeat() {
+    for method in [
+        "claim",
+        "sweep_expired_promises",
+        "mark_version_missing",
+        "materialize_due_ticks",
+    ] {
+        let (h, flaky) = Harness::flaky(|r| r.register(echo()).unwrap(), |_| {});
+        h.pass().await;
+        assert_eq!(last_seen(&h), T0, "{method}");
+        flaky.fail_next(method, u32::MAX);
+        for period in 1..=4 {
+            h.clock.advance_ms(h.worker.config().heartbeat_every_ms);
+            assert!(h.worker.run_once().await.is_err(), "{method}");
+            assert_eq!(last_seen(&h), T0 + period * 10_000, "{method}");
+        }
+    }
+}
+
+/// A heartbeat that failed is tried again in the next pass, not a period later, and the pass reports the failure.
+#[tokio::test]
+async fn a_failed_heartbeat_is_tried_again_in_the_next_pass() {
+    let (h, flaky) = Harness::flaky(|r| r.register(echo()).unwrap(), |_| {});
+    h.pass().await;
+    h.clock.advance_ms(10_000);
+    flaky.fail_next("heartbeat_worker", 1);
+    let id = h.start::<Script>(&json!(1)).await;
+    assert!(h.worker.run_once().await.is_err());
+    assert_eq!(last_seen(&h), T0);
+    assert_eq!(
+        h.run(id).await.status,
+        RunStatus::Completed,
+        "the rest of the pass still ran"
+    );
+    h.clock.advance_ms(1);
+    h.pass().await;
+    assert_eq!(last_seen(&h), T0 + 10_001);
+}
+
+/// The wait between passes ends at the next heartbeat, whatever the poll interval: an idle worker that polls once a
+/// minute is not taken for dead.
+#[tokio::test]
+async fn an_idle_worker_heartbeats_between_its_polls() {
+    let (h, flaky) = Harness::flaky(
+        |r| r.register(echo()).unwrap(),
+        |c| c.poll_interval_ms = 600_000,
+    );
+    run_for(&h, 30_500).await;
+    assert_eq!(last_seen(&h), T0 + 30_000);
+    assert_eq!(flaky.log().count("heartbeat_worker"), 4);
+    assert!(
+        flaky.log().count("claim") <= 6,
+        "a pass per heartbeat, no spinning: {}",
+        flaky.log().count("claim")
+    );
+}
+
+/// A heartbeat that keeps failing does not make the loop spin: it is tried again after the poll interval.
+#[tokio::test]
+async fn a_heartbeat_that_keeps_failing_does_not_make_the_loop_spin() {
+    let (h, flaky) = Harness::flaky(|r| r.register(echo()).unwrap(), |_| {});
+    flaky.clear_faults();
+    let arm = async { flaky.fail_next("heartbeat_worker", u32::MAX) };
+    // The startup heartbeat must succeed, so the faults are armed while the loop runs.
+    let ((), ()) = tokio::join!(run_for(&h, 30_500), async {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        arm.await;
+    });
+    let beats = flaky.log().count("heartbeat_worker");
+    assert!((20..=40).contains(&beats), "{beats}");
+}
+
+/// `run_once` executes inside the pass; while a long step runs there, the heartbeat goes on.
+#[tokio::test]
+async fn a_long_pass_heartbeats_while_its_runs_execute() {
+    let clock: Arc<Mutex<Option<Arc<crate::testkit::SimulatedClock>>>> = Arc::default();
+    let c = Arc::clone(&clock);
+    let (h, flaky) = Harness::flaky(
+        move |r| {
+            r.register(script(move |ctx, _input| {
+                let c = Arc::clone(&c);
+                Box::pin(async move {
+                    let v = ctx
+                        .step("s", &(), StepOptions::default(), |_st| {
+                            let clock = c.lock().unwrap().clone().unwrap();
+                            async move {
+                                crate::inject::Sleeper::sleep_ms(&*clock, 95_000).await;
+                                Ok::<_, AttemptError>(1u8)
+                            }
+                        })
+                        .await?;
+                    Ok(json!(v.unwrap()))
+                })
+            }))
+            .unwrap();
+        },
+        |_| {},
+    );
+    *clock.lock().unwrap() = Some(Arc::clone(&h.clock));
+    let id = h.start::<Script>(&json!(null)).await;
+    h.pass().await;
+    assert_eq!(h.run(id).await.status, RunStatus::Completed);
+    assert_eq!(h.clock.now_ms(), T0 + 95_000);
+    assert_eq!(last_seen(&h), T0 + 90_000);
+    assert_eq!(
+        flaky.log().count("heartbeat_worker"),
+        9,
+        "every 10 s of the 95 s"
+    );
+}
+
+/// A worker clock that was set back does not stop the heartbeat until it has caught up.
+#[tokio::test]
+async fn a_clock_set_back_does_not_stop_the_heartbeat() {
+    let h = Harness::new(|r| r.register(echo()).unwrap());
+    h.pass().await;
+    h.clock.advance_ms(1_000);
+    guard(&h.worker.inner.periodic).last_heartbeat_ms = Some(T0 + 3_600_000);
+    h.pass().await;
+    assert_eq!(last_seen(&h), T0 + 1_000);
+}
+
+/// A cancel that was accepted wins over the reclaim limit: the run ends `cancelled`, not `failed`.
+#[tokio::test]
+async fn a_cancelled_run_over_the_reclaim_limit_ends_cancelled() {
+    let h = Harness::with_config(|r| r.register(echo()).unwrap(), |c| c.max_reclaims = 1);
+    let id = h.start::<Script>(&json!(1)).await;
+    let zombie = WorkerId("zombie".into());
+    for n in 0..2 {
+        h.store
+            .claim(&zombie, &h.registry.keys(), 1, 1_000)
+            .await
+            .unwrap();
+        if n == 1 {
+            assert_eq!(
+                h.store.cancel_run(&id, "stop").await.unwrap(),
+                CancelOutcome::Requested
+            );
+        }
+        h.clock.advance_ms(1_000);
+    }
+    h.pass().await;
+    let r = h.run(id).await;
+    assert_eq!((r.status, r.reclaim_count), (RunStatus::Cancelled, 2));
+    assert_eq!(r.failure, None);
+}
+
+/// A child's input is measured in stored form, like every other payload.
+#[tokio::test]
+async fn a_child_input_is_measured_in_stored_form() {
+    // 22 bytes as printed, 18 as stored, so three of them are 70 and 58.
+    let input = json!(vec![1.234_567_890_123_456_8e17_f64; 3]);
+    assert_eq!(input.to_string().len(), 70);
+    assert_eq!(
+        crate::limits::normalized_json(input.clone())
+            .to_string()
+            .len(),
+        58
+    );
+    let h = Harness::with_config(
+        |r| {
+            r.register(script(move |ctx, n| {
+                let input = input.clone();
+                Box::pin(async move {
+                    if n == json!("parent") {
+                        ctx.enqueue_child::<Script>(
+                            "c",
+                            &input,
+                            crate::handles::ChildOptions::default(),
+                        )
+                        .await?;
+                    }
+                    Ok(json!(0))
+                })
+            }))
+            .unwrap();
+        },
+        |c| c.payload_max_bytes = 60,
+    );
+    let id = h.start::<Script>(&json!("parent")).await;
+    h.pass().await;
+    let r = h.run(id).await;
+    assert_eq!(r.status, RunStatus::Completed, "{:?}", r.failure);
+}

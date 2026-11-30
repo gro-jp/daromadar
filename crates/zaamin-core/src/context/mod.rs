@@ -488,23 +488,15 @@ impl WorkflowContext {
     /// §5.6). A signal fired only to stop closures at shutdown sets neither flag; the rest of the backoff is then
     /// slept out.
     async fn backoff(&mut self, ms: u64) -> Result<(), Interrupt> {
-        let until = self.deps.clock.now_ms().saturating_add(ms_i64(ms));
         let signal = self.signals.step_signal();
-        let woke_early = {
-            let sleep = self.deps.sleeper.sleep_ms(ms);
-            let fired = signal.cancelled();
-            matches!(
-                futures::future::select(sleep, std::pin::pin!(fired)).await,
-                futures::future::Either::Right(_)
-            )
-        };
-        if woke_early {
+        let sleeper = Arc::clone(&self.deps.sleeper);
+        let fired = signal.cancelled();
+        let sleep = sleeper.sleep_ms(ms);
+        if let futures::future::Either::Right(((), rest)) =
+            futures::future::select(sleep, std::pin::pin!(fired)).await
+        {
             self.check_cancelled()?;
-            let rest = until.saturating_sub(self.deps.clock.now_ms());
-            self.deps
-                .sleeper
-                .sleep_ms(u64::try_from(rest).unwrap_or(0))
-                .await;
+            rest.await;
         }
         self.check_cancelled()
     }
@@ -1172,7 +1164,7 @@ impl WorkflowContext {
         limits::validate_child_name(&self.run_id, name)?;
         let promise_name = child_promise_name(name);
         let workflow = WorkflowKey::new(workflow_name, version)?;
-        let input = input?;
+        let input = limits::normalized_json(input?);
         limits::check_payload("input", &input, self.payload_max())?;
         let child_id = RunId(self.new_id()?);
         let hashed = serde_json::json!({

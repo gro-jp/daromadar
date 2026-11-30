@@ -560,11 +560,19 @@ impl JournalStore for PgJournal {
             let result = with_tx!(self, "materialize_due_ticks", |tx| {
                 match schedules::take_due(&mut tx, &names, &seen).await {
                     Ok(None) => Ok(None),
-                    Ok(Some(rec)) => {
-                        taken = Some((rec.schedule_id, rec.next_tick_ms));
-                        schedules::materialize(&mut tx, &rec, current, ids)
-                            .await
-                            .map(Some)
+                    Ok(Some(due)) => {
+                        taken = Some((due.id, due.next_tick_ms));
+                        match due.schedule {
+                            Ok((rec, expr)) => {
+                                schedules::materialize(&mut tx, &rec, &expr, current, ids)
+                                    .await
+                                    .map(Some)
+                            }
+                            Err(e) => {
+                                let e = e.into_zaamin("materialize_due_ticks");
+                                Ok(Some(TickReport::unreadable(due.id, due.next_tick_ms, &e)))
+                            }
+                        }
                     }
                     Err(e) => Err(e),
                 }
@@ -572,7 +580,7 @@ impl JournalStore for PgJournal {
             let report = match (result, taken) {
                 (Ok(None), _) => break,
                 (Ok(Some(report)), _) => {
-                    fires += 1;
+                    fires += u32::from(!report.left_due);
                     report
                 }
                 // Rolled back: a run that is not the tick's has its key.

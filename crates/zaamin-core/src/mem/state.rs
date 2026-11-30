@@ -1355,7 +1355,7 @@ impl Tx<'_> {
         let run = lease.run_id;
         Self::require_kind(entry, EntryKind::Child)?;
         limits::check_entry_output(entry.output.as_ref())?;
-        req.validate(self.payload_max)?;
+        req.validate_child(&run, self.payload_max)?;
         self.check_locals(&run, locals, Some(entry.seq))?;
         if let Some(x) = self.same_entry(&run, entry)? {
             // A retry: the recorded child, whatever became of it; never a second one.

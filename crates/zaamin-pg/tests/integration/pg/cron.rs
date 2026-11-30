@@ -290,3 +290,52 @@ pg_test!(existing_runs_of_a_tick_are_checked, |env| {
         s.delete_schedule(&b).await.unwrap();
     }
 });
+
+// A schedule row that cannot be read (its expression, zone or policy does not parse, or its input is nested too deep:
+// an older or newer build, or direct SQL) is left due and reported; the schedules behind it fire, and it does not use
+// up the batch.
+pg_test!(unreadable_schedules_do_not_block_the_others, |env| {
+    let s = env.store.as_ref();
+    let mut ids = Vec::new();
+    for name in ["s1", "s2", "s3", "s4", "s5"] {
+        ids.push(s.upsert_schedule(spec(name)).await.unwrap());
+        // Distinct due times: s1 is the oldest.
+        env.advance(60_000).await;
+    }
+    let deep = format!("{}0{}", "[".repeat(300), "]".repeat(300));
+    for (id, set) in [
+        (ids[0], "cron_expr = 'every day'".to_owned()),
+        (ids[1], "time_zone = 'Mars/Olympus'".to_owned()),
+        (ids[2], format!("input = '{deep}'::jsonb")),
+    ] {
+        let sql = format!("UPDATE zaamin.schedules SET {set} WHERE schedule_id = $1");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id.0)
+            .execute(&env.owner)
+            .await
+            .unwrap();
+    }
+    let reports = s.materialize_due_ticks(&registered(), 1).await.unwrap();
+    let seen: Vec<(ScheduleId, bool, usize)> = reports
+        .iter()
+        .map(|r| (r.schedule_id, r.left_due, r.fired.len()))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (ids[0], true, 0),
+            (ids[1], true, 0),
+            (ids[2], true, 0),
+            (ids[3], false, 1),
+        ]
+    );
+    assert_eq!(reports[0].next_tick_ms, Some(START_MS + 60_000));
+    // They stay where they were; the rest goes on.
+    let reports = s.materialize_due_ticks(&registered(), 10).await.unwrap();
+    let fired: Vec<ScheduleId> = reports
+        .iter()
+        .filter(|r| !r.fired.is_empty())
+        .map(|r| r.schedule_id)
+        .collect();
+    assert_eq!(fired, vec![ids[4]]);
+});

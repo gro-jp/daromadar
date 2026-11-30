@@ -70,18 +70,19 @@ impl Inner {
         // Worker-clock time of the claim (taken before any store call): the renewal deadline counts from it.
         let claimed_at = self.deps.clock.now_ms();
         let store = &self.deps.store;
-        if claimed.reclaim_count > self.config.max_reclaims {
-            let f = RunFailure::engine("reclaim_limit", "the run's lease expired too many times");
-            log_finish("fail", &lease, store.fail(&lease, &[], f).await);
-            return;
-        }
         if claimed.cancel_requested {
-            // §5.6: the body is not replayed; finalize marks started at-most-once entries indeterminate.
+            // §5.6: the body is not replayed; finalize marks started at-most-once entries indeterminate. Before the
+            // reclaim limit: a cancel that was accepted ends the run `cancelled`.
             log_finish(
                 "finish_cancelled",
                 &lease,
                 store.finish_cancelled(&lease, &[]).await,
             );
+            return;
+        }
+        if claimed.reclaim_count > self.config.max_reclaims {
+            let f = RunFailure::engine("reclaim_limit", "the run's lease expired too many times");
+            log_finish("fail", &lease, store.fail(&lease, &[], f).await);
             return;
         }
         if claimed.unreadable {

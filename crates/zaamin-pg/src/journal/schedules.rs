@@ -1,6 +1,7 @@
 //! Cron schedules (spec 01 §12): upsert by name, enable/disable, delete, and tick materialization.
 
 use sqlx::Row;
+use sqlx::postgres::PgRow;
 use zaamin_core::cron::{
     CronExpr, FiredTick, ScheduleRecord, TickReport, plan_ticks, tick_idempotency_key,
 };
@@ -152,13 +153,28 @@ pub(crate) async fn list(tx: &mut Tx) -> Result<Vec<ScheduleRecord>, TxError> {
     rows.iter().map(rows::schedule_record).collect()
 }
 
+/// A due schedule that [`take_due`] locked.
+pub(crate) struct Due {
+    pub(crate) id: ScheduleId,
+    pub(crate) next_tick_ms: Option<i64>,
+    /// The record with its parsed expression; an error when the row cannot be read. That is this schedule's problem
+    /// only: the others go on (spec 01 §12).
+    pub(crate) schedule: Result<(ScheduleRecord, CronExpr), TxError>,
+}
+
+fn readable(row: &PgRow) -> Result<(ScheduleRecord, CronExpr), TxError> {
+    let rec = rows::schedule_record(row)?;
+    let expr = CronExpr::parse(&rec.spec.cron_expr, &rec.spec.time_zone)?;
+    Ok((rec, expr))
+}
+
 /// Locks and reads the oldest enabled schedule that is due by the store clock, whose workflow is in `names`, that no
 /// other transaction holds and that is not in `seen`.
 pub(crate) async fn take_due(
     tx: &mut Tx,
     names: &[String],
     seen: &[uuid::Uuid],
-) -> Result<Option<ScheduleRecord>, TxError> {
+) -> Result<Option<Due>, TxError> {
     let sql = format!(
         "SELECT {SCHEDULE_COLS} FROM zaamin.schedules WHERE enabled AND next_tick_ms <= zaamin.now_ms() \
          AND workflow_name = ANY($1) AND schedule_id <> ALL($2) \
@@ -169,7 +185,14 @@ pub(crate) async fn take_due(
         .bind(seen)
         .fetch_optional(tx.conn())
         .await?;
-    row.as_ref().map(rows::schedule_record).transpose()
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(Due {
+        id: ScheduleId(row.try_get("schedule_id")?),
+        next_tick_ms: row.try_get("next_tick_ms")?,
+        schedule: readable(&row),
+    }))
 }
 
 /// Up to `limit` due schedules, oldest tick first, that are left due because their workflow is not in `names`.
@@ -219,6 +242,7 @@ async fn is_tick_run(
 pub(crate) async fn materialize(
     tx: &mut Tx,
     rec: &ScheduleRecord,
+    expr: &CronExpr,
     current: &[WorkflowKey],
     ids: &dyn IdGen,
 ) -> Result<TickReport, TxError> {
@@ -232,10 +256,9 @@ pub(crate) async fn materialize(
         .find(|k| k.name == spec.workflow_name)
         .ok_or(corrupt("schedule_workflow"))?;
     let version = spec.workflow_version.unwrap_or(cur.version);
-    let expr = CronExpr::parse(&spec.cron_expr, &spec.time_zone)?;
     let now = store_now(tx).await?;
     let plan = plan_ticks(
-        &expr,
+        expr,
         next_tick,
         now,
         spec.misfire_policy,
