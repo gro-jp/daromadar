@@ -18,8 +18,14 @@ with `LISTEN`/`NOTIFY` on a dedicated connection; `migrate` and `check_schema` o
 - **Durability:** the guarantees G1–G11 of zaamin-core hold across process crashes, machine reboots and deploys.
 - **The database clock decides.** Leases and due times are compared with `zaamin.now_ms()` (`clock_timestamp()`
   in ms) inside each transaction, never with a worker's clock, so a slow or skewed worker cannot extend its lease.
+  The clock is read after the run row is locked, in a later statement, so a write or renewal that waited for the row
+  past the lease expiry is refused.
+- **`READ COMMITTED`, always.** Every journal transaction starts with `BEGIN ISOLATION LEVEL READ COMMITTED`,
+  whatever `default_transaction_isolation` is for your server, database, role or pool.
 - **Fenced writes.** Every worker write locks the run row (`SELECT … FOR UPDATE`) and checks status, lease epoch,
-  worker id and expiry before writing; a stale writer gets `LeaseLost` and changes nothing. The same row lock
+  the row's incarnation (from the sequence `zaamin.run_incarnation`, so a run id reused after retention is a new
+  row to the fence), worker id and expiry before writing; a stale writer gets `LeaseLost` (before any
+  other argument is checked) and changes nothing. The same row lock
   serializes promise resolution, lock hand-off, cancellation and parking, which is what makes wake-ups impossible to
   lose.
 - **Claims with `FOR UPDATE SKIP LOCKED`**, ordered by priority, due time and run id, in one short transaction.
@@ -49,7 +55,8 @@ CREATE DATABASE myapp OWNER myapp_owner;
 `hashtextextended('zaamin._migrations', 0)` for the whole pass, creates schema `zaamin` and `zaamin._migrations` if
 needed, refuses to touch a database that is ahead of the binary (`DatabaseAhead`), whose applied files changed
 (`ChecksumMismatch`) or that has a hole in its history (`Gap`), and applies each missing file in its own
-transaction. Running it twice applies nothing the second time. After every migration pass apply this grant rule
+transaction. Running it twice applies nothing the second time. Its connection is closed afterwards and never returns
+to the pool, so cancelling the `migrate` future releases the lock. After every migration pass apply this grant rule
 (it is idempotent; objects created by later migrations get their grants on the next pass):
 
 ```sql
@@ -169,7 +176,7 @@ zaamin-pg itself has nothing to configure beyond the pool you pass in and the pa
 | pool size | at least `max_concurrent_runs + 2` connections: each executing run holds a connection only while one of its statements runs, plus the claim and maintenance passes |
 | listener | `PgWakeSignal` opens **one extra connection** outside the pool (`application_name = zaamin-listener` unless your options set one) that executes nothing but `LISTEN zaamin_wake` |
 | out-of-band wake | `PgJournal::with_publisher(signal)` makes the store also call `signal.publish` after commits (for example a Valkey signal); PostgreSQL stays authoritative |
-| payload limit | `PgJournal::with_payload_max(bytes)` sets the limit for run inputs, promise values and run outputs (default 1 MiB); pass the worker's `payload_max_bytes` |
+| payload limit | `PgJournal::with_payload_max(bytes)` sets the limit for run and schedule inputs, promise values and rejections, and run outputs, measured in stored form (default 1 MiB); pass the worker's `payload_max_bytes` |
 | `lease_ms` | longer than any pause you expect in a worker (GC, swap, a laptop lid); renewals keep it alive |
 | retention | `WorkerConfig::retention_ms` deletes terminal runs (steps, promises and waiters cascade; children are detached) |
 
@@ -177,12 +184,12 @@ zaamin-pg itself has nothing to configure beyond the pool you pass in and the pa
 
 | object | contents |
 |---|---|
-| `zaamin.runs` | one row per run: status and wait kind, input and output JSONB, lease (epoch, worker, expiry), `next_wake_at_ms` (due time, lease expiry or deadline), counters, cancel flag, parent and schedule links |
+| `zaamin.runs` | one row per run: status and wait kind, input and output JSONB, lease (epoch, incarnation, worker, expiry), `next_wake_at_ms` (due time, lease expiry or deadline), counters, cancel flag, parent and schedule links |
 | `zaamin.steps` | the journal: `(run_id, seq)`, kind, name, input hash, state, output, failure, retry and wake times, writer epoch |
 | `zaamin.promises` | `(run_id, name)`, state, value, value digest, deadline, `settled_by` (`zaamin:deadline`, `zaamin:terminal`, `zaamin:child` or the resolver's label) |
 | `zaamin.locks`, `zaamin.lock_waiters` | key holders and FIFO waiters (`lock_waiter_order` sequence) |
 | `zaamin.schedules` | cron schedules with `next_tick_ms`, `last_tick_ms`, `skipped_ticks` |
-| `zaamin.workers` | heartbeats (`host`, `pid`, registered keys, `stopped_at_ms`) |
+| `zaamin.workers` | heartbeats (`host`, `pid`, registered keys, `stopped_at_ms`); the version sweep reads the registered keys of live rows |
 | `zaamin.timers` | a view: the timer entries of `zaamin.steps` with their run status |
 | `zaamin._migrations` | `(version, name, checksum, applied_at_ms)` |
 
@@ -196,6 +203,10 @@ SELECT seq, kind, name, state, attempt, failure FROM zaamin.steps
  WHERE run_id = '…' ORDER BY seq;                                               -- one run's journal
 SELECT lock_key, holder_run_id FROM zaamin.locks;                                -- who holds what
 ```
+
+Numbers in `JSONB` columns are in the form PostgreSQL gives back (`limits::normalize_json` in zaamin-core), so a
+replay reads exactly the value the first execution saw. A run whose input or labels cannot be decoded, which only a
+direct SQL write can cause, is failed with `input_decode` when it is claimed; it does not hold up other runs.
 
 Change rows only through the API (`RunAdmin`, `PromiseResolver`): the invariants live in the transactions.
 
@@ -215,7 +226,8 @@ DAROMADAR_IT_REQUIRED=1 cargo nextest run -p zaamin-pg --all-features --profile 
 cargo xtask it-clean        # drops leftover it_zaamin_pg_<pid>_<n> databases
 ```
 
-`ZAAMIN_IT_PG_URL` / `ZAAMIN_IT_REQUIRED` take precedence over the `DAROMADAR_IT_*` names. With no URL set the tests
+`ZAAMIN_IT_*` names (`…_PG_URL`, `…_PG_APP_URL`, `…_REQUIRED`, `…_KEEP`) take precedence over the `DAROMADAR_IT_*`
+names; `DAROMADAR_IT_PG_APP_URL` is not used when `ZAAMIN_IT_PG_URL` names another server. With no URL set the tests
 print `SKIP pg: … unset` and pass; with `…_REQUIRED=1` a missing URL fails them.
 
 The harness (`tests/support/mod.rs`, the reference copied by other adapters) gives every test its own database
@@ -227,11 +239,17 @@ What the integration tier covers:
 
 - `assert_journal_contract!` against `PgJournal` (every contract case, including the full worker scenarios);
 - migrations (fresh database, idempotent re-run, checksum mismatch, gap, database ahead, concurrent `migrate`,
-  nesting inside an outer advisory lock, `check_schema` as the app role) and the grant rule;
+  nesting inside an outer advisory lock, an aborted `migrate`, `check_schema` as the app role) and the grant rule;
+- a write and a renewal that wait for the run row across the lease expiry, and the lock hand-off with sessions that
+  default to `REPEATABLE READ`;
+- the number form of zaamin-core against the server's `JSONB`, and a claim batch with an unreadable row;
 - races on separate connections: concurrent claims have exactly one owner; concurrent cron materializers create
-  one run per tick; a resolve racing the deadline sweep gives one terminal settlement; a cancel racing a promise
-  park ends `cancelled` in both commit orders (forced with a row lock held by a third connection);
-- a lock-order stress test (8 tasks × 500 operations on 4 keys) and a 1,000-run claim fairness check;
+  one run per tick; schedules whose rows are locked do not hold up the others; a resolve racing the deadline sweep
+  gives one terminal settlement, before and after the deadline; a cancel racing a promise, timer, lock or retry park
+  ends `cancelled` in both commit orders (forced with a row lock held by a third connection);
+- a lock-order stress test (8 tasks × 1,500 operations on 4 keys, with cancelled waiters, takeovers and contended
+  promises) whose writes are checked from a history that triggers record as they happen (`pg/history.rs`), and a
+  1,000-run claim fairness check;
 - `kill -9` of a helper worker process inside a step: a second worker completes the run and the committed step is
   not re-run;
 - LISTEN/NOTIFY: hints only after commit, a gap after the listener's connection is killed, a wake whose NOTIFY was

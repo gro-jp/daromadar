@@ -19,14 +19,14 @@ use std::sync::Arc;
 use sqlx::PgPool;
 use zaamin_core::{
     AwaitOutcome, BlockReason, CancelOutcome, ClaimedRun, EnqueueOutcome, EnqueueRequest, IdGen,
-    JournalEntry, JournalStore, LeaseToken, LockOutcome, NewEntry, PromiseRecord,
+    JournalEntry, JournalStore, LeaseToken, LockOutcome, NewEntry, PromiseCreated, PromiseRecord,
     PromiseSettlement, Rejection, RenewOutcome, ResolveOutcome, RetryOutcome, RunFailure,
     RunFilter, RunId, RunRecord, ScheduleId, ScheduleRecord, ScheduleSpec, StartOutcome,
     StepFailure, TickReport, TimerOutcome, WakeSignal, WorkerId, WorkerInfo, WorkflowKey,
     ZaaminError, limits,
 };
 
-use crate::rows::{self, PROMISE_COLS, to_i64};
+use crate::rows::{self, PROMISE_COLS};
 use crate::tx::with_tx;
 use finalize::Terminal;
 
@@ -62,8 +62,8 @@ impl PgJournal {
         }
     }
 
-    /// Sets the largest serialized payload the store accepts (run inputs, promise values and run outputs), in
-    /// bytes. Use the worker's `WorkerConfig::payload_max_bytes` (daromadar: `[zaamin] payload_max`), so that
+    /// Sets the largest serialized payload the store accepts (run and schedule inputs, promise values and
+    /// rejections, run outputs; their stored form counts), in bytes. Use the worker's `WorkerConfig::payload_max_bytes` (daromadar: `[zaamin] payload_max`), so that
     /// the engine and the store apply the same limit.
     #[must_use]
     pub fn with_payload_max(mut self, max_bytes: u32) -> Self {
@@ -85,35 +85,26 @@ impl PgJournal {
         &self.pool
     }
 
-    fn fresh_run_id(&self) -> RunId {
-        RunId(self.ids.new_uuid())
+    /// The caller's run id (`generated = false`) or a fresh one from the `IdGen` (`generated = true`). Called once
+    /// per transaction attempt, so a retry after a collision uses a new id (agy M1 review Part 1 #4.1).
+    fn run_id_for(&self, req: &EnqueueRequest) -> (RunId, bool) {
+        match req.run_id {
+            Some(id) => (id, false),
+            None => (RunId(self.ids.new_uuid()), true),
+        }
     }
-}
-
-/// `lease_ms` as `BIGINT`.
-fn lease_ms(ms: u64) -> Result<i64, ZaaminError> {
-    to_i64("lease_ms", ms).map_err(|_| ZaaminError::InvalidConfig { field: "lease_ms" })
-}
-
-/// The external checks of `resolve_promise` / `reject_promise`: promise name rules (reserved `zaamin:` / `child:`
-/// prefixes included, like `PromiseResolver`) and the resolver label length.
-fn check_settlement_input(name: &str, by: &str) -> Result<(), ZaaminError> {
-    limits::validate_user_promise_name(name)?;
-    limits::validate_settled_by(by)
 }
 
 #[async_trait::async_trait]
 impl JournalStore for PgJournal {
     async fn enqueue(&self, req: EnqueueRequest) -> Result<EnqueueOutcome, ZaaminError> {
-        runs::validate_request(&req, self.payload_max)?;
-        let (id, generated) = match req.run_id {
-            Some(id) => (id, false),
-            None => (self.fresh_run_id(), true),
-        };
-        with_tx!(self, "enqueue", |tx| runs::enqueue_in_tx(
-            &mut tx, &req, id, generated
-        )
-        .await)
+        let req = req.normalized();
+        req.validate_external(self.payload_max)?;
+        with_tx!(self, "enqueue", |tx| {
+            // Drawn per attempt: a generated id that collided restarts the transaction with a new one.
+            let (id, generated) = self.run_id_for(&req);
+            runs::enqueue_in_tx(&mut tx, &req, id, generated).await
+        })
     }
 
     async fn get_run(&self, run_id: &RunId) -> Result<Option<RunRecord>, ZaaminError> {
@@ -154,6 +145,7 @@ impl JournalStore for PgJournal {
         &self,
         registered: &[WorkflowKey],
     ) -> Result<u64, ZaaminError> {
+        zaamin_core::validate_keys(registered)?;
         with_tx!(self, "requeue_version_missing", |tx| {
             runs::requeue_version_missing(&mut tx, registered).await
         })
@@ -166,9 +158,8 @@ impl JournalStore for PgJournal {
         value: serde_json::Value,
         by: &str,
     ) -> Result<ResolveOutcome, ZaaminError> {
-        check_settlement_input(name, by)?;
-        limits::check_payload("promise_value", &value, self.payload_max)?;
-        let s = PromiseSettlement::Resolved(value);
+        let s = PromiseSettlement::Resolved(value).normalized();
+        s.validate(name, by, self.payload_max)?;
         with_tx!(self, "resolve_promise", |tx| {
             promises::resolve(&mut tx, *run_id, name, &s, by).await
         })
@@ -181,12 +172,8 @@ impl JournalStore for PgJournal {
         rejection: Rejection,
         by: &str,
     ) -> Result<ResolveOutcome, ZaaminError> {
-        check_settlement_input(name, by)?;
-        limits::validate_failure_code(&rejection.code)?;
-        let s = PromiseSettlement::Rejected(Rejection {
-            message: limits::truncate_message(&rejection.message),
-            ..rejection
-        });
+        let s = PromiseSettlement::Rejected(rejection).normalized();
+        s.validate(name, by, self.payload_max)?;
         with_tx!(self, "reject_promise", |tx| {
             promises::resolve(&mut tx, *run_id, name, &s, by).await
         })
@@ -218,11 +205,13 @@ impl JournalStore for PgJournal {
         worker: &WorkerId,
         registered: &[WorkflowKey],
         max: u32,
-        lease_ms_: u64,
+        lease_ms: u64,
     ) -> Result<Vec<ClaimedRun>, ZaaminError> {
         worker.validate()?;
-        let ms = lease_ms(lease_ms_)?;
-        if max == 0 || registered.is_empty() {
+        zaamin_core::validate_keys(registered)?;
+        let ms = limits::validate_lease_ms(lease_ms)?;
+        // An empty `registered` still claims runs whose cancel was requested (spec 01 §10.3).
+        if max == 0 {
             return Ok(Vec::new());
         }
         with_tx!(self, "claim", |tx| runs::claim(
@@ -231,9 +220,9 @@ impl JournalStore for PgJournal {
         .await)
     }
 
-    async fn renew(&self, lease: &LeaseToken, lease_ms_: u64) -> Result<RenewOutcome, ZaaminError> {
-        let ms = lease_ms(lease_ms_)?;
-        with_tx!(self, "renew", |tx| runs::renew(&mut tx, lease, ms).await)
+    async fn renew(&self, lease: &LeaseToken, lease_ms: u64) -> Result<RenewOutcome, ZaaminError> {
+        with_tx!(self, "renew", |tx| runs::renew(&mut tx, lease, lease_ms)
+            .await)
     }
 
     async fn load_journal(&self, lease: &LeaseToken) -> Result<Vec<JournalEntry>, ZaaminError> {
@@ -288,10 +277,8 @@ impl JournalStore for PgJournal {
         entry: NewEntry,
         failure: Option<StepFailure>,
     ) -> Result<(), ZaaminError> {
-        if let Some(out) = &entry.output {
-            limits::check_storable("step_output", out)?;
-        }
         let failure = failure.map(StepFailure::storable);
+        let entry = entry.normalized();
         with_tx!(self, "record_step_result", |tx| {
             steps::record_result(&mut tx, lease, locals, &entry, failure.clone()).await
         })
@@ -350,7 +337,7 @@ impl JournalStore for PgJournal {
         locals: &[NewEntry],
         entry: NewEntry,
         deadline_at_ms: Option<i64>,
-    ) -> Result<Option<PromiseSettlement>, ZaaminError> {
+    ) -> Result<PromiseCreated, ZaaminError> {
         with_tx!(self, "promise_create", |tx| {
             promises::create(&mut tx, lease, locals, &entry, deadline_at_ms).await
         })
@@ -387,7 +374,6 @@ impl JournalStore for PgJournal {
         entry: NewEntry,
         key: &str,
     ) -> Result<LockOutcome, ZaaminError> {
-        limits::validate_lock_key(key)?;
         with_tx!(self, "lock_acquire", |tx| locks::acquire(
             &mut tx, lease, locals, &entry, key
         )
@@ -401,7 +387,6 @@ impl JournalStore for PgJournal {
         entry: NewEntry,
         key: &str,
     ) -> Result<(), ZaaminError> {
-        limits::validate_lock_key(key)?;
         with_tx!(self, "lock_release", |tx| locks::release(
             &mut tx, lease, locals, &entry, key
         )
@@ -415,13 +400,20 @@ impl JournalStore for PgJournal {
         entry: NewEntry,
         req: EnqueueRequest,
     ) -> Result<RunId, ZaaminError> {
-        runs::validate_request(&req, self.payload_max)?;
-        let (id, generated) = match req.run_id {
-            Some(id) => (id, false),
-            None => (self.fresh_run_id(), true),
-        };
+        let (entry, req) = (entry.normalized(), req.normalized());
         with_tx!(self, "enqueue_child", |tx| {
-            runs::enqueue_child(&mut tx, lease, locals, &entry, &req, id, generated).await
+            let (id, generated) = self.run_id_for(&req);
+            runs::enqueue_child(
+                &mut tx,
+                lease,
+                locals,
+                &entry,
+                &req,
+                self.payload_max,
+                id,
+                generated,
+            )
+            .await
         })
     }
 
@@ -431,10 +423,13 @@ impl JournalStore for PgJournal {
         locals: &[NewEntry],
         output: serde_json::Value,
     ) -> Result<(), ZaaminError> {
-        limits::check_payload("output", &output, self.payload_max)?;
-        let t = Terminal::Completed(output);
+        let t = Terminal::Completed(limits::normalized_json(output));
         with_tx!(self, "complete", |tx| finalize::finish(
-            &mut tx, lease, locals, &t
+            &mut tx,
+            lease,
+            locals,
+            &t,
+            self.payload_max
         )
         .await)
     }
@@ -447,7 +442,11 @@ impl JournalStore for PgJournal {
     ) -> Result<(), ZaaminError> {
         let t = Terminal::Failed(failure.storable());
         with_tx!(self, "fail", |tx| finalize::finish(
-            &mut tx, lease, locals, &t
+            &mut tx,
+            lease,
+            locals,
+            &t,
+            self.payload_max
         )
         .await)
     }
@@ -458,12 +457,19 @@ impl JournalStore for PgJournal {
         locals: &[NewEntry],
     ) -> Result<(), ZaaminError> {
         with_tx!(self, "finish_cancelled", |tx| {
-            finalize::finish(&mut tx, lease, locals, &Terminal::Cancelled).await
+            finalize::finish(
+                &mut tx,
+                lease,
+                locals,
+                &Terminal::Cancelled,
+                self.payload_max,
+            )
+            .await
         })
     }
 
     async fn block(&self, lease: &LeaseToken, reason: &BlockReason) -> Result<(), ZaaminError> {
-        with_tx!(self, "block", |tx| runs::block(&mut tx, lease, reason)
+        with_tx!(self, "block", |tx| finalize::block(&mut tx, lease, reason)
             .await)
     }
 
@@ -484,16 +490,21 @@ impl JournalStore for PgJournal {
     async fn mark_version_missing(
         &self,
         registered: &[WorkflowKey],
+        worker_ttl_ms: u64,
         limit: u32,
     ) -> Result<u64, ZaaminError> {
+        zaamin_core::validate_keys(registered)?;
+        let ttl = i64::try_from(worker_ttl_ms).unwrap_or(i64::MAX);
         with_tx!(self, "mark_version_missing", |tx| {
-            maintenance::mark_version_missing(&mut tx, registered, limit).await
+            maintenance::mark_version_missing(&mut tx, registered, ttl, limit).await
         })
     }
 
-    async fn next_due_at(&self) -> Result<Option<i64>, ZaaminError> {
-        with_tx!(self, "next_due_at", |tx| maintenance::next_due_at(&mut tx)
-            .await)
+    async fn next_due_at(&self, after_ms: Option<i64>) -> Result<Option<i64>, ZaaminError> {
+        with_tx!(self, "next_due_at", |tx| maintenance::next_due_at(
+            &mut tx, after_ms
+        )
+        .await)
     }
 
     async fn store_now_ms(&self) -> Result<i64, ZaaminError> {
@@ -501,12 +512,13 @@ impl JournalStore for PgJournal {
     }
 
     async fn upsert_schedule(&self, spec: ScheduleSpec) -> Result<ScheduleId, ZaaminError> {
-        spec.validate()?;
-        let new_id = ScheduleId(self.ids.new_uuid());
-        with_tx!(self, "upsert_schedule", |tx| schedules::upsert(
-            &mut tx, &spec, new_id
-        )
-        .await)
+        let spec = spec.normalized();
+        spec.validate_for(self.payload_max)?;
+        with_tx!(self, "upsert_schedule", |tx| {
+            // Drawn per attempt, like a run id: a collision restarts the transaction with a new one.
+            let new_id = ScheduleId(self.ids.new_uuid());
+            schedules::upsert(&mut tx, &spec, new_id).await
+        })
     }
 
     async fn set_schedule_enabled(
@@ -535,19 +547,50 @@ impl JournalStore for PgJournal {
         current: &[WorkflowKey],
         limit: u32,
     ) -> Result<Vec<TickReport>, ZaaminError> {
+        zaamin_core::validate_keys(current)?;
         let names: Vec<String> = current.iter().map(|k| k.name.clone()).collect();
-        let (due, left) = with_tx!(self, "materialize_due_ticks", |tx| {
-            schedules::due_candidates(&mut tx, &names, limit).await
-        })?;
-        let mut out = Vec::new();
-        for id in due {
+        // One transaction per schedule. Each takes the oldest due schedule that no other transaction holds and that
+        // this call has not handled yet, so a locked row never uses up the batch (spec 01 §12).
+        let mut out: Vec<TickReport> = Vec::new();
+        let mut seen: Vec<uuid::Uuid> = Vec::new();
+        let mut fires = 0;
+        while fires < limit {
             let ids: &dyn IdGen = &*self.ids;
-            let report = with_tx!(self, "materialize_due_ticks", |tx| {
-                schedules::materialize_one(&mut tx, id, current, ids).await
-            })?;
-            out.extend(report);
+            let mut taken: Option<(ScheduleId, Option<i64>)> = None;
+            let result = with_tx!(self, "materialize_due_ticks", |tx| {
+                match schedules::take_due(&mut tx, &names, &seen).await {
+                    Ok(None) => Ok(None),
+                    Ok(Some(rec)) => {
+                        taken = Some((rec.schedule_id, rec.next_tick_ms));
+                        schedules::materialize(&mut tx, &rec, current, ids)
+                            .await
+                            .map(Some)
+                    }
+                    Err(e) => Err(e),
+                }
+            });
+            let report = match (result, taken) {
+                (Ok(None), _) => break,
+                (Ok(Some(report)), _) => {
+                    fires += 1;
+                    report
+                }
+                // Rolled back: a run that is not the tick's has its key.
+                (Err(ZaaminError::IdempotencyConflict { existing }), Some((id, next))) => {
+                    TickReport::not_fired(id, next, Some(existing))
+                }
+                (Err(e), _) => return Err(e),
+            };
+            seen.push(report.schedule_id.0);
+            out.push(report);
         }
-        out.extend(left);
+        let left = with_tx!(self, "materialize_due_ticks", |tx| {
+            schedules::left_due(&mut tx, &names, limit).await
+        })?;
+        out.extend(
+            left.into_iter()
+                .map(|(id, next)| TickReport::not_fired(id, Some(next), None)),
+        );
         Ok(out)
     }
 
@@ -578,11 +621,13 @@ mod tests {
 
     #[test]
     fn input_checks() {
-        assert_eq!(lease_ms(30_000), Ok(30_000));
+        assert_eq!(limits::validate_lease_ms(30_000), Ok(30_000));
         assert_eq!(
-            lease_ms(u64::MAX),
+            limits::validate_lease_ms(u64::MAX),
             Err(ZaaminError::InvalidConfig { field: "lease_ms" })
         );
+        let check_settlement_input =
+            |name: &str, by: &str| PromiseSettlement::TimedOut.validate(name, by, 64);
         assert!(check_settlement_input("approval", "console:actor:1").is_ok());
         assert!(check_settlement_input("", "x").is_err());
         assert_eq!(

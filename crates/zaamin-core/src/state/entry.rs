@@ -62,9 +62,65 @@ pub fn validate_entry_transition(
     }
 }
 
+/// The entry argument of a kind-specific `LeaseToken` method (spec 01 §8): its kind must be `want` and, when
+/// `states` is not empty, its state one of `states`. Otherwise [`ZaaminError::InvalidEntryTransition`], in every
+/// store, checked after the fence.
+pub fn require_entry(
+    kind: EntryKind,
+    state: EntryState,
+    want: EntryKind,
+    states: &[EntryState],
+) -> Result<(), ZaaminError> {
+    if kind == want && (states.is_empty() || states.contains(&state)) {
+        Ok(())
+    } else {
+        Err(ZaaminError::InvalidEntryTransition)
+    }
+}
+
+/// The entry argument of `record_step_result`: a `step` or `step_amo` entry that is `completed` (without a
+/// failure) or `failed` (with one); otherwise [`ZaaminError::InvalidEntryTransition`].
+pub fn require_step_result(
+    kind: EntryKind,
+    state: EntryState,
+    has_failure: bool,
+) -> Result<(), ZaaminError> {
+    let ok = matches!(kind, EntryKind::Step | EntryKind::StepAmo)
+        && matches!(state, EntryState::Completed | EntryState::Failed)
+        && (state == EntryState::Failed) == has_failure;
+    if ok {
+        Ok(())
+    } else {
+        Err(ZaaminError::InvalidEntryTransition)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_arguments() {
+        use EntryKind as K;
+        use EntryState as S;
+        let iet = Err(ZaaminError::InvalidEntryTransition);
+        assert_eq!(require_entry(K::Timer, S::Waiting, K::Timer, &[]), Ok(()));
+        assert_eq!(require_entry(K::Step, S::Waiting, K::Timer, &[]), iet);
+        assert_eq!(
+            require_entry(K::StepAmo, S::Started, K::StepAmo, &[S::Started]),
+            Ok(())
+        );
+        assert_eq!(
+            require_entry(K::StepAmo, S::Completed, K::StepAmo, &[S::Started]),
+            iet
+        );
+        assert_eq!(require_step_result(K::Step, S::Completed, false), Ok(()));
+        assert_eq!(require_step_result(K::StepAmo, S::Failed, true), Ok(()));
+        assert_eq!(require_step_result(K::Step, S::Failed, false), iet);
+        assert_eq!(require_step_result(K::Step, S::Completed, true), iet);
+        assert_eq!(require_step_result(K::Step, S::RetryWait, false), iet);
+        assert_eq!(require_step_result(K::Timer, S::Completed, false), iet);
+    }
 
     /// Every allowed (kind, from, to) triple of spec 01 §7.4; everything else must be rejected.
     fn allowed() -> Vec<(EntryKind, Option<EntryState>, EntryState)> {

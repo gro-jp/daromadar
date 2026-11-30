@@ -74,7 +74,7 @@ pub fn child_promise_name(name: &str) -> String {
 /// Idempotency key of a child run: `child:{parent_run_id}:{name}` (spec 01 §5.7).
 #[must_use]
 pub fn child_idempotency_key(parent: &RunId, name: &str) -> String {
-    format!("child:{parent}:{name}")
+    format!("{}{parent}:{name}", crate::limits::CHILD_KEY_PREFIX)
 }
 
 /// The settlement of a parent's `child:{name}` promise when the child reaches the terminal `status` (spec 01

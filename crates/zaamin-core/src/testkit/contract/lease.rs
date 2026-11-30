@@ -187,6 +187,48 @@ pub async fn renew_extends_lease(env: &dyn ContractEnv) {
     fx.store.renew(&c.lease, 1_000).await.must("renew again");
 }
 
+/// A lease length up to `i64::MAX` ms saturates the expiry at `i64::MAX` in `claim` and `renew` instead of
+/// overflowing (agy M1 review Part 1 #5d: PostgreSQL's `BIGINT` sum used to fail); a longer one is refused.
+pub async fn huge_lease_ms_saturates(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    let id = fx.start(json!(1)).await;
+    let max = i64::MAX.unsigned_abs();
+    let too_long = ZaaminError::InvalidConfig { field: "lease_ms" };
+    for ms in [max + 1, u64::MAX] {
+        assert_err(
+            fx.store.claim(&worker(1), &registered(), 1, ms).await,
+            &too_long,
+            "claim with a lease longer than i64::MAX",
+        );
+    }
+    assert_eq!(fx.status(id).await, RunStatus::Queued);
+    let c = fx
+        .store
+        .claim(&worker(1), &registered(), 1, max)
+        .await
+        .must("claim");
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].lease_expires_at_ms, i64::MAX);
+    let r = fx.run(id).await;
+    assert_eq!(
+        (r.lease_expires_at_ms, r.next_wake_at_ms),
+        (Some(i64::MAX), Some(i64::MAX))
+    );
+    let out = fx.store.renew(&c[0].lease, max).await.must("renew");
+    assert_eq!(out.lease_expires_at_ms, i64::MAX);
+    assert_err(
+        fx.store.renew(&c[0].lease, max + 1).await,
+        &too_long,
+        "renew with a lease longer than i64::MAX",
+    );
+    let out = fx
+        .store
+        .renew(&c[0].lease, LEASE_MS)
+        .await
+        .must("renew back to a normal lease");
+    assert_eq!(out.lease_expires_at_ms, fx.now().await + 30_000);
+}
+
 /// `renew` reports a cancel request.
 pub async fn renew_reports_cancel(env: &dyn ContractEnv) {
     let fx = Fx::new(env);

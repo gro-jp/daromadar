@@ -218,6 +218,35 @@ impl WorkflowContext {
 
     // ---- shared machinery ----
 
+    /// The determinism check of the next operations the code is about to issue, without consuming a position. Called
+    /// before lock-misuse checks, so that code that no longer matches the journal blocks the run (G10) instead of
+    /// failing it and releasing its locks.
+    fn precheck(&self, ops: &[(EntryKind, &str, &serde_json::Value)]) -> Result<(), Interrupt> {
+        for (offset, (kind, name, input)) in (0_u32..).zip(ops) {
+            let requested = EntryFingerprint {
+                kind: *kind,
+                name: (*name).to_owned(),
+                input_hash: canon::digest(kind.as_str(), name, input),
+            };
+            self.replay
+                .check(self.run_id, offset, &requested)
+                .map_err(|v| Interrupt::Blocked(BlockReason::DeterminismViolation(v)))?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::precheck`] of an operation that journals a `now` first when `with_now` is set, then itself.
+    fn precheck_after_now(
+        &self,
+        with_now: bool,
+        kind: EntryKind,
+        name: &str,
+    ) -> Result<(), Interrupt> {
+        let null = serde_json::Value::Null;
+        let ops = [(EntryKind::Now, "", &null), (kind, name, &null)];
+        self.precheck(&ops[usize::from(!with_now)..])
+    }
+
     /// Allocates the next seq and applies the determinism check: returns `(seq, input_hash, recorded entry)`.
     fn begin(
         &mut self,
@@ -231,7 +260,7 @@ impl WorkflowContext {
             name: name.to_owned(),
             input_hash,
         };
-        match self.replay.next(self.run_id, requested) {
+        match self.replay.next(self.run_id, &requested) {
             Ok((seq, rec)) => Ok((seq, input_hash, rec)),
             Err(v) => Err(Interrupt::Blocked(BlockReason::DeterminismViolation(v))),
         }
@@ -305,8 +334,10 @@ impl WorkflowContext {
     /// Returns `Ok(Ok(v))` on success, `Ok(Err(failure))` on a terminal failure or exhausted retries, and
     /// `Err(Interrupt)` for engine control flow (retry park, cancel, lease loss, …). A panic or a timeout of an
     /// attempt is `Retryable { code: "panic" | "timeout" }`; an output that does not encode, contains U+0000 (which
-    /// no store can hold) or exceeds the payload limit is recorded as a terminal failure (`output_encode` /
-    /// `payload_too_large`). Failure codes and messages have U+0000 removed.
+    /// no store can hold), does not decode back into `T` (a NaN encodes as `null`) or exceeds the payload or nesting
+    /// limit is recorded as a terminal failure (`output_encode` / `payload_too_large` / `payload_too_deep`). Failure
+    /// codes are sanitized and messages have U+0000 removed. The value returned is the one decoded from the stored
+    /// form of the output ([`limits::normalize_json`]), live and on replay.
     ///
     /// The input is encoded when `step` is called, so the returned future does not borrow `input` (and is `Send`
     /// without `I: Sync`).
@@ -376,8 +407,7 @@ impl WorkflowContext {
                         }
                         // A run holding a lock never parks on a retry (spec 01 §5.1 step 6): wait inline.
                         let wait = u64::try_from(retry_at - now).unwrap_or(0);
-                        self.deps.sleeper.sleep_ms(wait).await;
-                        self.check_cancelled()?;
+                        self.backoff(wait).await?;
                     }
                     attempt = rec.attempt.saturating_add(1);
                 }
@@ -395,7 +425,7 @@ impl WorkflowContext {
             let err = match outcome {
                 AttemptOutcome::Done(Ok(v)) => {
                     return match self.encode_output(&v, attempt) {
-                        Ok(out) => {
+                        Ok((out, v)) => {
                             let e = entry(EntryState::Completed, Some(out), attempt - 1);
                             self.record_result(e, None).await?;
                             Ok(Ok(v))
@@ -444,13 +474,39 @@ impl WorkflowContext {
                     return Err(corrupt("retry_outcome"));
                 }
                 self.locals.clear();
-                self.deps.sleeper.sleep_ms(delay).await;
-                self.check_cancelled()?;
+                self.backoff(delay).await?;
                 attempt = attempt.saturating_add(1);
             } else {
                 return Err(self.park_retry(e, failure, retry_at).await);
             }
         }
+    }
+
+    /// Sleeps an inline retry backoff of `ms`, then checks the cancel and lease flags. A cancel request or lease
+    /// loss observed during the sleep (the renewal task fires the step signal) ends it at once, so a run that
+    /// holds a lock reaches `finish_cancelled` and hands the key on without waiting out a long backoff (spec 01
+    /// §5.6). A signal fired only to stop closures at shutdown sets neither flag; the rest of the backoff is then
+    /// slept out.
+    async fn backoff(&mut self, ms: u64) -> Result<(), Interrupt> {
+        let until = self.deps.clock.now_ms().saturating_add(ms_i64(ms));
+        let signal = self.signals.step_signal();
+        let woke_early = {
+            let sleep = self.deps.sleeper.sleep_ms(ms);
+            let fired = signal.cancelled();
+            matches!(
+                futures::future::select(sleep, std::pin::pin!(fired)).await,
+                futures::future::Either::Right(_)
+            )
+        };
+        if woke_early {
+            self.check_cancelled()?;
+            let rest = until.saturating_sub(self.deps.clock.now_ms());
+            self.deps
+                .sleeper
+                .sleep_ms(u64::try_from(rest).unwrap_or(0))
+                .await;
+        }
+        self.check_cancelled()
     }
 
     /// `record_step_result` with the buffered locals.
@@ -467,21 +523,28 @@ impl WorkflowContext {
         Ok(())
     }
 
-    /// Encodes a step result for the journal; an output that does not encode, contains U+0000 or exceeds the
-    /// payload limit is a step failure (`output_encode` / `payload_too_large`) rather than an engine error, so
-    /// that it is recorded and replayed like any other outcome.
-    fn encode_output<T: Serialize>(
+    /// Encodes a step result for the journal in stored form and decodes it again: the decoded value is what the
+    /// workflow observes live, so it equals what every replay decodes. An output that does not encode, cannot be
+    /// stored (U+0000, size, nesting) or does not decode into `T` is a step failure (`output_encode` /
+    /// `payload_too_large` / `payload_too_deep`) rather than an engine error, so that it is recorded and replayed
+    /// like any other outcome and never committed as a success.
+    fn encode_output<T: Serialize + DeserializeOwned>(
         &self,
         v: &T,
         attempts: u32,
-    ) -> Result<serde_json::Value, StepFailure> {
+    ) -> Result<(serde_json::Value, T), StepFailure> {
         encode("step_output", v)
-            .and_then(|out| {
-                limits::check_payload("step_output", &out, self.payload_max()).map(|()| out)
+            .and_then(|mut out| {
+                limits::normalize_json(&mut out);
+                limits::check_payload("step_output", &out, self.payload_max())?;
+                let decoded =
+                    T::deserialize(&out).map_err(|e| ZaaminError::codec("step_output", &e))?;
+                Ok((out, decoded))
             })
             .map_err(|e| StepFailure {
                 code: match e {
                     ZaaminError::PayloadTooLarge { .. } => "payload_too_large",
+                    ZaaminError::PayloadTooDeep { .. } => "payload_too_deep",
                     _ => "output_encode",
                 }
                 .to_owned(),
@@ -603,6 +666,12 @@ impl WorkflowContext {
             .await?
         {
             StartOutcome::Started => self.locals.clear(),
+            // The marker was written after the journal of this execution was loaded (an ambiguous commit of the
+            // same lease): its closure may have run, so only reconciliation is left.
+            StartOutcome::AlreadyStarted => {
+                self.locals.clear();
+                return self.reconcile_started(name, seq).await;
+            }
             StartOutcome::Cancelled => return Err(self.fenced_cancel()),
         }
 
@@ -613,24 +682,11 @@ impl WorkflowContext {
             AttemptOutcome::Done(Ok(v)) => Ok(v),
             AttemptOutcome::Done(Err(e)) => Err(failure_of(&e, 1)),
             AttemptOutcome::Panicked | AttemptOutcome::TimedOut => {
-                self.deps
-                    .store
-                    .mark_indeterminate(&self.lease, &self.locals, seq)
-                    .await?;
-                self.locals.clear();
-                // The marker's store time, so that live and replay observe the same value.
-                let journal = self.deps.store.load_journal(&self.lease).await?;
-                let started_at_ms = journal
-                    .iter()
-                    .find(|e| e.seq == seq)
-                    .and_then(|e| e.started_at_ms)
-                    .ok_or_else(|| corrupt("step_started_at"))?;
-                return indeterminate(started_at_ms);
+                return self.reconcile_started(name, seq).await;
             }
         };
-        let recorded = result.and_then(|v| self.encode_output(&v, 1).map(|out| (v, out)));
-        match recorded {
-            Ok((v, out)) => {
+        match result.and_then(|v| self.encode_output(&v, 1)) {
+            Ok((out, v)) => {
                 self.record_result(entry(EntryState::Completed, Some(out)), None)
                     .await?;
                 Ok(Ok(v))
@@ -643,11 +699,36 @@ impl WorkflowContext {
         }
     }
 
+    /// Marks the `started` entry at `seq` indeterminate and returns the outcome.
+    async fn reconcile_started<T>(
+        &mut self,
+        name: &str,
+        seq: u32,
+    ) -> Result<Result<T, StepError>, Interrupt> {
+        self.deps
+            .store
+            .mark_indeterminate(&self.lease, &self.locals, seq)
+            .await?;
+        self.locals.clear();
+        // The marker's store time, so that live and replay observe the same value.
+        let journal = self.deps.store.load_journal(&self.lease).await?;
+        let started_at_ms = journal
+            .iter()
+            .find(|e| e.seq == seq)
+            .and_then(|e| e.started_at_ms)
+            .ok_or_else(|| corrupt("step_started_at"))?;
+        Ok(Err(StepError::Indeterminate(StepIndeterminate {
+            step: name.to_owned(),
+            seq,
+            started_at_ms,
+        })))
+    }
+
     // ---- §5.2 named promises ----
 
     /// Creates the promise `(run_id, name)` if absent (kind `promise_create`, idempotent) and returns its handle.
     /// Deadlines only shrink. `Deadline::After` is resolved against a journaled `now` (one extra `now` entry); the
-    /// handle carries the deadline this call resolved.
+    /// handle carries the effective deadline (the minimum of all given for the name), journaled for replay.
     pub async fn promise<T: DeserializeOwned>(
         &mut self,
         name: &str,
@@ -667,8 +748,8 @@ impl WorkflowContext {
         let deadline_at = self.resolve_deadline(deadline)?;
         let (seq, input_hash, rec) =
             self.begin(EntryKind::PromiseCreate, name, &serde_json::Value::Null)?;
-        match rec.map(|r| r.state) {
-            Some(EntryState::Completed) => {}
+        let effective = match rec {
+            Some(r) if r.state == EntryState::Completed => r.wake_at_ms,
             Some(_) => return Err(corrupt("promise_create_state")),
             None => {
                 let e = NewEntry {
@@ -680,14 +761,16 @@ impl WorkflowContext {
                     output: None,
                     attempt: 0,
                 };
-                self.deps
+                let created = self
+                    .deps
                     .store
                     .promise_create(&self.lease, &self.locals, e, deadline_at)
                     .await?;
                 self.locals.clear();
+                created.deadline_at_ms
             }
-        }
-        Ok(PromiseHandle::new(self.run_id, name, deadline_at))
+        };
+        Ok(PromiseHandle::new(self.run_id, name, effective))
     }
 
     /// Awaits the promise (kind `promise_await`): creates it if absent, returns at once if settled, else parks the
@@ -712,6 +795,9 @@ impl WorkflowContext {
         name: &str,
         deadline: Deadline,
     ) -> Result<Settlement<T>, Interrupt> {
+        limits::validate_op_name("promise_name", name)?;
+        let after = matches!(deadline, Deadline::After(_));
+        self.precheck_after_now(after, EntryKind::PromiseAwait, name)?;
         self.require_no_locks()?;
         let deadline_at = self.resolve_deadline(deadline)?;
         let (seq, input_hash, rec) =
@@ -824,6 +910,7 @@ impl WorkflowContext {
         wake_at_ms: i64,
     ) -> Result<(), Interrupt> {
         limits::validate_op_name("timer_name", name)?;
+        self.precheck_after_now(duration_ms.is_some(), EntryKind::Timer, name)?;
         self.require_no_locks()?;
         let mut wake_at = match duration_ms {
             Some(d) => self.now_ms()?.saturating_add(ms_i64(d)),
@@ -938,6 +1025,7 @@ impl WorkflowContext {
 
     async fn lock_inner(&mut self, key: &str) -> Result<LockHandle, Interrupt> {
         limits::validate_lock_key(key)?;
+        self.precheck(&[(EntryKind::LockAcquire, key, &serde_json::json!(key))])?;
         check_lock_order(&self.held_locks, key)?;
         let (seq, input_hash, rec) =
             self.begin(EntryKind::LockAcquire, key, &serde_json::json!(key))?;
@@ -987,6 +1075,10 @@ impl WorkflowContext {
     }
 
     async fn unlock_inner(&mut self, key: &str) -> Result<(), Interrupt> {
+        // The handle's key is a public field; an invalid one cannot be held.
+        if limits::validate_lock_key(key).is_ok() {
+            self.precheck(&[(EntryKind::LockRelease, key, &serde_json::json!(key))])?;
+        }
         let Some(pos) = self.held_locks.iter().position(|k| k == key) else {
             return Err(Interrupt::Fatal(ZaaminError::LockNotHeld));
         };
@@ -1049,7 +1141,7 @@ impl WorkflowContext {
     // ---- §5.7 child runs ----
 
     /// Enqueues a child run of `W` under `(W::NAME, W::VERSION)` (kind `child`) with a journaled id (one `new_id`
-    /// entry) and idempotency key `child:{parent_run_id}:{name}`. The input hash covers
+    /// entry) and idempotency key `child:{parent_run_id}:{name}` (so a name has at most 213 bytes). The input hash covers
     /// `{"workflow": W::NAME, "version": W::VERSION, "input": input}`.
     pub fn enqueue_child<'a, W: Workflow>(
         &'a mut self,
@@ -1076,9 +1168,9 @@ impl WorkflowContext {
         input: Result<serde_json::Value, ZaaminError>,
         opts: ChildOptions,
     ) -> Result<RunId, Interrupt> {
-        limits::validate_op_name("child_name", name)?;
+        // Before any id is taken: the name, its promise and its idempotency key.
+        limits::validate_child_name(&self.run_id, name)?;
         let promise_name = child_promise_name(name);
-        limits::validate_op_name("child_name", &promise_name)?;
         let workflow = WorkflowKey::new(workflow_name, version)?;
         let input = input?;
         limits::check_payload("input", &input, self.payload_max())?;

@@ -7,33 +7,19 @@ use zaamin_core::state::{
     EnqueueDecision, ExistingRun, RunEvent, RunState, decide_enqueue_identity, run_transition,
 };
 use zaamin_core::{
-    BlockReason, ClaimedRun, EnqueueOutcome, EnqueueRequest, EntryKind, JournalEntry, LeaseToken,
-    NewEntry, RenewOutcome, RunFilter, RunId, RunRecord, RunStatus, ScheduleId, ScheduledTick,
-    WorkerId, WorkflowKey, ZaaminError, limits, run_input_digest,
+    ClaimedRun, EnqueueOutcome, EnqueueRequest, EntryKind, JournalEntry, LeaseToken, NewEntry,
+    RenewOutcome, RunFilter, RunId, RunRecord, RunStatus, ScheduleId, ScheduledTick, WorkerId,
+    WorkflowKey, ZaaminError, limits, run_input_digest,
 };
 
 use super::common::{
-    EntryExtra, RowLock, check_fence, fence, fence_and_locals, fence_shared, insert_entry,
-    lock_runs, read_fence_row, store_now,
+    EntryExtra, fence, fence_and_locals, fence_shared, insert_entry, lock_runs, prior_entry,
+    store_now,
 };
 use super::promises::expect_kind;
 use crate::error::TxError;
 use crate::rows::{self, ENTRY_COLS, RUN_COLS, from_i32, key_arrays, to_i32};
 use crate::tx::Tx;
-
-/// Checks the external limits of an enqueue request (spec 01 §3, §8): names, the input size against
-/// `payload_max`, and no U+0000 in the input or the labels.
-pub(crate) fn validate_request(req: &EnqueueRequest, payload_max: u32) -> Result<(), ZaaminError> {
-    req.workflow.validate()?;
-    if let Some(id) = &req.run_id {
-        id.validate()?;
-    }
-    if let Some(k) = &req.idempotency_key {
-        limits::validate_idempotency_key(k)?;
-    }
-    limits::check_payload("input", &req.input, payload_max)?;
-    limits::check_storable("labels", &req.labels)
-}
 
 /// The insert-or-identify statements of spec 01 §10.9 inside an open transaction. `run_id` is the caller's id
 /// (`generated = false`) or a fresh one from the store's `IdGen` (`generated = true`, then only the key is
@@ -120,28 +106,39 @@ pub(crate) async fn enqueue_in_tx(
     }
 }
 
-/// Fenced `enqueue_child`: the `child` entry and the child run in one transaction.
+/// Fenced `enqueue_child`: the `child` entry (output: the child's id) and the child run in one transaction; an entry
+/// recorded before answers its child. The entry kind and the request
+/// are checked after the fence.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn enqueue_child(
     tx: &mut Tx,
     lease: &LeaseToken,
     locals: &[NewEntry],
     entry: &NewEntry,
     req: &EnqueueRequest,
+    payload_max: u32,
     child_id: RunId,
     generated: bool,
 ) -> Result<RunId, TxError> {
-    expect_kind(entry, EntryKind::Child)?;
-    let f = fence_and_locals(tx, lease, locals).await?;
+    let args = expect_kind(entry, EntryKind::Child)
+        .and_then(|()| limits::check_entry_output(entry.output.as_ref()))
+        .and_then(|()| req.validate(payload_max));
+    let f = fence_and_locals(tx, lease, locals, args).await?;
+    if let Some(x) = prior_entry(tx, lease.run_id, entry).await? {
+        // A retry: the recorded child, whatever became of it; never a second one.
+        return Ok(entry.recorded_child(&x, req)?);
+    }
+    let child = enqueue_in_tx(tx, req, child_id, generated).await?.run_id();
     insert_entry(
         tx,
         lease.run_id,
         lease.epoch,
         f.now,
-        entry,
+        &entry.with_child_id(child)?,
         &EntryExtra::default(),
     )
     .await?;
-    Ok(enqueue_in_tx(tx, req, child_id, generated).await?.run_id())
+    Ok(child)
 }
 
 /// `get_run`.
@@ -238,28 +235,10 @@ pub(crate) async fn requeue_version_missing(
     Ok(ids.len() as u64)
 }
 
-/// Fenced `block`: `nondeterministic` with `block_detail`; locks are kept.
-pub(crate) async fn block(
-    tx: &mut Tx,
-    lease: &LeaseToken,
-    reason: &BlockReason,
-) -> Result<(), TxError> {
-    let f = fence(tx, lease).await?;
-    let detail = rows::to_json("block_detail", reason)?;
-    sqlx::query(
-        "UPDATE zaamin.runs SET status = 'nondeterministic', block_detail = $2, wait_kind = NULL, wait_ref = NULL, \
-         next_wake_at_ms = NULL, lease_worker_id = NULL, lease_expires_at_ms = NULL, updated_at_ms = $3 \
-         WHERE run_id = $1",
-    )
-    .bind(lease.run_id.0)
-    .bind(detail)
-    .bind(f.now)
-    .execute(tx.conn())
-    .await?;
-    Ok(())
-}
-
-/// `claim` (spec 01 §10.3), with the extra `ClaimedRun` columns; results in claim order.
+/// `claim` (spec 01 §10.3), with the extra `ClaimedRun` columns; results in claim order. The input and labels are
+/// read as text and parsed per row: a row that does not parse is claimed `unreadable` instead of failing (and
+/// rolling back) the whole batch. A run whose cancel was
+/// requested is claimed whatever its version: the worker finalizes it without a handler (§9.2 step 2).
 pub(crate) async fn claim(
     tx: &mut Tx,
     worker: &WorkerId,
@@ -269,14 +248,18 @@ pub(crate) async fn claim(
 ) -> Result<Vec<ClaimedRun>, TxError> {
     let (names, versions) = key_arrays(registered)?;
     let rows = sqlx::query(
-        "WITH now AS (SELECT zaamin.now_ms() AS ms), \
+        "WITH now AS ( \
+           SELECT n.ms, LEAST(n.ms::numeric + $5, 9223372036854775807)::bigint AS lease_until \
+           FROM (SELECT zaamin.now_ms() AS ms) n \
+         ), \
          due AS ( \
            SELECT r.run_id, r.next_wake_at_ms AS due_at \
            FROM zaamin.runs r, now \
            WHERE r.next_wake_at_ms IS NOT NULL \
              AND r.next_wake_at_ms <= now.ms \
              AND r.status IN ('queued','waiting','running') \
-             AND (r.workflow_name, r.workflow_version) IN (SELECT * FROM unnest($1::text[], $2::int[])) \
+             AND ((r.workflow_name, r.workflow_version) IN (SELECT * FROM unnest($1::text[], $2::int[])) \
+                  OR r.cancel_requested_at_ms IS NOT NULL) \
            ORDER BY r.priority DESC, r.next_wake_at_ms ASC, r.run_id ASC \
            LIMIT $3 \
            FOR UPDATE OF r SKIP LOCKED \
@@ -287,17 +270,17 @@ pub(crate) async fn claim(
              claim_count         = r.claim_count + 1, \
              lease_epoch         = r.lease_epoch + 1, \
              lease_worker_id     = $4, \
-             lease_expires_at_ms = now.ms + $5, \
-             next_wake_at_ms     = now.ms + $5, \
+             lease_expires_at_ms = now.lease_until, \
+             next_wake_at_ms     = now.lease_until, \
              wait_kind           = NULL, \
              wait_ref            = NULL, \
              started_at_ms       = COALESCE(r.started_at_ms, now.ms), \
              updated_at_ms       = now.ms \
          FROM due, now \
          WHERE r.run_id = due.run_id \
-         RETURNING r.run_id, r.workflow_name, r.workflow_version, r.input, r.lease_epoch, \
+         RETURNING r.run_id, r.workflow_name, r.workflow_version, r.input::text AS input, r.lease_epoch, r.incarnation, \
                    r.lease_expires_at_ms, r.reclaim_count, (r.cancel_requested_at_ms IS NOT NULL) AS cancel_requested, \
-                   now.ms AS db_now_ms, r.claim_count, r.labels, r.schedule_id, r.scheduled_for_ms, \
+                   now.ms AS db_now_ms, r.claim_count, r.labels::text AS labels, r.schedule_id, r.scheduled_for_ms, \
                    r.priority, due.due_at",
     )
     .bind(&names)
@@ -322,6 +305,12 @@ pub(crate) async fn claim(
         };
         let priority: i16 = r.try_get("priority")?;
         let due_at: i64 = r.try_get("due_at")?;
+        let input = serde_json::from_str(&r.try_get::<String, _>("input")?);
+        let labels = serde_json::from_str(&r.try_get::<String, _>("labels")?);
+        let unreadable = input.is_err() || labels.is_err();
+        if unreadable {
+            tracing::warn!(run_id = %run_id, "zaamin claimed a run whose stored input or labels do not decode");
+        }
         out.push((
             (std::cmp::Reverse(priority), due_at, run_id),
             ClaimedRun {
@@ -329,18 +318,20 @@ pub(crate) async fn claim(
                     run_id,
                     worker_id: worker.clone(),
                     epoch: r.try_get("lease_epoch")?,
+                    incarnation: r.try_get("incarnation")?,
                 },
                 workflow: WorkflowKey {
                     name: r.try_get("workflow_name")?,
                     version: from_i32("workflow_version", r.try_get("workflow_version")?)?,
                 },
-                input: r.try_get("input")?,
+                input: input.unwrap_or_default(),
+                unreadable,
                 lease_expires_at_ms: r.try_get("lease_expires_at_ms")?,
                 db_now_ms: r.try_get("db_now_ms")?,
                 reclaim_count: from_i32("reclaim_count", r.try_get("reclaim_count")?)?,
                 cancel_requested: r.try_get("cancel_requested")?,
                 claim_count: from_i32("claim_count", r.try_get("claim_count")?)?,
-                labels: r.try_get("labels")?,
+                labels: labels.unwrap_or_else(|_| serde_json::json!({})),
                 schedule,
             },
         ));
@@ -349,42 +340,29 @@ pub(crate) async fn claim(
     Ok(out.into_iter().map(|(_, c)| c).collect())
 }
 
-/// The `LeaseLost` reason of a lease whose single-statement write matched no row.
-async fn lost_reason(tx: &mut Tx, lease: &LeaseToken) -> Result<ZaaminError, TxError> {
-    let (row, _, now) = read_fence_row(tx, lease.run_id, RowLock::None).await?;
-    let reason = check_fence(row.as_ref(), lease, now)
-        .err()
-        .unwrap_or(zaamin_core::LeaseLostReason::Expired);
-    Ok(ZaaminError::LeaseLost { reason })
-}
-
-/// Fenced `renew` (one statement; a miss reads the row for the reason).
+/// Fenced `renew`: the fence (row lock first, then the store clock, spec 01 §10.3), then the new expiry
+/// `now + lease_ms`, saturating at `i64::MAX` like `MemJournal`. A `lease_ms` above `i64::MAX` is refused after
+/// the fence.
 pub(crate) async fn renew(
     tx: &mut Tx,
     lease: &LeaseToken,
-    lease_ms: i64,
+    lease_ms: u64,
 ) -> Result<RenewOutcome, TxError> {
-    let row = sqlx::query(
-        "WITH n AS (SELECT zaamin.now_ms() AS ms) \
-         UPDATE zaamin.runs SET lease_expires_at_ms = n.ms + $4, next_wake_at_ms = n.ms + $4, updated_at_ms = n.ms \
-         FROM n \
-         WHERE run_id = $1 AND status = 'running' AND lease_epoch = $2 AND lease_worker_id = $3 \
-           AND lease_expires_at_ms > n.ms \
-         RETURNING lease_expires_at_ms, (cancel_requested_at_ms IS NOT NULL) AS cancel_requested",
+    let f = fence(tx, lease).await?;
+    let until = f.now.saturating_add(limits::validate_lease_ms(lease_ms)?);
+    sqlx::query(
+        "UPDATE zaamin.runs SET lease_expires_at_ms = $2, next_wake_at_ms = $2, updated_at_ms = $3 \
+         WHERE run_id = $1",
     )
     .bind(lease.run_id.0)
-    .bind(lease.epoch)
-    .bind(lease.worker_id.as_str())
-    .bind(lease_ms)
-    .fetch_optional(tx.conn())
+    .bind(until)
+    .bind(f.now)
+    .execute(tx.conn())
     .await?;
-    match row {
-        Some(r) => Ok(RenewOutcome {
-            lease_expires_at_ms: r.try_get("lease_expires_at_ms")?,
-            cancel_requested: r.try_get("cancel_requested")?,
-        }),
-        None => Err(lost_reason(tx, lease).await?.into()),
-    }
+    Ok(RenewOutcome {
+        lease_expires_at_ms: until,
+        cancel_requested: f.cancel_requested,
+    })
 }
 
 /// Fenced `release_lease` (graceful shutdown): `queued`, claimable now.
@@ -402,15 +380,17 @@ pub(crate) async fn release_lease(tx: &mut Tx, lease: &LeaseToken) -> Result<(),
     Ok(())
 }
 
-/// `expire_worker_leases` (spec 01 §9.5): expiry and due time set to now, epoch unchanged.
+/// `expire_worker_leases` (spec 01 §9.5): expiry and due time set to now (one clock read, so the run is due when
+/// its lease ends), epoch unchanged, a hint per run.
 pub(crate) async fn expire_worker_leases(
     tx: &mut Tx,
     workers: &[WorkerId],
 ) -> Result<u64, TxError> {
     let ids: Vec<&str> = workers.iter().map(WorkerId::as_str).collect();
     let runs: Vec<uuid::Uuid> = sqlx::query_scalar(
-        "UPDATE zaamin.runs SET lease_expires_at_ms = zaamin.now_ms(), next_wake_at_ms = zaamin.now_ms(), \
-         updated_at_ms = zaamin.now_ms() WHERE status = 'running' AND lease_worker_id = ANY($1) RETURNING run_id",
+        "WITH n AS (SELECT zaamin.now_ms() AS ms) \
+         UPDATE zaamin.runs SET lease_expires_at_ms = n.ms, next_wake_at_ms = n.ms, updated_at_ms = n.ms \
+         FROM n WHERE status = 'running' AND lease_worker_id = ANY($1) RETURNING run_id",
     )
     .bind(&ids)
     .fetch_all(tx.conn())

@@ -1,0 +1,37 @@
+CODE REVIEW REQUEST: milestone M1 of "daromadar" — the zaamin durable-execution engine (zaamin-core + zaamin-pg)
+
+WHAT THIS IS
+daromadar is a self-hosted personal AI agent in Rust (MIT OR Apache-2.0), https://github.com/gro-jp/daromadar.
+zaamin is its standalone durable-execution engine (like a small Temporal/Restate on PostgreSQL): workflows made of
+journaled steps that survive crashes, named durable promises for human approvals, timers, keyed locks, cancellation,
+child runs and cron. Everything daromadar does later (agent runs, approvals that wait for days, schedules) rests on
+this engine being correct under crashes and concurrency, so this review decides what must be fixed before merging.
+
+WHERE (treat as READ-ONLY; change nothing)
+  Worktree: /Volumes/data/wt/m1-zaamin   branch: m1-zaamin (one commit on top of main)
+  See the change: `git -C /Volumes/data/wt/m1-zaamin diff main --stat` / `git -C /Volumes/data/wt/m1-zaamin diff main -- <path>`
+  Spec: /Volumes/data/wt/m1-zaamin/specs/01-ZAAMIN-DURABLE-ENGINE.md (whole; normative), exit criteria in
+  specs/11-BUILD-PLAN-AND-QUALITY-GATES.md §3.3. CLAUDE.md has the project rules.
+  Code: crates/zaamin-core/src/** (context, worker, mem, state, cron, store.rs, wake.rs, admin.rs, retry.rs, testkit),
+  crates/zaamin-pg/src/** (journal, migrate.rs, tx.rs, wake.rs, rows.rs) and crates/zaamin-pg/tests/**.
+
+RULES
+- Do not modify, create or delete anything in the worktree or the main checkout. Write only your answer file.
+- You may build and run tests ONLY with a private target dir, e.g.
+  `CARGO_TARGET_DIR=<your answer dir>/target cargo nextest run -p zaamin-core -p zaamin-pg --lib --manifest-path /Volumes/data/wt/m1-zaamin/Cargo.toml --locked`
+  A PostgreSQL 18 test server runs at 127.0.0.1:55432 (user postgres, trust auth); integration tests:
+  `DAROMADAR_IT_PG_URL=postgres://postgres@127.0.0.1:55432/postgres DAROMADAR_IT_REQUIRED=1 CARGO_TARGET_DIR=<your dir>/target cargo nextest run -p zaamin-pg --all-features --test integration --profile integration --manifest-path /Volumes/data/wt/m1-zaamin/Cargo.toml --locked`
+  (they create and drop their own `it_*` databases). The machine is loaded by unrelated work; ignore timing.
+- Do not start agent sessions with other CLIs.
+
+WHAT TO RETURN (Markdown, under about 3,000 words; no praise)
+Part 1 — Defects, blockers and majors only: file:line, the bug, a concrete failing interleaving or input, and the fix.
+  Priorities: (1) guarantees of spec 01 §2 — a committed step re-run, an at-most-once step run twice, a lost wake-up,
+  a promise settled twice or never, a lock leaked or granted out of FIFO order, cancellation lost or applied to work
+  already committed; (2) fencing: any mutating SQL without the lease/epoch predicate, use of the worker clock where the
+  database clock is required; (3) SQL correctness on PostgreSQL 16+ (isolation assumptions, SKIP LOCKED use, deadlock
+  potential, index/constraint mistakes, migration idempotence); (4) MemJournal vs PgJournal semantic divergence
+  (the contract macro is supposed to catch it — find cases it misses); (5) cron materialization (DST, misfire,
+  catch-up, double materialization); (6) tests that pass vacuously.
+Part 2 — Spec conformance gaps that matter.
+Part 3 — Verdict: merge as is / merge after listed fixes / do not merge — one line.

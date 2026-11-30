@@ -413,6 +413,60 @@ pub async fn amo_marker_without_result_becomes_indeterminate(env: &dyn ContractE
     );
 }
 
+/// Only the call that inserts the start marker may invoke the closure: a second identical start, by the same
+/// lease or after a reclaim with the marker still `started`, answers `AlreadyStarted`, changes nothing, and the
+/// entry is reconciled to `indeterminate` (codex M1 review Part 1 #3, G3).
+pub async fn amo_second_start_never_invokes(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    let (id, lease) = fx.running(json!(1)).await;
+    let marker = amo(1, "pay", EntryState::Started, None);
+    let l = [local(0, EntryKind::Now, json!(7))];
+    let start = |lease| fx.store.record_step_started(lease, &l, marker.clone());
+    assert_eq!(start(&lease).await.must("marker"), StartOutcome::Started);
+    let written = fx.journal(id).await;
+    fx.advance(10).await;
+    assert_eq!(
+        start(&lease).await.must("again"),
+        StartOutcome::AlreadyStarted
+    );
+    assert_eq!(fx.journal(id).await, written);
+    let lease2 = fx.reclaim(id, 2).await;
+    assert_eq!(
+        start(&lease2).await.must("reclaimed"),
+        StartOutcome::AlreadyStarted
+    );
+    assert_eq!(fx.journal(id).await, written, "the marker is unchanged");
+    fx.store
+        .mark_indeterminate(&lease2, &[], 1)
+        .await
+        .must("reconcile");
+    assert_eq!(fx.entry(id, 1).await.state, EntryState::Indeterminate);
+}
+
+/// Repeating a `failed` result with another failure is a conflict, not an idempotent retry (agy M1 review Part 1
+/// #5b).
+pub async fn step_failure_retry_must_match(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    let (id, lease) = fx.running(json!(1)).await;
+    let failure = |code: &str| {
+        Some(StepFailure {
+            code: code.to_owned(),
+            message: "m".to_owned(),
+            attempts: 1,
+        })
+    };
+    let failed = || step(0, "s", EntryState::Failed, None);
+    let record = |f| fx.store.record_step_result(&lease, &[], failed(), f);
+    record(failure("first")).await.must("failed");
+    record(failure("first")).await.must("identical retry");
+    assert_err(
+        record(failure("second")).await,
+        &ZaaminError::JournalConflict { seq: 0 },
+        "another failure",
+    );
+    assert_eq!(fx.entry(id, 0).await.failure, failure("first"));
+}
+
 /// The marker is written only under a valid lease.
 pub async fn amo_marker_requires_valid_lease(env: &dyn ContractEnv) {
     let fx = Fx::new(env);

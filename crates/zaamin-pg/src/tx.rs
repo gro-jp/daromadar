@@ -10,6 +10,9 @@ use crate::error::{commit_error, db_error};
 /// The NOTIFY channel (spec 01 §10.8).
 pub(crate) const CHANNEL: &str = "zaamin_wake";
 
+/// The statement every journal transaction starts with.
+pub(crate) const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+
 /// An open transaction plus the hints its writes produced.
 pub(crate) struct Tx {
     inner: Transaction<'static, Postgres>,
@@ -17,9 +20,12 @@ pub(crate) struct Tx {
 }
 
 impl Tx {
-    /// `BEGIN` (PostgreSQL's default isolation, `READ COMMITTED`).
+    /// `BEGIN ISOLATION LEVEL READ COMMITTED`. The level is explicit: the journal's lock-then-read steps rely on
+    /// each statement seeing rows committed before its locks were granted (spec 01 §10.2), so a role, database or
+    /// server default of `REPEATABLE READ` or `SERIALIZABLE` must not reach these transactions (codex M1 review
+    /// Part 1 #4).
     pub(crate) async fn begin(pool: &PgPool, op: &'static str) -> Result<Self, ZaaminError> {
-        let inner = pool.begin().await.map_err(|e| db_error(op, &e))?;
+        let inner = pool.begin_with(BEGIN).await.map_err(|e| db_error(op, &e))?;
         Ok(Self {
             inner,
             hints: Vec::new(),

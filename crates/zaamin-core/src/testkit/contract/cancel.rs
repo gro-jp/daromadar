@@ -125,8 +125,9 @@ fn kid(n: u128) -> RunId {
     ))
 }
 
-/// A parent's terminal transition requests cancel of its `cancel_with_parent` children: queued/waiting ones are
-/// requeued with the flag, running ones see it at renewal, blocked ones are finalized; others are untouched.
+/// A parent's terminal transition cancels its `cancel_with_parent` children: queued, waiting and blocked ones are
+/// finalized `cancelled` in the same transaction, running ones get the flag and see it at renewal; others are
+/// untouched (spec 01 §7.1, §10.7).
 pub async fn cancel_cascades_to_children(env: &dyn ContractEnv) {
     let fx = Fx::new(env);
     let (p, lp) = fx.running(json!("parent")).await;
@@ -197,12 +198,18 @@ pub async fn cancel_cascades_to_children(env: &dyn ContractEnv) {
     for id in [kid(0), waiting] {
         let r = fx.run(id).await;
         assert_eq!(
-            (r.status, r.next_wake_at_ms),
-            (RunStatus::Queued, Some(now))
+            (r.status, r.next_wake_at_ms, r.finished_at_ms),
+            (RunStatus::Cancelled, None, Some(now))
         );
         assert_eq!(r.cancel_requested_at_ms, Some(now));
+        assert_eq!(r.cancel_reason.as_deref(), Some("parent_terminal"));
         assert_eq!(r.wait_kind, None);
     }
+    assert_eq!(
+        fx.promise(waiting, "p").await.state,
+        PromiseState::Cancelled,
+        "the child's own finalize list ran"
+    );
     let r = fx.run(running).await;
     assert_eq!(r.status, RunStatus::Running);
     assert!(r.cancel_requested_at_ms.is_some());
@@ -221,15 +228,84 @@ pub async fn cancel_cascades_to_children(env: &dyn ContractEnv) {
         (r.status, r.cancel_requested_at_ms),
         (RunStatus::Queued, None)
     );
-    // The requeued children are claimed with the cancel flag.
-    let claimed = fx.claim_max(3, 10).await;
-    let flagged: Vec<_> = claimed
+    // Only the detached child is left to claim.
+    let claimed: Vec<_> = fx
+        .claim_max(3, 10)
+        .await
         .iter()
-        .filter(|c| c.cancel_requested)
-        .map(|c| c.lease.run_id)
+        .map(|c| (c.lease.run_id, c.cancel_requested))
         .collect();
-    assert_eq!(flagged.len(), 2);
-    assert!(flagged.contains(&kid(0)) && flagged.contains(&waiting));
+    assert_eq!(claimed, vec![(kid(4), false)]);
+}
+
+/// A `cancel_with_parent` child parked as the first waiter of a key is finalized with its parent and loses its
+/// waiter row in the same transaction, so the key goes to the next waiter in FIFO order, never to the cancelled
+/// child (agy M1 review Part 1 #1).
+pub async fn parent_terminal_child_lock_waiter_removed(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    let (holder, lh) = fx.running(json!("holder")).await;
+    assert_eq!(
+        fx.store
+            .lock_acquire(&lh, &[], acquire(0, "k"), "k")
+            .await
+            .must("holder locks"),
+        LockOutcome::Granted
+    );
+    let (p, lp) = fx.running(json!("parent")).await;
+    let child = kid(7);
+    fx.store
+        .enqueue_child(
+            &lp,
+            &[],
+            child_entry(0, "c", child),
+            child_req(p, "c", child, true),
+        )
+        .await
+        .must("enqueue child");
+    let lc = fx.claim_only(child, 2).await.lease;
+    assert_eq!(
+        fx.store
+            .lock_acquire(&lc, &[], acquire(0, "k"), "k")
+            .await
+            .must("child waits first"),
+        LockOutcome::Parked
+    );
+    let (second, ls) = fx.running(json!("second")).await;
+    assert_eq!(
+        fx.store
+            .lock_acquire(&ls, &[], acquire(0, "k"), "k")
+            .await
+            .must("second waits"),
+        LockOutcome::Parked
+    );
+    fx.store
+        .complete(&lp, &[], json!("parent done"))
+        .await
+        .must("parent completes");
+    let r = fx.run(child).await;
+    assert_eq!(
+        (r.status, r.wait_kind, r.next_wake_at_ms),
+        (RunStatus::Cancelled, None, None)
+    );
+    fx.store
+        .lock_release(&lh, &[], release(1, "k"), "k")
+        .await
+        .must("holder releases");
+    assert_eq!(
+        fx.status(second).await,
+        RunStatus::Queued,
+        "the key went to the live waiter"
+    );
+    assert_eq!(fx.status(child).await, RunStatus::Cancelled);
+    let c = fx.claim_only(second, 3).await;
+    assert_eq!(
+        fx.store
+            .lock_acquire(&c.lease, &[], acquire(0, "k"), "k")
+            .await
+            .must("replayed acquire"),
+        LockOutcome::Granted
+    );
+    assert_eq!(fx.status(holder).await, RunStatus::Running);
 }
 
 /// A running run with all locals, ready to be cancelled.

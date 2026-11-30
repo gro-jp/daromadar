@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ZaaminError;
 use crate::ids::{RunId, ScheduleId, validate_workflow_name};
-use crate::limits::MAX_SCHEDULE_NAME_BYTES;
+use crate::limits::{MAX_SCHEDULE_NAME_BYTES, RESERVED_KEY_PREFIX};
 use crate::state::str_enum;
 
 /// Upper bound on the number of tick values one `plan_ticks` walk visits.
@@ -113,15 +113,33 @@ impl ScheduleSpec {
         }
     }
 
-    /// Checks the field ranges (name length, workflow name, version ≥ 1, `max_catchup` 1..=10 000, grace fits
-    /// `i64`), that the input and labels contain no U+0000 (`NulCharacter`, they become every tick run's input
-    /// and labels) and that the expression and zone parse.
+    /// The store's checks of a schedule given in stored form: [`ScheduleSpec::validate`], and the input against the
+    /// limit of run inputs, `payload_max`.
+    pub fn validate_for(&self, payload_max: u32) -> Result<(), ZaaminError> {
+        self.validate()?;
+        crate::limits::check_payload("input", &self.input, payload_max)
+    }
+
+    /// The spec with its input and labels in stored form ([`crate::limits::normalize_json`]).
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        crate::limits::normalize_json(&mut self.input);
+        crate::limits::normalize_json(&mut self.labels);
+        self
+    }
+
+    /// Checks the field ranges (name length, workflow name, version 1..=`WorkflowKey::MAX_VERSION`, `max_catchup` 1..=10 000, grace fits
+    /// `i64`), that the input and labels can be stored ([`crate::limits::check_storable`]: no U+0000, bounded
+    /// nesting; they become every tick run's input and labels) and that the expression and zone parse.
     pub fn validate(&self) -> Result<(), ZaaminError> {
         if !(1..=MAX_SCHEDULE_NAME_BYTES).contains(&self.name.len()) || self.name.contains('\0') {
             return Err(ZaaminError::InvalidSchedule { field: "name" });
         }
         validate_workflow_name(&self.workflow_name)?;
-        if self.workflow_version == Some(0) {
+        if self
+            .workflow_version
+            .is_some_and(|v| !(1..=crate::ids::WorkflowKey::MAX_VERSION).contains(&v))
+        {
             return Err(ZaaminError::InvalidSchedule {
                 field: "workflow_version",
             });
@@ -166,9 +184,9 @@ pub struct ScheduleRecord {
 pub struct FiredTick {
     /// Tick time.
     pub tick_ms: i64,
-    /// The run (created now, or already present from an earlier attempt).
+    /// The run: created now, or already present with this schedule and tick.
     pub run_id: RunId,
-    /// False when the idempotency key already existed (`ON CONFLICT DO NOTHING`).
+    /// False when the tick's run already existed.
     pub created: bool,
 }
 
@@ -185,16 +203,53 @@ pub struct TickReport {
     pub next_tick_ms: Option<i64>,
     /// The skip count is a lower bound (the walk hit [`TICK_WALK_CAP`]; logged as `cron_skip_count_saturated`).
     pub saturated: bool,
-    /// The workflow is not registered: the schedule was left due and not advanced.
+    /// The schedule was left due and not advanced: its workflow is not registered, or [`TickReport::blocked_by`].
     pub left_due: bool,
+    /// A run that is not this tick's (another schedule, another tick, or none) has the key of a tick to fire. Keys
+    /// of that form are reserved, so such a row was not written through the store.
+    pub blocked_by: Option<RunId>,
+}
+
+impl TickReport {
+    /// The report of a schedule that was left due at `next_tick_ms`, with the run in the way, if that is the reason.
+    /// Logs it.
+    #[must_use]
+    pub fn not_fired(
+        schedule_id: ScheduleId,
+        next_tick_ms: Option<i64>,
+        blocked_by: Option<RunId>,
+    ) -> Self {
+        match blocked_by {
+            Some(run_id) => tracing::error!(
+                event = "cron_tick_key_taken",
+                schedule_id = %schedule_id,
+                run_id = %run_id,
+                "zaamin schedule left due: a run that is not its tick has the tick's key"
+            ),
+            None => tracing::info!(
+                schedule_id = %schedule_id,
+                "zaamin schedule left due: workflow not registered"
+            ),
+        }
+        Self {
+            schedule_id,
+            fired: Vec::new(),
+            skipped: 0,
+            next_tick_ms,
+            saturated: false,
+            left_due: true,
+            blocked_by,
+        }
+    }
 }
 
 /// The idempotency key of the run materialized for one tick: `cron:{schedule_id}:{tick_ms}` (spec 01 §12, G9).
 ///
-/// At most 63 bytes, so it always passes `limits::validate_idempotency_key`.
+/// At most 63 bytes, so it always passes `limits::validate_idempotency_key`. Callers cannot enqueue under it
+/// ([`crate::limits::RESERVED_KEY_PREFIX`]).
 #[must_use]
 pub fn tick_idempotency_key(schedule_id: &ScheduleId, tick_ms: i64) -> String {
-    format!("cron:{schedule_id}:{tick_ms}")
+    format!("{RESERVED_KEY_PREFIX}{schedule_id}:{tick_ms}")
 }
 
 /// A parsed cron expression in a time zone.
@@ -572,6 +627,12 @@ mod tests {
         );
         assert_eq!(
             bad(|x| x.workflow_version = Some(0)),
+            Err(ZaaminError::InvalidSchedule {
+                field: "workflow_version"
+            })
+        );
+        assert_eq!(
+            bad(|x| x.workflow_version = Some(crate::ids::WorkflowKey::MAX_VERSION + 1)),
             Err(ZaaminError::InvalidSchedule {
                 field: "workflow_version"
             })

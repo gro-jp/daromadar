@@ -1,7 +1,8 @@
 //! The worker: claims due runs, replays them and runs maintenance (spec 01 §9).
 //!
 //! [`Worker::run`] heartbeats, subscribes to wake hints (listen first), requeues `version_missing` runs whose key
-//! is registered again, then loops over claim → execute → maintenance passes and wake waits. Each execution
+//! is registered again (and repeats that every heartbeat period), then loops over claim → execute → maintenance
+//! passes and wake waits. Each execution
 //! replays the run's journal through a [`crate::WorkflowContext`] while a renewal task keeps its lease (§9.2).
 
 mod execute;
@@ -86,7 +87,7 @@ impl WorkerConfig {
 
     /// `InvalidConfig { field }` when `max_concurrent_runs`, `claim_batch`, `lease_ms`, `renew_every_ms`,
     /// `poll_interval_ms`, `sweep_batch`, `retention_every_ms`, `heartbeat_every_ms` or `payload_max_bytes` is 0,
-    /// when `renew_every_ms > lease_ms / 2`, or when `retention_ms == Some(0)`. Also validates `worker_id`.
+    /// when `lease_ms > i64::MAX`, when `renew_every_ms > lease_ms / 2`, or when `retention_ms == Some(0)`. Also validates `worker_id`.
     pub fn validate(&self) -> Result<(), ZaaminError> {
         self.worker_id.validate()?;
         let zero_checks: [(&'static str, bool); 9] = [
@@ -103,6 +104,7 @@ impl WorkerConfig {
         if let Some((field, _)) = zero_checks.iter().find(|(_, bad)| *bad) {
             return Err(ZaaminError::InvalidConfig { field });
         }
+        crate::limits::validate_lease_ms(self.lease_ms)?;
         if self.renew_every_ms > self.lease_ms / 2 {
             return Err(ZaaminError::InvalidConfig {
                 field: "renew_every_ms",
@@ -128,6 +130,8 @@ pub struct PassReport {
     pub promises_timed_out: u64,
     /// Runs moved to `version_missing`.
     pub version_missing: u64,
+    /// `version_missing` runs requeued because this worker registers their key (every heartbeat period).
+    pub requeued: u64,
     /// Cron runs created.
     pub ticks_fired: u64,
     /// Terminal runs deleted by retention.
@@ -138,7 +142,7 @@ impl PassReport {
     /// Whether the pass found work that makes an immediate next pass worthwhile (spec 01 §9.2 step 3b).
     #[must_use]
     pub fn loop_immediately(&self) -> bool {
-        self.full_batch || self.promises_timed_out > 0 || self.ticks_fired > 0
+        self.full_batch || self.promises_timed_out > 0 || self.ticks_fired > 0 || self.requeued > 0
     }
 }
 
@@ -190,6 +194,9 @@ enum Mode {
     Inline,
     Spawn,
 }
+
+/// How many heartbeat periods a worker row stays live for the version sweep of other workers (spec 01 §9.4).
+const WORKER_TTL_HEARTBEATS: u64 = 3;
 
 fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -270,18 +277,17 @@ impl Worker {
             if shutdown.is_cancelled() {
                 break;
             }
-            let claimed_any = match inner.pass(Mode::Spawn).await {
+            // Before the pass: what becomes due while it runs is not the pass's business any more.
+            let began = inner.deps.store.store_now_ms().await.ok();
+            match inner.pass(Mode::Spawn).await {
                 Ok(report) if report.loop_immediately() => {
                     tokio::task::yield_now().await;
                     continue;
                 }
-                Ok(report) => report.claimed > 0,
-                Err(e) => {
-                    tracing::warn!(error = %e, "zaamin worker pass failed");
-                    false
-                }
-            };
-            let wait_ms = inner.wait_ms(claimed_any).await;
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "zaamin worker pass failed"),
+            }
+            let wait_ms = inner.wait_ms(began).await;
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
@@ -299,8 +305,9 @@ impl Worker {
 
     /// One claim + execute + maintenance pass, without waiting for wake events: claims up to
     /// `min(free slots, claim_batch)` due runs, executes them concurrently until each parks, finishes or loses its
-    /// lease, then sweeps expired promises, marks unregistered due runs `version_missing`, materializes due cron
-    /// ticks, and runs retention and the heartbeat when their periods have passed.
+    /// lease, then sweeps expired promises, marks due runs `version_missing` whose key no live worker registers,
+    /// materializes due cron ticks, and runs retention and the heartbeat (with `requeue_version_missing` of this
+    /// worker's keys) when their periods have passed.
     pub async fn run_once(&self) -> Result<PassReport, ZaaminError> {
         self.inner.pass(Mode::Inline).await
     }
@@ -430,8 +437,13 @@ impl Inner {
         let store = &self.deps.store;
         let batch = self.config.sweep_batch;
         report.promises_timed_out = store.sweep_expired_promises(batch).await?;
+        // A key that another live worker serves is not missing (spec 01 §9.4).
+        let ttl = self
+            .config
+            .heartbeat_every_ms
+            .saturating_mul(WORKER_TTL_HEARTBEATS);
         report.version_missing = store
-            .mark_version_missing(&self.registry.keys(), batch)
+            .mark_version_missing(&self.registry.keys(), ttl, batch)
             .await?;
         let ticks = store
             .materialize_due_ticks(&self.registry.current_keys(), batch)
@@ -440,9 +452,6 @@ impl Inner {
             report.ticks_fired = report
                 .ticks_fired
                 .saturating_add(u64::try_from(t.fired.len()).unwrap_or(u64::MAX));
-            if t.left_due {
-                tracing::info!(schedule_id = %t.schedule_id, "zaamin schedule left due: workflow not registered");
-            }
         }
         if let Some(retention_ms) = self.config.retention_ms
             && self.period_due(|p| &mut p.last_retention_ms, self.config.retention_every_ms)
@@ -453,30 +462,32 @@ impl Inner {
         }
         if self.period_due(|p| &mut p.last_heartbeat_ms, self.config.heartbeat_every_ms) {
             store.heartbeat_worker(&self.worker_info()).await?;
+            // Recovery while this worker is already running: a run another worker marked `version_missing`
+            // (this worker's heartbeat had lapsed, or it started after the sweep) is requeued (spec 01 §9.2).
+            report.requeued = store.requeue_version_missing(&self.registry.keys()).await?;
         }
         Ok(())
     }
 
-    /// `clamp(next_due_at − store_now, 0, poll_interval_ms)`. A zero wait after a pass that claimed nothing (due
-    /// work this worker cannot take: slots full or rows locked elsewhere) becomes the poll interval, so the loop
-    /// does not spin; a freed slot still wakes it at once.
-    async fn wait_ms(&self, claimed_any: bool) -> u64 {
+    /// `clamp(next_due_at(began) − store_now, 0, poll_interval_ms)`, where `began` is the store time before the last
+    /// pass; the poll interval if nothing becomes due later, or if a store call failed. What was due by `began` and
+    /// is still due could not be taken by that pass (slots full, rows locked elsewhere, schedules left due): it does
+    /// not make the loop spin, and it does not hide the next due time.
+    async fn wait_ms(&self, began: Option<i64>) -> u64 {
         let poll = self.config.poll_interval_ms;
         let store = &self.deps.store;
-        let (Ok(next), Ok(now)) = (store.next_due_at().await, store.store_now_ms().await) else {
+        let Some(began) = began else {
             return poll;
         };
-        let Some(next) = next else {
+        let (Ok(Some(next)), Ok(now)) = (
+            store.next_due_at(Some(began)).await,
+            store.store_now_ms().await,
+        ) else {
             return poll;
         };
-        let wait = u64::try_from(next.saturating_sub(now))
+        u64::try_from(next.saturating_sub(now))
             .unwrap_or(0)
-            .min(poll);
-        if wait == 0 && !claimed_any {
-            poll
-        } else {
-            wait
-        }
+            .min(poll)
     }
 
     /// Shutdown (spec 01 §9.2 step 4): wait up to `shutdown_grace_ms` for spawned executions to end, then fire
@@ -571,6 +582,18 @@ mod tests {
         assert_eq!(
             c.validate(),
             Err(ZaaminError::InvalidName { what: "worker_id" })
+        );
+    }
+
+    #[test]
+    fn lease_ms_is_at_most_i64_max() {
+        let mut c = cfg();
+        c.lease_ms = i64::MAX.unsigned_abs();
+        assert_eq!(c.validate(), Ok(()));
+        c.lease_ms += 1;
+        assert_eq!(
+            c.validate(),
+            Err(ZaaminError::InvalidConfig { field: "lease_ms" })
         );
     }
 

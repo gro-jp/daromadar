@@ -15,8 +15,9 @@ pg_test!(grant_rule_is_sufficient_and_idempotent, |env| {
     // PgEnv applied the rule once already; a second pass changes nothing.
     apply_grants(&env.owner).await;
     let app = &env.app;
-    let (now, hash, seq): (i64, i64, i64) = sqlx::query_as(
-        "SELECT zaamin.now_ms(), zaamin.key_hash('k'), nextval('zaamin.lock_waiter_order')",
+    let (now, hash, seq, inc): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT zaamin.now_ms(), zaamin.key_hash('k'), nextval('zaamin.lock_waiter_order'), \
+         nextval('zaamin.run_incarnation')",
     )
     .fetch_one(app)
     .await
@@ -24,6 +25,7 @@ pg_test!(grant_rule_is_sufficient_and_idempotent, |env| {
     assert_eq!(now, super::env::START_MS);
     assert_ne!(hash, 0);
     assert!(seq >= 1);
+    assert!(inc >= 1);
     let _: Vec<(i32,)> = sqlx::query_as("SELECT version FROM zaamin._migrations")
         .fetch_all(app)
         .await

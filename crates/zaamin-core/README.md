@@ -53,7 +53,7 @@ It does no network, database, process or file I/O. [`zaamin-pg`](../zaamin-pg/RE
 | timer | `ctx.sleep` / `ctx.sleep_until`: parks the run until a wake time that is journaled once. |
 | lock | `ctx.lock(key)`: a keyed mutex owned by the run (not by the process), with FIFO hand-off. |
 | child run | `ctx.enqueue_child::<W>(…)` starts another run; `ctx.await_child` waits for its result. |
-| lease | A worker owns a running run through a lease (worker id + epoch + expiry by the store's clock). Every write is fenced by it. |
+| lease | A worker owns a running run through a lease (worker id + epoch + the run row's incarnation + expiry by the store's clock). Every write is fenced by it. |
 | store | A `JournalStore`: `MemJournal` (memory) or `PgJournal` (PostgreSQL). The store's clock decides leases and due times. |
 | wake signal | A `WakeSignal`: a hint that there may be work ("NOTIFY"). Only a hint: workers also poll. |
 
@@ -83,7 +83,9 @@ What zaamin guarantees:
   resolve that arrives while the run is about to park is never missed. Timers and deadlines are found by the store's
   due index, without any wake signal.
 - **G6 – fencing.** A worker whose lease epoch is stale or whose lease has expired by the store clock cannot commit
-  anything (`ZaaminError::LeaseLost`). A "zombie" worker that wakes up after a pause does no harm.
+  anything (`ZaaminError::LeaseLost`). A "zombie" worker that wakes up after a pause does no harm, even when the run
+  was deleted by retention and its id enqueued again: the new row has another incarnation. The lease is checked
+  before any other argument, so a stale worker always gets `LeaseLost`.
 - **G7 – timers are journaled once.** A timer's wake time is fixed when it is first reached and never recomputed;
   a run never resumes from a timer before that time by the store's clock.
 - **G8 – keyed locks.** At most one run holds a key; waiters get it in FIFO order; a run's locks are released when
@@ -92,8 +94,9 @@ What zaamin guarantees:
 - **G10 – replay determinism is checked.** At each position the recorded `(kind, name, input hash)` must match what
   the code asks for; extra or missing entries are violations. A violation parks the run `nondeterministic` instead
   of running new code against an old journal.
-- **G11 – version pinning.** A run replays only under the exact `(name, version)` it started with; if no worker has
-  that version registered, the run parks as `version_missing`.
+- **G11 – version pinning.** A run replays only under the exact `(name, version)` it started with; if no live
+  worker has that version registered, the run parks as `version_missing` (a run whose cancel was requested is
+  finalized instead). Versions go from 1 to `WorkflowKey::MAX_VERSION` (`i32::MAX`).
 
 What zaamin does **not** guarantee (design for these):
 
@@ -291,9 +294,17 @@ The body is re-executed from the top on every claim. For that to be correct:
   `payload_max_bytes` (1 MiB) of JSON and are stored in plaintext. No string or key may contain U+0000
   (PostgreSQL cannot store it): such payloads are refused with `NulCharacter` (a step output becomes the step
   failure `output_encode`, a run output fails the run `nul_character`), and U+0000 is removed from failure
-  messages.
+  messages. A value may nest at most 100 arrays and objects (`PayloadTooDeep`), because deeper JSON cannot be read
+  back.
+- **Return values that survive JSON.** A step returns the value decoded from what is stored, live and on replay, so
+  both see the same thing. An output that does not decode back into its type (`f64::NAN` becomes `null`) is recorded
+  as the step failure `output_encode`. Untyped numbers (`serde_json::Value`) take the form PostgreSQL gives back:
+  `1e18` is the integer `1000000000000000000`, `-0.0` is `0.0`.
+- **Failure codes** are `[a-z0-9_]{1,64}`. A code you build by hand is cleaned up (lowercased, other characters become
+  `_`), not refused.
 
-What the engine checks for you: a different `(kind, name, input hash)` at a recorded position, or journal entries
+What the engine checks for you: a different `(kind, name, input hash)` at a recorded position, a missing position
+with later entries recorded (a hole, for example after an operation future was dropped half-way), or journal entries
 left over after the body returns, park the run `nondeterministic` with the details in `block_detail`. Fix the code
 and `RunAdmin::requeue` the run, or cancel it.
 
@@ -340,7 +351,8 @@ let r: Result<Receipt, StepFailure> = ctx
 ### Promises
 
 - `ctx.promise::<T>(name, deadline)` creates a pending promise and returns a handle (use it to tell a resolver the
-  `(run_id, name)` pair, normally inside a step). `ctx.await_promise::<T>(name, deadline)` creates it if needed and
+  `(run_id, name)` pair, normally inside a step). Its `deadline_at_ms` is the effective deadline: the earliest one
+  given for the name so far. `ctx.await_promise::<T>(name, deadline)` creates it if needed and
   waits. `ctx.peek_promise::<T>(name)` reads it without waiting (journaled).
 - `Deadline::None`, `Deadline::At(epoch_ms)`, or `Deadline::After(ms)` (relative to a journaled `now`). Deadlines only
   shrink: the earliest one given wins.
@@ -376,17 +388,20 @@ ctx.unlock(a).await?;
 
 ### Child runs
 
-`ctx.enqueue_child::<W>(name, &input, ChildOptions::default())` starts a run of `W` (the child id is journaled, so a
+`ctx.enqueue_child::<W>(name, &input, ChildOptions::default())` (names of at most 213 bytes) starts a run of `W` (the child id is journaled, so a
 replay does not start a second child) and returns a `ChildHandle<W::Output>`. `ctx.await_child(&handle, deadline)`
 waits on the reserved promise `child:{name}`: `Resolved(output)`, or `Rejected { code: "child_failed" |
-"child_cancelled" }`. With `cancel_with_parent` (default true) a child gets a cancel request when its parent
-finishes. Use children for parallel work; a body itself runs its operations one after another.
+"child_cancelled" }`. With `cancel_with_parent` (default true) a child is cancelled when its parent finishes: a
+running child gets a cancel request, any other non-terminal child is finalized `cancelled` in the parent's
+transaction (its lock waits are dropped there too). Use children for parallel work; a body itself runs its operations one after another.
 
 ### Cancellation inside a body
 
 `RunAdmin::cancel` finalizes a queued or waiting run at once and sets a flag on a running one. The flag is seen at the
 next parking operation (it returns `Interrupt::Cancelled` instead of parking), at the next operation after a renewal,
-and by `StepCtx::cancel` in a running closure (`is_cancelled()`, `cancelled().await`). `ctx.check_cancelled()` lets a
+and by `StepCtx::cancel` in a running closure (`is_cancelled()`, `cancelled().await`). A renewal that sees the flag
+also ends an inline retry backoff at once. If the worker dies, any worker finalizes the run at its next claim,
+whatever versions it registers. `ctx.check_cancelled()` lets a
 long loop check it explicitly. `complete` still wins if the body finishes first.
 
 ### Read-only accessors
@@ -438,17 +453,25 @@ task.await??;
 `Worker::run` heartbeats, subscribes to the wake signal *before* its first scan (so no hint is lost), requeues
 `version_missing` runs whose version is registered again, and then loops: claim up to the free slots, execute each
 claimed run on its own task, run maintenance (promise deadline sweep, version sweep, cron ticks, retention every
-`retention_every_ms`, heartbeat), and wait for a hint, a freed slot or the next due time (at most
-`poll_interval_ms`). On shutdown it stops claiming, gives in-flight runs `shutdown_grace_ms` to park or finish, then
+`retention_every_ms`, heartbeat plus a second requeue of `version_missing` runs every `heartbeat_every_ms`), and wait
+for a hint, a freed slot or the next due time of a run or schedule (at most `poll_interval_ms`). Work that was due
+before the pass and that the pass could not take (all slots full, a schedule left due) does not count as the next due
+time, so it cannot delay what comes after it. On shutdown it stops claiming, gives in-flight runs `shutdown_grace_ms` to park or finish, then
 fires their cancel signals, releases their leases (they become `queued` again) and marks the worker stopped.
 
 `Worker::run_once` is a single pass that awaits the runs it claimed: use it in tests and tools.
 `Worker::take_over_leases(&previous_ids)` expires the leases of a crashed previous process on the same host so its
 runs are claimable at once; call it only while you hold your application's single-instance lock.
 
-Each execution keeps its lease alive with a renewal every `renew_every_ms`. If renewals fail for
-`lease_ms − renew_every_ms`, the worker presumes the lease lost and drops the run without writing; another worker
-reclaims it after expiry. A run whose lease expired more than `max_reclaims` times fails with `reclaim_limit`
+The version sweep only parks a run when no live worker serves its version: a worker row counts as live while it
+is not stopped and its last heartbeat is less than three heartbeat periods old. So several workers with different
+registries can share a store.
+
+Each execution keeps its lease alive with a renewal every `renew_every_ms`. The worker presumes the lease lost at
+`lease_ms − renew_every_ms / 2` after the start of the last successful renewal: a renewal still pending then is
+abandoned (a hung database connection cannot keep the run), and after a failed renewal the worker stops as soon as
+the next try would come too late (with the defaults, after two failures). It drops the run without writing; another
+worker reclaims it after expiry. A run whose lease expired more than `max_reclaims` times fails with `reclaim_limit`
 instead of crashing workers forever. A panic in a body fails the run with code `panic`; a panic in a step closure is
 a retryable attempt.
 
@@ -463,7 +486,7 @@ a retryable attempt.
 | `host`, `pid` | — | stored in the workers table only |
 | `max_concurrent_runs` | 8 | runs executing at once; parked runs hold no slot; > 0 |
 | `claim_batch` | 8 | runs per claim; > 0 |
-| `lease_ms` | 30 000 | lease length by the store clock; > 0 |
+| `lease_ms` | 30 000 | lease length by the store clock; > 0 and ≤ `i64::MAX` |
 | `renew_every_ms` | 10 000 | renewal period; > 0 and ≤ `lease_ms / 2` |
 | `poll_interval_ms` | 1 000 | longest wait between passes, with or without hints; > 0 |
 | `inline_backoff_max_ms` | 2 000 | retry delays up to this are slept inline; 0 = always park (unless a lock is held) |
@@ -473,7 +496,7 @@ a retryable attempt.
 | `retention_every_ms` | 3 600 000 | retention pass period; > 0 |
 | `heartbeat_every_ms` | 10 000 | workers-table heartbeat period; > 0 |
 | `shutdown_grace_ms` | 10 000 | time in-flight runs get at shutdown |
-| `payload_max_bytes` | 1 048 576 | largest serialized input, output, value or failure; > 0. Give the store (`MemJournal::new_with_payload_max`, `PgJournal::with_payload_max`), `RunAdmin` and `PromiseResolver` (`with_payload_max`) the same value |
+| `payload_max_bytes` | 1 048 576 | largest serialized input (of a run or a schedule), output, promise value or rejection; > 0. The stored form counts. Give the store (`MemJournal::new_with_payload_max`, `PgJournal::with_payload_max`), `RunAdmin` and `PromiseResolver` (`with_payload_max`) the same value |
 
 Injected dependencies (`Clock`, `IdGen`, `Entropy`, `Sleeper`) come from `zaamin_core::system` in production
 (`SystemClock`, `UuidV7Gen`, `OsEntropy`, `TokioSleeper`; feature `system`, on by default) or from the `testkit` in
@@ -496,6 +519,12 @@ store.set_schedule_enabled(&id, false).await?;
   (autumn overlap) fires once, at its first occurrence.
 - Each due tick becomes one run with idempotency key `cron:{schedule_id}:{tick_ms}`, created in the same atomic step
   that advances the schedule (G9). The run sees the tick through `ctx.scheduled_tick()`.
+- Idempotency keys starting with `cron:` are reserved: `enqueue` refuses them (`ReservedName`), so no other run can
+  take a tick's key. If such a row exists anyway (written with SQL), the schedule is not advanced and the tick report
+  names the run (`TickReport::blocked_by`, log event `cron_tick_key_taken`).
+- The schedule input is the input of every run it creates, so it has the same size limit (`payload_max_bytes`).
+- Creating, changing or enabling a schedule sends a wake hint, and the worker's wait ends at the next tick: a schedule
+  that fires every second also works with a longer `poll_interval_ms`.
 - A schedule whose workflow is not registered stays due and fires by its misfire policy once it is.
 - `plan_ticks` walks at most `TICK_WALK_CAP` (100 000) missed ticks; beyond that the skip count is a lower bound and
   `cron_skip_count_saturated` is logged.
@@ -563,13 +592,14 @@ reading a test table for this. See `src/testkit/contract/` for every case.
 ### Faults and crashes
 
 - `testkit::FaultyStore` wraps any store and injects transient errors before a call (`fail_next`) or after its
-  commit (`fail_after_commit`, an ambiguous commit), records every call in a `CallLog` and can hold calls at a
-  `Gate` until you let them through one at a time.
+  commit (`fail_after_commit`, an ambiguous commit), records every call (and the leases a claim granted) in a
+  `CallLog` and can hold calls at a `Gate` until you let them through one at a time, oldest first (`open`) or the
+  oldest call of one method (`open_method`).
 - `testkit::sim` runs several workers over one gated `MemJournal` under a generated schedule of advances, crashes,
-  crashes right after a step's effect, stalls (zombies), clock moves, faults, resolves, rejects and cancels, and
-  checks the invariants (committed steps never re-run, at-most-once never twice, epochs never go back, FIFO locks,
+  crashes right after a step's effect, stalls of one worker (zombies), clock moves, faults, resolves, rejects and
+  cancels, and checks the invariants after every store call (committed steps never re-run, at-most-once never twice, epochs never go back, FIFO locks,
   settlements never change, every run terminal at the end with the output its program implies). The fast tier runs
-  64 generated cases; the slow tier (`cargo nextest run -p zaamin-core --lib --profile slow`) runs 2,048 cases of up
+  64 generated cases; the slow tier (`cargo nextest run -p zaamin-core --lib --profile slow`) runs 2,304 cases of up
   to 300 actions over 5 workers.
 
 ## Limitations
@@ -591,7 +621,7 @@ Read [spec 01](../../specs/01-ZAAMIN-DURABLE-ENGINE.md) completely first, then [
 
 ```bash
 cargo nextest run -p zaamin-core --lib                    # fast tier (contract on MemJournal, scenarios, 64 sim cases)
-cargo nextest run -p zaamin-core --lib --profile slow     # 2,048 sim cases, 10,000-run claim fairness, the 100k cron walk
+cargo nextest run -p zaamin-core --lib --profile slow     # 2,304 sim cases, 10,000-run claim fairness, the 100k cron walk
 cargo test -p zaamin-core --doc                           # this README's example
 cargo xtask coverage fast                                 # Fast95: ≥ 95 % lines from the fast tier
 ```

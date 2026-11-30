@@ -666,7 +666,8 @@ async fn admin_and_resolver_wrappers() {
                 &crate::ids::LeaseToken {
                     run_id: chosen,
                     worker_id: WorkerId("w1".into()),
-                    epoch: 1
+                    epoch: 1,
+                    incarnation: 1,
                 },
                 1
             )
@@ -895,6 +896,90 @@ async fn renewal_failures_presume_the_lease_lost() {
 }
 
 #[tokio::test]
+async fn a_stalled_renewal_presumes_the_lease_lost_at_its_deadline() {
+    // codex M1 review Part 1 #9: `renew` never answers. The renewal deadline (lease_ms − renew_every_ms / 2 after
+    // the claim) fires the closure's cancel signal and ends the execution without a write, before the lease
+    // (30 s) can expire and be reclaimed.
+    let slot = Arc::new(Mutex::new(None));
+    let (h, flaky) = Harness::flaky(
+        |r| r.register(waits_for_cancel(Arc::clone(&slot))).unwrap(),
+        |_| {},
+    );
+    flaky.stall_next("renew", u32::MAX);
+    let id = h.start::<Script>(&json!(null)).await;
+    h.pass().await;
+    assert_eq!(h.clock.now_ms(), T0 + 25_000, "the renewal deadline");
+    assert_eq!(flaky.log().count("renew"), 1, "one renewal, stalled");
+    assert!(
+        slot.lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(CancelSignal::is_cancelled)
+    );
+    let r = h.run(id).await;
+    assert_eq!(r.status, RunStatus::Running, "no write after the deadline");
+    assert!(h.journal(id).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_cancel_ends_an_inline_backoff_held_with_a_lock() {
+    // codex M1 review Part 1 #9: a run holding a lock sleeps every retry backoff inline (spec 01 §5.1 step 6). A
+    // cancel observed by the renewal (at 10 s) ends a 60 s backoff at once, so the run is finalized and the key
+    // handed on without waiting out the backoff.
+    let attempts = Arc::new(AtomicU32::new(0));
+    let a = Arc::clone(&attempts);
+    let h = Harness::new(|r| {
+        r.register(script(move |ctx, _input| {
+            let a = Arc::clone(&a);
+            Box::pin(async move {
+                ctx.lock("k").await?;
+                let opts = StepOptions {
+                    retry: crate::RetryPolicy {
+                        max_attempts: 5,
+                        initial_backoff_ms: 60_000,
+                        max_backoff_ms: 60_000,
+                        multiplier_x100: 100,
+                        jitter_x100: 0,
+                    },
+                    ..StepOptions::default()
+                };
+                let v = ctx
+                    .step("s", &(), opts, |_st| {
+                        let a = Arc::clone(&a);
+                        async move {
+                            a.fetch_add(1, SeqCst);
+                            Err::<u8, _>(AttemptError::retryable("busy", "m"))
+                        }
+                    })
+                    .await?;
+                Ok(json!(v.is_ok()))
+            })
+        }))
+        .unwrap();
+    });
+    let id = h.start::<Script>(&json!(null)).await;
+    let pass = h.worker.run_once();
+    let cancel = async {
+        for _ in 0..1_000 {
+            if attempts.load(SeqCst) > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            h.store.cancel_run(&id, "stop").await.unwrap(),
+            CancelOutcome::Requested
+        );
+    };
+    let (r, ()) = tokio::join!(drive(&h.clock, pass), cancel);
+    r.unwrap();
+    assert_eq!(h.run(id).await.status, RunStatus::Cancelled);
+    assert_eq!(h.clock.now_ms(), T0 + 10_000, "woken by the renewal");
+    assert_eq!(attempts.load(SeqCst), 1, "no second attempt");
+    assert_eq!(h.mem.lock_holder("k"), None, "the key is released");
+}
+
+#[tokio::test]
 async fn renewal_reports_cancel_to_the_closure() {
     let slot = Arc::new(Mutex::new(None));
     let h = Harness::new(|r| r.register(waits_for_cancel(Arc::clone(&slot))).unwrap());
@@ -1051,4 +1136,122 @@ async fn cron_ticks_are_materialized_by_the_pass() {
         .unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].output, Some(json!(["tick", true])));
+}
+
+/// Runs the worker loop for `ms` of simulated time in steps of 100 ms, with every wake hint dropped.
+async fn run_for(h: &Harness, ms: u64) {
+    h.wake.set_drop_hints(true);
+    let (src, shutdown) = CancelSignal::pair();
+    let run = h.worker.run(shutdown);
+    let test = async {
+        for _ in 0..ms / 100 {
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            h.clock.advance_ms(100);
+        }
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        src.fire();
+        for _ in 0..1_000 {
+            if h.worker.inner.inflight_count() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+            h.clock.advance_ms(100);
+        }
+    };
+    let (r, ()) = tokio::join!(run, test);
+    r.unwrap();
+}
+
+fn every_second(name: &str, workflow: &str) -> crate::cron::ScheduleSpec {
+    crate::cron::ScheduleSpec::new(name, "* * * * * *", "UTC", workflow, json!("tick"))
+}
+
+/// The wait between passes ends at the next tick of a schedule, not at the poll interval (agy M1 review Part 1 #6):
+/// a schedule that fires every second skips no tick on an idle worker that polls once a minute. A schedule that is
+/// left due (its workflow is not registered) does not change that.
+#[tokio::test]
+async fn idle_worker_wakes_for_every_tick() {
+    let h = Harness::with_config(
+        |r| {
+            r.register(script(|_ctx, input| Box::pin(async move { Ok(input) })))
+                .unwrap();
+        },
+        |c| c.poll_interval_ms = 60_000,
+    );
+    h.admin
+        .schedule(every_second("live", "script"))
+        .await
+        .unwrap();
+    h.admin
+        .schedule(every_second("left-due", "ghost"))
+        .await
+        .unwrap();
+    run_for(&h, 5_050).await;
+    let live = &h.store.list_schedules().await.unwrap()[1];
+    assert_eq!(live.spec.name, "live");
+    assert_eq!(live.last_tick_ms, Some(T0 + 5_000));
+    assert_eq!(live.skipped_ticks, 0);
+    let runs = h.store.list_runs(&Default::default()).await.unwrap();
+    assert_eq!(runs.len(), 5);
+    assert!(runs.iter().all(|r| r.status == RunStatus::Completed));
+}
+
+/// The same while every slot is taken and due runs wait: they are the pass's business, not the wait's.
+#[tokio::test]
+async fn busy_worker_wakes_for_every_tick() {
+    let slot = Arc::new(Mutex::new(None));
+    let h = Harness::with_config(
+        |r| r.register(waits_for_cancel(Arc::clone(&slot))).unwrap(),
+        |c| {
+            c.poll_interval_ms = 60_000;
+            c.max_concurrent_runs = 1;
+        },
+    );
+    let blocker = h.start::<Script>(&json!(null)).await;
+    let waiting = h.start::<Script>(&json!(null)).await;
+    h.admin
+        .schedule(every_second("live", "script"))
+        .await
+        .unwrap();
+    run_for(&h, 5_050).await;
+    let live = &h.store.list_schedules().await.unwrap()[0];
+    assert_eq!(live.last_tick_ms, Some(T0 + 5_000));
+    assert_eq!(live.skipped_ticks, 0);
+    assert_eq!(h.run(waiting).await.claim_count, 0);
+    assert_eq!(h.run(blocker).await.claim_count, 1);
+}
+
+/// `RunAdmin::schedule` applies its payload limit to the input and publishes a hint for an enabled schedule.
+#[tokio::test]
+async fn admin_schedule_limit_and_hint() {
+    let h = Harness::new(|r| r.register(sleeper_body()).unwrap());
+    let signal = crate::mem::MemWake::new();
+    let admin = crate::admin::RunAdmin::new(
+        Arc::clone(&h.store),
+        Arc::clone(&h.registry),
+        Some(Arc::new(signal.clone())),
+    )
+    .with_payload_max(16);
+    let mut spec = every_second("s", "script");
+    spec.input = json!("x".repeat(15));
+    assert_eq!(
+        admin.schedule(spec.clone()).await,
+        Err(ZaaminError::PayloadTooLarge {
+            what: "input",
+            size: 17,
+            max: 16
+        })
+    );
+    assert!(h.store.list_schedules().await.unwrap().is_empty());
+    assert_eq!(signal.hints_published(), 0);
+    spec.input = json!("x".repeat(14));
+    let id = admin.schedule(spec.clone()).await.unwrap();
+    assert_eq!(signal.hints_published(), 1);
+    spec.enabled = false;
+    assert_eq!(admin.schedule(spec).await.unwrap(), id);
+    assert_eq!(signal.hints_published(), 1);
 }

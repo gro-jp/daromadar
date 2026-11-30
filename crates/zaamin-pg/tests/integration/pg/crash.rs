@@ -1,7 +1,10 @@
 //! `kill -9` of a worker process in the middle of a step (spec 11 §3.3 M1 integration exit): a helper process
-//! (this test binary started again, running only [`helper_worker_process`]) claims the run, commits step `one`,
-//! enters step `two` and hangs; the test kills it with SIGKILL, lets the lease expire by the database clock, and
-//! a second worker in this process completes the run without re-running the committed step.
+//! claims the run, commits step `one`, enters step `two` and hangs; the test kills it with SIGKILL, lets the lease
+//! expire by the database clock, and a second worker in this process completes the run without re-running the
+//! committed step.
+//!
+//! The helper is this test binary running the same test again: the argument [`HELPER_ARG`] says that it is the
+//! helper, and the database URL comes on its standard input (no environment variable: spec 11 §5.3 lists them all).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,13 +20,12 @@ use zaamin_core::{
 use zaamin_pg::PgJournal;
 
 use super::env::{LEASE_MS, PgEnv, app_pool};
-use super::store::pg_test;
 use crate::support::system;
 
-/// Set (to the app-role URL of the test database) only in the helper process.
-const HELPER_DB_URL: &str = "ZAAMIN_IT_CRASH_HELPER_DB_URL";
-/// The helper's libtest name.
-const HELPER_TEST: &str = "pg::crash::helper_worker_process";
+/// Extra argument of the helper process. libtest takes it for one more test name, which no test has.
+const HELPER_ARG: &str = "zaamin-crash-helper";
+/// The test's libtest name.
+const TEST_NAME: &str = "pg::crash::kill_9_mid_step_then_second_worker_completes";
 /// The helper's worker id.
 const HELPER_WORKER: &str = "crash-helper";
 
@@ -95,13 +97,9 @@ fn worker(
     .unwrap()
 }
 
-/// The helper process: claims the run and hangs inside step `two` until it is killed. In every other process
-/// (the variable is unset) it returns at once, so the test binary lists and passes it like any other test.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The helper process: claims the run and hangs inside step `two` until it is killed.
 async fn helper_worker_process() {
-    let Some(url) = system::var(HELPER_DB_URL) else {
-        return;
-    };
+    let url = system::stdin_line().expect("database URL");
     let pool = app_pool(&url, 4).await;
     let store = Arc::new(PgJournal::new(pool.clone(), Arc::new(UuidV7Gen)));
     let w = worker(store, pool, Some("two"), HELPER_WORKER);
@@ -117,7 +115,16 @@ async fn effects(env: &PgEnv, step: &str) -> (i64, i64) {
         .unwrap()
 }
 
-pg_test!(kill_9_mid_step_then_second_worker_completes, |env| {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kill_9_mid_step_then_second_worker_completes() {
+    if system::has_arg(HELPER_ARG) {
+        helper_worker_process().await;
+        // The parent kills the helper inside step `two`; a helper that gets here must not look like a pass.
+        panic!("the helper was not killed");
+    }
+    let Some(env) = PgEnv::new().await else {
+        return;
+    };
     for stmt in [
         "CREATE TABLE zaamin_test.effects (step TEXT NOT NULL, pid INTEGER NOT NULL)",
         "GRANT SELECT, INSERT ON zaamin_test.effects TO daromadar_app",
@@ -133,7 +140,7 @@ pg_test!(kill_9_mid_step_then_second_worker_completes, |env| {
         .await
         .unwrap()
         .run_id();
-    let mut child = system::spawn_self(HELPER_TEST, &[(HELPER_DB_URL, &env.db.app_url)]).unwrap();
+    let mut child = system::spawn_self(TEST_NAME, HELPER_ARG, &env.db.app_url).unwrap();
     // Wait (real time) until the helper committed step `one` and is inside step `two`.
     let mut inside = false;
     for _ in 0..1_200 {
@@ -173,4 +180,5 @@ pg_test!(kill_9_mid_step_then_second_worker_completes, |env| {
     assert_eq!(effects(&env, "one").await, (1, 1));
     assert_eq!(effects(&env, "two").await, (2, 2));
     assert_eq!(effects(&env, "three").await, (1, 1));
-});
+    env.teardown().await;
+}

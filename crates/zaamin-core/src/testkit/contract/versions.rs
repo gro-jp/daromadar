@@ -4,13 +4,17 @@ use serde_json::json;
 
 use super::ContractEnv;
 use super::fixture::{
-    Fx, LEASE_MS, Must, assert_err, registered, req, timer, wf, wf_unregistered, worker,
+    Fx, LEASE_MS, Must, acquire, assert_err, registered, req, timer, wf, wf_unregistered, worker,
 };
+use crate::cron::ScheduleSpec;
 use crate::error::ZaaminError;
-use crate::ids::RunId;
+use crate::ids::{LeaseToken, RunId, WorkflowKey};
 use crate::interrupt::{BlockReason, DeterminismViolation, EntryFingerprint};
 use crate::state::{EntryKind, RunStatus};
-use crate::store::EnqueueRequest;
+use crate::store::{CancelOutcome, EnqueueRequest, LockOutcome, WorkerInfo};
+
+/// Liveness window of worker rows passed to the version sweep.
+const TTL_MS: u64 = 30_000;
 
 fn unregistered_req(input: serde_json::Value) -> EnqueueRequest {
     EnqueueRequest {
@@ -24,7 +28,7 @@ async fn version_missing_run(fx: &Fx<'_>) -> RunId {
     let id = fx.start_req(unregistered_req(json!("vm"))).await;
     assert_eq!(
         fx.store
-            .mark_version_missing(&registered(), 10)
+            .mark_version_missing(&registered(), TTL_MS, 10)
             .await
             .must("sweep"),
         1
@@ -59,9 +63,15 @@ pub async fn unregistered_due_run_marked_version_missing(env: &dyn ContractEnv) 
         .must("park");
     let _ = lease_of(expired);
     fx.advance(LEASE_MS).await;
-    let limited = s.mark_version_missing(&reg, 1).await.must("sweep limited");
+    let limited = s
+        .mark_version_missing(&reg, TTL_MS, 1)
+        .await
+        .must("sweep limited");
     assert_eq!(limited, 1);
-    let rest = s.mark_version_missing(&reg, 10).await.must("sweep rest");
+    let rest = s
+        .mark_version_missing(&reg, TTL_MS, 10)
+        .await
+        .must("sweep rest");
     assert_eq!(rest, 1);
     for id in [queued, expired] {
         let r = fx.run(id).await;
@@ -72,7 +82,10 @@ pub async fn unregistered_due_run_marked_version_missing(env: &dyn ContractEnv) 
     }
     assert_eq!(fx.status(waiting).await, RunStatus::Waiting, "not due yet");
     assert_eq!(fx.status(ok).await, RunStatus::Queued);
-    assert_eq!(s.mark_version_missing(&reg, 10).await.must("again"), 0);
+    assert_eq!(
+        s.mark_version_missing(&reg, TTL_MS, 10).await.must("again"),
+        0
+    );
 }
 
 /// A `version_missing` run is never claimed, even by a worker that registers its key, until requeued.
@@ -171,4 +184,208 @@ pub async fn requeue_blocked_nondeterministic(env: &dyn ContractEnv) {
     let vm = version_missing_run(&fx).await;
     fx.store.requeue_blocked(&vm).await.must("requeue vm");
     assert_eq!(fx.status(vm).await, RunStatus::Queued);
+}
+
+/// A determinism violation at seq 2 of `run`.
+fn violation(run: RunId) -> BlockReason {
+    BlockReason::DeterminismViolation(Box::new(DeterminismViolation {
+        run_id: run,
+        seq: 2,
+        recorded: None,
+        requested: None,
+    }))
+}
+
+/// Runs `id` (already claimed with `lease`) holding key `k`, plus a second run parked as the key's waiter.
+async fn holder_and_waiter(fx: &Fx<'_>, lease: &LeaseToken) -> RunId {
+    assert_eq!(
+        fx.store
+            .lock_acquire(lease, &[], acquire(0, "k"), "k")
+            .await
+            .must("holder locks"),
+        LockOutcome::Granted
+    );
+    let (w, lw) = fx.running(json!("waiter")).await;
+    assert_eq!(
+        fx.store
+            .lock_acquire(&lw, &[], acquire(0, "k"), "k")
+            .await
+            .must("waiter parks"),
+        LockOutcome::Parked
+    );
+    w
+}
+
+/// A cancel request on a run whose worker died is never swept to `version_missing`: any worker claims it
+/// whatever its version (spec 01 §5.6, §9.4), finalizes it without a handler, and the run's locks are handed
+/// on (codex M1 review Part 1 #5, agy Part 1 #2).
+pub async fn cancel_requested_run_claimed_whatever_its_version(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    let s = &fx.store;
+    let id = fx.start_req(unregistered_req(json!("old"))).await;
+    let mut got = s
+        .claim(&worker(1), &[wf_unregistered()], 1, LEASE_MS)
+        .await
+        .must("old worker claims");
+    let old = got.pop().must("claimed");
+    let waiter = holder_and_waiter(&fx, &old.lease).await;
+    assert_eq!(
+        s.cancel_run(&id, "stop").await.must("cancel"),
+        CancelOutcome::Requested
+    );
+    // The old worker dies; a worker without the run's version comes up after the lease expired.
+    fx.advance(LEASE_MS).await;
+    assert_eq!(
+        s.mark_version_missing(&registered(), TTL_MS, 10)
+            .await
+            .must("sweep"),
+        0,
+        "a cancel request is not parked"
+    );
+    assert_eq!(fx.status(id).await, RunStatus::Running);
+    let got = fx.claim_max(2, 10).await;
+    assert_eq!(got.len(), 1, "claimed without its version being registered");
+    let c = &got[0];
+    assert_eq!(
+        (c.lease.run_id, c.cancel_requested, &c.workflow),
+        (id, true, &wf_unregistered())
+    );
+    s.finish_cancelled(&c.lease, &[]).await.must("finalize");
+    assert_eq!(fx.status(id).await, RunStatus::Cancelled);
+    // The key went to the waiter.
+    assert_eq!(fx.status(waiter).await, RunStatus::Queued);
+}
+
+/// A cancel request committed just before a determinism `block`: the block finalizes the run `cancelled`
+/// (handing its keys on) instead of parking it `nondeterministic` without a wake time (codex M1 review Part 1
+/// #5).
+pub async fn cancel_then_block_finalizes_cancelled(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    // Without a cancel request the block parks the run and it keeps its keys.
+    let (b, lb) = fx.running(json!("plain")).await;
+    fx.store.block(&lb, &violation(b)).await.must("block");
+    assert_eq!(fx.status(b).await, RunStatus::Nondeterministic);
+    let (id, lease) = fx.running(json!("blocked")).await;
+    let waiter = holder_and_waiter(&fx, &lease).await;
+    assert_eq!(
+        fx.store.cancel_run(&id, "stop").await.must("cancel"),
+        CancelOutcome::Requested
+    );
+    fx.store.block(&lease, &violation(id)).await.must("block");
+    let r = fx.run(id).await;
+    assert_eq!(
+        (r.status, r.block_detail, r.next_wake_at_ms),
+        (RunStatus::Cancelled, None, None)
+    );
+    assert!(r.finished_at_ms.is_some());
+    assert_eq!(fx.status(waiter).await, RunStatus::Queued, "key handed on");
+}
+
+/// The version sweep treats a key as served while a live worker row lists it: a worker that is not stopped and
+/// heartbeated within the TTL (codex M1 review Part 2). Recovery is `requeue_version_missing`.
+pub async fn version_served_by_live_worker_not_marked_missing(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    let s = &fx.store;
+    let other = WorkerInfo {
+        worker_id: worker(7),
+        host: "contract-host".to_owned(),
+        pid: 7,
+        registered: vec![wf_unregistered()],
+    };
+    s.heartbeat_worker(&other).await.must("heartbeat");
+    let id = fx.start_req(unregistered_req(json!("served"))).await;
+    let reg = registered();
+    let sweep = || s.mark_version_missing(&reg, TTL_MS, 10);
+    assert_eq!(sweep().await.must("live worker"), 0);
+    assert_eq!(fx.status(id).await, RunStatus::Queued);
+    // A stopped worker serves nothing.
+    s.stop_worker(&worker(7)).await.must("stop");
+    assert_eq!(sweep().await.must("stopped worker"), 1);
+    assert_eq!(fx.status(id).await, RunStatus::VersionMissing);
+    s.heartbeat_worker(&other).await.must("restart");
+    assert_eq!(
+        s.requeue_version_missing(&other.registered)
+            .await
+            .must("requeue"),
+        1
+    );
+    assert_eq!(sweep().await.must("live again"), 0);
+    // A worker whose last heartbeat is `ttl` old is no longer live.
+    fx.advance(TTL_MS).await;
+    assert_eq!(sweep().await.must("stale worker"), 1);
+    assert_eq!(fx.status(id).await, RunStatus::VersionMissing);
+}
+
+/// Workflow versions above `i32::MAX` are refused by every store, at enqueue and in every registered-key list,
+/// so a PostgreSQL `INTEGER` column holds every accepted version (codex M1 review Part 2).
+pub async fn workflow_version_above_i32_max_rejected(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    let s = &fx.store;
+    let big = WorkflowKey {
+        name: wf().name,
+        version: WorkflowKey::MAX_VERSION + 1,
+    };
+    let bad = ZaaminError::InvalidName {
+        what: "workflow_version",
+    };
+    assert_err(
+        s.enqueue(EnqueueRequest {
+            workflow: big.clone(),
+            ..req(json!(1))
+        })
+        .await,
+        &bad,
+        "enqueue",
+    );
+    let keys = [wf(), big.clone()];
+    assert_err(s.claim(&worker(1), &keys, 1, LEASE_MS).await, &bad, "claim");
+    assert_err(
+        s.mark_version_missing(&keys, TTL_MS, 1).await,
+        &bad,
+        "sweep",
+    );
+    assert_err(s.requeue_version_missing(&keys).await, &bad, "requeue");
+    assert_err(s.materialize_due_ticks(&keys, 1).await, &bad, "materialize");
+    assert_err(
+        s.heartbeat_worker(&WorkerInfo {
+            worker_id: worker(1),
+            host: "h".to_owned(),
+            pid: 1,
+            registered: keys.to_vec(),
+        })
+        .await,
+        &bad,
+        "heartbeat",
+    );
+    assert_err(
+        s.upsert_schedule(ScheduleSpec {
+            workflow_version: Some(big.version),
+            ..ScheduleSpec::new("big", "0 * * * *", "UTC", "contract.w", json!({}))
+        })
+        .await,
+        &ZaaminError::InvalidSchedule {
+            field: "workflow_version",
+        },
+        "schedule",
+    );
+    // The largest accepted version round-trips.
+    let max = WorkflowKey {
+        name: wf().name,
+        version: WorkflowKey::MAX_VERSION,
+    };
+    let id = fx
+        .start_req(EnqueueRequest {
+            workflow: max.clone(),
+            ..req(json!(2))
+        })
+        .await;
+    assert_eq!(fx.run(id).await.workflow, max);
+    let got = s
+        .claim(&worker(1), std::slice::from_ref(&max), 1, LEASE_MS)
+        .await
+        .must("claim max");
+    assert_eq!(
+        got.iter().map(|c| c.workflow.clone()).collect::<Vec<_>>(),
+        vec![max]
+    );
 }

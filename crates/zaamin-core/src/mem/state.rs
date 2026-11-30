@@ -5,9 +5,9 @@
 //! first and only then mutates, so an `Err` leaves the state unchanged (a rolled-back transaction). The decisions
 //! come from [`crate::state`]; this file only applies them to rows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::cron::{self, CronExpr, FiredTick, ScheduleRecord, ScheduleSpec, TickReport};
+use crate::cron::{self, CronExpr, FiredTick, ScheduleRecord, ScheduleSpec, TickPlan, TickReport};
 use crate::error::{LeaseLostReason, ZaaminError};
 use crate::ids::{LeaseToken, RunId, ScheduleId, WorkerId, WorkflowKey};
 use crate::inject::IdGen;
@@ -22,8 +22,9 @@ use crate::state::{
 use crate::step::StepFailure;
 use crate::store::{
     AwaitOutcome, CancelOutcome, ClaimedRun, EnqueueOutcome, EnqueueRequest, JournalEntry,
-    LockOutcome, NewEntry, PromiseRecord, RenewOutcome, ResolveOutcome, RetryOutcome, RunFilter,
-    RunRecord, ScheduledTick, StartOutcome, TimerOutcome, WorkerInfo, run_input_digest,
+    LockOutcome, NewEntry, PromiseCreated, PromiseRecord, RenewOutcome, ResolveOutcome,
+    RetryOutcome, RunFilter, RunRecord, ScheduledTick, StartOutcome, TimerOutcome, WorkerInfo,
+    run_input_digest,
 };
 use crate::workflow::RunFailure;
 
@@ -62,6 +63,15 @@ pub(super) struct WorkerRow {
     pub(super) stopped_at_ms: Option<i64>,
 }
 
+/// The writes of one schedule's materialization, with every fallible part done.
+struct StagedTicks {
+    schedule_id: ScheduleId,
+    plan: TickPlan,
+    fired: Vec<FiredTick>,
+    /// The runs to insert, with their ids.
+    runs: Vec<(RunId, EnqueueRequest)>,
+}
+
 /// Every table of the store.
 #[derive(Debug, Default)]
 pub(super) struct MemState {
@@ -72,6 +82,8 @@ pub(super) struct MemState {
     pub(super) locks: BTreeMap<String, KeyLock>,
     pub(super) schedules: BTreeMap<ScheduleId, ScheduleRow>,
     pub(super) workers: BTreeMap<WorkerId, WorkerRow>,
+    /// The last run incarnation handed out (a store-wide counter that never repeats, spec 01 §8).
+    pub(super) last_incarnation: i64,
 }
 
 /// One "transaction": the state, the store clock and the hints to emit after commit.
@@ -79,7 +91,8 @@ pub(super) struct Tx<'a> {
     pub(super) st: &'a mut MemState,
     pub(super) now: i64,
     pub(super) ids: &'a dyn IdGen,
-    pub(super) hints: Vec<RunId>,
+    /// `None`: a hint without a run (a schedule changed).
+    pub(super) hints: Vec<Option<RunId>>,
     /// The store's payload limit (`MemJournal::new_with_payload_max`).
     pub(super) payload_max: u32,
 }
@@ -111,7 +124,7 @@ fn journal_entry(e: &NewEntry, now: i64, epoch: i64) -> JournalEntry {
         name: e.name.clone(),
         input_hash: e.input_hash,
         state: e.state,
-        output: e.output.clone(),
+        output: e.output.clone().map(limits::normalized_json),
         attempt: e.attempt,
         failure: None,
         retry_at_ms: None,
@@ -213,23 +226,9 @@ fn apply_transition(
     t.hint
 }
 
-/// Checks the external-entry limits of an enqueue request (spec 01 §3, §8): names, the input size against
-/// `payload_max`, and no U+0000 in the input or the labels.
-pub(super) fn validate_enqueue(req: &EnqueueRequest, payload_max: u32) -> Result<(), ZaaminError> {
-    req.workflow.validate()?;
-    if let Some(id) = &req.run_id {
-        id.validate()?;
-    }
-    if let Some(k) = &req.idempotency_key {
-        limits::validate_idempotency_key(k)?;
-    }
-    limits::check_payload("input", &req.input, payload_max)?;
-    limits::check_storable("labels", &req.labels)
-}
-
 impl Tx<'_> {
     fn emit(&mut self, run: RunId) {
-        self.hints.push(run);
+        self.hints.push(Some(run));
     }
 
     fn run(&self, id: &RunId) -> Option<&RunRow> {
@@ -248,7 +247,9 @@ impl Tx<'_> {
         if rec.status != RunStatus::Running {
             return Err(lost(LeaseLostReason::NotRunning));
         }
-        if rec.lease_epoch != lease.epoch || rec.lease_worker_id.as_ref() != Some(&lease.worker_id)
+        if rec.lease_epoch != lease.epoch
+            || rec.incarnation != lease.incarnation
+            || rec.lease_worker_id.as_ref() != Some(&lease.worker_id)
         {
             return Err(lost(LeaseLostReason::EpochMismatch));
         }
@@ -271,6 +272,7 @@ impl Tx<'_> {
     ) -> Result<(), ZaaminError> {
         let journal = self.journal(run);
         for (i, e) in locals.iter().enumerate() {
+            e.check_local()?;
             if main_seq == Some(e.seq) {
                 return Err(conflict(e.seq));
             }
@@ -333,12 +335,9 @@ impl Tx<'_> {
         Some(e)
     }
 
+    /// The shared kind rule of the kind-specific methods ([`state::require_entry`]).
     fn require_kind(entry: &NewEntry, kind: EntryKind) -> Result<(), ZaaminError> {
-        if entry.kind == kind {
-            Ok(())
-        } else {
-            Err(ZaaminError::InvalidEntryTransition)
-        }
+        state::require_entry(entry.kind, entry.state, kind, &[])
     }
 
     fn holds_any_lock(&self, run: RunId) -> bool {
@@ -394,9 +393,14 @@ impl Tx<'_> {
 
     /// A run id from the store's `IdGen` that no run uses (a generator that keeps colliding is `Corrupt`).
     fn fresh_run_id(&self) -> Result<RunId, ZaaminError> {
+        self.fresh_run_id_besides(&BTreeSet::new())
+    }
+
+    /// [`Tx::fresh_run_id`], also different from the `reserved` ids that this transaction will insert.
+    fn fresh_run_id_besides(&self, reserved: &BTreeSet<RunId>) -> Result<RunId, ZaaminError> {
         for _ in 0..ID_ATTEMPTS {
             let id = RunId(self.ids.new_uuid());
-            if !id.0.is_nil() && !self.st.runs.contains_key(&id) {
+            if !id.0.is_nil() && !self.st.runs.contains_key(&id) && !reserved.contains(&id) {
                 return Ok(id);
             }
         }
@@ -413,6 +417,7 @@ impl Tx<'_> {
     /// Inserts a `queued` run with id `id` (the identity decision was `Insert`).
     fn insert_run(&mut self, id: RunId, req: EnqueueRequest) -> RunId {
         let now = self.now;
+        self.st.last_incarnation = self.st.last_incarnation.saturating_add(1);
         let rec = RunRecord {
             run_id: id,
             input_digest: run_input_digest(&req.workflow.name, &req.input),
@@ -434,6 +439,7 @@ impl Tx<'_> {
             scheduled_for_ms: req.schedule.map(|s| s.tick_ms),
             next_wake_at_ms: Some(state::enqueue_next_wake_at(now, req.not_before_ms)),
             lease_epoch: 0,
+            incarnation: self.st.last_incarnation,
             lease_worker_id: None,
             lease_expires_at_ms: None,
             claim_count: 0,
@@ -461,7 +467,7 @@ impl Tx<'_> {
     }
 
     pub(super) fn enqueue(&mut self, req: EnqueueRequest) -> Result<EnqueueOutcome, ZaaminError> {
-        validate_enqueue(&req, self.payload_max)?;
+        req.validate_external(self.payload_max)?;
         match self.decide_enqueue(&req) {
             EnqueueDecision::Insert => {
                 let id = self.insert_id(&req)?;
@@ -570,7 +576,7 @@ impl Tx<'_> {
             {
                 row.rec.block_detail = None;
                 if apply_transition(&mut row.rec, &t, now, None, None) {
-                    woke.push(row.rec.run_id);
+                    woke.push(Some(row.rec.run_id));
                 }
                 n += 1;
             }
@@ -669,11 +675,7 @@ impl Tx<'_> {
         s: PromiseSettlement,
         by: &str,
     ) -> Result<ResolveOutcome, ZaaminError> {
-        limits::validate_user_promise_name(name)?;
-        limits::validate_settled_by(by)?;
-        if let Some(v) = s.stored_value() {
-            limits::check_payload("promise_value", &v, self.payload_max)?;
-        }
+        s.validate(name, by, self.payload_max)?;
         self.settle(run, name, s, by)
     }
 
@@ -691,7 +693,11 @@ impl Tx<'_> {
         lease_ms: u64,
     ) -> Result<Vec<ClaimedRun>, ZaaminError> {
         worker.validate()?;
+        crate::ids::validate_keys(registered)?;
+        limits::validate_lease_ms(lease_ms)?;
         let now = self.now;
+        // A cancel-requested run is claimable whatever its version: the worker finalizes it without a handler
+        // (spec 01 §9.2 `execute` step 2), so no version sweep can strand the cancellation (and its locks).
         let mut due: Vec<(i16, i64, RunId)> = self
             .st
             .runs
@@ -704,7 +710,7 @@ impl Tx<'_> {
                         rec.status,
                         RunStatus::Queued | RunStatus::Waiting | RunStatus::Running
                     )
-                    && registered.contains(&rec.workflow))
+                    && (registered.contains(&rec.workflow) || rec.cancel_requested_at_ms.is_some()))
                 .then_some((rec.priority, w, rec.run_id))
             })
             .collect();
@@ -723,9 +729,11 @@ impl Tx<'_> {
                     run_id: id,
                     worker_id: worker.clone(),
                     epoch: rec.lease_epoch,
+                    incarnation: rec.incarnation,
                 },
                 workflow: rec.workflow.clone(),
                 input: rec.input.clone(),
+                unreadable: false,
                 lease_expires_at_ms: rec.lease_expires_at_ms.unwrap_or(now),
                 db_now_ms: now,
                 reclaim_count: rec.reclaim_count,
@@ -749,6 +757,7 @@ impl Tx<'_> {
         lease_ms: u64,
     ) -> Result<RenewOutcome, ZaaminError> {
         let cancel_requested = self.fence(lease)?;
+        limits::validate_lease_ms(lease_ms)?;
         let now = self.now;
         let row = self
             .st
@@ -783,9 +792,11 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Makes the runs leased by `workers` claimable now, with a wake hint each (like every write that makes a
+    /// run claimable, spec 01 §9.5).
     pub(super) fn expire_worker_leases(&mut self, workers: &[WorkerId]) -> u64 {
         let now = self.now;
-        let mut n = 0;
+        let mut expired = Vec::new();
         for row in self.st.runs.values_mut() {
             let rec = &mut row.rec;
             if rec.status == RunStatus::Running
@@ -797,8 +808,12 @@ impl Tx<'_> {
                 rec.lease_expires_at_ms = Some(now);
                 rec.next_wake_at_ms = Some(now);
                 rec.updated_at_ms = now;
-                n += 1;
+                expired.push(rec.run_id);
             }
+        }
+        let n = expired.len() as u64;
+        for run in expired {
+            self.emit(run);
         }
         n
     }
@@ -823,6 +838,12 @@ impl Tx<'_> {
         entry: &NewEntry,
     ) -> Result<StartOutcome, ZaaminError> {
         let cancel = self.fence(lease)?;
+        state::require_entry(
+            entry.kind,
+            entry.state,
+            EntryKind::StepAmo,
+            &[EntryState::Started],
+        )?;
         let run = lease.run_id;
         let t = state::run_transition(
             &self
@@ -836,7 +857,6 @@ impl Tx<'_> {
             self.apply_locals(lease, locals);
             return Ok(StartOutcome::Cancelled);
         }
-        Self::require_kind(entry, EntryKind::StepAmo)?;
         self.check_locals(&run, locals, Some(entry.seq))?;
         let marker = NewEntry {
             state: EntryState::Started,
@@ -844,9 +864,10 @@ impl Tx<'_> {
             ..entry.clone()
         };
         if let Some(x) = self.journal(&run).and_then(|j| j.get(&entry.seq)) {
+            // Only the call that inserts the marker may invoke the closure (G3).
             return if marker.matches(x) {
                 self.apply_locals(lease, locals);
-                Ok(StartOutcome::Started)
+                Ok(StartOutcome::AlreadyStarted)
             } else {
                 Err(conflict(entry.seq))
             };
@@ -867,13 +888,14 @@ impl Tx<'_> {
         failure: Option<StepFailure>,
     ) -> Result<(), ZaaminError> {
         self.fence(lease)?;
+        state::require_step_result(entry.kind, entry.state, failure.is_some())?;
+        if let Some(out) = &entry.output {
+            limits::check_storable("step_output", out)?;
+        }
         let run = lease.run_id;
         self.check_locals(&run, locals, Some(entry.seq))?;
-        if !matches!(entry.state, EntryState::Completed | EntryState::Failed) {
-            return Err(ZaaminError::InvalidEntryTransition);
-        }
         let existing = self.journal(&run).and_then(|j| j.get(&entry.seq));
-        if existing.is_some_and(|x| entry.matches(x)) {
+        if existing.is_some_and(|x| entry.matches(x) && x.failure == failure) {
             // Idempotent retry after an ambiguous commit.
             self.apply_locals(lease, locals);
             return Ok(());
@@ -906,8 +928,13 @@ impl Tx<'_> {
         park: bool,
     ) -> Result<RetryOutcome, ZaaminError> {
         let cancel = self.fence(lease)?;
+        state::require_entry(
+            entry.kind,
+            entry.state,
+            EntryKind::Step,
+            &[EntryState::RetryWait],
+        )?;
         let run = lease.run_id;
-        Self::require_kind(entry, EntryKind::Step)?;
         self.check_locals(&run, locals, Some(entry.seq))?;
         if let Some(x) = self.same_entry(&run, entry)? {
             state::validate_entry_transition(EntryKind::Step, Some(x.state), EntryState::RetryWait)
@@ -1072,21 +1099,50 @@ impl Tx<'_> {
         locals: &[NewEntry],
         entry: &NewEntry,
         deadline_at_ms: Option<i64>,
-    ) -> Result<Option<PromiseSettlement>, ZaaminError> {
+    ) -> Result<PromiseCreated, ZaaminError> {
         self.fence(lease)?;
         let run = lease.run_id;
         Self::require_kind(entry, EntryKind::PromiseCreate)?;
         limits::validate_op_name("promise_name", &entry.name)?;
         self.check_locals(&run, locals, Some(entry.seq))?;
-        let existing = self.same_entry(&run, entry)?;
-        let d = self.decide_promise(&run, &entry.name, deadline_at_ms);
-        self.apply_locals(lease, locals);
-        let s = self.apply_await(&run, &entry.name, d, true);
-        if existing.is_none() {
-            let out = to_json("promise_settlement", &s)?;
-            self.put_entry(lease, entry, EntryState::Completed, Some(out));
+        if let Some(x) = self.same_entry(&run, entry)? {
+            // The first call's recorded answer; nothing changes, whatever happened to the promise since.
+            let settlement: Option<PromiseSettlement> = x
+                .output
+                .and_then(|o| serde_json::from_value(o).ok())
+                .ok_or(ZaaminError::Corrupt {
+                    what: "promise_create_output",
+                })?;
+            self.apply_locals(lease, locals);
+            return Ok(PromiseCreated {
+                settlement,
+                deadline_at_ms: x.wake_at_ms,
+            });
         }
-        Ok(s)
+        let stored = self
+            .run(&run)
+            .and_then(|r| r.promises.get(&entry.name))
+            .and_then(|p| p.deadline_at_ms);
+        let deadline_at = state::merge_deadline(stored, deadline_at_ms);
+        let d = self.decide_promise(&run, &entry.name, deadline_at_ms);
+        let settled = match d {
+            AwaitDecision::Settled => self
+                .run(&run)
+                .and_then(|r| r.promises.get(&entry.name))
+                .and_then(|p| p.settlement.clone()),
+            AwaitDecision::TimeOut { .. } => Some(PromiseSettlement::TimedOut),
+            AwaitDecision::Pending { .. } => None,
+        };
+        let out = to_json("promise_settlement", &settled)?;
+        self.apply_locals(lease, locals);
+        let settlement = self.apply_await(&run, &entry.name, d, true);
+        if let Some(e) = self.put_entry(lease, entry, EntryState::Completed, Some(out)) {
+            e.wake_at_ms = deadline_at;
+        }
+        Ok(PromiseCreated {
+            settlement,
+            deadline_at_ms: deadline_at,
+        })
     }
 
     pub(super) fn promise_await(
@@ -1284,7 +1340,7 @@ impl Tx<'_> {
             .map(|h| h.0);
         state::decide_release(holder, run, None)?;
         self.apply_locals(lease, locals);
-        self.put_entry(lease, entry, EntryState::Completed, entry.output.clone());
+        self.put_entry(lease, entry, EntryState::Completed, None);
         self.release_key(key, run)
     }
 
@@ -1298,24 +1354,29 @@ impl Tx<'_> {
         self.fence(lease)?;
         let run = lease.run_id;
         Self::require_kind(entry, EntryKind::Child)?;
+        limits::check_entry_output(entry.output.as_ref())?;
+        req.validate(self.payload_max)?;
         self.check_locals(&run, locals, Some(entry.seq))?;
-        let existing = self.same_entry(&run, entry)?;
-        validate_enqueue(&req, self.payload_max)?;
-        let insert = match self.decide_enqueue(&req) {
+        if let Some(x) = self.same_entry(&run, entry)? {
+            // A retry: the recorded child, whatever became of it; never a second one.
+            let child = entry.recorded_child(&x, &req)?;
+            self.apply_locals(lease, locals);
+            return Ok(child);
+        }
+        let (child, insert) = match self.decide_enqueue(&req) {
             EnqueueDecision::Conflict { existing } => {
                 return Err(ZaaminError::IdempotencyConflict { existing });
             }
-            EnqueueDecision::Existing { run_id, .. } => Err(run_id),
-            EnqueueDecision::Insert => Ok(self.insert_id(&req)?),
+            EnqueueDecision::Existing { run_id, .. } => (run_id, false),
+            EnqueueDecision::Insert => (self.insert_id(&req)?, true),
         };
+        let entry = entry.with_child_id(child)?;
         self.apply_locals(lease, locals);
-        if existing.is_none() {
-            self.put_entry(lease, entry, EntryState::Completed, entry.output.clone());
+        self.put_entry(lease, &entry, EntryState::Completed, entry.output.clone());
+        if insert {
+            self.insert_run(child, req);
         }
-        Ok(match insert {
-            Ok(id) => self.insert_run(id, req),
-            Err(existing) => existing,
-        })
+        Ok(child)
     }
 
     /// `complete` / `fail` / `finish_cancelled`: the terminal transition, then finalize.
@@ -1328,6 +1389,9 @@ impl Tx<'_> {
         failure: Option<RunFailure>,
     ) -> Result<(), ZaaminError> {
         self.fence(lease)?;
+        if let Some(out) = &output {
+            limits::check_payload("output", out, self.payload_max)?;
+        }
         let run = lease.run_id;
         self.check_locals(&run, locals, None)?;
         // Validate the transition before any write.
@@ -1354,8 +1418,11 @@ impl Tx<'_> {
         self.fence(lease)?;
         let detail = to_json("block_detail", reason)?;
         let run = lease.run_id;
-        self.transition_leased(&run, &RunEvent::Block, None)?;
-        if let Some(row) = self.st.runs.get_mut(&run) {
+        let t = self.transition_leased(&run, &RunEvent::Block, None)?;
+        if t.finalize {
+            // Cancellation fence: the cancel request wins over the block (spec 01 §5.6).
+            self.finalize(run);
+        } else if let Some(row) = self.st.runs.get_mut(&run) {
             row.rec.block_detail = Some(detail);
         }
         Ok(())
@@ -1363,63 +1430,14 @@ impl Tx<'_> {
 
     // ---- finalize (spec 01 §7.1) ----
 
-    /// Runs the finalize list for `run`, whose terminal status is already set, and for every child that the
-    /// cascade finalizes directly.
-    fn finalize(&mut self, run: RunId) {
-        let mut work = vec![run];
-        while let Some(r) = work.pop() {
-            let now = self.now;
-            // Release held locks with hand-off.
-            let held: Vec<String> = self
-                .st
-                .locks
-                .iter()
-                .filter(|(_, l)| l.holder().is_some_and(|(h, _)| h == r))
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in held {
-                // The holder is `r`, so the release cannot fail.
-                let _ = self.release_key(&k, r);
-            }
-            // Delete the run's waiter rows.
-            for l in self.st.locks.values_mut() {
-                l.remove_waiter(r);
-            }
-            self.st.locks.retain(|_, l| !l.is_idle());
-            let Some(row) = self.st.runs.get_mut(&r) else {
-                continue;
-            };
-            for p in row.promises.values_mut() {
-                if p.state == PromiseState::Pending {
-                    settle_row(p, PromiseSettlement::Cancelled, BY_TERMINAL, now);
-                }
-            }
-            for e in row.journal.values_mut() {
-                if e.kind == EntryKind::StepAmo && e.state == EntryState::Started {
-                    e.state = EntryState::Indeterminate;
-                    e.recorded_at_ms = now;
-                }
-            }
-            let rec = &mut row.rec;
-            rec.finished_at_ms = Some(now);
-            rec.next_wake_at_ms = None;
-            rec.lease_worker_id = None;
-            rec.lease_expires_at_ms = None;
-            rec.wait_kind = None;
-            rec.wait_ref = None;
-            rec.updated_at_ms = now;
-            let parent = rec.parent_run_id.zip(rec.parent_promise.clone());
-            let settlement = crate::handles::child_settlement(
-                rec.status,
-                rec.output.as_ref(),
-                rec.failure.as_ref(),
-            );
-            if let Some((p, name)) = parent {
-                // A missing or terminal parent simply receives nothing.
-                let _ = self.settle(&p, &name, settlement, BY_CHILD);
-            }
-            // Cancel request for cancel_with_parent children.
-            let children: Vec<RunId> = self
+    /// The runs a terminal transition of `root` finalizes: `root`, then (breadth first) every non-terminal
+    /// `cancel_with_parent` descendant that is not `running`, reached through finalized runs only (spec 01 §7.1).
+    fn finalize_cascade(&self, root: RunId) -> Vec<RunId> {
+        let mut out = vec![root];
+        let mut i = 0;
+        while let Some(&r) = out.get(i) {
+            i += 1;
+            let kids: Vec<RunId> = self
                 .st
                 .runs
                 .values()
@@ -1427,32 +1445,106 @@ impl Tx<'_> {
                     c.rec.parent_run_id == Some(r)
                         && c.rec.cancel_with_parent
                         && !c.rec.status.is_terminal()
+                        && c.rec.status != RunStatus::Running
                 })
                 .map(|c| c.rec.run_id)
+                .filter(|c| !out.contains(c))
                 .collect();
-            for c in children {
-                let Some(row) = self.st.runs.get_mut(&c) else {
-                    continue;
-                };
+            out.extend(kids);
+        }
+        out
+    }
+
+    /// Runs the finalize list for `root`, whose terminal status is already set, and finalizes as `cancelled` every
+    /// `cancel_with_parent` descendant that is queued, waiting or blocked (spec 01 §7.1, §10.7). The waiter rows
+    /// of all of them are deleted first, so no key is handed to a run this transaction finalizes.
+    fn finalize(&mut self, root: RunId) {
+        let cascade = self.finalize_cascade(root);
+        for r in &cascade {
+            for l in self.st.locks.values_mut() {
+                l.remove_waiter(*r);
+            }
+        }
+        self.st.locks.retain(|_, l| !l.is_idle());
+        let now = self.now;
+        for &r in &cascade[1..] {
+            if let Some(row) = self.st.runs.get_mut(&r) {
+                let rec = &mut row.rec;
+                rec.cancel_requested_at_ms.get_or_insert(now);
+                rec.cancel_reason
+                    .get_or_insert_with(|| REASON_PARENT_TERMINAL.to_owned());
+                rec.status = RunStatus::Cancelled;
+            }
+        }
+        for r in cascade {
+            self.finalize_one(r);
+        }
+    }
+
+    /// The finalize list of spec 01 §7.1 for one run whose terminal status is set and whose waiter rows are gone.
+    fn finalize_one(&mut self, r: RunId) {
+        let now = self.now;
+        // Release held locks with hand-off.
+        let held: Vec<String> = self
+            .st
+            .locks
+            .iter()
+            .filter(|(_, l)| l.holder().is_some_and(|(h, _)| h == r))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in held {
+            // The holder is `r`, so the release cannot fail.
+            let _ = self.release_key(&k, r);
+        }
+        let Some(row) = self.st.runs.get_mut(&r) else {
+            return;
+        };
+        for p in row.promises.values_mut() {
+            if p.state == PromiseState::Pending {
+                settle_row(p, PromiseSettlement::Cancelled, BY_TERMINAL, now);
+            }
+        }
+        for e in row.journal.values_mut() {
+            if e.kind == EntryKind::StepAmo && e.state == EntryState::Started {
+                e.state = EntryState::Indeterminate;
+                e.recorded_at_ms = now;
+            }
+        }
+        let rec = &mut row.rec;
+        rec.finished_at_ms = Some(now);
+        rec.next_wake_at_ms = None;
+        rec.lease_worker_id = None;
+        rec.lease_expires_at_ms = None;
+        rec.wait_kind = None;
+        rec.wait_ref = None;
+        rec.updated_at_ms = now;
+        let parent = rec.parent_run_id.zip(rec.parent_promise.clone());
+        let settlement =
+            crate::handles::child_settlement(rec.status, rec.output.as_ref(), rec.failure.as_ref());
+        if let Some((p, name)) = parent {
+            // A missing or terminal parent simply receives nothing.
+            let _ = self.settle(&p, &name, settlement, BY_CHILD);
+        }
+        // Cancel request for running cancel_with_parent children; the others are in the cascade.
+        let running: Vec<RunId> = self
+            .st
+            .runs
+            .values()
+            .filter(|c| {
+                c.rec.parent_run_id == Some(r)
+                    && c.rec.cancel_with_parent
+                    && c.rec.status == RunStatus::Running
+            })
+            .map(|c| c.rec.run_id)
+            .collect();
+        for c in running {
+            if let Some(row) = self.st.runs.get_mut(&c) {
                 let rec = &mut row.rec;
                 rec.cancel_requested_at_ms.get_or_insert(now);
                 rec.cancel_reason
                     .get_or_insert_with(|| REASON_PARENT_TERMINAL.to_owned());
                 rec.updated_at_ms = now;
-                match rec.status {
-                    RunStatus::Queued | RunStatus::Waiting => {
-                        rec.status = RunStatus::Queued;
-                        rec.wait_kind = None;
-                        rec.wait_ref = None;
-                        rec.next_wake_at_ms = Some(now);
-                        self.hints.push(c);
-                    }
-                    RunStatus::Running => self.hints.push(c),
-                    _ => {
-                        rec.status = RunStatus::Cancelled;
-                        work.push(c);
-                    }
-                }
+                self.emit(c);
             }
         }
     }
@@ -1487,8 +1579,23 @@ impl Tx<'_> {
         n
     }
 
-    pub(super) fn mark_version_missing(&mut self, registered: &[WorkflowKey], limit: u32) -> u64 {
+    pub(super) fn mark_version_missing(
+        &mut self,
+        registered: &[WorkflowKey],
+        worker_ttl_ms: u64,
+        limit: u32,
+    ) -> Result<u64, ZaaminError> {
+        crate::ids::validate_keys(registered)?;
         let now = self.now;
+        // Keys served by a live worker (spec 01 §9.4): this worker's own, and those of every worker row that is
+        // not stopped and heartbeated within `worker_ttl_ms`.
+        let live_after = now.saturating_sub(i64::try_from(worker_ttl_ms).unwrap_or(i64::MAX));
+        let mut served: Vec<&WorkflowKey> = registered.iter().collect();
+        for w in self.st.workers.values() {
+            if w.stopped_at_ms.is_none() && w.last_seen_at_ms > live_after {
+                served.extend(w.info.registered.iter());
+            }
+        }
         let mut due: Vec<(i64, RunId)> = self
             .st
             .runs
@@ -1501,7 +1608,9 @@ impl Tx<'_> {
                         rec.status,
                         RunStatus::Queued | RunStatus::Waiting | RunStatus::Running
                     )
-                    && !registered.contains(&rec.workflow))
+                    // A cancel request is finalized by any worker's claim, never parked (spec 01 §5.6).
+                    && rec.cancel_requested_at_ms.is_none()
+                    && !served.contains(&&rec.workflow))
                 .then_some((w, rec.run_id))
             })
             .collect();
@@ -1517,14 +1626,19 @@ impl Tx<'_> {
                 n += 1;
             }
         }
-        n
+        Ok(n)
     }
 
-    pub(super) fn next_due_at(&self) -> Option<i64> {
-        self.st
-            .runs
+    pub(super) fn next_due_at(&self, after_ms: Option<i64>) -> Option<i64> {
+        let runs = self.st.runs.values().filter_map(|r| r.rec.next_wake_at_ms);
+        let ticks = self
+            .st
+            .schedules
             .values()
-            .filter_map(|r| r.rec.next_wake_at_ms)
+            .filter(|s| s.rec.spec.enabled)
+            .filter_map(|s| s.rec.next_tick_ms);
+        runs.chain(ticks)
+            .filter(|t| after_ms.is_none_or(|after| *t > after))
             .min()
     }
 
@@ -1567,7 +1681,7 @@ impl Tx<'_> {
         &mut self,
         spec: ScheduleSpec,
     ) -> Result<ScheduleId, ZaaminError> {
-        spec.validate()?;
+        spec.validate_for(self.payload_max)?;
         let expr = CronExpr::parse(&spec.cron_expr, &spec.time_zone)?;
         let now = self.now;
         if let Some(row) = self
@@ -1583,17 +1697,23 @@ impl Tx<'_> {
             if recompute {
                 row.rec.next_tick_ms = expr.next_after(now);
             }
+            if spec.enabled {
+                self.hints.push(None);
+            }
             row.rec.spec = spec;
             row.rec.updated_at_ms = now;
             row.expr = expr;
             return Ok(row.rec.schedule_id);
         }
-        let id = loop {
-            let id = ScheduleId(self.ids.new_uuid());
-            if !self.st.schedules.contains_key(&id) {
-                break id;
-            }
-        };
+        let id = (0..ID_ATTEMPTS)
+            .map(|_| ScheduleId(self.ids.new_uuid()))
+            .find(|id| !self.st.schedules.contains_key(id))
+            .ok_or(ZaaminError::Corrupt {
+                what: "id_generator",
+            })?;
+        if spec.enabled {
+            self.hints.push(None);
+        }
         let rec = ScheduleRecord {
             schedule_id: id,
             next_tick_ms: expr.next_after(now),
@@ -1622,6 +1742,9 @@ impl Tx<'_> {
             row.rec.spec.enabled = enabled;
             row.rec.next_tick_ms = row.expr.next_after(now);
             row.rec.updated_at_ms = now;
+            if enabled {
+                self.hints.push(None);
+            }
         }
         Ok(())
     }
@@ -1641,6 +1764,116 @@ impl Tx<'_> {
         v
     }
 
+    /// The run of tick (`id`, `tick_ms`) if it exists. `Err` names a run that has the tick's key without being that
+    /// tick's run.
+    fn existing_tick(&self, id: ScheduleId, tick_ms: i64) -> Result<Option<RunId>, RunId> {
+        let key = cron::tick_idempotency_key(&id, tick_ms);
+        let Some(run_id) = self.st.keys.get(&key) else {
+            return Ok(None);
+        };
+        let is_tick = self.run(run_id).is_some_and(|r| {
+            r.rec.schedule_id == Some(id) && r.rec.scheduled_for_ms == Some(tick_ms)
+        });
+        if is_tick {
+            Ok(Some(*run_id))
+        } else {
+            Err(*run_id)
+        }
+    }
+
+    /// What materializing schedule `id` will write: every tick's run id is drawn now (and added to `reserved`), so
+    /// applying it cannot fail. `Err` of the inner result is the report of a blocked schedule.
+    fn stage_ticks(
+        &self,
+        row: &ScheduleRow,
+        next_tick: i64,
+        version: u32,
+        reserved: &mut BTreeSet<RunId>,
+    ) -> Result<Result<StagedTicks, TickReport>, ZaaminError> {
+        let (id, spec) = (row.rec.schedule_id, &row.rec.spec);
+        let plan = cron::plan_ticks(
+            &row.expr,
+            next_tick,
+            self.now,
+            spec.misfire_policy,
+            spec.misfire_grace_ms,
+            spec.max_catchup,
+        );
+        let mut existing = Vec::with_capacity(plan.fire.len());
+        for &tick_ms in &plan.fire {
+            match self.existing_tick(id, tick_ms) {
+                Ok(run) => existing.push((tick_ms, run)),
+                Err(run) => return Ok(Err(TickReport::not_fired(id, Some(next_tick), Some(run)))),
+            }
+        }
+        let workflow = WorkflowKey {
+            name: spec.workflow_name.clone(),
+            version: spec.workflow_version.unwrap_or(version),
+        };
+        let mut fired = Vec::with_capacity(existing.len());
+        let mut runs = Vec::new();
+        for (tick_ms, run) in existing {
+            let run_id = match run {
+                Some(run_id) => run_id,
+                None => {
+                    let run_id = self.fresh_run_id_besides(reserved)?;
+                    reserved.insert(run_id);
+                    let req = EnqueueRequest {
+                        workflow: workflow.clone(),
+                        input: spec.input.clone(),
+                        run_id: None,
+                        idempotency_key: Some(cron::tick_idempotency_key(&id, tick_ms)),
+                        priority: spec.priority,
+                        not_before_ms: None,
+                        labels: spec.labels.clone(),
+                        parent: None,
+                        schedule: Some(ScheduledTick {
+                            schedule_id: id,
+                            tick_ms,
+                        }),
+                    };
+                    runs.push((run_id, req));
+                    run_id
+                }
+            };
+            fired.push(FiredTick {
+                tick_ms,
+                run_id,
+                created: run.is_none(),
+            });
+        }
+        Ok(Ok(StagedTicks {
+            schedule_id: id,
+            plan,
+            fired,
+            runs,
+        }))
+    }
+
+    /// Inserts the staged runs and advances the schedule.
+    fn apply_ticks(&mut self, staged: StagedTicks) -> TickReport {
+        let now = self.now;
+        for (run_id, req) in staged.runs {
+            self.insert_run(run_id, req);
+        }
+        let plan = staged.plan;
+        if let Some(row) = self.st.schedules.get_mut(&staged.schedule_id) {
+            row.rec.next_tick_ms = plan.next_tick_ms;
+            row.rec.last_tick_ms = plan.last_tick_ms(row.rec.last_tick_ms);
+            row.rec.skipped_ticks = row.rec.skipped_ticks.saturating_add(plan.skipped);
+            row.rec.updated_at_ms = now;
+        }
+        TickReport {
+            schedule_id: staged.schedule_id,
+            fired: staged.fired,
+            skipped: plan.skipped,
+            next_tick_ms: plan.next_tick_ms,
+            saturated: plan.saturated,
+            left_due: false,
+            blocked_by: None,
+        }
+    }
+
     pub(super) fn materialize_due_ticks(
         &mut self,
         current: &[WorkflowKey],
@@ -1650,7 +1883,7 @@ impl Tx<'_> {
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         // Due schedules, oldest tick first, split by whether their workflow is registered. Each group gets its own
         // `limit`, so schedules left due (never advanced, hence always the oldest) cannot crowd registered ones
-        // out of the batch.
+        // out of the batch. Blocked schedules do not count for the same reason.
         let mut due: Vec<(i64, ScheduleId, u32)> = Vec::new();
         let mut left: Vec<(i64, ScheduleId)> = Vec::new();
         for s in self.st.schedules.values() {
@@ -1666,86 +1899,34 @@ impl Tx<'_> {
             }
         }
         due.sort();
-        due.truncate(limit);
         left.sort();
         left.truncate(limit);
-        let mut reports = Vec::with_capacity(due.len() + left.len());
-        for (next_tick, id, current_version) in due {
+        // First everything that can fail, over all schedules; then the writes, which cannot.
+        let mut staged = Vec::new();
+        let mut reserved = BTreeSet::new();
+        let mut fires = 0;
+        for (next_tick, id, version) in due {
+            if fires == limit {
+                break;
+            }
             let Some(row) = self.st.schedules.get(&id) else {
                 continue;
             };
-            let spec = row.rec.spec.clone();
-            let workflow = WorkflowKey {
-                name: spec.workflow_name.clone(),
-                version: spec.workflow_version.unwrap_or(current_version),
-            };
-            let plan = cron::plan_ticks(
-                &row.expr,
-                next_tick,
-                now,
-                spec.misfire_policy,
-                spec.misfire_grace_ms,
-                spec.max_catchup,
-            );
-            let mut fired = Vec::with_capacity(plan.fire.len());
-            for &tick_ms in &plan.fire {
-                let key = cron::tick_idempotency_key(&id, tick_ms);
-                if let Some(existing) = self.st.keys.get(&key) {
-                    fired.push(FiredTick {
-                        tick_ms,
-                        run_id: *existing,
-                        created: false,
-                    });
-                    continue;
-                }
-                let req = EnqueueRequest {
-                    workflow: workflow.clone(),
-                    input: spec.input.clone(),
-                    run_id: None,
-                    idempotency_key: Some(key),
-                    priority: spec.priority,
-                    not_before_ms: None,
-                    labels: spec.labels.clone(),
-                    parent: None,
-                    schedule: Some(ScheduledTick {
-                        schedule_id: id,
-                        tick_ms,
-                    }),
-                };
-                let run_id = self.insert_id(&req)?;
-                self.insert_run(run_id, req);
-                fired.push(FiredTick {
-                    tick_ms,
-                    run_id,
-                    created: true,
-                });
-            }
-            if let Some(row) = self.st.schedules.get_mut(&id) {
-                row.rec.next_tick_ms = plan.next_tick_ms;
-                row.rec.last_tick_ms = plan.last_tick_ms(row.rec.last_tick_ms);
-                row.rec.skipped_ticks = row.rec.skipped_ticks.saturating_add(plan.skipped);
-                row.rec.updated_at_ms = now;
-            }
-            reports.push(TickReport {
-                schedule_id: id,
-                fired,
-                skipped: plan.skipped,
-                next_tick_ms: plan.next_tick_ms,
-                saturated: plan.saturated,
-                left_due: false,
+            let s = self.stage_ticks(row, next_tick, version, &mut reserved)?;
+            fires += usize::from(s.is_ok());
+            staged.push(s);
+        }
+        let mut reports = Vec::with_capacity(staged.len() + left.len());
+        for s in staged {
+            reports.push(match s {
+                Ok(s) => self.apply_ticks(s),
+                Err(blocked) => blocked,
             });
         }
-        for (next_tick, id) in left {
-            tracing::info!(schedule_id = %id, "cron schedule left due: workflow not registered");
-            reports.push(TickReport {
-                schedule_id: id,
-                fired: Vec::new(),
-                skipped: 0,
-                next_tick_ms: Some(next_tick),
-                saturated: false,
-                left_due: true,
-            });
-        }
+        reports.extend(
+            left.into_iter()
+                .map(|(next_tick, id)| TickReport::not_fired(id, Some(next_tick), None)),
+        );
         Ok(reports)
     }
 
@@ -1753,6 +1934,7 @@ impl Tx<'_> {
 
     pub(super) fn heartbeat_worker(&mut self, info: &WorkerInfo) -> Result<(), ZaaminError> {
         info.worker_id.validate()?;
+        crate::ids::validate_keys(&info.registered)?;
         let now = self.now;
         let row = self
             .st

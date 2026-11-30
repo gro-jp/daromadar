@@ -23,7 +23,6 @@ pub(crate) async fn upsert(
     new_id: ScheduleId,
 ) -> Result<ScheduleId, TxError> {
     let expr = CronExpr::parse(&spec.cron_expr, &spec.time_zone)?;
-    let now = store_now(tx).await?;
     let existing = sqlx::query(
         "SELECT schedule_id, cron_expr, time_zone, enabled, next_tick_ms FROM zaamin.schedules \
          WHERE name = $1 FOR UPDATE",
@@ -31,6 +30,8 @@ pub(crate) async fn upsert(
     .bind(&spec.name)
     .fetch_optional(tx.conn())
     .await?;
+    // After the row lock: a wait for it must not make `now` (and so the next tick) old.
+    let now = store_now(tx).await?;
     let (id, next_tick) = match &existing {
         None => (new_id, expr.next_after(now)),
         Some(r) => {
@@ -62,6 +63,7 @@ pub(crate) async fn upsert(
          misfire_grace_ms = EXCLUDED.misfire_grace_ms, max_catchup = EXCLUDED.max_catchup, \
          enabled = EXCLUDED.enabled, next_tick_ms = EXCLUDED.next_tick_ms, labels = EXCLUDED.labels, \
          updated_at_ms = EXCLUDED.updated_at_ms \
+         WHERE zaamin.schedules.name = EXCLUDED.name \
          RETURNING schedule_id",
     )
     .bind(id.0)
@@ -82,7 +84,13 @@ pub(crate) async fn upsert(
     .fetch_optional(tx.conn())
     .await;
     match written {
-        Ok(Some(_)) => Ok(id),
+        Ok(Some(_)) => {
+            if spec.enabled {
+                tx.notify(None).await?;
+            }
+            Ok(id)
+        }
+        // The generated id belongs to a schedule with another name: run again with a new id.
         Ok(None) => Err(TxError::Restart),
         // A concurrent upsert inserted the same name first: run again, which takes the update path.
         Err(e) if crate::error::sqlstate(&e).as_deref() == Some("23505") => Err(TxError::Restart),
@@ -116,6 +124,9 @@ pub(crate) async fn set_enabled(tx: &mut Tx, id: ScheduleId, enabled: bool) -> R
     .bind(now)
     .execute(tx.conn())
     .await?;
+    if enabled {
+        tx.notify(None).await?;
+    }
     Ok(())
 }
 
@@ -141,78 +152,85 @@ pub(crate) async fn list(tx: &mut Tx) -> Result<Vec<ScheduleRecord>, TxError> {
     rows.iter().map(rows::schedule_record).collect()
 }
 
-/// Enabled schedules due by the store clock, oldest tick first, at most `limit` of each kind: ids of those whose
-/// workflow is in `names` (candidates; each is re-checked under its row lock), and reports for those left due
-/// because their workflow is not registered. Left-due schedules never advance, so they always have the oldest
-/// ticks; a separate limit keeps them from crowding registered schedules out of the batch.
-pub(crate) async fn due_candidates(
+/// Locks and reads the oldest enabled schedule that is due by the store clock, whose workflow is in `names`, that no
+/// other transaction holds and that is not in `seen`.
+pub(crate) async fn take_due(
+    tx: &mut Tx,
+    names: &[String],
+    seen: &[uuid::Uuid],
+) -> Result<Option<ScheduleRecord>, TxError> {
+    let sql = format!(
+        "SELECT {SCHEDULE_COLS} FROM zaamin.schedules WHERE enabled AND next_tick_ms <= zaamin.now_ms() \
+         AND workflow_name = ANY($1) AND schedule_id <> ALL($2) \
+         ORDER BY next_tick_ms, schedule_id LIMIT 1 FOR UPDATE SKIP LOCKED"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(names)
+        .bind(seen)
+        .fetch_optional(tx.conn())
+        .await?;
+    row.as_ref().map(rows::schedule_record).transpose()
+}
+
+/// Up to `limit` due schedules, oldest tick first, that are left due because their workflow is not in `names`.
+/// They never advance, so they always have the oldest ticks; a separate limit keeps them from crowding registered
+/// schedules out of the batch.
+pub(crate) async fn left_due(
     tx: &mut Tx,
     names: &[String],
     limit: u32,
-) -> Result<(Vec<ScheduleId>, Vec<TickReport>), TxError> {
-    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
-        "SELECT schedule_id FROM zaamin.schedules WHERE enabled AND next_tick_ms <= zaamin.now_ms() \
-         AND workflow_name = ANY($2) ORDER BY next_tick_ms LIMIT $1",
-    )
-    .bind(i64::from(limit))
-    .bind(names)
-    .fetch_all(tx.conn())
-    .await?;
-    let left: Vec<(uuid::Uuid, i64)> = sqlx::query_as(
+) -> Result<Vec<(ScheduleId, i64)>, TxError> {
+    let rows: Vec<(uuid::Uuid, i64)> = sqlx::query_as(
         "SELECT schedule_id, next_tick_ms FROM zaamin.schedules WHERE enabled \
-         AND next_tick_ms <= zaamin.now_ms() AND workflow_name <> ALL($2) ORDER BY next_tick_ms LIMIT $1",
+         AND next_tick_ms <= zaamin.now_ms() AND workflow_name <> ALL($2) \
+         ORDER BY next_tick_ms, schedule_id LIMIT $1",
     )
     .bind(i64::from(limit))
     .bind(names)
     .fetch_all(tx.conn())
     .await?;
-    let left = left
+    Ok(rows
         .into_iter()
-        .map(|(id, next)| {
-            let schedule_id = ScheduleId(id);
-            tracing::info!(schedule_id = %schedule_id, "zaamin schedule left due: workflow not registered");
-            TickReport {
-                schedule_id,
-                fired: Vec::new(),
-                skipped: 0,
-                next_tick_ms: Some(next),
-                saturated: false,
-                left_due: true,
-            }
-        })
-        .collect();
-    Ok((ids.into_iter().map(ScheduleId).collect(), left))
+        .map(|(id, next)| (ScheduleId(id), next))
+        .collect())
 }
 
-/// One materialization transaction for schedule `id` (G9). `None` when the schedule is no longer due or another
-/// materializer holds it. `ids` supplies the run id of each fired tick.
-pub(crate) async fn materialize_one(
+/// Whether run `run_id` is the run of tick (`id`, `tick`).
+async fn is_tick_run(
     tx: &mut Tx,
+    run_id: RunId,
     id: ScheduleId,
+    tick: i64,
+) -> Result<bool, TxError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM zaamin.runs WHERE run_id = $1 AND schedule_id = $2 \
+         AND scheduled_for_ms = $3)",
+    )
+    .bind(run_id.0)
+    .bind(id.0)
+    .bind(tick)
+    .fetch_one(tx.conn())
+    .await?)
+}
+
+/// One materialization transaction for the locked schedule `rec` (G9). `ids` supplies the run id of each fired tick.
+/// `IdempotencyConflict` names a run that has the key of a tick to fire without being that tick's run; the
+/// transaction must be rolled back.
+pub(crate) async fn materialize(
+    tx: &mut Tx,
+    rec: &ScheduleRecord,
     current: &[WorkflowKey],
     ids: &dyn IdGen,
-) -> Result<Option<TickReport>, TxError> {
-    let sql = format!(
-        "SELECT {SCHEDULE_COLS} FROM zaamin.schedules WHERE schedule_id = $1 AND enabled \
-         AND next_tick_ms <= zaamin.now_ms() FOR UPDATE SKIP LOCKED"
-    );
-    let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(id.0)
-        .fetch_optional(tx.conn())
-        .await?
-    else {
-        return Ok(None);
-    };
-    let rec = rows::schedule_record(&row)?;
+) -> Result<TickReport, TxError> {
+    let id = rec.schedule_id;
     let spec = &rec.spec;
-    let Some(next_tick) = rec.next_tick_ms else {
-        return Ok(None);
-    };
-    // `None` only when a concurrent upsert moved the schedule to an unregistered workflow after the candidate
-    // query; the next pass reports it as left due.
-    let Some(cur) = current.iter().find(|k| k.name == spec.workflow_name) else {
-        return Ok(None);
-    };
+    // `take_due` selected on both.
+    let corrupt = |what| ZaaminError::Corrupt { what };
+    let next_tick = rec.next_tick_ms.ok_or(corrupt("schedule_due"))?;
+    let cur = current
+        .iter()
+        .find(|k| k.name == spec.workflow_name)
+        .ok_or(corrupt("schedule_workflow"))?;
     let version = spec.workflow_version.unwrap_or(cur.version);
     let expr = CronExpr::parse(&spec.cron_expr, &spec.time_zone)?;
     let now = store_now(tx).await?;
@@ -243,21 +261,22 @@ pub(crate) async fn materialize_one(
                 tick_ms: tick,
             }),
         };
-        let tick_run = match enqueue_in_tx(tx, &req, RunId(ids.new_uuid()), true).await {
-            Ok(EnqueueOutcome::Created(run_id)) => FiredTick {
-                tick_ms: tick,
-                run_id,
-                created: true,
-            },
+        let (run_id, created) = match enqueue_in_tx(tx, &req, RunId(ids.new_uuid()), true).await {
+            Ok(EnqueueOutcome::Created(run_id)) => (run_id, true),
+            // The key decides, not the input: an upsert may have changed it since that run was created.
             Ok(EnqueueOutcome::Existing { run_id, .. })
             | Err(TxError::Zaamin(ZaaminError::IdempotencyConflict { existing: run_id })) => {
-                FiredTick {
-                    tick_ms: tick,
-                    run_id,
-                    created: false,
+                if !is_tick_run(tx, run_id, id, tick).await? {
+                    return Err(ZaaminError::IdempotencyConflict { existing: run_id }.into());
                 }
+                (run_id, false)
             }
             Err(e) => return Err(e),
+        };
+        let tick_run = FiredTick {
+            tick_ms: tick,
+            run_id,
+            created,
         };
         fired.push(tick_run);
     }
@@ -274,12 +293,13 @@ pub(crate) async fn materialize_one(
     .bind(now)
     .execute(tx.conn())
     .await?;
-    Ok(Some(TickReport {
+    Ok(TickReport {
         schedule_id: id,
         fired,
         skipped: plan.skipped,
         next_tick_ms: plan.next_tick_ms,
         saturated: plan.saturated,
         left_due: false,
-    }))
+        blocked_by: None,
+    })
 }

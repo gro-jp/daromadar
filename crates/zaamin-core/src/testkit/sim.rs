@@ -9,21 +9,25 @@
 //!   any two store calls, and restarts the slot with a new [`WorkerId`];
 //! - [`Action::CrashAfterEffect`] advances the worker until a step result is about to be written (the closure's
 //!   effect happened, the commit did not) and crashes it there;
-//! - [`Action::Stall`] moves the clock past the lease while the worker keeps its futures: when it is advanced
-//!   again it is a zombie whose writes must be rejected (G6);
+//! - [`Action::Stall`] stops one worker for a time: the clock moves on while the worker keeps its futures and the
+//!   other workers renew their leases. After a stall longer than its lease the worker is a zombie whose writes must
+//!   be rejected when it is advanced again (G6);
 //! - [`Action::Fault`] injects a transient backend error into the worker's next store call, before the call or
 //!   after its commit (an ambiguous commit);
 //! - [`Action::Resolve`], [`Action::Reject`] and [`Action::Cancel`] act from outside, as a resolver or operator.
 //!
-//! After every action the simulator checks the invariants that can be observed at that point; after the schedule
-//! it drains (crashes every worker, resolves every promise of runs that were not cancelled, advances past every
+//! After every store call of a worker and after every action the simulator checks the invariants that can be
+//! observed at that point; after the schedule it drains (crashes every worker, resolves every promise of runs that were not cancelled, advances past every
 //! deadline and lets a fresh worker run until all runs are terminal) and checks the rest:
 //!
 //! 1. A step's committed result is never followed by another invocation of its closure from the run's current
 //!    execution (G1), and every completed run's output equals the result the program implies.
 //! 2. An at-most-once closure is invoked at most once per run and step, ever (G3).
-//! 3. Accepted fenced writes of a run carry non-decreasing lease epochs (G6).
-//! 4. Every lock key has at most one holder, never a terminal run, and keys are handed to waiters in FIFO order (G8).
+//! 3. Every claim of a run grants a higher epoch than the one before, and every accepted fenced call carries the
+//!    epoch of the run's latest claim (G6).
+//! 4. Every lock key has at most one holder, never a terminal run; a key with waiters has a holder; waiters keep
+//!    their order; and a key goes to its oldest remaining waiter, never to a run that did not wait while others do
+//!    (G8). Checked per call, in the drain too.
 //! 5. A promise's settlement never changes after the first one was observed (G4).
 //! 6. After the drain every run (children included) is terminal, no key is held, and each output matches the
 //!    settlements, at-most-once outcomes and journaled values that occurred.
@@ -38,11 +42,12 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 
+use futures::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::clock::{SeqEntropy, SeqIdGen, SimulatedClock};
-use super::faulty::{CallLog, FaultKind, FaultyStore, Gate};
+use super::faulty::{CallLog, CallRecord, FaultKind, FaultyStore, Gate};
 use crate::context::WorkflowContext;
 use crate::error::ZaaminError;
 use crate::handles::{ChildOptions, LockHandle};
@@ -124,8 +129,14 @@ pub enum Action {
     Crash(usize),
     /// Advance worker `n` until a step result is about to be committed, then crash it there.
     CrashAfterEffect(usize),
-    /// Move the clock past the lease while worker `n` keeps its futures (it becomes a zombie).
-    Stall(usize),
+    /// Stop worker `worker` for `ms`: it keeps its futures while the clock moves and the other workers renew (with
+    /// `ms` above [`LEASE_MS`] it becomes a zombie).
+    Stall {
+        /// The worker.
+        worker: usize,
+        /// How long.
+        ms: u32,
+    },
     /// Move the clock forward.
     AdvanceClock(u32),
     /// Inject a fault into worker `worker`'s next store call.
@@ -177,6 +188,8 @@ pub struct SimReport {
     pub cancelled: usize,
     /// Crashes performed (both kinds).
     pub crashes: usize,
+    /// Crashes between an effect and the commit of its result ([`Action::CrashAfterEffect`] that found one).
+    pub effect_crashes: usize,
     /// Fenced writes the store rejected (zombies and lost leases).
     pub rejected_fenced_writes: usize,
     /// Faults injected.
@@ -506,9 +519,87 @@ struct System {
     report: SimReport,
     // Incremental checks.
     log_cursor: usize,
-    max_epoch: BTreeMap<RunId, i64>,
+    epochs: BTreeMap<RunId, i64>,
     settlements: BTreeMap<(RunId, String), PromiseSettlement>,
-    locks: BTreeMap<String, (Option<RunId>, Vec<RunId>)>,
+    locks: BTreeMap<String, KeyState>,
+}
+
+/// A lock key: its holder and its waiters, oldest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct KeyState {
+    holder: Option<RunId>,
+    waiters: Vec<RunId>,
+}
+
+/// Invariant 4 for one key across one store call: `prev` before it, `next` after it.
+fn lock_violation(key: &str, prev: &KeyState, next: &KeyState) -> Option<String> {
+    let Some(holder) = next.holder else {
+        // Nobody would ever hand a free key to its waiters.
+        return (!next.waiters.is_empty())
+            .then(|| format!("G8: key {key} has waiters {:?} but no holder", next.waiters));
+    };
+    if next.waiters.contains(&holder) {
+        return Some(format!("G8: the holder {holder} of key {key} waits for it"));
+    }
+    let kept: Vec<RunId> = prev
+        .waiters
+        .iter()
+        .copied()
+        .filter(|w| next.waiters.contains(w))
+        .collect();
+    if next.waiters[..kept.len()] != kept[..] {
+        return Some(format!(
+            "G8: waiters of key {key} reordered from {:?} to {:?}",
+            prev.waiters, next.waiters
+        ));
+    }
+    if prev.holder == next.holder {
+        return None;
+    }
+    let was_waiting = prev.waiters.contains(&holder);
+    if prev.holder.is_some() && !was_waiting {
+        return Some(format!(
+            "G8: key {key} handed to {holder}, which did not wait for it"
+        ));
+    }
+    let due = prev
+        .waiters
+        .iter()
+        .find(|w| **w == holder || next.waiters.contains(w));
+    due.filter(|w| **w != holder)
+        .map(|w| format!("G8: key {key} handed to {holder} ahead of the older waiter {w}"))
+}
+
+/// Calls that change neither keys nor promises. After them alone the drain does not read those again; a change one
+/// of them made after all is found after the next call.
+const QUIET_CALLS: [&str; 6] = [
+    "load_journal",
+    "renew",
+    "heartbeat_worker",
+    "requeue_version_missing",
+    "mark_version_missing",
+    "store_now_ms",
+];
+
+/// Invariant 3 for one call: `epochs` holds the epoch of every run's latest claim.
+fn epoch_violation(epochs: &mut BTreeMap<RunId, i64>, r: &CallRecord) -> Option<String> {
+    for &(run, epoch) in &r.claimed {
+        if let Some(before) = epochs.insert(run, epoch)
+            && epoch <= before
+        {
+            return Some(format!(
+                "G6: run {run} claimed at epoch {epoch} after epoch {before}"
+            ));
+        }
+    }
+    let (run, epoch) = r.lease.filter(|_| r.accepted)?;
+    let current = epochs.get(&run).copied();
+    (current != Some(epoch)).then(|| {
+        format!(
+            "G6: {} of run {run} accepted at epoch {epoch}, the current epoch is {current:?}",
+            r.method
+        )
+    })
 }
 
 fn worker_config(index: usize, generation: u32) -> WorkerConfig {
@@ -555,7 +646,7 @@ impl System {
             cancelled: BTreeSet::new(),
             report: SimReport::default(),
             log_cursor: 0,
-            max_epoch: BTreeMap::new(),
+            epochs: BTreeMap::new(),
             settlements: BTreeMap::new(),
             locks: BTreeMap::new(),
         })
@@ -634,6 +725,15 @@ impl System {
             .ok_or_else(|| format!("run {id} vanished"))
     }
 
+    /// Polls `slot`'s pass once, if it has one.
+    fn poll(slot: &mut Slot) {
+        if let Some(pass) = slot.pass.as_mut()
+            && pass.as_mut().now_or_never().is_some()
+        {
+            slot.pass = None;
+        }
+    }
+
     /// Lets one store call of `slot` through; returns once it waits at the gate again, sleeps, or its pass ends.
     async fn advance(slot: &mut Slot) {
         let pass = slot.pass.get_or_insert_with(|| {
@@ -674,15 +774,17 @@ impl System {
                 for _ in 0..MAX_CALLS_BEFORE_EFFECT_CRASH {
                     if slot.gate.waiting().contains(&"record_step_result") {
                         self.crash(slot)?;
+                        self.report.effect_crashes += 1;
                         break;
                     }
                     Self::advance(slot).await;
+                    self.check_step().await?;
                     if slot.pass.is_none() {
                         break;
                     }
                 }
             }
-            Action::Stall(_) => self.clock.advance_ms(LEASE_MS + 1),
+            Action::Stall { worker, ms } => self.stall(slots, worker % n, ms).await?,
             Action::AdvanceClock(ms) => self.clock.advance_ms(u64::from(ms)),
             Action::Fault { worker, kind } => {
                 slots[worker % n].store.fail_next_call(kind);
@@ -715,64 +817,76 @@ impl System {
         Ok(())
     }
 
+    /// Stops worker `stalled` for `ms`: the clock goes from one sleeper deadline to the next, and at each of them
+    /// the other workers' passes are polled and only their renewals are let through. So their leases stay valid,
+    /// while the stalled worker's futures are not polled at all.
+    async fn stall(&mut self, slots: &mut [Slot], stalled: usize, ms: u32) -> Result<(), String> {
+        let until = self.clock_now().saturating_add(i64::from(ms));
+        loop {
+            let now = self.clock_now();
+            if now >= until {
+                return Ok(());
+            }
+            let next = self.clock.next_sleeper_deadline().unwrap_or(until);
+            let _ = self.clock.set_ms(next.clamp(now, until));
+            for slot in slots.iter_mut().filter(|s| s.index != stalled) {
+                Self::poll(slot);
+                while slot.gate.open_method("renew") {
+                    Self::poll(slot);
+                    self.check_step().await?;
+                }
+            }
+        }
+    }
+
     fn promise_of(&self, run: usize, op: usize) -> (RunId, String) {
         let (id, ops) = &self.runs[run % self.runs.len()];
         (*id, promise_name(op % ops.len().max(1)))
     }
 
-    /// Invariants observable after every action: 3 (epochs), 4 (locks), 5 (settlements), and the closures'
-    /// findings for 1 and 2.
-    async fn check_step(&mut self, check_lock_order: bool) -> Result<(), String> {
+    /// Invariants observable after every call: 3 (epochs), 4 (locks), 5 (settlements), and the closures' findings
+    /// for 1 and 2.
+    async fn check_step(&mut self) -> Result<(), String> {
         if let Some(v) = guard(&self.model.violations).first() {
             return Err(v.clone());
         }
         for r in self.log.records_since(self.log_cursor) {
-            self.log_cursor += 1;
-            let Some((run, epoch)) = r.lease else {
-                continue;
-            };
-            if !r.accepted {
-                if r.injected.is_none() {
-                    self.report.rejected_fenced_writes += 1;
-                }
-                continue;
-            }
-            let max = self.max_epoch.entry(run).or_insert(epoch);
-            if epoch < *max {
-                return Err(format!(
-                    "G6: {} of run {run} accepted at epoch {epoch} after epoch {max}",
-                    r.method
-                ));
-            }
-            *max = epoch;
+            self.check_call(&r)?;
         }
-        self.check_locks(check_lock_order).await?;
+        self.check_locks().await?;
         self.check_settlements().await
     }
 
-    async fn check_locks(&mut self, check_order: bool) -> Result<(), String> {
+    /// The next record of the call log.
+    fn check_call(&mut self, r: &CallRecord) -> Result<(), String> {
+        self.log_cursor += 1;
+        if let Some(v) = epoch_violation(&mut self.epochs, r) {
+            return Err(v);
+        }
+        if r.lease.is_some() && !r.accepted && r.injected.is_none() {
+            self.report.rejected_fenced_writes += 1;
+        }
+        Ok(())
+    }
+
+    async fn check_locks(&mut self) -> Result<(), String> {
         for k in 0..LOCK_KEYS {
             let key = format!("k{k}");
-            let holder = self.mem.lock_holder(&key).map(|(r, _)| r);
-            let waiters = self.mem.lock_waiters(&key);
-            if let Some(h) = holder {
+            let next = KeyState {
+                holder: self.mem.lock_holder(&key).map(|(r, _)| r),
+                waiters: self.mem.lock_waiters(&key),
+            };
+            if let Some(h) = next.holder {
                 let st = self.run_record(&h).await?.status;
                 if st.is_terminal() {
                     return Err(format!("G8: key {key} held by terminal run {h} ({st:?})"));
                 }
             }
-            if let Some((prev_holder, prev_waiters)) = self.locks.get(&key)
-                && check_order
-                && holder != *prev_holder
-                && let Some(new) = holder
-                && let Some(pos) = prev_waiters.iter().position(|w| *w == new)
-                && let Some(skipped) = prev_waiters[..pos].iter().find(|w| waiters.contains(w))
-            {
-                return Err(format!(
-                    "G8: key {key} handed to {new} ahead of the older waiter {skipped}"
-                ));
+            let prev = self.locks.entry(key.clone()).or_default();
+            if let Some(v) = lock_violation(&key, prev, &next) {
+                return Err(v);
             }
-            self.locks.insert(key, (holder, waiters));
+            *prev = next;
         }
         Ok(())
     }
@@ -811,16 +925,40 @@ impl System {
         Ok(())
     }
 
-    /// Drives `fut`, advancing the simulated clock to the next sleeper whenever it is idle.
-    async fn drive<F: Future>(&self, fut: F) -> Result<F::Output, String> {
+    /// [`System::check_step`] without reading what the calls since the last check cannot have changed.
+    async fn check_calls(&mut self) -> Result<(), String> {
+        let new = self.log.records_since(self.log_cursor);
+        if new.iter().any(|r| !QUIET_CALLS.contains(&r.method)) {
+            return self.check_step().await;
+        }
+        for r in new {
+            self.check_call(&r)?;
+        }
+        Ok(())
+    }
+
+    /// Drives `fut`, whose store calls wait at `gate`: lets one call through at a time, checking the invariants
+    /// after each, and advances the simulated clock to the next sleeper whenever it is idle.
+    async fn drive<F: Future>(&mut self, gate: &Gate, fut: F) -> Result<F::Output, String> {
         let mut fut = std::pin::pin!(fut);
-        for _ in 0..10_000 {
-            if let Poll::Ready(v) = futures::poll!(fut.as_mut()) {
+        for _ in 0..100_000 {
+            let polled = futures::poll!(fut.as_mut());
+            self.check_calls().await?;
+            if let Poll::Ready(v) = polled {
                 return Ok(v);
             }
+            if gate.is_blocked() {
+                gate.open(1);
+                continue;
+            }
             tokio::task::yield_now().await;
-            if let Poll::Ready(v) = futures::poll!(fut.as_mut()) {
+            let polled = futures::poll!(fut.as_mut());
+            if let Poll::Ready(v) = polled {
+                self.check_calls().await?;
                 return Ok(v);
+            }
+            if gate.is_blocked() {
+                continue;
             }
             match self.clock.next_sleeper_deadline() {
                 Some(at) => {
@@ -840,10 +978,13 @@ impl System {
     /// The drain phase: settle what the runs wait for (never for cancelled runs) and run a fresh worker until
     /// every run is terminal.
     async fn drain(&mut self) -> Result<(), String> {
-        let drainer = self.worker(
+        let gate = Gate::new();
+        let store = FaultyStore::with_parts(
             Arc::clone(&self.mem) as Arc<dyn JournalStore>,
-            worker_config(usize::MAX, 0),
-        )?;
+            Arc::clone(&self.log),
+            Some(Arc::clone(&gate)),
+        );
+        let drainer = self.worker(store, worker_config(usize::MAX, 0))?;
         for _ in 0..MAX_DRAIN_ROUNDS {
             for (id, ops) in &self.runs {
                 if self.cancelled.contains(id) {
@@ -858,10 +999,10 @@ impl System {
                     }
                 }
             }
-            self.drive(drainer.run_once())
+            self.drive(&gate, drainer.run_once())
                 .await?
                 .map_err(|e| format!("drain pass: {e}"))?;
-            self.check_step(false).await?;
+            self.check_step().await?;
             let all = self
                 .mem
                 .list_runs(&RunFilter::default())
@@ -1041,7 +1182,7 @@ async fn run_async(case: &SimCase) -> Result<SimReport, String> {
         .collect::<Result<Vec<_>, _>>()?;
     for &action in &case.actions {
         sys.act(&mut slots, action).await?;
-        sys.check_step(true).await?;
+        sys.check_step().await?;
     }
     // Every worker of the schedule crashes before the drain: nothing of theirs survives but the store.
     drop(slots);
@@ -1071,16 +1212,19 @@ mod tests {
     }
 
     /// Actions, weighted per mille. `Cancel` gets 1500 / `actions` ‰, so a schedule requests about one cancel on
-    /// average whatever its length, and most runs still complete.
+    /// average whatever its length, and most runs still complete. The clock jump past the lease expires every lease
+    /// at once, which makes many zombies; a `Stall` expires one worker's leases only. Both are needed: with the
+    /// stall alone the store rejects about a third fewer zombie writes (spec 01 §13.3).
     fn action(workers: usize, runs: usize, actions: usize) -> impl Strategy<Value = Action> {
         let w = 0..workers;
         let r = 0..runs;
         let cancel = u32::try_from(1_500 / actions.max(1)).unwrap_or(1).max(1);
         prop_oneof![
-            560 => w.clone().prop_map(Action::Advance),
+            500 => w.clone().prop_map(Action::Advance),
             50 => w.clone().prop_map(Action::Crash),
             50 => w.clone().prop_map(Action::CrashAfterEffect),
-            40 => w.clone().prop_map(Action::Stall),
+            60 => Just(Action::AdvanceClock(PAST_LEASE_MS)),
+            40 => (w.clone(), 1u32..60_000).prop_map(|(worker, ms)| Action::Stall { worker, ms }),
             90 => (0u32..40_000).prop_map(Action::AdvanceClock),
             50 => (w, prop_oneof![Just(FaultKind::Before), Just(FaultKind::AfterCommit)])
                 .prop_map(|(worker, kind)| Action::Fault { worker, kind }),
@@ -1089,6 +1233,10 @@ mod tests {
             cancel => r.prop_map(Action::Cancel),
         ]
     }
+
+    /// One millisecond past a lease.
+    const PAST_LEASE_MS: u32 = 30_001;
+    const _: () = assert!(PAST_LEASE_MS as u64 == LEASE_MS + 1);
 
     /// Cases of `runs` programs of up to `ops` ops and up to `actions` actions over `workers` workers.
     pub(super) fn case(
@@ -1110,7 +1258,7 @@ mod tests {
         })
     }
 
-    // Fast tier (spec 01 §13.3): 64 cases with ≤ 30 actions, split over four tests of 16 cases with different
+    // Fast tier (spec 01 §13.3): 64 cases with ≤ 30 actions, split over seven tests of 16 or 8 cases with different
     // shapes, so each test stays inside the fast tier's per-test budget (spec 11 §5.1).
     proptest! {
         #![proptest_config(ProptestConfig { cases: 16, ..ProptestConfig::default() })]
@@ -1119,9 +1267,19 @@ mod tests {
             let r = run(&case);
             prop_assert!(r.is_ok(), "{:?}", r);
         }
+    }
 
+    // More runs take more checks per case, so each of these shapes is two tests of 8 cases.
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 8, ..ProptestConfig::default() })]
         #[test]
         fn crash_replay_two_runs_two_workers(case in case(2, 6, 30, 2)) {
+            let r = run(&case);
+            prop_assert!(r.is_ok(), "{:?}", r);
+        }
+
+        #[test]
+        fn crash_replay_two_runs_two_workers_second_half(case in case(2, 6, 30, 2)) {
             let r = run(&case);
             prop_assert!(r.is_ok(), "{:?}", r);
         }
@@ -1133,7 +1291,19 @@ mod tests {
         }
 
         #[test]
+        fn crash_replay_three_runs_three_workers_second_half(case in case(3, 6, 30, 3)) {
+            let r = run(&case);
+            prop_assert!(r.is_ok(), "{:?}", r);
+        }
+
+        #[test]
         fn crash_replay_three_runs_one_worker(case in case(3, 6, 30, 1)) {
+            let r = run(&case);
+            prop_assert!(r.is_ok(), "{:?}", r);
+        }
+
+        #[test]
+        fn crash_replay_three_runs_one_worker_second_half(case in case(3, 6, 30, 1)) {
             let r = run(&case);
             prop_assert!(r.is_ok(), "{:?}", r);
         }
@@ -1186,6 +1356,7 @@ mod tests {
     fn a_scripted_schedule_exercises_every_action() {
         let programs = vec![
             vec![
+                Op::StepAmo,
                 Op::Step { fail_first: 1 },
                 Op::StepAmo,
                 Op::Lock { key: 1 },
@@ -1208,9 +1379,13 @@ mod tests {
         let mut actions = vec![
             Action::Resolve {
                 run: 0,
-                op: 5,
+                op: 6,
                 value: 7,
             },
+            // Worker 0 claims runs 0 and 1 and dies with run 0's at-most-once effect done and not recorded.
+            Action::CrashAfterEffect(0),
+            // Their leases expire; worker 1 (which has nothing yet) claims them.
+            Action::AdvanceClock(30_001),
             Action::Advance(0),
             Action::Advance(0),
             Action::Advance(0),
@@ -1222,7 +1397,10 @@ mod tests {
             Action::Advance(1),
             Action::Advance(1),
             Action::CrashAfterEffect(1),
-            Action::Stall(0),
+            Action::Stall {
+                worker: 0,
+                ms: 30_001,
+            },
             Action::Advance(2),
             Action::Advance(2),
             Action::Advance(2),
@@ -1250,6 +1428,186 @@ mod tests {
         assert_eq!(r.faults, 2);
         assert!(r.step_invocations >= 2, "{r:?}");
         assert_eq!(r.completed + r.cancelled, 3, "{r:?}");
+        // The crash after the effect left an at-most-once step whose outcome nobody knows, the stalled worker's
+        // writes were rejected, and both a completed and a cancelled run were checked.
+        assert!(r.effect_crashes >= 1, "{r:?}");
+        assert!(r.indeterminate >= 1, "{r:?}");
+        assert!(r.rejected_fenced_writes >= 1, "{r:?}");
+        assert!(r.completed >= 1 && r.cancelled >= 1, "{r:?}");
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    }
+
+    /// A stall stops one worker only: its lease expires, the other worker keeps renewing its own, and the stalled
+    /// worker's next write is rejected after a reclaim.
+    #[test]
+    fn a_stall_expires_the_lease_of_one_worker_only() {
+        let long = [Op::Step { fail_first: 0 }, Op::StepAmo, Op::Now];
+        rt().block_on(async {
+            let mut sys = System::new().unwrap();
+            sys.enqueue_all(&vec![long.to_vec(); 3]).await.unwrap();
+            let mut slots: Vec<Slot> = (0..3).map(|i| sys.slot(i, 0).unwrap()).collect();
+            // Worker 0 claims runs 0 and 1, worker 1 claims run 2; both load their journals.
+            for w in [0, 0, 0, 1, 1] {
+                sys.act(&mut slots, Action::Advance(w)).await.unwrap();
+                sys.check_step().await.unwrap();
+            }
+            let stall = Action::Stall {
+                worker: 0,
+                ms: u32::try_from(LEASE_MS).unwrap() + 1,
+            };
+            sys.act(&mut slots, stall).await.unwrap();
+            assert_eq!(
+                sys.clock_now(),
+                START_MS + i64::try_from(LEASE_MS).unwrap() + 1
+            );
+            let expired = |r: &RunRecord| r.lease_expires_at_ms.unwrap() <= START_MS + 30_001;
+            let ids: Vec<RunId> = sys.runs.iter().map(|(id, _)| *id).collect();
+            for (i, id) in ids.iter().enumerate() {
+                let r = sys.run_record(id).await.unwrap();
+                assert_eq!(r.status, RunStatus::Running);
+                assert_eq!(expired(&r), i < 2, "run {i}: {r:?}");
+            }
+            assert_eq!(
+                sys.log.count("renew"),
+                3,
+                "worker 1 renewed every 10 s, worker 0 never"
+            );
+            // Worker 2 reclaims exactly the stalled worker's runs.
+            sys.act(&mut slots, Action::Advance(2)).await.unwrap();
+            for (id, epoch) in [(ids[0], 2), (ids[1], 2), (ids[2], 1)] {
+                assert_eq!(sys.run_record(&id).await.unwrap().lease_epoch, epoch);
+            }
+            sys.check_step().await.unwrap();
+            assert_eq!(sys.report.rejected_fenced_writes, 0);
+            // The zombie still has its futures: its next write is rejected, worker 1's is accepted.
+            for w in [0, 1] {
+                sys.act(&mut slots, Action::Advance(w)).await.unwrap();
+                sys.check_step().await.unwrap();
+                assert_eq!(sys.report.rejected_fenced_writes, 1, "worker {w}");
+            }
+            assert_eq!(
+                sys.mem.load_journal_unfenced(&ids[2]).await.unwrap().len(),
+                1
+            );
+        });
+    }
+
+    fn id(n: u128) -> RunId {
+        RunId(uuid::Uuid::from_u128(n))
+    }
+
+    /// Invariant 4 accepts the moves of a correct store and names each kind of wrong one.
+    #[test]
+    fn lock_violations_are_found() {
+        let k = |holder: Option<u128>, waiters: &[u128]| KeyState {
+            holder: holder.map(id),
+            waiters: waiters.iter().map(|w| id(*w)).collect(),
+        };
+        let free = k(None, &[]);
+        let fine = [
+            (free.clone(), free.clone()),
+            (free.clone(), k(Some(1), &[])),
+            (k(Some(1), &[]), k(Some(1), &[2])),
+            (k(Some(1), &[2]), k(Some(1), &[2, 3])),
+            (k(Some(1), &[2, 3]), k(Some(2), &[3])),
+            // The oldest waiter was cancelled while it waited, or in the transaction that hands the key on.
+            (k(Some(1), &[2, 3, 4]), k(Some(1), &[3, 4])),
+            (k(Some(1), &[2, 3]), k(Some(3), &[])),
+            (k(Some(1), &[]), free.clone()),
+            (k(Some(1), &[2]), free.clone()),
+        ];
+        for (prev, next) in fine {
+            assert_eq!(
+                lock_violation("k0", &prev, &next),
+                None,
+                "{prev:?} {next:?}"
+            );
+        }
+        let wrong = [
+            // A lost hand-off.
+            (k(Some(1), &[2]), k(None, &[2]), "no holder"),
+            (free.clone(), k(None, &[2]), "no holder"),
+            (k(Some(1), &[]), k(Some(1), &[1]), "waits for it"),
+            (k(Some(1), &[2, 3]), k(Some(1), &[3, 2]), "reordered"),
+            (k(Some(1), &[2]), k(Some(1), &[3, 2]), "reordered"),
+            // Not FIFO.
+            (k(Some(1), &[2, 3]), k(Some(3), &[2]), "older waiter"),
+            // Queue jumping: the new holder never waited.
+            (k(Some(1), &[2]), k(Some(9), &[2]), "did not wait"),
+            (k(None, &[2]), k(Some(9), &[2]), "older waiter"),
+            (k(Some(1), &[]), k(Some(9), &[]), "did not wait"),
+        ];
+        for (prev, next, want) in wrong {
+            let v = lock_violation("k0", &prev, &next).unwrap_or_default();
+            assert!(v.contains(want), "{prev:?} {next:?}: {v}");
+        }
+    }
+
+    /// Invariant 3: the claim itself moves the epoch, so a stale write is found even before the new owner writes.
+    #[test]
+    fn epoch_violations_are_found() {
+        let call = |lease: Option<i64>, accepted, claimed: Vec<(RunId, i64)>| CallRecord {
+            method: "m",
+            lease: lease.map(|e| (id(1), e)),
+            accepted,
+            injected: None,
+            claimed,
+        };
+        let mut e = BTreeMap::new();
+        let v = |e: &mut _, r: CallRecord| epoch_violation(e, &r);
+        assert_eq!(
+            v(&mut e, call(None, true, vec![(id(1), 1), (id(2), 1)])),
+            None
+        );
+        assert_eq!(v(&mut e, call(Some(1), true, vec![])), None);
+        assert_eq!(v(&mut e, call(None, true, vec![(id(1), 2)])), None);
+        assert_eq!(v(&mut e, call(Some(1), false, vec![])), None, "rejected");
+        assert!(
+            v(&mut e, call(Some(1), true, vec![]))
+                .unwrap()
+                .contains("accepted at epoch 1"),
+            "a stale write right after the claim"
+        );
+        assert!(v(&mut e, call(Some(3), true, vec![])).is_some());
+        assert_eq!(v(&mut e, call(Some(2), true, vec![])), None);
+        assert!(
+            v(&mut e, call(None, true, vec![(id(1), 2)]))
+                .unwrap()
+                .contains("claimed at epoch 2 after epoch 2")
+        );
+        assert!(
+            v(&mut BTreeMap::new(), call(Some(1), true, vec![])).is_some(),
+            "a write without a claim"
+        );
+    }
+
+    /// The per-call checks see the store: a key that moved behind the simulator's back fails the next check.
+    #[test]
+    fn a_planted_lock_jump_fails_the_next_check() {
+        rt().block_on(async {
+            let mut sys = System::new().unwrap();
+            sys.enqueue_all(&[vec![Op::Lock { key: 0 }, Op::Now]])
+                .await
+                .unwrap();
+            let run = sys.runs[0].0;
+            let planted = KeyState {
+                holder: Some(id(8)),
+                waiters: vec![id(9)],
+            };
+            sys.locks.insert("k0".to_owned(), planted);
+            let mut slots = vec![sys.slot(0, 0).unwrap()];
+            for _ in 0..3 {
+                sys.act(&mut slots, Action::Advance(0)).await.unwrap();
+            }
+            assert_eq!(sys.mem.lock_holder("k0").map(|(r, _)| r), Some(run));
+            let v = sys.check_step().await.unwrap_err();
+            assert!(v.contains("did not wait"), "{v}");
+        });
     }
 
     /// The simulator's own checks fire: a model that recorded a violation fails the case.
@@ -1268,7 +1626,7 @@ mod tests {
             let mut sys = System::new()?;
             sys.enqueue_all(&case.programs).await?;
             sys.model.violation("G1: planted".to_owned());
-            sys.check_step(true).await
+            sys.check_step().await
         });
         assert_eq!(r, Err("G1: planted".to_owned()));
     }
@@ -1281,7 +1639,7 @@ mod tests {
 
         proptest! {
             // Slow tier (spec 11 §3.3: ≥ 2,048 cases; spec 01 §13.3: ≤ 300 actions, 5 workers).
-            #![proptest_config(ProptestConfig { cases: 2_048, ..ProptestConfig::default() })]
+            #![proptest_config(ProptestConfig { cases: 2_304, ..ProptestConfig::default() })]
             #[test]
             fn crash_replay_invariants_hold_at_scale(case in case(5, 8, 300, 5)) {
                 let r = run(&case);

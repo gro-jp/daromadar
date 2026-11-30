@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::canon;
 use crate::error::ZaaminError;
 use crate::ids::RunId;
+use crate::limits;
 use crate::state::PromiseState;
 
 /// Deadline of a promise as given by the workflow. Deadlines only shrink: the effective deadline is the minimum of
@@ -126,6 +127,37 @@ impl PromiseSettlement {
         canon::digest("settlement", self.state().as_str(), &v)
     }
 
+    /// The settlement in stored form: a resolved value normalized ([`limits::normalize_json`]), a rejection message
+    /// without U+0000 and truncated ([`limits::truncate_message`]).
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        match &mut self {
+            Self::Resolved(v) => limits::normalize_json(v),
+            Self::Rejected(r) => r.message = limits::truncate_message(&r.message),
+            Self::TimedOut | Self::Cancelled => {}
+        }
+        self
+    }
+
+    /// The checks of a settlement given by a resolver, in the one order of every store and of `PromiseResolver`: the
+    /// promise name (reserved ones included), the label `by`, a rejection's code, then the stored value against
+    /// `payload_max`. Give it the settlement as it will be stored ([`PromiseSettlement::normalized`]).
+    pub fn validate(&self, name: &str, by: &str, payload_max: u32) -> Result<(), ZaaminError> {
+        limits::validate_user_promise_name(name)?;
+        limits::validate_settled_by(by)?;
+        if let Self::Rejected(r) = self {
+            limits::validate_failure_code(&r.code)?;
+        }
+        // Not through `stored_value`: cloning a deeply nested value recurses, and its depth is not checked yet.
+        let stored = match self {
+            Self::Resolved(v) => return limits::check_payload("promise_value", v, payload_max),
+            other => other.stored_value(),
+        };
+        stored.map_or(Ok(()), |v| {
+            limits::check_payload("promise_value", &v, payload_max)
+        })
+    }
+
     /// Decodes into a typed settlement; a resolved value that does not decode into `T` is
     /// `ZaaminError::Codec { what: "promise_value", .. }` (the run then fails with `promise_decode`).
     pub fn decode<T: DeserializeOwned>(&self) -> Result<Settlement<T>, ZaaminError> {
@@ -146,7 +178,8 @@ pub struct PromiseHandle<T> {
     pub run_id: RunId,
     /// Promise name.
     pub name: String,
-    /// Effective deadline stored on the row.
+    /// Effective deadline when the promise was created or found by this call: the minimum of every deadline given
+    /// for the name so far (the value stored on the row while it is pending), journaled for replay.
     pub deadline_at_ms: Option<i64>,
     _t: PhantomData<fn() -> T>,
 }

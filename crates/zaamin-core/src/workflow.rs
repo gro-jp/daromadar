@@ -74,12 +74,12 @@ impl RunFailure {
         })
     }
 
-    /// The failure as stores keep it: U+0000 removed from the code and the message, and the message truncated
-    /// to 4 KiB. The fields are public, so the worker and the stores apply it to failures they did not build.
+    /// The failure as stores keep it: a valid code ([`limits::sanitize_failure_code`]), U+0000 removed from the
+    /// message and the message truncated to 4 KiB. The fields are public, so the worker and the stores apply it to failures they did not build.
     #[must_use]
     pub fn storable(self) -> Self {
         Self {
-            code: limits::strip_nul(&self.code),
+            code: limits::sanitize_failure_code(&self.code),
             message: limits::truncate_message(&self.message),
         }
     }

@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use sqlx::Row;
 use zaamin_core::{
     EntryState, JournalEntry, LeaseLostReason, LeaseToken, NewEntry, RunId, RunStatus, StepFailure,
-    WaitKind, ZaaminError, state,
+    WaitKind, ZaaminError,
 };
 
 use crate::error::TxError;
@@ -27,11 +27,13 @@ pub(crate) struct Fenced {
 pub(crate) struct FenceRow {
     pub(crate) status: String,
     pub(crate) epoch: i64,
+    pub(crate) incarnation: i64,
     pub(crate) worker: Option<String>,
     pub(crate) expires_at_ms: Option<i64>,
 }
 
-/// The fence rule of spec 01 §8: `running`, same epoch and worker, lease not expired by the store clock.
+/// The fence rule of spec 01 §8: `running`, same epoch, incarnation and worker, lease not expired by the store
+/// clock.
 pub(crate) fn check_fence(
     row: Option<&FenceRow>,
     lease: &LeaseToken,
@@ -43,7 +45,10 @@ pub(crate) fn check_fence(
     if r.status != RunStatus::Running.as_str() {
         return Err(LeaseLostReason::NotRunning);
     }
-    if r.epoch != lease.epoch || r.worker.as_deref() != Some(lease.worker_id.as_str()) {
+    if r.epoch != lease.epoch
+        || r.incarnation != lease.incarnation
+        || r.worker.as_deref() != Some(lease.worker_id.as_str())
+    {
         return Err(LeaseLostReason::EpochMismatch);
     }
     if r.expires_at_ms.is_none_or(|e| e <= now_ms) {
@@ -54,9 +59,7 @@ pub(crate) fn check_fence(
 
 /// Row lock taken by the fence read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RowLock {
-    /// No lock (diagnostics after a failed single-statement write).
-    None,
+enum RowLock {
     /// `FOR SHARE` (fenced reads).
     Share,
     /// `FOR UPDATE` (fenced writes).
@@ -66,22 +69,26 @@ pub(crate) enum RowLock {
 macro_rules! fence_sql {
     ($suffix:literal) => {
         concat!(
-            "SELECT status, lease_epoch, lease_worker_id, lease_expires_at_ms, ",
-            "(cancel_requested_at_ms IS NOT NULL) AS cancel_requested, zaamin.now_ms() AS now_ms ",
+            "SELECT status, lease_epoch, incarnation, lease_worker_id, lease_expires_at_ms, ",
+            "(cancel_requested_at_ms IS NOT NULL) AS cancel_requested ",
             "FROM zaamin.runs WHERE run_id = $1",
             $suffix
         )
     };
 }
 
-/// Reads the run's fence columns together with the store clock: (row, cancel requested, now).
-pub(crate) async fn read_fence_row(
+/// Locks the run row and reads its fence columns, then reads the store clock in a later statement: (row, cancel
+/// requested, now).
+///
+/// The clock is never read in the locking statement. PostgreSQL evaluates a statement's expressions before it
+/// waits for a row lock and does not evaluate them again when the holder released the row unchanged, so a clock
+/// read there could predate a wait across the lease expiry and accept a dead lease (codex M1 review Part 1 #1).
+async fn read_fence_row(
     tx: &mut Tx,
     run: RunId,
     lock: RowLock,
 ) -> Result<(Option<FenceRow>, bool, i64), TxError> {
     let sql = match lock {
-        RowLock::None => fence_sql!(""),
         RowLock::Share => fence_sql!(" FOR SHARE"),
         RowLock::Update => fence_sql!(" FOR UPDATE"),
     };
@@ -89,26 +96,25 @@ pub(crate) async fn read_fence_row(
         .bind(run.0)
         .fetch_optional(tx.conn())
         .await?;
+    let now = store_now(tx).await?;
     match row {
-        None => {
-            let now = store_now(tx).await?;
-            Ok((None, false, now))
-        }
+        None => Ok((None, false, now)),
         Some(r) => Ok((
             Some(FenceRow {
                 status: r.try_get("status")?,
                 epoch: r.try_get("lease_epoch")?,
+                incarnation: r.try_get("incarnation")?,
                 worker: r.try_get("lease_worker_id")?,
                 expires_at_ms: r.try_get("lease_expires_at_ms")?,
             }),
             r.try_get("cancel_requested")?,
-            r.try_get("now_ms")?,
+            now,
         )),
     }
 }
 
-/// The fence of every fenced write: locks the run row `FOR UPDATE` and checks the lease; nothing is written when
-/// it fails (`LeaseLost`).
+/// The fence of every fenced write: locks the run row `FOR UPDATE`, reads the store clock and checks the lease;
+/// nothing is written when it fails (`LeaseLost`).
 pub(crate) async fn fence(tx: &mut Tx, lease: &LeaseToken) -> Result<Fenced, TxError> {
     fence_with(tx, lease, RowLock::Update).await
 }
@@ -125,6 +131,19 @@ async fn fence_with(tx: &mut Tx, lease: &LeaseToken, lock: RowLock) -> Result<Fe
         now,
         cancel_requested,
     })
+}
+
+/// [`fence`], then the method's argument checks: `args` is computed by the caller from its arguments alone and
+/// reported only under a valid lease, so a stale lease is `LeaseLost` whatever the arguments (spec 01 §8, agy M1
+/// review Part 1 #3).
+pub(crate) async fn fence_then(
+    tx: &mut Tx,
+    lease: &LeaseToken,
+    args: Result<(), ZaaminError>,
+) -> Result<Fenced, TxError> {
+    let f = fence(tx, lease).await?;
+    args?;
+    Ok(f)
 }
 
 /// `zaamin.now_ms()`.
@@ -230,20 +249,20 @@ pub(crate) async fn insert_locals(
     locals: &[NewEntry],
 ) -> Result<(), TxError> {
     for e in locals {
-        state::validate_entry_transition(e.kind, None, e.state)
-            .map_err(|_| ZaaminError::JournalConflict { seq: e.seq })?;
+        e.check_local()?;
         insert_entry(tx, run, epoch, now, e, &EntryExtra::default()).await?;
     }
     Ok(())
 }
 
-/// Fence plus locals: the prefix of every fenced write.
+/// Fence, argument checks ([`fence_then`]) and locals: the prefix of every fenced write.
 pub(crate) async fn fence_and_locals(
     tx: &mut Tx,
     lease: &LeaseToken,
     locals: &[NewEntry],
+    args: Result<(), ZaaminError>,
 ) -> Result<Fenced, TxError> {
-    let f = fence(tx, lease).await?;
+    let f = fence_then(tx, lease, args).await?;
     insert_locals(tx, lease.run_id, lease.epoch, f.now, locals).await?;
     Ok(f)
 }
@@ -414,6 +433,7 @@ mod tests {
             run_id: RunId(uuid::Uuid::from_u128(1)),
             worker_id: WorkerId("w1".into()),
             epoch: 3,
+            incarnation: 8,
         }
     }
 
@@ -421,6 +441,7 @@ mod tests {
         FenceRow {
             status: "running".into(),
             epoch: 3,
+            incarnation: 8,
             worker: Some("w1".into()),
             expires_at_ms: Some(100),
         }
@@ -442,6 +463,13 @@ mod tests {
         assert_eq!(
             check_fence(Some(&r), &l, 0),
             Err(LeaseLostReason::EpochMismatch)
+        );
+        let mut r = row();
+        r.incarnation = 9;
+        assert_eq!(
+            check_fence(Some(&r), &l, 0),
+            Err(LeaseLostReason::EpochMismatch),
+            "a run deleted by retention and enqueued again under the same id"
         );
         let mut r = row();
         r.worker = Some("w2".into());

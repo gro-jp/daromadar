@@ -17,7 +17,7 @@ use crate::error::TxError;
 /// The column list of [`run_record`].
 pub(crate) const RUN_COLS: &str = "run_id, workflow_name, workflow_version, status, wait_kind, wait_ref, priority, \
      idempotency_key, input, input_digest, output, failure, block_detail, labels, parent_run_id, parent_promise, \
-     cancel_with_parent, schedule_id, scheduled_for_ms, next_wake_at_ms, lease_epoch, lease_worker_id, \
+     cancel_with_parent, schedule_id, scheduled_for_ms, next_wake_at_ms, lease_epoch, incarnation, lease_worker_id, \
      lease_expires_at_ms, claim_count, reclaim_count, cancel_requested_at_ms, cancel_reason, created_at_ms, \
      updated_at_ms, started_at_ms, finished_at_ms";
 
@@ -76,8 +76,10 @@ pub(crate) fn to_json<T: serde::Serialize>(
     serde_json::to_value(v).map_err(|e| ZaaminError::codec(what, &e))
 }
 
-/// Registered keys as the two parallel arrays of `unnest($1::text[], $2::int[])`.
+/// Registered keys as the two parallel arrays of `unnest($1::text[], $2::int[])`; an invalid key (name rules,
+/// version above `WorkflowKey::MAX_VERSION`) is `InvalidName`, as in every store.
 pub(crate) fn key_arrays(keys: &[WorkflowKey]) -> Result<(Vec<String>, Vec<i32>), ZaaminError> {
+    zaamin_core::validate_keys(keys)?;
     let names = keys.iter().map(|k| k.name.clone()).collect();
     let versions = keys
         .iter()
@@ -121,6 +123,7 @@ pub(crate) fn run_record(r: &PgRow) -> Result<RunRecord, TxError> {
         scheduled_for_ms: r.try_get("scheduled_for_ms")?,
         next_wake_at_ms: r.try_get("next_wake_at_ms")?,
         lease_epoch: r.try_get("lease_epoch")?,
+        incarnation: r.try_get("incarnation")?,
         lease_worker_id: r
             .try_get::<Option<String>, _>("lease_worker_id")?
             .map(WorkerId),

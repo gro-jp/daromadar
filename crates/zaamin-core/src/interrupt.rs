@@ -85,8 +85,8 @@ pub struct DeterminismViolation {
     pub run_id: RunId,
     /// Journal position.
     pub seq: u32,
-    /// What the journal holds at `seq` (`None`: the code requested more operations than recorded — never a
-    /// violation by itself; kept for symmetry).
+    /// What the journal holds at `seq` (`None`: nothing, although it holds later entries — an interior hole.
+    /// Requesting operations beyond the last recorded entry is live execution, not a violation).
     pub recorded: Option<EntryFingerprint>,
     /// What the code requested at `seq` (`None`: trailing recorded entries after `run` returned `Ok`).
     pub requested: Option<EntryFingerprint>,

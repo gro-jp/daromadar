@@ -34,6 +34,11 @@ impl ContractEnv for PgContractEnv {
         self.env().dyn_store()
     }
 
+    fn store_with_payload_max(&self, max_bytes: u32) -> Arc<dyn JournalStore> {
+        let store = zaamin_pg::PgJournal::clone(&self.env().store);
+        Arc::new(store.with_payload_max(max_bytes))
+    }
+
     async fn now_ms(&self) -> i64 {
         self.env().now().await
     }

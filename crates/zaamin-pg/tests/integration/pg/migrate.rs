@@ -173,3 +173,73 @@ async fn unreachable_server_is_unavailable() {
     assert_eq!(migrate(&pool).await, Err(MigrateError::Unavailable));
     assert!(check_schema(&pool).await.is_err());
 }
+
+/// Sessions of `db` that wait for a lock.
+async fn lock_waiters(observer: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(DISTINCT l.pid) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+         WHERE NOT l.granted AND a.datname = current_database()",
+    )
+    .fetch_one(observer)
+    .await
+    .expect("pg_locks")
+}
+
+/// A migration pass dropped while it holds the per-schema lock (codex M1 review Part 1 #12): its session must not
+/// go back into the owner pool still holding the lock, so another session gets the lock afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aborted_migration_releases_its_lock() {
+    let Some((db, owner)) = fresh().await else {
+        return;
+    };
+    migrate(&owner).await.unwrap();
+    let observer = PgPool::connect(&db.url).await.expect("observer");
+    // Another session blocks the pass inside the lock: it locks the bookkeeping table the pass reads.
+    let mut blocker = observer.begin().await.unwrap();
+    blocker
+        .execute("LOCK TABLE zaamin._migrations IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let before = lock_waiters(&observer).await;
+    let pass = tokio::spawn({
+        let owner = owner.clone();
+        async move { migrate(&owner).await }
+    });
+    let mut queued = false;
+    for _ in 0..3_000 {
+        if lock_waiters(&observer).await > before {
+            queued = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(queued, "the pass never queued on the table lock");
+    pass.abort();
+    assert!(pass.await.unwrap_err().is_cancelled());
+    blocker.commit().await.unwrap();
+    // A session outside the owner pool takes the migration lock (real time, at most 30 s).
+    let mut got = false;
+    for _ in 0..300 {
+        let ok: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_lock(hashtextextended('zaamin._migrations', 0))",
+        )
+        .fetch_one(&observer)
+        .await
+        .unwrap();
+        if ok {
+            got = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(got, "the dropped pass left the migration lock held");
+    observer.close().await;
+    // The owner pool can run a pass again.
+    let r = tokio::time::timeout(std::time::Duration::from_secs(30), migrate(&owner))
+        .await
+        .expect("migrate after the abort does not hang")
+        .unwrap();
+    assert_eq!(r.already, vec![1]);
+    owner.close().await;
+    db.teardown().await;
+}

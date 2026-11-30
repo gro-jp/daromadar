@@ -42,7 +42,8 @@ pub use handles::{
     child_settlement,
 };
 pub use ids::{
-    EpochMs, LeaseToken, RunId, ScheduleId, WorkerId, WorkflowKey, validate_workflow_name,
+    EpochMs, LeaseToken, RunId, ScheduleId, WorkerId, WorkflowKey, validate_keys,
+    validate_workflow_name,
 };
 pub use inject::{Clock, Entropy, IdGen, Sleeper};
 pub use interrupt::{
@@ -58,9 +59,9 @@ pub use step::{
 };
 pub use store::{
     AwaitOutcome, CancelOutcome, ClaimedRun, EnqueueOutcome, EnqueueRequest, JournalEntry,
-    JournalStore, LockOutcome, NewEntry, ParentLink, PromiseRecord, RenewOutcome, ResolveOutcome,
-    RetryOutcome, RunFilter, RunRecord, ScheduledTick, StartOutcome, TimerOutcome, WorkerInfo,
-    run_input_digest,
+    JournalStore, LockOutcome, NewEntry, ParentLink, PromiseCreated, PromiseRecord, RenewOutcome,
+    ResolveOutcome, RetryOutcome, RunFilter, RunRecord, ScheduledTick, StartOutcome, TimerOutcome,
+    WorkerInfo, run_input_digest,
 };
 pub use wake::{WakeEvent, WakeHint, WakeSignal, WakeSubscription};
 pub use worker::{PassReport, Worker, WorkerConfig};

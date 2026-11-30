@@ -11,10 +11,15 @@
 //!   workflow version is not compared; a nil `run_id` is `ZaaminError::InvalidRunId`. The dedupe window is the
 //!   retention period.
 //! - **Fencing**: every method taking a [`LeaseToken`] verifies, inside its transaction and before any write, that
-//!   the run row has `status = running`, `lease_epoch = lease.epoch`, `lease_worker_id = lease.worker_id` and
-//!   `lease_expires_at_ms > store now`; otherwise it writes nothing and returns
-//!   `LeaseLost { reason: EpochMismatch | Expired | NotRunning }`. The same check reads whether a cancel was
+//!   the run row has `status = running`, `lease_epoch = lease.epoch`, `incarnation = lease.incarnation`,
+//!   `lease_worker_id = lease.worker_id` and `lease_expires_at_ms > store now`; otherwise it writes nothing and
+//!   returns `LeaseLost { reason: EpochMismatch | Expired | NotRunning }` (another incarnation is
+//!   `EpochMismatch`). The same check reads whether a cancel was
 //!   requested; the parking methods and `record_step_started` apply the cancellation fence of spec 01 §5.6 with it.
+//! - **Fence first**: every other argument of such a method is checked after the fence, so a stale lease is
+//!   `LeaseLost` whatever the arguments. With a valid lease a refused argument writes nothing, not even the locals:
+//!   an entry whose kind or state the method cannot write is `InvalidEntryTransition`, a local entry that is not a
+//!   legal first write is `JournalConflict`, and names, keys and payloads give the errors of [`crate::limits`].
 //! - **Locals**: `locals` (buffered `now` / `random` / `new_id` entries) are inserted in the same transaction before
 //!   the main write. A conflicting existing row at the same seq is `JournalConflict` unless identical
 //!   ([`NewEntry::matches`]: idempotent retry after an ambiguous commit).
@@ -24,6 +29,11 @@
 //! - **Errors**: transient backend errors are `ZaaminError::Store(StoreError { transient: true, .. })`. An error
 //!   during COMMIT is ambiguous: the worker abandons the run in memory and lets lease expiry and replay establish
 //!   the truth.
+//! - **JSON values**: inputs, labels, promise values, entry and run outputs and schedule payloads are written in
+//!   normalized form ([`limits::normalize_json`]), so what a method returns or a replay reads is the same in every
+//!   store, and digests and idempotency checks compare normalized values. U+0000 is `NulCharacter`, nesting deeper
+//!   than [`limits::MAX_JSON_DEPTH`] is `PayloadTooDeep`. Failure codes are sanitized
+//!   ([`limits::sanitize_failure_code`]) and messages truncated.
 //! - **Clock**: lease expiry and due-ness use the store's clock (`zaamin.now_ms()` / `MemJournal`'s `Clock`).
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +43,7 @@ use crate::cron::{ScheduleRecord, ScheduleSpec, TickReport};
 use crate::error::ZaaminError;
 use crate::ids::{LeaseToken, RunId, ScheduleId, WorkerId, WorkflowKey};
 use crate::interrupt::{BlockReason, EntryFingerprint};
+use crate::limits;
 use crate::promise::{PromiseSettlement, Rejection};
 use crate::state::{EntryKind, EntryState, PromiseState, RunStatus, WaitKind};
 use crate::step::StepFailure;
@@ -53,7 +64,7 @@ pub struct EnqueueRequest {
     pub input: serde_json::Value,
     /// Caller-chosen id; `None` = the store's injected `IdGen` picks one.
     pub run_id: Option<RunId>,
-    /// At most 256 bytes; unique across the store.
+    /// At most 256 bytes; unique across the store. Keys starting with `cron:` are reserved for cron ticks.
     pub idempotency_key: Option<String>,
     /// Claim priority (higher first).
     pub priority: i16,
@@ -63,8 +74,53 @@ pub struct EnqueueRequest {
     pub labels: serde_json::Value,
     /// Set only by `enqueue_child`.
     pub parent: Option<ParentLink>,
-    /// Set only by cron materialization.
+    /// Set only by cron materialization; `enqueue` and `enqueue_child` refuse it.
     pub schedule: Option<ScheduledTick>,
+}
+
+impl EnqueueRequest {
+    /// The request with its input and labels in stored form ([`limits::normalize_json`]).
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        limits::normalize_json(&mut self.input);
+        limits::normalize_json(&mut self.labels);
+        self
+    }
+
+    /// The store's checks of a request of a caller (`enqueue`, `enqueue_child`), given in stored form: the workflow
+    /// key, the run id, the idempotency key (not a cron tick's, `ReservedName`), no tick link
+    /// (`InvalidSchedule { field: "schedule" }`), the input against `payload_max`, and storable labels. Cron
+    /// materialization builds its requests itself and does not use it.
+    pub fn validate(&self, payload_max: u32) -> Result<(), ZaaminError> {
+        self.workflow.validate()?;
+        if let Some(id) = &self.run_id {
+            id.validate()?;
+        }
+        if let Some(k) = &self.idempotency_key {
+            limits::validate_user_idempotency_key(k)?;
+        }
+        if self.schedule.is_some() {
+            return Err(ZaaminError::InvalidSchedule { field: "schedule" });
+        }
+        limits::check_payload("input", &self.input, payload_max)?;
+        limits::check_storable("labels", &self.labels)
+    }
+
+    /// The store's checks of an `enqueue` from outside a run: [`Self::validate`], and nothing that makes the run a
+    /// child: no parent link (`InvalidName { what: "parent" }`) and no child's idempotency key (`ReservedName`). Only
+    /// `enqueue_child`, fenced by the parent's lease and recorded in its journal, makes a child.
+    pub fn validate_external(&self, payload_max: u32) -> Result<(), ZaaminError> {
+        self.validate(payload_max)?;
+        if self.parent.is_some() {
+            return Err(ZaaminError::InvalidName { what: "parent" });
+        }
+        if let Some(k) = &self.idempotency_key
+            && k.starts_with(limits::CHILD_KEY_PREFIX)
+        {
+            return Err(ZaaminError::ReservedName);
+        }
+        Ok(())
+    }
 }
 
 /// Link from a child run to its parent's promise.
@@ -118,8 +174,12 @@ pub struct ClaimedRun {
     pub lease: LeaseToken,
     /// (name, version) the run executes under.
     pub workflow: WorkflowKey,
-    /// Run input.
+    /// Run input (`null` if the stored one does not decode, see [`ClaimedRun::unreadable`]).
     pub input: serde_json::Value,
+    /// The stored input or labels cannot be decoded (a row written by other means than the store). The run is
+    /// claimed like any other, so that it does not hold up the rest of the batch; the worker fails it with
+    /// `input_decode`.
+    pub unreadable: bool,
     /// Lease expiry by the store clock.
     pub lease_expires_at_ms: i64,
     /// The store clock at claim time.
@@ -175,8 +235,59 @@ impl NewEntry {
         }
     }
 
-    /// True if `existing` is the same row (kind, name, input hash, state, output, attempt), so re-inserting it is
-    /// an idempotent retry rather than a `JournalConflict`.
+    /// The entry with its output in stored form ([`limits::normalize_json`]).
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        if let Some(v) = &mut self.output {
+            limits::normalize_json(v);
+        }
+        self
+    }
+
+    /// The store's checks of a local entry: a legal first write (else `JournalConflict`) whose output every store
+    /// can hold and read back.
+    pub fn check_local(&self) -> Result<(), ZaaminError> {
+        crate::state::validate_entry_transition(self.kind, None, self.state)
+            .map_err(|_| ZaaminError::JournalConflict { seq: self.seq })?;
+        limits::check_entry_output(self.output.as_ref())
+    }
+
+    /// The `child` entry with its output, the child's id, which the store writes. An output given by the caller must
+    /// name the same run (else `JournalConflict`).
+    pub fn with_child_id(&self, child: RunId) -> Result<Self, ZaaminError> {
+        let id = serde_json::Value::String(child.to_string());
+        if self.output.as_ref().is_some_and(|given| *given != id) {
+            return Err(ZaaminError::JournalConflict { seq: self.seq });
+        }
+        Ok(Self {
+            output: Some(id),
+            ..self.clone()
+        })
+    }
+
+    /// The answer of a repeated `enqueue_child` whose entry is recorded as `existing` (same operation): the recorded
+    /// child, whatever became of it. A request or an output that names another run is `JournalConflict`.
+    pub fn recorded_child(
+        &self,
+        existing: &JournalEntry,
+        req: &EnqueueRequest,
+    ) -> Result<RunId, ZaaminError> {
+        let corrupt = ZaaminError::Corrupt {
+            what: "child_run_id",
+        };
+        let Some(serde_json::Value::String(id)) = &existing.output else {
+            return Err(corrupt);
+        };
+        let child = RunId(uuid::Uuid::parse_str(id).map_err(|_| corrupt)?);
+        if req.run_id.is_some_and(|given| given != child) {
+            return Err(ZaaminError::JournalConflict { seq: self.seq });
+        }
+        self.with_child_id(child)?;
+        Ok(child)
+    }
+
+    /// True if `existing` is the same row (kind, name, input hash, state, output in stored form, attempt), so
+    /// re-inserting it is an idempotent retry rather than a `JournalConflict`.
     #[must_use]
     pub fn matches(&self, existing: &JournalEntry) -> bool {
         self.seq == existing.seq
@@ -184,7 +295,7 @@ impl NewEntry {
             && self.name == existing.name
             && self.input_hash == existing.input_hash
             && self.state == existing.state
-            && self.output == existing.output
+            && self.output.clone().map(limits::normalized_json) == existing.output
             && self.attempt == existing.attempt
     }
 }
@@ -210,7 +321,7 @@ pub struct JournalEntry {
     pub failure: Option<StepFailure>,
     /// When the next step attempt is due (`retry_wait`).
     pub retry_at_ms: Option<i64>,
-    /// Timer wake time, fixed on first entry.
+    /// Timer wake time, fixed on first entry. For `promise_create`: the effective deadline at that call.
     pub wake_at_ms: Option<i64>,
     /// When the at-most-once start marker was committed.
     pub started_at_ms: Option<i64>,
@@ -244,6 +355,16 @@ pub enum TimerOutcome {
     Parked,
     /// Cancellation fence: entry stays `waiting`, run not parked.
     Cancelled,
+}
+
+/// Result of `promise_create`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromiseCreated {
+    /// The settlement, if the promise is already settled (or timed out now).
+    pub settlement: Option<PromiseSettlement>,
+    /// The effective deadline after this call: the minimum of the row's and this call's. Journaled with the entry
+    /// (`wake_at_ms`), so a replay reports the same value although later calls may have shrunk the row's.
+    pub deadline_at_ms: Option<i64>,
 }
 
 /// Result of `promise_await`.
@@ -282,8 +403,11 @@ pub enum RetryOutcome {
 /// Result of `record_step_started`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StartOutcome {
-    /// The `started` marker is committed; the closure may be invoked.
+    /// This call inserted the `started` marker and committed it; the closure may be invoked, once.
     Started,
+    /// The same marker was already there, still `started`: an earlier call inserted it and its closure may have
+    /// run. The closure must not run; the caller reconciles the entry ([`JournalStore::mark_indeterminate`]).
+    AlreadyStarted,
     /// A cancel was requested: only the locals were committed, no marker exists, the closure must not run.
     Cancelled,
 }
@@ -355,6 +479,9 @@ pub struct RunRecord {
     pub next_wake_at_ms: Option<i64>,
     /// Lease epoch (claims so far; never reset).
     pub lease_epoch: i64,
+    /// Store-wide incarnation of this row: no other row inserted into the store ever carries it, also after
+    /// retention deleted a run and its id was enqueued again. Part of every [`LeaseToken`] (spec 01 §8).
+    pub incarnation: i64,
     /// Lease holder while running.
     pub lease_worker_id: Option<WorkerId>,
     /// Lease expiry while running.
@@ -486,7 +613,8 @@ pub trait JournalStore: Send + Sync + 'static {
     /// `block_detail` cleared. Other statuses → `InvalidTransition`; missing → `RunNotFound`.
     async fn requeue_blocked(&self, run_id: &RunId) -> Result<(), ZaaminError>;
 
-    /// Requeues every `version_missing` run whose key is in `registered` (worker start). Returns the count.
+    /// Requeues every `version_missing` run whose key is in `registered` (worker start and every heartbeat
+    /// period, spec 01 §9.2). Returns the count.
     async fn requeue_version_missing(&self, registered: &[WorkflowKey])
     -> Result<u64, ZaaminError>;
 
@@ -503,7 +631,8 @@ pub trait JournalStore: Send + Sync + 'static {
         by: &str,
     ) -> Result<ResolveOutcome, ZaaminError>;
 
-    /// Rejects the promise; same rules as [`JournalStore::resolve_promise`].
+    /// Rejects the promise; same rules as [`JournalStore::resolve_promise`]. The stored value `{"code", "message"}`
+    /// (message truncated) counts against the payload limit.
     async fn reject_promise(
         &self,
         run_id: &RunId,
@@ -521,10 +650,13 @@ pub trait JournalStore: Send + Sync + 'static {
 
     // ---- worker: claim and lease ----
 
-    /// Claims up to `max` due runs whose key is in `registered` (`queued`/`waiting` with `next_wake_at_ms <= now`,
-    /// or `running` with an expired lease), ordered by priority DESC, `next_wake_at_ms` ASC, `run_id` ASC; skips
-    /// rows locked by a concurrent claimer. Each claim: `running`, `epoch += 1`, lease for `lease_ms`,
-    /// `claim_count += 1`, `reclaim_count += 1` if the lease had expired, wait fields cleared.
+    /// Claims up to `max` due runs (`queued`/`waiting` with `next_wake_at_ms <= now`, or `running` with an expired
+    /// lease) whose key is in `registered` or whose cancel was requested (the worker finalizes those without a
+    /// handler, spec 01 §9.2 `execute` step 2), ordered by priority DESC, `next_wake_at_ms` ASC, `run_id` ASC;
+    /// skips rows locked by a concurrent claimer. Each claim: `running`, `epoch += 1`, lease for `lease_ms`,
+    /// `claim_count += 1`, `reclaim_count += 1` if the lease had expired, wait fields cleared. An invalid key in
+    /// `registered` → `InvalidName`; `lease_ms > i64::MAX` → `InvalidConfig { field: "lease_ms" }` (the expiry
+    /// saturates at `i64::MAX`).
     async fn claim(
         &self,
         worker: &WorkerId,
@@ -533,7 +665,8 @@ pub trait JournalStore: Send + Sync + 'static {
         lease_ms: u64,
     ) -> Result<Vec<ClaimedRun>, ZaaminError>;
 
-    /// Fenced: extends the lease by `lease_ms` from store now and reports the cancel flag.
+    /// Fenced: extends the lease to store now + `lease_ms` (saturating at `i64::MAX`) and reports the cancel flag.
+    /// `lease_ms > i64::MAX` → `InvalidConfig { field: "lease_ms" }`.
     async fn renew(&self, lease: &LeaseToken, lease_ms: u64) -> Result<RenewOutcome, ZaaminError>;
 
     /// Fenced: the run's journal ordered by `seq`.
@@ -543,7 +676,8 @@ pub trait JournalStore: Send + Sync + 'static {
     async fn release_lease(&self, lease: &LeaseToken) -> Result<(), ZaaminError>;
 
     /// Startup takeover (spec 01 §9.5): for `running` runs leased by `workers`, sets
-    /// `lease_expires_at_ms = next_wake_at_ms = now` without changing the epoch. Returns the count.
+    /// `lease_expires_at_ms = next_wake_at_ms = now` (one clock read) without changing the epoch, with a wake hint
+    /// per run. Returns the count.
     async fn expire_worker_leases(&self, workers: &[WorkerId]) -> Result<u64, ZaaminError>;
 
     // ---- worker: fenced journal writes; `locals` are buffered local entries flushed first ----
@@ -555,7 +689,9 @@ pub trait JournalStore: Send + Sync + 'static {
         locals: &[NewEntry],
     ) -> Result<(), ZaaminError>;
 
-    /// Fenced: writes the `step_amo` start marker (`started`, `started_at_ms = now`), unique per (run, seq).
+    /// Fenced: writes the `step_amo` start marker (`started`, `started_at_ms = now`), unique per (run, seq). Only
+    /// the call that inserts it answers `Started`, the permission to invoke the closure (G3); an identical marker
+    /// that is still `started` answers `AlreadyStarted` and is left unchanged, any other row is `JournalConflict`.
     /// Cancellation fence: commits only the locals and returns `StartOutcome::Cancelled`.
     async fn record_step_started(
         &self,
@@ -610,14 +746,15 @@ pub trait JournalStore: Send + Sync + 'static {
 
     /// Fenced: writes the `promise_create` entry and upserts the promise `pending` (`created_by_run = true`) with
     /// the shrunk deadline ([`crate::state::decide_await`]). Returns the settlement if already settled (a due
-    /// pending promise is settled `TimedOut` first), else `None`. Never parks.
+    /// pending promise is settled `TimedOut` first), and the effective deadline. An entry that exists already
+    /// returns what it recorded and changes nothing. Never parks.
     async fn promise_create(
         &self,
         lease: &LeaseToken,
         locals: &[NewEntry],
         entry: NewEntry,
         deadline_at_ms: Option<i64>,
-    ) -> Result<Option<PromiseSettlement>, ZaaminError>;
+    ) -> Result<PromiseCreated, ZaaminError>;
 
     /// Fenced: writes the `promise_await` entry (`waiting`), upserts the promise like `promise_create`; settled
     /// (or timed out now) → entry `completed` with the settlement, `Settled`; pending → parks `waiting/promise`
@@ -696,7 +833,9 @@ pub trait JournalStore: Send + Sync + 'static {
         locals: &[NewEntry],
     ) -> Result<(), ZaaminError>;
 
-    /// Fenced: parks the run `nondeterministic` with `block_detail = reason` (keeps its locks).
+    /// Fenced: parks the run `nondeterministic` with `block_detail = reason` (keeps its locks). Cancellation
+    /// fence: when a cancel was requested, finalizes the run `cancelled` instead (spec 01 §5.6), the state a
+    /// `cancel_run` after the block would also have produced.
     async fn block(&self, lease: &LeaseToken, reason: &BlockReason) -> Result<(), ZaaminError>;
 
     // ---- maintenance ----
@@ -705,26 +844,35 @@ pub trait JournalStore: Send + Sync + 'static {
     /// (`settled_by = "zaamin:deadline"`), requeueing runs parked on them. Returns the count.
     async fn sweep_expired_promises(&self, limit: u32) -> Result<u64, ZaaminError>;
 
-    /// Moves up to `limit` due runs (`next_wake_at_ms <= now`, status queued/waiting/running) whose key is not in
-    /// `registered` to `version_missing` (lease and wait fields cleared). Returns the count.
+    /// Moves up to `limit` due runs (`next_wake_at_ms <= now`, status queued/waiting/running, no cancel requested)
+    /// whose key no live worker serves to `version_missing` (lease and wait fields cleared). A key is served
+    /// when it is in `registered` or in the `registered` list of a worker row with `stopped_at_ms` unset and
+    /// `last_seen_at_ms > now − worker_ttl_ms` (spec 01 §9.4). Returns the count.
     async fn mark_version_missing(
         &self,
         registered: &[WorkflowKey],
+        worker_ttl_ms: u64,
         limit: u32,
     ) -> Result<u64, ZaaminError>;
 
-    /// The smallest `next_wake_at_ms` of any run (includes running lease expiries), or `None`.
-    async fn next_due_at(&self) -> Result<Option<i64>, ZaaminError>;
+    /// The smallest due time later than `after_ms` (`None`: of all), or `None` if there is none. Due times are the
+    /// `next_wake_at_ms` of every run (includes running lease expiries) and the `next_tick_ms` of every enabled
+    /// schedule. A worker passes the store time at which its last pass began: what was due by then was that pass's
+    /// business, and work it could not take (all slots taken, a schedule left due) must not hide what becomes due
+    /// next (spec 01 §9.2).
+    async fn next_due_at(&self, after_ms: Option<i64>) -> Result<Option<i64>, ZaaminError>;
 
     /// The store clock.
     async fn store_now_ms(&self) -> Result<i64, ZaaminError>;
 
     /// Inserts or updates the schedule keyed by `spec.name`; a new name gets a fresh id from the store's `IdGen`,
     /// an existing name keeps its id. Recomputes `next_tick_ms = next_after(now)` when the expression, zone or
-    /// `enabled` changes.
+    /// `enabled` changes. The input has the payload limit of run inputs. Publishes a wake hint without a run id when
+    /// the schedule is enabled, so that a worker's wait does not outlast its next tick.
     async fn upsert_schedule(&self, spec: ScheduleSpec) -> Result<ScheduleId, ZaaminError>;
 
-    /// Enables or disables a schedule (missing → `ScheduleNotFound`).
+    /// Enables or disables a schedule (missing → `ScheduleNotFound`). Enabling publishes a wake hint without a run
+    /// id.
     async fn set_schedule_enabled(&self, id: &ScheduleId, enabled: bool)
     -> Result<(), ZaaminError>;
 
@@ -737,8 +885,11 @@ pub trait JournalStore: Send + Sync + 'static {
     /// Materializes due ticks of up to `limit` enabled schedules (`next_tick_ms <= now`), one transaction per
     /// schedule: `plan_ticks` with the store now; one run per fired tick with idempotency key
     /// `cron:{schedule_id}:{tick_ms}` (at most once per tick, G9); `next_tick_ms`, `last_tick_ms` (max fired, else
-    /// unchanged) and `skipped_ticks` advanced atomically. A schedule whose workflow name has no key in `current`
-    /// is left due.
+    /// unchanged) and `skipped_ticks` advanced atomically. Schedules are taken in `next_tick_ms` order; one that a
+    /// concurrent transaction holds is passed over and does not count against `limit`. A schedule whose workflow
+    /// name has no key in `current` is left due. A tick whose key exists already is fired by it only if that run
+    /// carries this schedule and tick; otherwise nothing of the schedule's transaction is kept and the report names
+    /// the run ([`TickReport::blocked_by`]).
     async fn materialize_due_ticks(
         &self,
         current: &[WorkflowKey],
@@ -749,7 +900,8 @@ pub trait JournalStore: Send + Sync + 'static {
     /// cascade; children keep running with no parent). Returns the count.
     async fn delete_terminal_before(&self, cutoff_ms: i64, limit: u32) -> Result<u64, ZaaminError>;
 
-    /// Upserts the worker row (`last_seen_at_ms = now`, `stopped_at_ms` cleared).
+    /// Upserts the worker row (`last_seen_at_ms = now`, `stopped_at_ms` cleared). Its `registered` keys count as
+    /// served for every worker's version sweep while the row is live ([`JournalStore::mark_version_missing`]).
     async fn heartbeat_worker(&self, info: &WorkerInfo) -> Result<(), ZaaminError>;
 
     /// Sets the worker's `stopped_at_ms = now`.
@@ -841,6 +993,7 @@ mod tests {
             scheduled_for_ms: None,
             next_wake_at_ms: Some(0),
             lease_epoch: 0,
+            incarnation: 1,
             lease_worker_id: None,
             lease_expires_at_ms: None,
             claim_count: 0,

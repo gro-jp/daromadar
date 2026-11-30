@@ -71,14 +71,24 @@ pub enum ZaaminError {
         /// Which payload (`input`, `labels`, `output`, `step_output`, `promise_value`, …).
         what: &'static str,
     },
+    /// A payload nests more than `limits::MAX_JSON_DEPTH` JSON containers: it could be written but not read back
+    /// (the JSON parser has a recursion limit), so every store refuses it the same way (spec 01 §3).
+    #[error("{what} nests more than {max} JSON containers")]
+    PayloadTooDeep {
+        /// Which payload (`input`, `labels`, `output`, `step_output`, `promise_value`, …).
+        what: &'static str,
+        /// The limit.
+        max: usize,
+    },
     /// A name, key or label breaks its length or character rules (spec 01 §3).
     #[error("invalid {what}")]
     InvalidName {
         /// Which kind of name (`step_name`, `promise_name`, `lock_key`, `workflow_name`, …).
         what: &'static str,
     },
-    /// A promise name uses an engine-reserved prefix (`zaamin:` or `child:`).
-    #[error("promise name uses a reserved prefix")]
+    /// A promise name uses an engine-reserved prefix (`zaamin:` or `child:`), or an idempotency key the one of cron
+    /// tick runs (`cron:`) or, outside `enqueue_child`, of child runs (`child:`).
+    #[error("name or key uses a reserved prefix")]
     ReservedName,
     /// The nil UUID was given as a run id (spec 01 §8).
     #[error("the nil UUID is not a valid run id")]
@@ -144,10 +154,11 @@ pub enum ZaaminError {
     /// A `RunFailure` or `StepFailure` code is not `[a-z0-9_]{1,64}`.
     #[error("invalid failure code")]
     InvalidFailureCode,
-    /// A schedule field is out of range (spec 01 §12, DDL checks of `zaamin.schedules`).
+    /// A schedule field is out of range (spec 01 §12, DDL checks of `zaamin.schedules`), or a caller set
+    /// `EnqueueRequest::schedule` (field `schedule`), which only cron materialization may set.
     #[error("invalid schedule field {field}")]
     InvalidSchedule {
-        /// Field name as in `ScheduleSpec`.
+        /// Field name as in `ScheduleSpec` (`schedule` for `EnqueueRequest::schedule`).
         field: &'static str,
     },
     /// A cron expression does not parse (spec 01 §12).
@@ -224,6 +235,7 @@ impl ZaaminError {
             Self::LeaseLost { .. } => "lease_lost",
             Self::PayloadTooLarge { .. } => "payload_too_large",
             Self::NulCharacter { .. } => "nul_character",
+            Self::PayloadTooDeep { .. } => "payload_too_deep",
             Self::InvalidName { .. } => "invalid_name",
             Self::ReservedName => "reserved_name",
             Self::InvalidRunId => "invalid_run_id",
@@ -364,6 +376,10 @@ mod tests {
                 message: "down".into(),
             }),
             ZaaminError::NulCharacter { what: "input" },
+            ZaaminError::PayloadTooDeep {
+                what: "input",
+                max: 100,
+            },
         ];
         for e in &all {
             let code = e.code();

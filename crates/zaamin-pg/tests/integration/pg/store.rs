@@ -286,7 +286,8 @@ pg_test!(claim_lease_and_fence, |env| {
             &zaamin_core::LeaseToken {
                 run_id: RunId(uuid::Uuid::from_u128(99)),
                 worker_id: worker(1),
-                epoch: 1
+                epoch: 1,
+                incarnation: 1,
             },
             1
         )
@@ -445,7 +446,8 @@ pg_test!(steps_results_retries_and_conflicts, |env| {
         (e.state, e.retry_at_ms, e.failure.clone()),
         (EntryState::Completed, None, None)
     );
-    // Wrong kinds and transitions are conflicts.
+    // Another operation at a recorded seq is a conflict; an entry the method cannot write is
+    // `InvalidEntryTransition`, as in `MemJournal`.
     assert_eq!(
         s.park_timer(&lease2, &[], timer(1, "t"), 0).await,
         Err(ZaaminError::JournalConflict { seq: 1 })
@@ -462,7 +464,7 @@ pg_test!(steps_results_retries_and_conflicts, |env| {
             None
         )
         .await,
-        Err(ZaaminError::JournalConflict { seq: 9 })
+        Err(ZaaminError::InvalidEntryTransition)
     );
 });
 
@@ -586,7 +588,8 @@ pg_test!(promises_resolve_await_and_deadlines, |env| {
     assert_eq!(
         s.promise_create(&la, &[], promise(0, EntryKind::PromiseCreate, "p"), None)
             .await
-            .unwrap(),
+            .unwrap()
+            .settlement,
         Some(want.clone())
     );
     assert!(
@@ -599,7 +602,8 @@ pg_test!(promises_resolve_await_and_deadlines, |env| {
     assert_eq!(
         s.promise_create(&la, &[], promise(0, EntryKind::PromiseCreate, "p"), None)
             .await
-            .unwrap(),
+            .unwrap()
+            .settlement,
         Some(want.clone()),
         "replayed create returns the journaled value"
     );
@@ -809,7 +813,7 @@ pg_test!(deadline_sweep_times_out_and_wakes, |env| {
         AwaitOutcome::Parked
     );
     assert_eq!(s.sweep_expired_promises(10).await.unwrap(), 0);
-    assert_eq!(s.next_due_at().await.unwrap(), Some(START_MS + 50));
+    assert_eq!(s.next_due_at(None).await.unwrap(), Some(START_MS + 50));
     env.advance(50).await;
     assert_eq!(s.sweep_expired_promises(10).await.unwrap(), 1);
     assert_eq!(s.sweep_expired_promises(10).await.unwrap(), 0);
@@ -1243,14 +1247,12 @@ pg_test!(children_settle_parent_and_cascade, |env| {
         .unwrap();
     s.finish_cancelled(&lp2, &[]).await.unwrap();
     assert_eq!(env.status(c3).await, RunStatus::Cancelled);
+    // The queued child is finalized in the parent's transaction too (spec 01 §10.7).
     let r4 = env.run(c4).await;
     assert_eq!(
         (r4.status, r4.cancel_reason.as_deref(), r4.next_wake_at_ms),
-        (RunStatus::Queued, Some("parent_terminal"), Some(START_MS))
+        (RunStatus::Cancelled, Some("parent_terminal"), None)
     );
-    let l4 = env.claim(c4, 7).await;
-    assert!(l4.cancel_requested);
-    s.finish_cancelled(&l4.lease, &[]).await.unwrap();
     // The parent was already terminal and never created `child:d`: nothing to settle.
     assert!(s.get_promise(&p, "child:d").await.unwrap().is_none());
     // Retention: deletes only old terminal runs and detaches children.
@@ -1271,7 +1273,12 @@ pg_test!(versions_and_maintenance, |env| {
     let mut v9 = req(json!("v9"));
     v9.workflow = WorkflowKey::new("it.w", 9).unwrap();
     let id = s.enqueue(v9).await.unwrap().run_id();
-    assert_eq!(s.mark_version_missing(&registered(), 10).await.unwrap(), 1);
+    assert_eq!(
+        s.mark_version_missing(&registered(), 30_000, 10)
+            .await
+            .unwrap(),
+        1
+    );
     let r = env.run(id).await;
     assert_eq!(
         (r.status, r.next_wake_at_ms, r.block_detail.clone()),
@@ -1298,7 +1305,9 @@ pg_test!(versions_and_maintenance, |env| {
         s.requeue_blocked(&ghost).await,
         Err(ZaaminError::RunNotFound { run_id: ghost })
     );
-    s.mark_version_missing(&registered(), 10).await.unwrap();
+    s.mark_version_missing(&registered(), 30_000, 10)
+        .await
+        .unwrap();
     s.requeue_blocked(&id).await.unwrap();
     assert_eq!(env.status(id).await, RunStatus::Queued);
     // Workers.
@@ -1319,7 +1328,7 @@ pg_test!(versions_and_maintenance, |env| {
             .unwrap();
     assert_eq!(stopped, None);
     s.stop_worker(&worker(9)).await.unwrap();
-    assert_eq!(s.next_due_at().await.unwrap(), Some(START_MS));
+    assert_eq!(s.next_due_at(None).await.unwrap(), Some(START_MS));
 });
 
 pg_test!(configured_payload_limit, |env| {
@@ -1354,4 +1363,151 @@ pg_test!(configured_payload_limit, |env| {
     assert_eq!(large.enqueue(r).await, Ok(EnqueueOutcome::Created(chosen)));
     large.complete(&lease, &[], big.clone()).await.unwrap();
     assert_eq!(env.run(id).await.output, Some(big));
+});
+
+pg_test!(
+    generated_schedule_id_collision_keeps_both_schedules,
+    |env| {
+        let spec = |name: &str| {
+            zaamin_core::ScheduleSpec::new(name, "0 * * * *", "UTC", "it.w", json!({ "of": name }))
+        };
+        let a = env.store.upsert_schedule(spec("a")).await.unwrap();
+        // Another store whose generator hands out the id of schedule `a` first.
+        let other = zaamin_pg::PgJournal::new(
+            env.app.clone(),
+            std::sync::Arc::new(zaamin_core::testkit::SeqIdGen::new()),
+        );
+        let b = other.upsert_schedule(spec("b")).await.unwrap();
+        assert_ne!(a, b);
+        let all = env.store.list_schedules().await.unwrap();
+        assert_eq!(
+            all.iter()
+                .map(|s| (s.schedule_id, s.spec.input.clone()))
+                .collect::<Vec<_>>(),
+            vec![(a, json!({"of": "a"})), (b, json!({"of": "b"}))]
+        );
+        // Updating by name still keeps the id.
+        assert_eq!(other.upsert_schedule(spec("a")).await.unwrap(), a);
+    }
+);
+
+pg_test!(expire_worker_leases_reads_the_clock_once, |env| {
+    let (id, _) = env.running(json!(1)).await;
+    // A clock that moves on at every read: the lease expiry and the due time must come from one read, else the
+    // run is due later than its lease ends and a claim at the expiry misses it.
+    for stmt in [
+        "CREATE SEQUENCE zaamin_test.ticks",
+        "GRANT USAGE ON SEQUENCE zaamin_test.ticks TO daromadar_app",
+        "CREATE OR REPLACE FUNCTION zaamin.now_ms() RETURNS BIGINT LANGUAGE sql VOLATILE \
+         AS $$ SELECT ms + nextval('zaamin_test.ticks') FROM zaamin_test.fake_clock $$",
+    ] {
+        sqlx::query(stmt).execute(&env.owner).await.unwrap();
+    }
+    assert_eq!(
+        env.store.expire_worker_leases(&[worker(1)]).await.unwrap(),
+        1
+    );
+    let r = env.run(id).await;
+    assert_eq!(r.next_wake_at_ms, r.lease_expires_at_ms);
+    assert_eq!(Some(r.updated_at_ms), r.lease_expires_at_ms);
+});
+
+pg_test!(unreadable_input_does_not_block_siblings, |env| {
+    // A stored input (or labels) beyond serde_json's nesting limit used to fail the decode of the whole claim
+    // batch, forever (codex M1 review Part 1 #8). Such a row cannot be written through the store any more, so the
+    // test writes it directly.
+    let s = env.dyn_store();
+    let deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
+    let bad_input = env.start(json!("a")).await;
+    let bad_labels = env.start(json!("b")).await;
+    let healthy = env.start(json!("c")).await;
+    for (col, id) in [("input", bad_input), ("labels", bad_labels)] {
+        let sql = format!(
+            "UPDATE zaamin.runs SET {col} = $2::text::jsonb, priority = 5 WHERE run_id = $1"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id.0)
+            .bind(&deep)
+            .execute(&env.owner)
+            .await
+            .unwrap();
+    }
+    let claimed = s
+        .claim(&worker(1), &registered(), 10, LEASE_MS)
+        .await
+        .unwrap();
+    let seen: Vec<_> = claimed
+        .iter()
+        .map(|c| (c.lease.run_id, c.unreadable, c.input.clone()))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (bad_input, true, json!(null)),
+            (bad_labels, true, json!("b")),
+            (healthy, false, json!("c")),
+        ]
+    );
+    // Nothing else is needed to finish any of them (the worker fails the unreadable ones).
+    for c in &claimed {
+        s.fail(&c.lease, &[], RunFailure::new("input_decode", "").unwrap())
+            .await
+            .unwrap();
+    }
+    for id in [bad_input, bad_labels, healthy] {
+        let status: String = sqlx::query_scalar("SELECT status FROM zaamin.runs WHERE run_id = $1")
+            .bind(id.0)
+            .fetch_one(&env.owner)
+            .await
+            .unwrap();
+        assert_eq!(status, "failed");
+    }
+});
+
+pg_test!(normalized_numbers_are_what_jsonb_gives_back, |env| {
+    // `limits::normalize_json` predicts JSONB: for every float, the value the server gives back is the normalized
+    // one, whether or not it was normalized before it was stored.
+    let mut floats = vec![
+        0.0,
+        -0.0,
+        f64::MAX,
+        f64::MIN,
+        f64::MIN_POSITIVE,
+        5e-324,
+        0.1 + 0.2,
+    ];
+    for e in -320..=308_i32 {
+        for m in ["1", "-9.99", "1.2345678901234567"] {
+            floats.push(format!("{m}e{e}").parse::<f64>().unwrap());
+        }
+    }
+    let mut bits = 0x2545_F491_4F6C_DD1D_u64;
+    for _ in 0..4_000 {
+        bits ^= bits << 13;
+        bits ^= bits >> 7;
+        bits ^= bits << 17;
+        let x = f64::from_bits(bits);
+        if x.is_finite() {
+            floats.push(x);
+        }
+    }
+    floats.extend((0..200).map(|i| f64::from(i).mul_add(1.0e14, 0.5).floor()));
+    floats.extend((50..64).map(|b| 2_f64.powi(b)));
+    let raw = json!(floats);
+    let want = zaamin_core::limits::normalized_json(raw.clone());
+    for stored in [&raw, &want] {
+        let back: serde_json::Value = sqlx::query_scalar("SELECT $1::jsonb")
+            .bind(stored)
+            .fetch_one(&env.app)
+            .await
+            .unwrap();
+        for ((x, b), w) in floats
+            .iter()
+            .zip(back.as_array().unwrap())
+            .zip(want.as_array().unwrap())
+        {
+            assert_eq!(b.to_string(), w.to_string(), "{x:e}");
+            assert_eq!(b, w, "{x:e}");
+        }
+    }
 });

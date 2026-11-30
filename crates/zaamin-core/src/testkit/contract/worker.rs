@@ -10,18 +10,18 @@ use std::sync::atomic::Ordering;
 use serde_json::{Value, json};
 
 use super::ContractEnv;
-use super::fixture::{Fx, LEASE_MS, Must, req};
+use super::fixture::{Fx, LEASE_MS, Must, acquire, req, step, wf_unregistered};
 use crate::admin::PromiseResolver;
 use crate::cancel::CancelSignal;
 use crate::ids::RunId;
 use crate::inject::Clock;
 use crate::interrupt::BlockReason;
 use crate::state::{EntryKind, EntryState, RunStatus, WaitKind};
-use crate::store::{CancelOutcome, ResolveOutcome};
+use crate::store::{CancelOutcome, EnqueueRequest, LockOutcome, NewEntry, ResolveOutcome};
 use crate::testkit::clock::{SeqEntropy, SeqIdGen, SimulatedClock};
 use crate::testkit::workflows::{Probe, Scripted};
 use crate::worker::{PassReport, Worker, WorkerConfig};
-use crate::workflow::Registry;
+use crate::workflow::{Registry, Workflow, WorkflowError};
 
 const RENEW_MS: u64 = 10_000;
 const GRACE_MS: u64 = 5_000;
@@ -550,4 +550,220 @@ pub async fn store_refused_output_fails_run(env: &dyn ContractEnv) {
         )
     );
     assert_eq!(r.reclaim_count, 0);
+}
+
+/// `contract.other` v1: completes at once (a second workflow for multi-worker cases).
+struct Other;
+
+#[async_trait::async_trait]
+impl Workflow for Other {
+    type Input = Value;
+    type Output = Value;
+    const NAME: &'static str = "contract.other";
+    const VERSION: u32 = 1;
+
+    async fn run(
+        &self,
+        _ctx: &mut crate::context::WorkflowContext,
+        input: Value,
+    ) -> Result<Value, WorkflowError> {
+        Ok(input)
+    }
+}
+
+/// A run of a version no worker registers any more, cancelled while its worker was dead and holding a key: the
+/// next pass of any worker finalizes it `cancelled` and hands the key on; nothing parks it `version_missing`.
+/// No wake hint is used (run_once passes only).
+pub async fn cancel_of_unregistered_version_finalized_by_worker(env: &dyn ContractEnv) {
+    let sim = Sim::new(env).await;
+    let s = &sim.fx.store;
+    let id = sim
+        .fx
+        .start_req(EnqueueRequest {
+            workflow: wf_unregistered(),
+            ..req(json!("old code"))
+        })
+        .await;
+    let old = s
+        .claim(
+            &super::fixture::worker(9),
+            &[wf_unregistered()],
+            1,
+            LEASE_MS,
+        )
+        .await
+        .must("the old worker claims")
+        .pop()
+        .must("claimed");
+    assert_eq!(
+        s.lock_acquire(&old.lease, &[], acquire(0, "k"), "k")
+            .await
+            .must("lock"),
+        LockOutcome::Granted
+    );
+    assert_eq!(
+        s.cancel_run(&id, "stop").await.must("cancel"),
+        CancelOutcome::Requested
+    );
+    sim.expire_lease().await;
+    let report = sim.pass(&sim.worker(1)).await;
+    assert_eq!((report.claimed, report.version_missing), (1, 0));
+    assert_eq!(sim.status(id).await, RunStatus::Cancelled);
+    let (_, lease) = sim.fx.running(json!("next")).await;
+    assert_eq!(
+        s.lock_acquire(&lease, &[], acquire(0, "k"), "k")
+            .await
+            .must("acquire"),
+        LockOutcome::Granted,
+        "the key is free again"
+    );
+}
+
+/// Version availability is shared: a worker does not sweep a run whose key another live worker registers, and a
+/// worker that is already running requeues `version_missing` runs of its keys at its next heartbeat period
+/// (codex M1 review Part 2). No wake hint is used.
+pub async fn version_missing_requeued_by_running_worker(env: &dyn ContractEnv) {
+    let sim = Sim::new(env).await;
+    let mut other = Registry::new();
+    other.register(Other).must("register");
+    let b = Worker::new(
+        sim.fx.store.clone(),
+        sim.fx.env.wake(),
+        Arc::new(other),
+        sim.clock.clone(),
+        Arc::new(SeqIdGen::new()),
+        Arc::new(SeqEntropy::new(7)),
+        sim.clock.clone(),
+        Sim::config(2),
+    )
+    .must("worker b");
+    let a = sim.worker(1);
+    // Worker b alone: nobody serves contract.w v1, so its run is parked.
+    let id = sim.start(script("two_steps")).await;
+    assert_eq!(sim.pass(&b).await.version_missing, 1);
+    assert_eq!(sim.status(id).await, RunStatus::VersionMissing);
+    // Worker a's first pass heartbeats and requeues it; the next pass runs it.
+    let first = sim.pass(&a).await;
+    assert_eq!(first.requeued, 1);
+    assert!(first.loop_immediately());
+    sim.pass(&a).await;
+    assert_eq!(sim.status(id).await, RunStatus::Completed);
+    // While worker a is live, worker b leaves its runs alone.
+    let id2 = sim.start(script("two_steps")).await;
+    assert_eq!(sim.pass(&b).await.version_missing, 0);
+    assert_eq!(sim.status(id2).await, RunStatus::Queued);
+    sim.pass(&a).await;
+    assert_eq!(sim.status(id2).await, RunStatus::Completed);
+}
+
+/// A committed step output and a settlement observed live are the values every replay observes: numbers that
+/// PostgreSQL `JSONB` rewrites (`1e18`, `-0.0`) must not change between the first execution and its replay, or a
+/// later operation that takes them as input is a false determinism violation (codex M1 review Part 1 #6).
+pub async fn step_numbers_replay_identically(env: &dyn ContractEnv) {
+    let sim = Sim::new(env).await;
+    let id = sim.start(script("numbers")).await;
+    let w = sim.worker(1);
+    sim.fx
+        .store
+        .resolve_promise(&id, "v", crate::testkit::workflows::numbers(), "contract")
+        .await
+        .must("resolve v");
+    sim.pass(&w).await;
+    let r = sim.fx.run(id).await;
+    assert_eq!(
+        (r.status, r.wait_ref.as_deref()),
+        (RunStatus::Waiting, Some("p"))
+    );
+    sim.fx
+        .store
+        .resolve_promise(&id, "p", json!(1), "contract")
+        .await
+        .must("resolve p");
+    sim.pass(&w).await;
+    let r = sim.fx.run(id).await;
+    assert_eq!(
+        (r.status, r.block_detail),
+        (RunStatus::Completed, None),
+        "the replay observes the numbers of the first execution"
+    );
+    for step in ["b", "c"] {
+        assert_eq!(sim.probe.count(step), 1, "step {step} not re-run");
+    }
+}
+
+/// An output that does not decode back into the step's type (a NaN encodes as `null`) is recorded as the step
+/// failure `output_encode` instead of a success that fails the replay (codex M1 review Part 1 #6).
+pub async fn undecodable_step_output_is_a_step_failure(env: &dyn ContractEnv) {
+    let sim = Sim::new(env).await;
+    let id = sim.start(script("nan")).await;
+    let w = sim.worker(1);
+    sim.pass(&w).await;
+    let r = sim.fx.run(id).await;
+    assert_eq!(
+        (r.status, r.wait_ref.as_deref()),
+        (RunStatus::Waiting, Some("p"))
+    );
+    for seq in [0, 1] {
+        let e = sim.fx.entry(id, seq).await;
+        assert_eq!(e.state, EntryState::Failed);
+        assert_eq!(e.failure.must("failure").code, "output_encode");
+    }
+    sim.fx
+        .store
+        .resolve_promise(&id, "p", json!(1), "contract")
+        .await
+        .must("resolve");
+    sim.pass(&w).await;
+    let r = sim.fx.run(id).await;
+    assert_eq!(
+        (r.status, r.output),
+        (
+            RunStatus::Completed,
+            Some(json!({"step": "output_encode", "amo": "output_encode"}))
+        )
+    );
+}
+
+/// A journal with a hole (no row at seq 0, a row at seq 1) runs no new code: the run parks `nondeterministic`
+/// before any closure is invoked (codex M1 review Part 1 #7, G10).
+pub async fn journal_hole_blocks_before_running_code(env: &dyn ContractEnv) {
+    let sim = Sim::new(env).await;
+    let id = sim.start(script("two_steps")).await;
+    let lease = sim.fx.claim_only(id, 1).await.lease;
+    let b = NewEntry {
+        input_hash: crate::canon::digest("step", "b", &json!(2)),
+        ..step(1, "b", EntryState::Completed, Some(json!("b")))
+    };
+    sim.fx
+        .store
+        .record_step_result(&lease, &[], b, None)
+        .await
+        .must("seq 1");
+    sim.expire_lease().await;
+    sim.pass(&sim.worker(2)).await;
+    assert_eq!(sim.probe.count("a"), 0, "no code runs at the hole");
+    let r = sim.fx.run(id).await;
+    assert_eq!(r.status, RunStatus::Nondeterministic);
+    let v = violation(r.block_reason().must("block reason"));
+    assert_eq!((v.seq, v.recorded), (0, None));
+    assert_eq!(v.requested.must("requested").name, "a");
+}
+
+/// Changed code that misuses a held lock where the journal recorded another operation parks the run
+/// `nondeterministic` with its locks, instead of failing it and releasing them (codex M1 review Part 1 #7, G10).
+pub async fn determinism_checked_before_lock_misuse(env: &dyn ContractEnv) {
+    let sim = Sim::new(env).await;
+    sim.probe.set_hang("x", true);
+    for n in 0..7_u32 {
+        sim.probe.variant.store(0, Ordering::SeqCst);
+        let id = sim.start(json!({"script": "lock_variant", "n": n})).await;
+        sim.crash_at(&sim.worker(1), "x").await;
+        sim.probe.variant.store(1, Ordering::SeqCst);
+        sim.expire_lease().await;
+        sim.pass(&sim.worker(2)).await;
+        let r = sim.fx.run(id).await;
+        assert_eq!(r.status, RunStatus::Nondeterministic, "variant {n}");
+        let v = violation(r.block_reason().must("block reason"));
+        assert_eq!((v.seq, v.recorded.must("recorded").name), (1, "a".into()));
+    }
 }

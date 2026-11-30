@@ -1,7 +1,8 @@
 //! Migrations of schema `zaamin` with its own `zaamin._migrations` table (spec 01 §10.1).
 //!
 //! The runner is zaamin's own (spec 00 §11.5): embedded files in order, SHA-256 checksums, a per-schema advisory
-//! lock `hashtextextended('zaamin._migrations', 0)` (spec 13 §3.4) held on one dedicated connection for the pass.
+//! lock `hashtextextended('zaamin._migrations', 0)` (spec 13 §3.4) held on one dedicated connection for the pass;
+//! that connection is closed when the pass ends or its future is dropped, never returned to the pool.
 //! The migrations contain no `GRANT`/`REVOKE`; the host applies spec 13 §4.3's generic rule afterwards.
 
 use sqlx::pool::PoolConnection;
@@ -156,13 +157,16 @@ pub async fn migrate_with(
         .acquire()
         .await
         .map_err(|_| MigrateError::Unavailable)?;
+    // The session lock below must never go back into the pool: if this future is dropped while it holds the lock
+    // (or waits for it), the connection is closed and the server releases the lock with the session (codex M1
+    // review Part 1 #12). A pass is rare, so closing the connection after a normal pass costs nothing.
+    conn.close_on_drop();
     sqlx::query(LOCK_SQL)
         .execute(&mut *conn)
         .await
         .map_err(|e| sql_err(0, &e))?;
     let result = locked_pass(&mut conn, migrations).await;
     if sqlx::query(UNLOCK_SQL).execute(&mut *conn).await.is_err() {
-        // A session lock must never go back into the pool: close the connection instead.
         let _ = conn.detach().close().await;
     }
     result

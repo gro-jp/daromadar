@@ -16,8 +16,8 @@ use crate::state::RunEvent;
 use crate::step::StepFailure;
 use crate::store::{
     AwaitOutcome, CancelOutcome, ClaimedRun, EnqueueOutcome, EnqueueRequest, JournalEntry,
-    JournalStore, LockOutcome, NewEntry, PromiseRecord, RenewOutcome, ResolveOutcome, RetryOutcome,
-    RunFilter, RunRecord, StartOutcome, TimerOutcome, WorkerInfo,
+    JournalStore, LockOutcome, NewEntry, PromiseCreated, PromiseRecord, RenewOutcome,
+    ResolveOutcome, RetryOutcome, RunFilter, RunRecord, StartOutcome, TimerOutcome, WorkerInfo,
 };
 use crate::workflow::RunFailure;
 
@@ -80,8 +80,9 @@ impl MemJournal {
         Self::new_with_payload_max(clock, ids, DEFAULT_PAYLOAD_MAX_BYTES)
     }
 
-    /// Like [`MemJournal::new`], with the largest serialized payload the store accepts (run inputs, promise
-    /// values and run outputs) set to `max_bytes`. Use the worker's `WorkerConfig::payload_max_bytes`.
+    /// Like [`MemJournal::new`], with the largest serialized payload the store accepts (run and schedule
+    /// inputs, promise values and rejections, run outputs; their stored form counts) set to `max_bytes`. Use the
+    /// worker's `WorkerConfig::payload_max_bytes`.
     #[must_use]
     pub fn new_with_payload_max(
         clock: Arc<dyn Clock>,
@@ -125,6 +126,12 @@ impl MemJournal {
         self.lock().workers.get(worker).cloned().map(Into::into)
     }
 
+    /// Runs `f` on the raw tables (tests that need rows no store method writes).
+    #[cfg(test)]
+    pub(super) fn with_tables<T>(&self, f: impl FnOnce(&mut MemState) -> T) -> T {
+        f(&mut self.lock())
+    }
+
     fn lock(&self) -> MutexGuard<'_, MemState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -147,7 +154,7 @@ impl MemJournal {
             (out, tx.hints)
         };
         for run in hints {
-            self.wake.notify(Some(run));
+            self.wake.notify(run);
         }
         Ok(out)
     }
@@ -156,6 +163,7 @@ impl MemJournal {
 #[async_trait::async_trait]
 impl JournalStore for MemJournal {
     async fn enqueue(&self, req: EnqueueRequest) -> Result<EnqueueOutcome, ZaaminError> {
+        let req = req.normalized();
         self.tx(|tx| tx.enqueue(req))
     }
 
@@ -187,6 +195,7 @@ impl JournalStore for MemJournal {
         &self,
         registered: &[WorkflowKey],
     ) -> Result<u64, ZaaminError> {
+        crate::ids::validate_keys(registered)?;
         self.tx(|tx| Ok(tx.requeue_version_missing(registered)))
     }
 
@@ -197,7 +206,8 @@ impl JournalStore for MemJournal {
         value: serde_json::Value,
         by: &str,
     ) -> Result<ResolveOutcome, ZaaminError> {
-        self.tx(|tx| tx.resolve_promise(run_id, name, PromiseSettlement::Resolved(value), by))
+        let s = PromiseSettlement::Resolved(value).normalized();
+        self.tx(|tx| tx.resolve_promise(run_id, name, s, by))
     }
 
     async fn reject_promise(
@@ -207,12 +217,8 @@ impl JournalStore for MemJournal {
         rejection: Rejection,
         by: &str,
     ) -> Result<ResolveOutcome, ZaaminError> {
-        limits::validate_failure_code(&rejection.code)?;
-        let rejection = Rejection {
-            message: limits::truncate_message(&rejection.message),
-            ..rejection
-        };
-        self.tx(|tx| tx.resolve_promise(run_id, name, PromiseSettlement::Rejected(rejection), by))
+        let s = PromiseSettlement::Rejected(rejection).normalized();
+        self.tx(|tx| tx.resolve_promise(run_id, name, s, by))
     }
 
     async fn get_promise(
@@ -273,10 +279,8 @@ impl JournalStore for MemJournal {
         entry: NewEntry,
         failure: Option<StepFailure>,
     ) -> Result<(), ZaaminError> {
-        if let Some(out) = &entry.output {
-            limits::check_storable("step_output", out)?;
-        }
         let failure = failure.map(StepFailure::storable);
+        let entry = entry.normalized();
         self.tx(|tx| tx.record_step_result(lease, locals, &entry, failure))
     }
 
@@ -318,7 +322,7 @@ impl JournalStore for MemJournal {
         locals: &[NewEntry],
         entry: NewEntry,
         deadline_at_ms: Option<i64>,
-    ) -> Result<Option<PromiseSettlement>, ZaaminError> {
+    ) -> Result<PromiseCreated, ZaaminError> {
         self.tx(|tx| tx.promise_create(lease, locals, &entry, deadline_at_ms))
     }
 
@@ -368,6 +372,7 @@ impl JournalStore for MemJournal {
         entry: NewEntry,
         req: EnqueueRequest,
     ) -> Result<RunId, ZaaminError> {
+        let (entry, req) = (entry.normalized(), req.normalized());
         self.tx(|tx| tx.enqueue_child(lease, locals, &entry, req))
     }
 
@@ -377,7 +382,7 @@ impl JournalStore for MemJournal {
         locals: &[NewEntry],
         output: serde_json::Value,
     ) -> Result<(), ZaaminError> {
-        limits::check_payload("output", &output, self.payload_max)?;
+        let output = limits::normalized_json(output);
         self.tx(|tx| tx.finish(lease, locals, &RunEvent::Complete, Some(output), None))
     }
 
@@ -410,13 +415,14 @@ impl JournalStore for MemJournal {
     async fn mark_version_missing(
         &self,
         registered: &[WorkflowKey],
+        worker_ttl_ms: u64,
         limit: u32,
     ) -> Result<u64, ZaaminError> {
-        self.tx(|tx| Ok(tx.mark_version_missing(registered, limit)))
+        self.tx(|tx| tx.mark_version_missing(registered, worker_ttl_ms, limit))
     }
 
-    async fn next_due_at(&self) -> Result<Option<i64>, ZaaminError> {
-        self.tx(|tx| Ok(tx.next_due_at()))
+    async fn next_due_at(&self, after_ms: Option<i64>) -> Result<Option<i64>, ZaaminError> {
+        self.tx(|tx| Ok(tx.next_due_at(after_ms)))
     }
 
     async fn store_now_ms(&self) -> Result<i64, ZaaminError> {
@@ -424,6 +430,7 @@ impl JournalStore for MemJournal {
     }
 
     async fn upsert_schedule(&self, spec: ScheduleSpec) -> Result<ScheduleId, ZaaminError> {
+        let spec = spec.normalized();
         self.tx(|tx| tx.upsert_schedule(spec))
     }
 
@@ -448,6 +455,7 @@ impl JournalStore for MemJournal {
         current: &[WorkflowKey],
         limit: u32,
     ) -> Result<Vec<TickReport>, ZaaminError> {
+        crate::ids::validate_keys(current)?;
         self.tx(|tx| tx.materialize_due_ticks(current, limit))
     }
 

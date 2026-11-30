@@ -176,3 +176,117 @@ pg_test!(concurrent_materializers_create_one_run_per_tick, |env| {
         assert_eq!(runs.len(), 10);
     }
 });
+
+// Schedules whose rows another session holds do not use up the batch: the pass fires the unlocked ones behind them
+// (agy M1 review Part 1 #6).
+pg_test!(locked_schedules_do_not_starve_unlocked, |env| {
+    let s = env.store.as_ref();
+    let mut ids = Vec::new();
+    for name in ["s1", "s2", "s3"] {
+        ids.push(s.upsert_schedule(spec(name)).await.unwrap());
+        // Distinct due times: s1 is the oldest.
+        env.advance(60_000).await;
+    }
+    let raw: Vec<uuid::Uuid> = ids[..2].iter().map(|i| i.0).collect();
+    let mut holder = env.owner.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM zaamin.schedules WHERE schedule_id = ANY($1) FOR UPDATE")
+        .bind(&raw)
+        .fetch_all(&mut *holder)
+        .await
+        .unwrap();
+    let reports = s.materialize_due_ticks(&registered(), 2).await.unwrap();
+    let fired: Vec<ScheduleId> = reports.iter().map(|r| r.schedule_id).collect();
+    assert_eq!(fired, vec![ids[2]]);
+    holder.rollback().await.unwrap();
+    // Unlocked again: the oldest two due ones, in due order.
+    let reports = s.materialize_due_ticks(&registered(), 2).await.unwrap();
+    let fired: Vec<ScheduleId> = reports.iter().map(|r| r.schedule_id).collect();
+    assert_eq!(fired, vec![ids[0], ids[1]]);
+    env.advance(60_000).await;
+    let reports = s.materialize_due_ticks(&registered(), 2).await.unwrap();
+    assert_eq!(reports.len(), 2, "the limit holds");
+});
+
+// A tick whose run exists already is fired by that run; a run that has the tick's key without being its run blocks
+// the schedule: its transaction (with the runs of the ticks before) is rolled back and the cursor stays, and the other
+// schedules go on (codex M1 review Part 1 #10). Neither can be written through the store, so the rows are edited.
+pg_test!(existing_runs_of_a_tick_are_checked, |env| {
+    let s = env.store.as_ref();
+    let all = |name: &str| ScheduleSpec {
+        misfire_policy: MisfirePolicy::RunAll,
+        ..spec(name)
+    };
+    let a = s.upsert_schedule(all("a")).await.unwrap();
+    env.advance(60_000).await;
+    let first = s.materialize_due_ticks(&registered(), 10).await.unwrap();
+    let run = first[0].fired[0].run_id;
+    let rewind = || async {
+        sqlx::query("UPDATE zaamin.schedules SET next_tick_ms = $1 WHERE schedule_id = $2")
+            .bind(START_MS + 60_000)
+            .bind(a.0)
+            .execute(&env.owner)
+            .await
+            .unwrap();
+    };
+    rewind().await;
+    let changed = ScheduleSpec {
+        input: json!("changed"),
+        ..all("a")
+    };
+    s.upsert_schedule(changed).await.unwrap();
+    env.advance(60_000).await;
+    let again = s.materialize_due_ticks(&registered(), 10).await.unwrap();
+    let fired: Vec<_> = again[0]
+        .fired
+        .iter()
+        .map(|f| (f.tick_ms, f.created))
+        .collect();
+    assert_eq!(
+        fired,
+        vec![(START_MS + 60_000, false), (START_MS + 120_000, true)]
+    );
+    assert_eq!(again[0].fired[0].run_id, run);
+
+    // The key of the third tick, a later one than the ticks to fire before it, belongs to another run.
+    let key = zaamin_core::cron::tick_idempotency_key(&a, START_MS + 240_000);
+    for (schedule_id, tick_ms) in [
+        (Some(a.0), Some(1_i64)),
+        (Some(uuid::Uuid::from_u128(99)), Some(START_MS + 240_000)),
+        (None, None),
+    ] {
+        sqlx::query(
+            "UPDATE zaamin.runs SET idempotency_key = $2, schedule_id = $3, scheduled_for_ms = $4 \
+             WHERE run_id = $1",
+        )
+        .bind(run.0)
+        .bind(&key)
+        .bind(schedule_id)
+        .bind(tick_ms)
+        .execute(&env.owner)
+        .await
+        .unwrap();
+        let b = s.upsert_schedule(all("b")).await.unwrap();
+        env.advance(120_000).await;
+        let before = s.list_runs(&RunFilter::default()).await.unwrap().len();
+        let rec = s.list_schedules().await.unwrap().remove(0);
+        let reports = s.materialize_due_ticks(&registered(), 1).await.unwrap();
+        assert_eq!(
+            reports.len(),
+            2,
+            "a blocked schedule does not use up the limit"
+        );
+        assert_eq!(reports[0].schedule_id, a);
+        assert_eq!(reports[0].blocked_by, Some(run));
+        assert!(reports[0].left_due && reports[0].fired.is_empty());
+        assert_eq!(reports[0].next_tick_ms, rec.next_tick_ms);
+        assert_eq!(reports[1].schedule_id, b);
+        assert_eq!((reports[1].blocked_by, reports[1].fired.len()), (None, 2));
+        assert_eq!(
+            s.list_runs(&RunFilter::default()).await.unwrap().len(),
+            before + 2,
+            "the blocked schedule's earlier tick is rolled back"
+        );
+        assert_eq!(s.list_schedules().await.unwrap().remove(0), rec);
+        s.delete_schedule(&b).await.unwrap();
+    }
+});

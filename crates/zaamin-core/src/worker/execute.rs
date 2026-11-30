@@ -67,6 +67,8 @@ impl Inner {
     /// Executes one claimed run to its next park or finish point.
     pub(super) async fn execute(&self, claimed: ClaimedRun, signals: Arc<RunSignals>) {
         let lease = claimed.lease.clone();
+        // Worker-clock time of the claim (taken before any store call): the renewal deadline counts from it.
+        let claimed_at = self.deps.clock.now_ms();
         let store = &self.deps.store;
         if claimed.reclaim_count > self.config.max_reclaims {
             let f = RunFailure::engine("reclaim_limit", "the run's lease expired too many times");
@@ -80,6 +82,15 @@ impl Inner {
                 &lease,
                 store.finish_cancelled(&lease, &[]).await,
             );
+            return;
+        }
+        if claimed.unreadable {
+            // §4: an input that cannot be decoded fails the run (here the store could not read the row).
+            let f = RunFailure::engine(
+                "input_decode",
+                "the stored input or labels cannot be decoded",
+            );
+            log_finish("fail", &lease, store.fail(&lease, &[], f).await);
             return;
         }
         let Some(handler) = self.registry.get(&claimed.workflow) else {
@@ -103,7 +114,7 @@ impl Inner {
         );
         let end = {
             let body = AssertUnwindSafe(handler.run_json(&mut ctx, claimed.input)).catch_unwind();
-            let renewal = self.renewal(&lease, &signals);
+            let renewal = self.renewal(&lease, &signals, claimed_at);
             match futures::future::select(std::pin::pin!(body), std::pin::pin!(renewal)).await {
                 Either::Left((r, _)) => BodyEnd::Returned(r),
                 Either::Right(((), _)) => BodyEnd::LeaseLost,
@@ -134,6 +145,8 @@ impl Inner {
             // The fields are public: remove what no store can hold (U+0000) and truncate the message.
             Ok(Err(WorkflowError::Failed(f))) => Action::Fail(f.storable()),
             Ok(Ok(output)) => {
+                // The stored form counts, as in the stores (spec 01 §3).
+                let output = limits::normalized_json(output);
                 if let Some(v) = ctx.trailing_violation() {
                     return Action::Block(v);
                 }
@@ -175,31 +188,57 @@ impl Inner {
     }
 
     /// The renewal task (spec 01 §9.2 step 4): every `renew_every_ms`, `renew`; a reported cancel sets the
-    /// context flag and fires `StepCtx::cancel`; `LeaseLost`, or no successful renewal for
-    /// `lease_ms − renew_every_ms` by the worker clock, marks the lease lost and ends the task (and so the body).
-    async fn renewal(&self, lease: &LeaseToken, signals: &RunSignals) {
+    /// context flag and fires `StepCtx::cancel`; `LeaseLost` marks the lease lost and ends the task (and so the
+    /// body).
+    ///
+    /// The lease is also presumed lost, by the worker clock, at the renewal deadline `last_ok + lease_ms −
+    /// renew_every_ms / 2`, where `last_ok` is the start of the last successful renewal (at first `claimed_at`):
+    /// a renewal still pending then is abandoned, and after a failed renewal the task stops when the next
+    /// attempt would start at or after the deadline. So a stalled store call cannot keep a closure running past
+    /// the lease without its cancel signal.
+    async fn renewal(&self, lease: &LeaseToken, signals: &RunSignals, claimed_at: i64) {
         let every = self.config.renew_every_ms;
-        let budget = i64::try_from(self.config.lease_ms.saturating_sub(every)).unwrap_or(i64::MAX);
-        let mut last_ok = self.deps.clock.now_ms();
+        let window =
+            i64::try_from(self.config.lease_ms.saturating_sub(every / 2)).unwrap_or(i64::MAX);
+        let every_i = i64::try_from(every).unwrap_or(i64::MAX);
+        let clock = &self.deps.clock;
+        let sleeper = &self.deps.sleeper;
+        let mut last_ok = claimed_at;
         loop {
-            self.deps.sleeper.sleep_ms(every).await;
-            match self.deps.store.renew(lease, self.config.lease_ms).await {
-                Ok(out) => {
-                    last_ok = self.deps.clock.now_ms();
+            let deadline = last_ok.saturating_add(window);
+            let until_deadline = deadline.saturating_sub(clock.now_ms());
+            sleeper
+                .sleep_ms(every.min(u64::try_from(until_deadline).unwrap_or(0)))
+                .await;
+            let start = clock.now_ms();
+            let Ok(left @ 1..) = u64::try_from(deadline.saturating_sub(start)) else {
+                tracing::warn!(run_id = %lease.run_id, "zaamin lease renewal deadline passed; presuming the lease lost");
+                signals.lose_lease();
+                return;
+            };
+            let renew = self.deps.store.renew(lease, self.config.lease_ms);
+            match futures::future::select(std::pin::pin!(renew), sleeper.sleep_ms(left)).await {
+                Either::Left((Ok(out), _)) => {
+                    last_ok = start;
                     if out.cancel_requested {
                         signals.request_cancel();
                     }
                 }
-                Err(ZaaminError::LeaseLost { .. }) => {
+                Either::Left((Err(ZaaminError::LeaseLost { .. }), _)) => {
                     signals.lose_lease();
                     return;
                 }
-                Err(e) => {
+                Either::Left((Err(e), _)) => {
                     tracing::warn!(run_id = %lease.run_id, error = %e, "zaamin lease renewal failed");
-                    if self.deps.clock.now_ms().saturating_sub(last_ok) >= budget {
+                    if clock.now_ms().saturating_add(every_i) >= deadline {
                         signals.lose_lease();
                         return;
                     }
+                }
+                Either::Right(((), _)) => {
+                    tracing::warn!(run_id = %lease.run_id, "zaamin lease renewal did not answer before its deadline; presuming the lease lost");
+                    signals.lose_lease();
+                    return;
                 }
             }
         }
@@ -253,6 +292,23 @@ mod tests {
         c.workflow = WorkflowKey::new("ghost", 1).unwrap();
         h.worker.inner.execute(c, RunSignals::new(false)).await;
         assert_eq!(h.run(id).await.status, RunStatus::Queued);
+    }
+
+    #[tokio::test]
+    async fn unreadable_claim_fails_the_run() {
+        let h = harness();
+        let id = h.start::<Script>(&json!(null)).await;
+        let mut c = h
+            .store
+            .claim(&WorkerId("w1".into()), &h.registry.keys(), 1, 30_000)
+            .await
+            .unwrap()
+            .remove(0);
+        c.unreadable = true;
+        h.worker.inner.execute(c, RunSignals::new(false)).await;
+        let r = h.run(id).await;
+        assert_eq!(r.status, RunStatus::Failed);
+        assert_eq!(r.failure.unwrap().code, "input_decode");
     }
 
     #[tokio::test]

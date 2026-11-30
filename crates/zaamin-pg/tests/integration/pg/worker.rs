@@ -194,3 +194,28 @@ pg_test!(worker_liveness_with_notifications_disabled, |env| {
     src.fire();
     loop_task.await.unwrap().unwrap();
 });
+
+pg_test!(unreadable_run_fails_and_its_sibling_progresses, |env| {
+    let start = || {
+        let mut r = super::env::req(json!(1));
+        r.workflow = WorkflowKey::new("it.wake", 1).unwrap();
+        env.store.enqueue(r)
+    };
+    let bad = start().await.unwrap().run_id();
+    let healthy = start().await.unwrap().run_id();
+    sqlx::query("UPDATE zaamin.runs SET input = (repeat('[', 130) || repeat(']', 130))::jsonb WHERE run_id = $1")
+        .bind(bad.0)
+        .execute(&env.owner)
+        .await
+        .unwrap();
+    let w = worker(&env, Arc::new(MemWake::new()), 1_000);
+    w.run_once().await.unwrap();
+    assert_eq!(env.run(healthy).await.wait_kind, Some(WaitKind::Promise));
+    let (status, code): (String, String) =
+        sqlx::query_as("SELECT status, failure->>'code' FROM zaamin.runs WHERE run_id = $1")
+            .bind(bad.0)
+            .fetch_one(&env.owner)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), code.as_str()), ("failed", "input_decode"));
+});

@@ -8,8 +8,8 @@ use zaamin_core::state::{
     self, AwaitDecision, PromiseView, ResolveDecision, RunPresence, decide_await, decide_resolve,
 };
 use zaamin_core::{
-    AwaitOutcome, EntryKind, EntryState, LeaseToken, NewEntry, PromiseSettlement, PromiseState,
-    ResolveOutcome, RunId, RunStatus, WaitKind, ZaaminError,
+    AwaitOutcome, EntryKind, EntryState, LeaseToken, NewEntry, PromiseCreated, PromiseSettlement,
+    PromiseState, ResolveOutcome, RunId, RunStatus, WaitKind, ZaaminError,
 };
 
 use super::common::{
@@ -309,23 +309,38 @@ fn recorded<T: serde::de::DeserializeOwned>(
     })
 }
 
-/// Fenced `promise_create`: entry `completed` with `Option<PromiseSettlement>` as output; never parks.
+/// Fenced `promise_create`: entry `completed` with `Option<PromiseSettlement>` as output and the effective deadline
+/// in `wake_at_ms`; never parks. An existing entry answers what it recorded.
 pub(crate) async fn create(
     tx: &mut Tx,
     lease: &LeaseToken,
     locals: &[NewEntry],
     entry: &NewEntry,
     deadline_at_ms: Option<i64>,
-) -> Result<Option<PromiseSettlement>, TxError> {
-    expect_kind(entry, EntryKind::PromiseCreate)?;
-    let f = fence_and_locals(tx, lease, locals).await?;
+) -> Result<PromiseCreated, TxError> {
+    let args = promise_args(entry, EntryKind::PromiseCreate);
+    let f = fence_and_locals(tx, lease, locals, args).await?;
     let run = lease.run_id;
     if let Some(p) = prior_entry(tx, run, entry).await? {
-        return Ok(recorded(p.output)?);
+        return Ok(PromiseCreated {
+            settlement: recorded(p.output)?,
+            deadline_at_ms: p.wake_at_ms,
+        });
     }
-    let s = apply_context_decision(tx, run, &entry.name, deadline_at_ms, true, f.now).await?;
-    write_completed(tx, lease, entry, &s, f.now).await?;
-    Ok(s)
+    let stored = load_promise(tx, run, &entry.name)
+        .await?
+        .and_then(|p| p.view.deadline_at_ms);
+    let deadline_at = state::merge_deadline(stored, deadline_at_ms);
+    let settlement = apply_context_decision(tx, run, &entry.name, deadline_at, true, f.now).await?;
+    let extra = EntryExtra {
+        wake_at_ms: deadline_at,
+        ..EntryExtra::default()
+    };
+    write_completed(tx, lease, entry, &settlement, &extra, f.now).await?;
+    Ok(PromiseCreated {
+        settlement,
+        deadline_at_ms: deadline_at,
+    })
 }
 
 /// Fenced `promise_peek`: entry `completed` with the current settlement; never parks, never creates.
@@ -335,14 +350,14 @@ pub(crate) async fn peek(
     locals: &[NewEntry],
     entry: &NewEntry,
 ) -> Result<Option<PromiseSettlement>, TxError> {
-    expect_kind(entry, EntryKind::PromisePeek)?;
-    let f = fence_and_locals(tx, lease, locals).await?;
+    let args = promise_args(entry, EntryKind::PromisePeek);
+    let f = fence_and_locals(tx, lease, locals, args).await?;
     let run = lease.run_id;
     if let Some(p) = prior_entry(tx, run, entry).await? {
         return Ok(recorded(p.output)?);
     }
     let s = apply_context_decision(tx, run, &entry.name, None, false, f.now).await?;
-    write_completed(tx, lease, entry, &s, f.now).await?;
+    write_completed(tx, lease, entry, &s, &EntryExtra::default(), f.now).await?;
     Ok(s)
 }
 
@@ -354,8 +369,8 @@ pub(crate) async fn await_promise(
     entry: &NewEntry,
     deadline_at_ms: Option<i64>,
 ) -> Result<AwaitOutcome, TxError> {
-    expect_kind(entry, EntryKind::PromiseAwait)?;
-    let f = fence_and_locals(tx, lease, locals).await?;
+    let args = promise_args(entry, EntryKind::PromiseAwait);
+    let f = fence_and_locals(tx, lease, locals, args).await?;
     let run = lease.run_id;
     forbid_locks(tx, run).await?;
     let prior = prior_entry(tx, run, entry).await?;
@@ -413,6 +428,7 @@ async fn write_completed(
     lease: &LeaseToken,
     entry: &NewEntry,
     s: &Option<PromiseSettlement>,
+    extra: &EntryExtra,
     now: i64,
 ) -> Result<(), TxError> {
     let e = NewEntry {
@@ -420,24 +436,19 @@ async fn write_completed(
         output: Some(rows::to_json("promise_entry", s)?),
         ..entry.clone()
     };
-    insert_entry(
-        tx,
-        lease.run_id,
-        lease.epoch,
-        now,
-        &e,
-        &EntryExtra::default(),
-    )
-    .await
+    insert_entry(tx, lease.run_id, lease.epoch, now, &e, extra).await
 }
 
-/// `JournalConflict` when an entry of the wrong kind is handed to a kind-specific method.
+/// `InvalidEntryTransition` when an entry of the wrong kind is handed to a kind-specific method (the rule
+/// `MemJournal` applies too, [`zaamin_core::state::require_entry`]).
 pub(crate) fn expect_kind(entry: &NewEntry, kind: EntryKind) -> Result<(), ZaaminError> {
-    if entry.kind == kind {
-        Ok(())
-    } else {
-        Err(ZaaminError::JournalConflict { seq: entry.seq })
-    }
+    zaamin_core::state::require_entry(entry.kind, entry.state, kind, &[])
+}
+
+/// The argument checks of the fenced promise methods: the entry kind and the promise name.
+fn promise_args(entry: &NewEntry, kind: EntryKind) -> Result<(), ZaaminError> {
+    expect_kind(entry, kind)?;
+    zaamin_core::limits::validate_op_name("promise_name", &entry.name)
 }
 
 #[cfg(test)]
@@ -469,7 +480,18 @@ mod tests {
         assert!(expect_kind(&e, EntryKind::PromiseAwait).is_ok());
         assert_eq!(
             expect_kind(&e, EntryKind::PromiseCreate),
-            Err(ZaaminError::JournalConflict { seq: 4 })
+            Err(ZaaminError::InvalidEntryTransition)
+        );
+        assert_eq!(promise_args(&e, EntryKind::PromiseAwait), Ok(()));
+        let unnamed = NewEntry {
+            name: String::new(),
+            ..e.clone()
+        };
+        assert_eq!(
+            promise_args(&unnamed, EntryKind::PromiseAwait),
+            Err(ZaaminError::InvalidName {
+                what: "promise_name"
+            })
         );
         let row = PromiseRow {
             view: PromiseView {

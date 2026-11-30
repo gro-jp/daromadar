@@ -6,8 +6,9 @@ use std::sync::Arc;
 use serde_json::json;
 
 use super::MemJournal;
+use crate::cron::{MisfirePolicy, ScheduleSpec};
 use crate::error::ZaaminError;
-use crate::ids::{LeaseToken, RunId, WorkerId, WorkflowKey};
+use crate::ids::{LeaseToken, RunId, ScheduleId, WorkerId, WorkflowKey};
 use crate::inject::IdGen;
 use crate::promise::{PromiseSettlement, Rejection};
 use crate::state::{EntryKind, EntryState, RunStatus};
@@ -200,18 +201,18 @@ async fn replayed_writes_are_idempotent() {
     assert_eq!(j.lock_holder("k"), None);
     // record_step_started replayed identically.
     let marker = entry(4, EntryKind::StepAmo, "a", EntryState::Started);
-    for _ in 0..2 {
+    for want in [StartOutcome::Started, StartOutcome::AlreadyStarted] {
         assert_eq!(
             j.record_step_started(&l, &[], marker.clone())
                 .await
                 .unwrap(),
-            StartOutcome::Started
+            want
         );
     }
     // promise_create replay keeps the first entry.
     let cr = entry(5, EntryKind::PromiseCreate, "q", EntryState::Completed);
     let s = j.promise_create(&l, &[], cr.clone(), None).await.unwrap();
-    assert_eq!(s, Some(PromiseSettlement::Resolved(json!(2))));
+    assert_eq!(s.settlement, Some(PromiseSettlement::Resolved(json!(2))));
     assert_eq!(j.promise_create(&l, &[], cr, Some(0)).await.unwrap(), s);
 }
 
@@ -408,4 +409,186 @@ mod slow {
             "{max_wait_ms}"
         );
     }
+}
+
+/// `expire_worker_leases` makes runs claimable, so it publishes a hint per run like every such write (agy M1
+/// review Part 1 #5c; `PgJournal` notifies too).
+#[tokio::test]
+async fn expire_worker_leases_publishes_hints() {
+    let (_, j) = store();
+    let l = running(&j, json!(1)).await;
+    let wake = j.wake();
+    let before = wake.hints_published();
+    assert_eq!(
+        j.expire_worker_leases(std::slice::from_ref(&l.worker_id))
+            .await,
+        Ok(1)
+    );
+    assert_eq!(wake.hints_published(), before + 1);
+    assert_eq!(j.expire_worker_leases(&[]).await, Ok(0));
+    assert_eq!(wake.hints_published(), before + 1);
+}
+
+/// Hands out the given ids, then the last one for ever.
+#[derive(Debug)]
+struct ListIds(std::sync::Mutex<Vec<u128>>);
+
+impl ListIds {
+    fn new(ids: &[u128]) -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::new(
+            ids.iter().rev().copied().collect(),
+        )))
+    }
+}
+
+impl IdGen for ListIds {
+    fn new_uuid(&self) -> uuid::Uuid {
+        let mut ids = self.0.lock().unwrap();
+        let id = if ids.len() > 1 {
+            ids.pop()
+        } else {
+            ids.last().copied()
+        };
+        uuid::Uuid::from_u128(id.unwrap())
+    }
+}
+
+fn schedule(name: &str) -> ScheduleSpec {
+    ScheduleSpec {
+        misfire_policy: MisfirePolicy::RunAll,
+        ..ScheduleSpec::new(name, "* * * * *", "UTC", "w", json!({"tick": true}))
+    }
+}
+
+/// A materialization that runs out of ids on a later tick, or on a later schedule, inserts no run, advances no
+/// cursor and publishes no hint (codex M1 review Part 1 #11).
+#[tokio::test]
+async fn failed_materialization_changes_nothing() {
+    for (schedules, ticks) in [(vec!["a"], 3), (vec!["a", "b"], 1)] {
+        let clock = SimulatedClock::new(0);
+        // Two schedule ids (one unused with a single schedule), then one run id that collides with itself.
+        let mut ids: Vec<u128> = (1..=schedules.len() as u128).collect();
+        ids.push(9);
+        let j = MemJournal::new(clock.clone(), ListIds::new(&ids));
+        for name in &schedules {
+            j.upsert_schedule(schedule(name)).await.unwrap();
+        }
+        clock.advance_ms(ticks * 60_000);
+        let hints = j.wake().hints_published();
+        let before = j.list_schedules().await.unwrap();
+        assert_eq!(
+            j.materialize_due_ticks(&[wf()], 10).await,
+            Err(ZaaminError::Corrupt {
+                what: "id_generator"
+            })
+        );
+        assert!(j.list_runs(&RunFilter::default()).await.unwrap().is_empty());
+        assert_eq!(j.list_schedules().await.unwrap(), before);
+        assert_eq!(j.wake().hints_published(), hints);
+    }
+}
+
+/// A tick whose run exists already is fired by that run, also when an upsert changed the input since; a run that has
+/// the tick's key without being its run blocks the schedule, which is left as it was (codex M1 review Part 1 #10).
+/// Neither can be written through the store, so the rows are edited.
+#[tokio::test]
+async fn existing_runs_of_a_tick_are_checked() {
+    let clock = SimulatedClock::new(0);
+    let j = MemJournal::new(clock.clone(), Arc::new(SeqIdGen::new()));
+    let a = j.upsert_schedule(schedule("a")).await.unwrap();
+    clock.advance_ms(60_000);
+    let first = j.materialize_due_ticks(&[wf()], 10).await.unwrap();
+    let run = first[0].fired[0].run_id;
+    let rewind = || {
+        j.with_tables(|t| t.schedules.get_mut(&a).unwrap().rec.next_tick_ms = Some(60_000));
+    };
+    rewind();
+    let changed = ScheduleSpec {
+        input: json!("changed"),
+        ..schedule("a")
+    };
+    j.upsert_schedule(changed).await.unwrap();
+    clock.advance_ms(60_000);
+    let again = j.materialize_due_ticks(&[wf()], 10).await.unwrap();
+    let fired: Vec<_> = again[0]
+        .fired
+        .iter()
+        .map(|f| (f.tick_ms, f.created))
+        .collect();
+    assert_eq!(fired, vec![(60_000, false), (120_000, true)]);
+    assert_eq!(again[0].fired[0].run_id, run);
+
+    // The second tick's key belongs to a run of another tick, of another schedule, or of none.
+    let other = ScheduleId(uuid::Uuid::from_u128(99));
+    for (schedule_id, tick_ms) in [
+        (Some(a), Some(1)),
+        (Some(other), Some(60_000)),
+        (None, None),
+    ] {
+        rewind();
+        j.with_tables(|t| {
+            let rec = &mut t.runs.get_mut(&run).unwrap().rec;
+            (rec.schedule_id, rec.scheduled_for_ms) = (schedule_id, tick_ms);
+        });
+        let b = j.upsert_schedule(schedule("b")).await.unwrap();
+        clock.advance_ms(60_000);
+        let runs = j.list_runs(&RunFilter::default()).await.unwrap().len();
+        let reports = j.materialize_due_ticks(&[wf()], 1).await.unwrap();
+        assert_eq!(
+            reports.len(),
+            2,
+            "a blocked schedule does not use up the limit"
+        );
+        assert_eq!(reports[0].schedule_id, a);
+        assert_eq!(reports[0].blocked_by, Some(run));
+        assert!(reports[0].left_due && reports[0].fired.is_empty());
+        assert_eq!(reports[1].schedule_id, b);
+        assert_eq!((reports[1].blocked_by, reports[1].fired.len()), (None, 1));
+        assert_eq!(
+            j.list_runs(&RunFilter::default()).await.unwrap().len(),
+            runs + 1
+        );
+        let rec = j.list_schedules().await.unwrap().remove(0);
+        assert_eq!((rec.schedule_id, rec.next_tick_ms), (a, Some(60_000)));
+        j.delete_schedule(&b).await.unwrap();
+    }
+}
+
+/// A generator that keeps returning a used schedule id is reported, not asked for ever.
+#[tokio::test]
+async fn colliding_schedule_id_is_reported() {
+    let j = MemJournal::new(SimulatedClock::new(0), Arc::new(ConstIds));
+    j.upsert_schedule(schedule("a")).await.unwrap();
+    assert_eq!(
+        j.upsert_schedule(schedule("b")).await,
+        Err(ZaaminError::Corrupt {
+            what: "id_generator"
+        })
+    );
+    assert_eq!(j.list_schedules().await.unwrap().len(), 1);
+}
+
+/// A `child` row whose output is not a run id (not written by the store) is reported.
+#[tokio::test]
+async fn unreadable_child_entry_is_corrupt() {
+    let (_, j) = store();
+    let l = running(&j, json!(1)).await;
+    let child = || entry(0, EntryKind::Child, "c", EntryState::Completed);
+    let id = j.enqueue_child(&l, &[], child(), req(json!(2))).await;
+    let id = id.unwrap();
+    for output in [None, Some(json!(1)), Some(json!("x"))] {
+        j.with_tables(|t| {
+            let row = t.runs.get_mut(&l.run_id).unwrap();
+            row.journal.get_mut(&0).unwrap().output = output;
+        });
+        assert_eq!(
+            j.enqueue_child(&l, &[], child(), req(json!(2))).await,
+            Err(ZaaminError::Corrupt {
+                what: "child_run_id"
+            })
+        );
+    }
+    let runs = j.list_runs(&RunFilter::default()).await.unwrap();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().any(|r| r.run_id == id));
 }

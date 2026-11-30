@@ -73,7 +73,7 @@ pub enum RunEvent {
     RequeueVersionMissing,
     /// Operator `requeue` (`requeue_blocked`) of a `nondeterministic` or `version_missing` run.
     Requeue,
-    /// Determinism violation (`block`).
+    /// Determinism violation (`block`); with a cancel request the run is finalized `cancelled` instead.
     Block,
 }
 
@@ -288,6 +288,11 @@ pub fn run_transition(state: &RunState, event: &RunEvent) -> Result<RunTransitio
         (S::VersionMissing, RunEvent::RequeueVersionMissing)
         | (S::VersionMissing | S::Nondeterministic, RunEvent::Requeue) => {
             RunTransition::to(S::Queued, LeaseEffect::Keep, NextWake::Now)
+        }
+        // Cancellation fence (spec 01 §5.6): a block that finds a cancel request finalizes the run `cancelled`,
+        // the state `cancel_run` would give the blocked run, instead of parking it without a wake time.
+        (S::Running, RunEvent::Block) if state.cancel_requested => {
+            RunTransition::to(S::Cancelled, LeaseEffect::Clear, NextWake::Clear)
         }
         (S::Running, RunEvent::Block) => {
             RunTransition::to(S::Nondeterministic, LeaseEffect::Clear, NextWake::Clear)
@@ -634,6 +639,17 @@ mod tests {
             )
         );
         assert!(run_transition(&st(RunStatus::Queued), &RunEvent::Block).is_err());
+        // A block that finds a cancel request finalizes the run instead of parking it.
+        let t = run_transition(&cancel_req(st(RunStatus::Running)), &RunEvent::Block).unwrap();
+        assert_eq!(
+            (t.to, t.finalize, t.next_wake, t.lease),
+            (
+                RunStatus::Cancelled,
+                true,
+                NextWake::Clear,
+                LeaseEffect::Clear
+            )
+        );
     }
 
     #[test]

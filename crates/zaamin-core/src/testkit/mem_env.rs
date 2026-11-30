@@ -55,6 +55,10 @@ impl ContractEnv for MemEnv {
         self.journal.clone()
     }
 
+    fn store_with_payload_max(&self, max_bytes: u32) -> Arc<dyn JournalStore> {
+        MemJournal::new_with_payload_max(self.clock.clone(), self.ids.clone(), max_bytes)
+    }
+
     async fn now_ms(&self) -> i64 {
         crate::inject::Clock::now_ms(self.clock.as_ref())
     }

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::context::WorkflowContext;
+use crate::handles::LockHandle;
 use crate::promise::{Deadline, Settlement};
 use crate::step::{AmoOptions, AttemptError, StepError, StepFailure, StepOptions};
 use crate::workflow::{RunFailure, Workflow, WorkflowError};
@@ -86,6 +87,26 @@ fn failed(f: StepFailure) -> WorkflowError {
         code: f.code,
         message: f.message,
     })
+}
+
+/// Numbers on which `serde_json` and PostgreSQL `JSONB` text differ (exponents, negative zero), and some that need
+/// an exact float parser.
+pub(crate) fn numbers() -> Value {
+    json!([
+        1e18,
+        -1.5e17,
+        123_456_789_012_345_680.0,
+        1e19,
+        1e20,
+        f64::MAX,
+        -0.0,
+        1e-7,
+        5e-324,
+        0.1 + 0.2,
+        1.5,
+        100.0,
+        {"k": [2e18]}
+    ])
 }
 
 fn no_retry() -> StepOptions {
@@ -284,6 +305,69 @@ impl Workflow for Scripted {
                 code: "own".to_owned(),
                 message: "a\u{0}b".to_owned(),
             })),
+            "numbers" => {
+                // Finite numbers whose JSONB form differs from their serde_json form, as a step output and as a
+                // promise value, each used as the input of a later step.
+                let a = ctx
+                    .step("a", &json!(0), no_retry(), |_sc| async {
+                        Ok::<Value, AttemptError>(numbers())
+                    })
+                    .await?
+                    .map_err(failed)?;
+                self.step(ctx, "b", &a).await?;
+                let v = match ctx.await_promise::<Value>("v", Deadline::None).await? {
+                    Settlement::Resolved(v) => v,
+                    other => json!(format!("{other:?}")),
+                };
+                self.step(ctx, "c", &v).await?;
+                ctx.await_promise::<Value>("p", Deadline::None).await?;
+                Ok(json!({"a": a, "v": v}))
+            }
+            "nan" => {
+                // `f64::NAN` encodes as JSON `null`, which does not decode into `f64` on replay.
+                let r = ctx
+                    .step("n", &json!(0), no_retry(), |_sc| async {
+                        Ok::<f64, AttemptError>(f64::NAN)
+                    })
+                    .await?;
+                let amo = ctx
+                    .step_at_most_once("m", &json!(0), AmoOptions::default(), |_sc| async {
+                        Ok::<f64, AttemptError>(f64::INFINITY)
+                    })
+                    .await?;
+                let amo = match amo {
+                    Err(StepError::Failed(f)) => f.code,
+                    other => format!("{other:?}"),
+                };
+                self.step(ctx, "after", &json!(r.is_err())).await?;
+                ctx.await_promise::<Value>("p", Deadline::None).await?;
+                Ok(json!({"step": r.err().map(|f| f.code), "amo": amo}))
+            }
+            "lock_variant" => {
+                // Records [lock, step] under variant 0; variant 1 misuses the held lock at seq 1 instead.
+                let n = input.get("n").and_then(Value::as_u64).unwrap_or(0);
+                ctx.lock(&format!("k{n}")).await?;
+                if self.probe.variant.load(Ordering::SeqCst) == 0 {
+                    self.step(ctx, "a", &json!(1)).await?;
+                    self.step(ctx, "x", &json!(1)).await?;
+                    return Ok(json!("recorded"));
+                }
+                match n {
+                    0 => drop(ctx.await_promise::<Value>("p", Deadline::None).await?),
+                    1 => drop(ctx.await_promise::<Value>("p", Deadline::After(1)).await?),
+                    2 => ctx.sleep("t", 1).await?,
+                    3 => ctx.sleep_until("t", 0).await?,
+                    4 => drop(ctx.lock("a").await?),
+                    5 => drop(ctx.lock(&format!("k{n}")).await?),
+                    _ => {
+                        ctx.unlock(LockHandle {
+                            key: "other".to_owned(),
+                        })
+                        .await?;
+                    }
+                }
+                Ok(json!("unreachable"))
+            }
             "big_output" => {
                 let n = input.get("bytes").and_then(Value::as_u64).unwrap_or(0);
                 Ok(json!("x".repeat(usize::try_from(n).unwrap_or(0))))

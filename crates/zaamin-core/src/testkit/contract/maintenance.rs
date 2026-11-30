@@ -4,6 +4,7 @@ use serde_json::json;
 
 use super::ContractEnv;
 use super::fixture::{Fx, LEASE_MS, Must, acquire, child_entry, req};
+use crate::cron::ScheduleSpec;
 use crate::handles::child_idempotency_key;
 use crate::ids::RunId;
 use crate::state::RunStatus;
@@ -120,7 +121,7 @@ pub async fn retention_detaches_children(env: &dyn ContractEnv) {
 /// lock waiters have none.
 pub async fn next_due_at_reports_min(env: &dyn ContractEnv) {
     let fx = Fx::new(env);
-    assert_eq!(fx.store.next_due_at().await.must("empty"), None);
+    assert_eq!(fx.store.next_due_at(None).await.must("empty"), None);
     let now = fx.now().await;
     let later = |ms: i64| EnqueueRequest {
         not_before_ms: Some(now + ms),
@@ -128,12 +129,15 @@ pub async fn next_due_at_reports_min(env: &dyn ContractEnv) {
     };
     fx.start_req(later(50_000)).await;
     let soon = fx.start_req(later(3_000)).await;
-    assert_eq!(fx.store.next_due_at().await.must("min"), Some(now + 3_000));
+    assert_eq!(
+        fx.store.next_due_at(None).await.must("min"),
+        Some(now + 3_000)
+    );
     fx.advance(3_000).await;
     let lease = i64::try_from(LEASE_MS).unwrap_or(0);
     let ls = fx.claim_only(soon, 1).await.lease;
     assert_eq!(
-        fx.store.next_due_at().await.must("lease expiry"),
+        fx.store.next_due_at(None).await.must("lease expiry"),
         Some(now + 3_000 + lease)
     );
     fx.store
@@ -147,7 +151,7 @@ pub async fn next_due_at_reports_min(env: &dyn ContractEnv) {
         .must("wait");
     assert_eq!(fx.run(w).await.next_wake_at_ms, None);
     assert_eq!(
-        fx.store.next_due_at().await.must("waiter adds nothing"),
+        fx.store.next_due_at(None).await.must("waiter adds nothing"),
         Some(now + 3_000 + lease)
     );
     fx.store
@@ -155,8 +159,43 @@ pub async fn next_due_at_reports_min(env: &dyn ContractEnv) {
         .await
         .must("holder completes");
     assert_eq!(
-        fx.store.next_due_at().await.must("hand-off"),
+        fx.store.next_due_at(None).await.must("hand-off"),
         Some(now + 3_000)
     );
     assert_eq!(fx.store.store_now_ms().await.must("store now"), now + 3_000);
+}
+
+/// `next_due_at` also covers the next tick of every enabled schedule.
+pub async fn next_due_at_includes_schedules(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    let s = &fx.store;
+    let now = fx.now().await;
+    let spec = ScheduleSpec::new("s", "* * * * *", "UTC", "contract.w", json!(1));
+    let disabled = ScheduleSpec {
+        enabled: false,
+        ..spec.clone()
+    };
+    let id = s.upsert_schedule(disabled).await.must("disabled");
+    assert_eq!(s.next_due_at(None).await.must("disabled"), None);
+    s.set_schedule_enabled(&id, true).await.must("enable");
+    let tick = now + 60_000;
+    assert_eq!(s.next_due_at(None).await.must("tick"), Some(tick));
+    let later = EnqueueRequest {
+        not_before_ms: Some(now + 90_000),
+        ..req(json!(1))
+    };
+    fx.start_req(later).await;
+    assert_eq!(s.next_due_at(None).await.must("tick first"), Some(tick));
+    let sooner = EnqueueRequest {
+        not_before_ms: Some(now + 30_000),
+        ..req(json!(2))
+    };
+    let sooner = fx.start_req(sooner).await;
+    assert_eq!(
+        s.next_due_at(None).await.must("run first"),
+        Some(now + 30_000)
+    );
+    s.cancel_run(&sooner, "x").await.must("cancel");
+    s.set_schedule_enabled(&id, false).await.must("disable");
+    assert_eq!(s.next_due_at(None).await.must("off"), Some(now + 90_000));
 }

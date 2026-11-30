@@ -93,13 +93,13 @@ pub struct StepFailure {
 }
 
 impl StepFailure {
-    /// The failure as stores keep it: U+0000 removed from the code and the message, and the message truncated
-    /// to 4 KiB ([`crate::limits::truncate_message`]). The engine applies it before it returns a failure to the
+    /// The failure as stores keep it: a valid code ([`crate::limits::sanitize_failure_code`]), U+0000 removed from
+    /// the message and the message truncated to 4 KiB ([`crate::limits::truncate_message`]). The engine applies it before it returns a failure to the
     /// workflow, so live execution and replay observe the same value.
     #[must_use]
     pub fn storable(self) -> Self {
         Self {
-            code: crate::limits::strip_nul(&self.code),
+            code: crate::limits::sanitize_failure_code(&self.code),
             message: crate::limits::truncate_message(&self.message),
             attempts: self.attempts,
         }

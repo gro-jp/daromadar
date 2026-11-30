@@ -206,6 +206,49 @@ pub async fn enqueue_nil_run_id_rejected(env: &dyn ContractEnv) {
     assert!(fx.all_runs().await.is_empty());
 }
 
+/// A generated run id that collides with an existing run is drawn again: `enqueue` and `enqueue_child` create the
+/// run under the next id instead of failing (agy M1 review Part 1 #4.1: PostgreSQL retried with the same id). The
+/// contract stores generate ids with a fresh `SeqIdGen`, so the case knows the next id.
+pub async fn generated_run_id_collision_draws_fresh_id(env: &dyn ContractEnv) {
+    use crate::testkit::clock::SeqIdGen;
+    let fx = Fx::new(env);
+    let parent = fx.start(json!("parent")).await;
+    assert_eq!(
+        parent.0,
+        SeqIdGen::id(1),
+        "the contract store generates ids with a fresh SeqIdGen"
+    );
+    let lease = fx.claim_only(parent, 1).await.lease;
+    // The caller takes the id the generator hands out next.
+    let taken = RunId(SeqIdGen::id(2));
+    fx.start_req(with_id(json!("taken"), taken)).await;
+    assert_eq!(
+        fx.store.enqueue(req(json!("generated"))).await,
+        Ok(EnqueueOutcome::Created(RunId(SeqIdGen::id(3)))),
+        "enqueue skips the taken id"
+    );
+    fx.start_req(with_id(json!("taken 2"), RunId(SeqIdGen::id(4))))
+        .await;
+    let child = RunId(SeqIdGen::id(5));
+    let r = EnqueueRequest {
+        parent: Some(crate::store::ParentLink {
+            parent_run_id: parent,
+            promise_name: "child:c".to_owned(),
+            cancel_with_parent: true,
+        }),
+        ..req(json!({"child": "c"}))
+    };
+    assert_eq!(
+        fx.store
+            .enqueue_child(&lease, &[], super::fixture::child_entry(0, "c", child), r)
+            .await,
+        Ok(child),
+        "enqueue_child skips the taken id"
+    );
+    assert_eq!(fx.run(child).await.parent_run_id, Some(parent));
+    assert_eq!(fx.all_runs().await.len(), 5);
+}
+
 /// A run with `not_before` is not claimable before that time by the store clock.
 pub async fn enqueue_not_before_not_claimable_early(env: &dyn ContractEnv) {
     let fx = Fx::new(env);

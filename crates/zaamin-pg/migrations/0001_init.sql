@@ -4,6 +4,9 @@ CREATE FUNCTION zaamin.now_ms() RETURNS BIGINT LANGUAGE sql VOLATILE
 CREATE FUNCTION zaamin.key_hash(k TEXT) RETURNS BIGINT LANGUAGE sql IMMUTABLE
   AS $$ SELECT ('x' || substr(md5('zaamin.lock:' || k), 1, 16))::bit(64)::bigint $$;
 
+-- Run incarnations: never repeat, so a lease token of a run deleted by retention cannot fence a new run that
+-- reuses its id (spec 01 §8).
+CREATE SEQUENCE zaamin.run_incarnation;
 CREATE TABLE zaamin.runs (
   run_id                 UUID PRIMARY KEY,
   workflow_name          TEXT NOT NULL CHECK (length(workflow_name) BETWEEN 1 AND 128),
@@ -27,6 +30,7 @@ CREATE TABLE zaamin.runs (
   scheduled_for_ms       BIGINT,
   next_wake_at_ms        BIGINT,
   lease_epoch            BIGINT NOT NULL DEFAULT 0,
+  incarnation            BIGINT NOT NULL DEFAULT nextval('zaamin.run_incarnation'),
   lease_worker_id        TEXT,
   lease_expires_at_ms    BIGINT,
   claim_count            INTEGER NOT NULL DEFAULT 0,

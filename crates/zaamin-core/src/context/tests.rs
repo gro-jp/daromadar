@@ -1738,3 +1738,141 @@ fn claim_cancel_flag_and_deps_debug() {
     assert_eq!(ctx.check_cancelled(), Err(Interrupt::Cancelled));
     assert!(format!("{:?}", ctx.deps).contains("payload_max_bytes"));
 }
+
+// ---- M1 review: child names, effective deadlines, a marker found at the start ----
+
+#[tokio::test]
+async fn child_names_are_checked_before_any_id_is_taken() {
+    // `child:{uuid}:{name}` must fit 256 bytes, so a name has at most 213.
+    for (len, ok) in [(213, true), (214, false), (250, false)] {
+        let h = Harness::new(|r| {
+            r.register(script(|ctx, input| {
+                Box::pin(async move {
+                    if input.is_null() {
+                        return Ok(json!("child"));
+                    }
+                    let name = input.as_str().unwrap().to_owned();
+                    ctx.enqueue_child::<Script>(&name, &json!(null), ChildOptions::default())
+                        .await?;
+                    Ok(json!("enqueued"))
+                })
+            }))
+            .unwrap();
+        });
+        let id = h.start::<Script>(&json!("c".repeat(len))).await;
+        h.pass().await;
+        let r = h.run(id).await;
+        if ok {
+            assert_eq!(r.output, Some(json!("enqueued")));
+        } else {
+            let f = r.failure.unwrap();
+            assert_eq!(
+                (f.code.as_str(), f.message.as_str()),
+                ("invalid_name", "invalid child_name")
+            );
+            assert!(h.journal(id).await.is_empty(), "no id was taken");
+        }
+    }
+}
+
+#[tokio::test]
+async fn promise_handle_reports_the_effective_deadline() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s = Arc::clone(&seen);
+    let h = Harness::new(|r| {
+        r.register(script(move |ctx, _input| {
+            let s = Arc::clone(&s);
+            Box::pin(async move {
+                let mut got = Vec::new();
+                for d in [
+                    Deadline::None,
+                    Deadline::At(T0 + 500),
+                    Deadline::At(T0 + 900),
+                    Deadline::None,
+                    Deadline::At(T0 + 100),
+                ] {
+                    let hd: PromiseHandle<u8> = ctx.promise("p", d).await?;
+                    got.push(hd.deadline_at_ms);
+                }
+                s.lock().unwrap().push(got);
+                ctx.await_promise::<u8>("p", Deadline::None).await?;
+                Ok(json!(null))
+            })
+        }))
+        .unwrap();
+    });
+    let id = h.start::<Script>(&json!(null)).await;
+    h.pass().await;
+    h.clock.advance_ms(100);
+    h.pass().await;
+    assert_eq!(h.run(id).await.status, RunStatus::Completed);
+    let want = vec![
+        None,
+        Some(T0 + 500),
+        Some(T0 + 500),
+        Some(T0 + 500),
+        Some(T0 + 100),
+    ];
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![want.clone(), want],
+        "live and replayed handles report the stored minimum at each call"
+    );
+}
+
+#[tokio::test]
+async fn marker_found_at_the_start_write_is_reconciled_not_invoked() {
+    // The journal was loaded without the marker, then the marker appeared under the same lease (an ambiguous commit
+    // of the start write): the closure may have run, so it is not invoked again (G3).
+    let h = Harness::new(|r| {
+        r.register(script(|_ctx, input| Box::pin(async move { Ok(input) })))
+            .unwrap();
+    });
+    let id = h.start::<Script>(&json!(null)).await;
+    let keys = h.registry.keys();
+    let w1 = WorkerId("w1".into());
+    let claim = h.store.claim(&w1, &keys, 1, 30_000);
+    let claimed = claim.await.unwrap().remove(0);
+    let deps = Arc::clone(&WorkflowContext::detached_for_tests().deps);
+    let deps = Arc::new(EngineDeps {
+        store: Arc::clone(&h.store),
+        clock: h.clock.clone(),
+        ids: Arc::clone(&deps.ids),
+        entropy: Arc::clone(&deps.entropy),
+        sleeper: h.clock.clone(),
+        payload_max_bytes: deps.payload_max_bytes,
+        inline_backoff_max_ms: deps.inline_backoff_max_ms,
+    });
+    let mut ctx = WorkflowContext::new(deps, &claimed, Vec::new(), RunSignals::new(false));
+    let marker = NewEntry {
+        seq: 0,
+        kind: EntryKind::StepAmo,
+        name: "pay".into(),
+        input_hash: step_hash(EntryKind::StepAmo, "pay", &json!(1)),
+        state: EntryState::Started,
+        output: None,
+        attempt: 0,
+    };
+    let first = h.store.record_step_started(&claimed.lease, &[], marker);
+    assert_eq!(first.await.unwrap(), StartOutcome::Started);
+    h.clock.advance_ms(5);
+    let calls = counter();
+    let c = Arc::clone(&calls);
+    let out: Result<u8, StepError> = ctx
+        .step_at_most_once("pay", &1, AmoOptions::default(), move |_s| async move {
+            c.fetch_add(1, SeqCst);
+            Ok(1u8)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        Err(StepError::Indeterminate(StepIndeterminate {
+            step: "pay".into(),
+            seq: 0,
+            started_at_ms: T0,
+        }))
+    );
+    assert_eq!(calls.load(SeqCst), 0);
+    assert_eq!(h.journal(id).await[0].state, EntryState::Indeterminate);
+}

@@ -52,13 +52,24 @@ ordering between runs, preemption, compensation, secrecy of stored payloads.
 
 Every context operation takes the next sequence number **at call time**. On replay, the operation at `seq` looks
 up the recorded entry: if `(kind, name, input hash)` match, it returns the recorded result; if they differ, it is a
-determinism violation; if there is no entry, execution is live from here on. Some operations record more than one
+determinism violation; if there is no entry and none later, execution is live from here on. A missing entry with
+later ones recorded (a hole) is a violation too, and the check runs before the lock-misuse checks, so changed code
+blocks the run instead of failing it. Some operations record more than one
 entry: a relative deadline (`Deadline::After`) and `sleep` journal a `now` first, `enqueue_child` journals the
 child's id (`new_id`) before the `child` entry.
 
 `now_ms`, `random_u64` and `new_id` are **local entries**: they are buffered in memory and written in the same
 transaction as the next store write, and always before a step closure runs. A crash before that write discards
 values nobody outside the process saw; a value that reached a step closure is always durable.
+
+A step result is encoded, brought to its **stored form** (`limits::normalize_json`: the numbers PostgreSQL `JSONB`
+rewrites, such as `1e18` or `-0.0`, are rewritten before they are stored), decoded again, and only then committed; the
+decoded value is what the body gets, so live execution and replay see the same value on every store. A value that does
+not decode back (a NaN) is recorded as the step failure `output_encode`. A new store must keep and return values in
+that form and refuse values nested deeper than `limits::MAX_JSON_DEPTH`; the contract checks both.
+
+An at-most-once closure runs only if `record_step_started` answers `Started`, which it does only in the call that
+inserted the marker; `AlreadyStarted` means the closure may have run, and the entry is marked `indeterminate`.
 
 ### 2.2 Status machine of a run
 
@@ -79,7 +90,9 @@ values nobody outside the process saw; a value that reached a step closure is al
   worker still attempts is rejected.
 - Terminal transitions run **finalize** in the same transaction: release held locks with hand-off, delete the run's
   lock waits, cancel its pending promises, mark `started` at-most-once entries `indeterminate`, settle the parent's
-  `child:{name}` promise, request cancel of `cancel_with_parent` children.
+  `child:{name}` promise, request cancel of running `cancel_with_parent` children and finalize the other
+  non-terminal ones `cancelled` in the same transaction (their lock waits go with them, so no key is handed to a
+  cancelled child).
 
 ### 2.3 The worker loop
 
@@ -87,16 +100,19 @@ values nobody outside the process saw; a value that reached a step closure is al
  run(shutdown):  heartbeat → subscribe (listen BEFORE the first scan) → requeue version_missing
    loop:
      pass:  claim ≤ min(free slots, claim_batch)  →  spawn execute(run) per claim
-            maintenance: sweep expired promises, mark version_missing, materialize cron ticks,
-                         retention (every retention_every_ms), heartbeat (every heartbeat_every_ms)
+            maintenance: sweep expired promises, mark version_missing (keys no live worker serves),
+                         materialize cron ticks, retention (every retention_every_ms),
+                         heartbeat + requeue version_missing (every heartbeat_every_ms)
      if full batch or maintenance woke runs: pass again
      else wait for: hint | slot freed | min(next due time − store now, poll_interval)
+                    (next due time of a run or an enabled schedule, later than the start of the pass)
    shutdown: stop claiming → grace → fire cancel signals → release leases → stop_worker
 
  execute(run):
      reclaim_count > max_reclaims → fail("reclaim_limit")
      cancel requested            → finish_cancelled (no replay)
-     load journal → build context → run body ‖ renewal task (every renew_every_ms)
+     load journal → build context → run body ‖ renewal task (every renew_every_ms; lease presumed
+                                               lost at last success + lease_ms − renew_every_ms / 2)
      act on the recorded interrupt, else on the return value:
         Suspended → nothing   Cancelled → finish_cancelled   LeaseLost/Store → nothing (lease expiry decides)
         Blocked → block       Fatal → fail(code)             Ok → trailing check → complete or block
@@ -112,14 +128,19 @@ of `Deadline::After`); those are journaled. Skew between them can shift when a t
 
 ### 2.5 Fencing and the cancellation fence
 
-Every worker write carries a `LeaseToken { run_id, worker_id, epoch }`. Inside the store's transaction, before
-writing anything, the store checks that the run is `running` with that epoch and worker and an unexpired lease by the
-store clock; otherwise it writes nothing and returns `LeaseLost`. The same check reads the cancel flag under the
+Every worker write carries a `LeaseToken { run_id, worker_id, epoch, incarnation }`. The incarnation is a store-wide
+number of the run row that never repeats, so a token of a run deleted by retention does not match a new run that
+reuses its id. Inside the store's transaction, before writing anything, the store checks that the run is `running`
+with that epoch, incarnation and worker and an unexpired lease by the store clock; otherwise it writes nothing and returns `LeaseLost`.
+The store locks the run row first and reads its clock after that, and it checks the other arguments only after the
+fence, so a stale worker always gets `LeaseLost`. The same check reads the cancel flag under the
 same row lock. That is the **cancellation fence**: a parking operation (timer not due, promise pending, contended
 lock, retry park) that finds the flag set commits its entry but does not park and returns `Cancelled`; the worker
-then finalizes the run as cancelled. `cancel_run` and parking lock the same row, so whichever commits second sees
+then finalizes the run as cancelled. A `block` (determinism violation) that finds the flag finalizes the run
+`cancelled` instead of parking it. `cancel_run` and parking lock the same row, so whichever commits second sees
 the first: a run whose cancel was requested is never left parked, even on a promise without a deadline that nobody
-will ever resolve.
+will ever resolve. If its worker died, any worker claims the run whatever versions it registers, and the version
+sweep never touches it.
 
 ## 3. Getting started
 
@@ -138,7 +159,7 @@ will ever resolve.
 | path | contents |
 |---|---|
 | `ids.rs`, `inject.rs`, `system.rs` | ids and newtypes; the injected traits; the only code allowed to read the OS clock and randomness (`#[allow(clippy::disallowed_methods)]` with a `// SYSTEM:` comment) |
-| `canon.rs`, `limits.rs` | the canonical digest used for input hashes and identity checks (never hash serde output); name, key and payload limits |
+| `canon.rs`, `limits.rs` | the canonical digest used for input hashes and identity checks (never hash serde output); name, key, nesting and payload limits, and the stored form of JSON values (`normalize_json`) |
 | `state/` | pure decision functions shared by every store: `run_transition`, `decide_enqueue_identity`, `decide_resolve`, `decide_await`, `decide_acquire`, `decide_release`, entry-state transitions. Stores call these instead of re-deriving rules |
 | `store.rs`, `wake.rs` | the `JournalStore` and `WakeSignal` traits with their record and outcome types; the doc comment of every method states its contract |
 | `context/` | `WorkflowContext`: the replay cursor (`replay.rs`), the per-run runtime and signals (`runtime.rs`), every §5 operation (`mod.rs`); `test_support.rs` and `tests.rs` are the engine harness and tests |
@@ -158,15 +179,18 @@ and `migrations/0001_init.sql`.
 A store is correct when it passes the contract. The path that `zaamin-pg` took:
 
 1. Implement every `JournalStore` method. Reuse the decision functions in `zaamin_core::state` and the helpers
-   `run_input_digest`, `cron::tick_idempotency_key`, `TickPlan::last_tick_ms`, `PromiseSettlement::{digest,
-   stored_value, from_stored}` and the `as_str` / `parse` of the enum columns, so the rules live in one place.
-2. Make each method atomic (a transaction), fence every `LeaseToken` method before any write, insert `locals` first
+   `run_input_digest`, `cron::tick_idempotency_key`, `TickPlan::last_tick_ms`, `TickReport::not_fired`,
+   `PromiseSettlement::{digest, stored_value, from_stored}`, the argument checks (`EnqueueRequest::validate`,
+   `PromiseSettlement::validate`, `ScheduleSpec::validate_for`, after `normalized`), `NewEntry::{with_child_id,
+   recorded_child}` and the `as_str` / `parse` of the enum columns, so the rules live in one place.
+2. Make each method atomic (a transaction), fence every `LeaseToken` method before any write and before
+   any argument check (read the store clock after the run row lock is granted), insert `locals` first
    (an identical existing row is fine, a different one is `JournalConflict`), and serialize resolve / park / cancel /
    hand-off on the run.
 3. Give the store a test clock you can move (`zaamin-pg` swaps `zaamin.now_ms()` for a function reading
    `zaamin_test.fake_clock`), starting at `testkit::CONTRACT_START_MS`.
 4. Implement `testkit::ContractEnv` and invoke `zaamin_core::assert_journal_contract!(create())`. The macro
-   generates one test per case (about 160) in a module `journal_contract`.
+   generates one test per case (about 170) in a module `journal_contract`.
 5. Add the store-specific tests the contract cannot express (races on separate connections, crash of a real process,
    connection loss), modelled on `crates/zaamin-pg/tests/integration/pg/`.
 
@@ -175,7 +199,7 @@ A store is correct when it passes the contract. The path that `zaamin-pg` took:
 | tier | command | what runs |
 |---|---|---|
 | fast | `cargo nextest run -p zaamin-core --lib` | unit tests; the contract on `MemJournal`; engine tests; the M1 exit scenarios (worker loop, hints dropped); 64 simulator cases |
-| slow | `cargo nextest run -p zaamin-core --lib --profile slow` | 2,048 simulator cases (≤ 300 actions, 5 workers); the 10,000-run claim fairness simulation; the full 100,000-tick cron walk |
+| slow | `cargo nextest run -p zaamin-core --lib --profile slow` | 2,304 simulator cases (≤ 300 actions, 5 workers); the 10,000-run claim fairness simulation; the full 100,000-tick cron walk |
 | integration | `DAROMADAR_IT_REQUIRED=1 cargo nextest run -p zaamin-pg --all-features --profile integration --test integration` | the contract on PostgreSQL; migrations and grants; races; lock-order stress; `kill -9` crash; LISTEN loss |
 | doc | `cargo test -p zaamin-core --doc`, `cargo test -p zaamin-pg --doc` | the README examples |
 | coverage | `cargo xtask coverage fast`, `cargo xtask coverage merged` | `zaamin-core` ≥ 95 % from the fast tier (Fast95); `zaamin-pg` ≥ its ratchet floor merged |
@@ -192,6 +216,10 @@ How to add a test:
   waits, `Harness::flaky` for a `FaultyStore`-wrapped store).
 - A new kind of operation or failure → teach the simulator: an `Op`, its expected output in `check_output`, and if
   needed an `Action`. Run the slow profile before you push.
+- A concurrency property that the final tables cannot show (a stale write accepted in between, a key handed on out of
+  order, a settlement overwritten) → `pg/history.rs` in zaamin-pg's integration tests: triggers record every change
+  as it happens, and the checks replay them. For a fixed commit order, queue both calls on a row lock that a third
+  connection holds (`in_commit_order` in `pg/races.rs`).
 - Never sleep in fast tests: move a `SimulatedClock`. A fast test must stay under 100 ms (`cargo xtask
   test-budget`); bigger work goes into a module named `slow`.
 
@@ -205,8 +233,10 @@ in `MemJournal`, ignore a committed step in replay) and the fast proptests fail 
   `EXPECTED_VERSION` and refuses to run against a newer or older schema.
 - **Rolling out a new workflow version:** register the new version next to the old one (`Registry::register` both;
   `set_current` or the highest version is used for new runs). Remove the old version only when
-  `RunAdmin::count_runs_by_version` shows no live run of it. A run whose version is gone parks `version_missing` and
-  resumes automatically when a worker that has the version starts.
+  `RunAdmin::count_runs_by_version` shows no live run of it. A run parks `version_missing` only when no live worker
+  (not stopped, heartbeat younger than three heartbeat periods) has its version, and resumes automatically when a
+  worker that has the version starts or, if it is already running, at its next heartbeat period. Versions are
+  1..=`i32::MAX`.
 - **Runs that need a person:** `nondeterministic` (the code changed incompatibly: fix it or start a new version,
   then `requeue`, or cancel) and `version_missing`. Both keep their locks.
 - **Restart after a crash:** call `Worker::take_over_leases` with the ids of your previous workers on this host

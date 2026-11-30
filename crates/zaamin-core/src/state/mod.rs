@@ -9,7 +9,9 @@ mod lock;
 mod promise;
 mod run;
 
-pub use entry::{entry_transition_allowed, validate_entry_transition};
+pub use entry::{
+    entry_transition_allowed, require_entry, require_step_result, validate_entry_transition,
+};
 pub use lock::{
     AcquireDecision, KeyLock, ReleaseDecision, check_lock_order, decide_acquire, decide_release,
 };

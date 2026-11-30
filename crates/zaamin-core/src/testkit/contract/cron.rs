@@ -9,8 +9,10 @@ use super::fixture::{Fx, Must, assert_err, wf};
 use super::{CONTRACT_START_MS, ContractEnv};
 use crate::cron::{MisfirePolicy, ScheduleRecord, ScheduleSpec, TickReport};
 use crate::error::ZaaminError;
-use crate::ids::{ScheduleId, WorkflowKey};
+use crate::ids::{RunId, ScheduleId, WorkflowKey};
+use crate::limits::DEFAULT_PAYLOAD_MAX_BYTES;
 use crate::store::RunFilter;
+use crate::wake::{WakeEvent, WakeHint, WakeSubscription};
 
 const MIN: i64 = 60_000;
 const HOUR: i64 = 3_600_000;
@@ -419,4 +421,75 @@ pub async fn dst_gap_and_overlap(env: &dyn ContractEnv) {
         Some(1_793_601_000_000),
         "2026-11-02T06:30Z, not 06:30Z on 11-01"
     );
+}
+
+/// A schedule's input is the input of every run it creates, so it has their size limit, when the schedule is
+/// created and when it is updated.
+pub async fn schedule_input_payload_limit(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    let max = usize::try_from(DEFAULT_PAYLOAD_MAX_BYTES).unwrap_or(usize::MAX);
+    let sized = |n: usize| ScheduleSpec {
+        input: json!("x".repeat(n - 2)), // two quotes
+        ..spec("s", "* * * * *")
+    };
+    let too_large = ZaaminError::PayloadTooLarge {
+        what: "input",
+        size: u64::from(DEFAULT_PAYLOAD_MAX_BYTES) + 1,
+        max: u64::from(DEFAULT_PAYLOAD_MAX_BYTES),
+    };
+    assert_err(
+        fx.store.upsert_schedule(sized(max + 1)).await,
+        &too_large,
+        "new schedule",
+    );
+    assert!(fx.store.list_schedules().await.must("list").is_empty());
+    let id = upsert(&fx, sized(max)).await;
+    assert_err(
+        fx.store.upsert_schedule(sized(max + 1)).await,
+        &too_large,
+        "existing schedule",
+    );
+    assert_eq!(record(&fx, id).await.spec, sized(max));
+}
+
+/// The hints without a run id that arrive before the one of `marker`.
+async fn hints_until(sub: &mut dyn WakeSubscription, marker: RunId) -> u32 {
+    let mut n = 0;
+    loop {
+        match sub.wait(10_000).await {
+            WakeEvent::Hint(WakeHint { run_id: None }) => n += 1,
+            WakeEvent::Hint(WakeHint { run_id: Some(id) }) if id == marker => return n,
+            other => panic!("unexpected wake event {other:?}"),
+        }
+    }
+}
+
+/// Creating, changing or enabling an enabled schedule publishes a wake hint, so that an idle worker reads its next
+/// due time again; a schedule that is (or gets) disabled publishes none.
+pub async fn schedule_changes_publish_a_hint(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    let mut sub = env.wake().subscribe().await.must("subscribe");
+    let off = |name: &str| ScheduleSpec {
+        enabled: false,
+        ..spec(name, "* * * * *")
+    };
+    let a = upsert(&fx, off("a")).await;
+    fx.store
+        .set_schedule_enabled(&a, false)
+        .await
+        .must("already off");
+    // A run enqueued at the end marks the end of a block of changes: its hint is the last one.
+    let quiet = fx.start(json!("quiet")).await;
+    assert_eq!(hints_until(&mut *sub, quiet).await, 0, "disabled schedule");
+    fx.store.set_schedule_enabled(&a, true).await.must("on");
+    let marker = fx.start(json!("enabled")).await;
+    assert_eq!(hints_until(&mut *sub, marker).await, 1, "enabled");
+    upsert(&fx, spec("b", "* * * * *")).await;
+    upsert(&fx, spec("b", "0 * * * *")).await;
+    let marker = fx.start(json!("created, changed")).await;
+    assert_eq!(hints_until(&mut *sub, marker).await, 2, "created, changed");
+    fx.store.set_schedule_enabled(&a, false).await.must("off");
+    upsert(&fx, off("b")).await;
+    let marker = fx.start(json!("disabled")).await;
+    assert_eq!(hints_until(&mut *sub, marker).await, 0, "disabled");
 }

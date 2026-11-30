@@ -118,7 +118,8 @@ impl fmt::Display for WorkerId {
     }
 }
 
-/// A workflow's registry key: name (1..=128 bytes of `[a-z0-9_.-]`) and version (`>= 1`) (spec 01 §4).
+/// A workflow's registry key: name (1..=128 bytes of `[a-z0-9_.-]`) and version (`1..=`[`WorkflowKey::MAX_VERSION`])
+/// (spec 01 §4).
 ///
 /// Ordered by name, then version, so [`Registry::keys`](crate::Registry::keys) is sorted.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -130,6 +131,10 @@ pub struct WorkflowKey {
 }
 
 impl WorkflowKey {
+    /// The highest workflow version: `i32::MAX`, so that every store can keep the version in a signed 32-bit
+    /// column (PostgreSQL `INTEGER`, spec 01 §10.1).
+    pub const MAX_VERSION: u32 = i32::MAX.unsigned_abs();
+
     /// Builds a validated key.
     pub fn new(name: impl Into<String>, version: u32) -> Result<Self, ZaaminError> {
         let k = Self {
@@ -140,10 +145,10 @@ impl WorkflowKey {
         Ok(k)
     }
 
-    /// Checks the name rules and `version >= 1`.
+    /// Checks the name rules and `1 <= version <= MAX_VERSION`.
     pub fn validate(&self) -> Result<(), ZaaminError> {
         validate_workflow_name(&self.name)?;
-        if self.version == 0 {
+        if !(1..=Self::MAX_VERSION).contains(&self.version) {
             return Err(ZaaminError::InvalidName {
                 what: "workflow_version",
             });
@@ -156,6 +161,12 @@ impl fmt::Display for WorkflowKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}@v{}", self.name, self.version)
     }
+}
+
+/// Validates every key of a registered-key list passed to a store (`claim`, the version sweep, requeue, cron
+/// materialization, heartbeats), so that all stores refuse the same lists.
+pub fn validate_keys(keys: &[WorkflowKey]) -> Result<(), ZaaminError> {
+    keys.iter().try_for_each(WorkflowKey::validate)
 }
 
 /// Checks a workflow name: 1..=128 bytes of `[a-z0-9_.-]`.
@@ -175,8 +186,8 @@ pub fn validate_workflow_name(name: &str) -> Result<(), ZaaminError> {
 
 /// Proof that a worker holds the lease of a run at a given epoch (spec 01 §3, §8).
 ///
-/// Every fenced [`JournalStore`](crate::JournalStore) method checks it against the run row; a stale epoch, another
-/// worker or an expired lease yields `ZaaminError::LeaseLost`. Not serializable (spec 01 §3).
+/// Every fenced [`JournalStore`](crate::JournalStore) method checks it against the run row; a stale epoch or
+/// incarnation, another worker or an expired lease yields `ZaaminError::LeaseLost`. Not serializable (spec 01 §3).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LeaseToken {
     /// The leased run.
@@ -185,6 +196,10 @@ pub struct LeaseToken {
     pub worker_id: WorkerId,
     /// Lease epoch, incremented by every claim.
     pub epoch: i64,
+    /// The run row's incarnation: a store-wide number that no other row inserted into the same store ever
+    /// carries, also after retention deleted a run and its id was enqueued again (spec 01 §8). A token of a
+    /// deleted run therefore never matches the new run with the same id, worker and epoch.
+    pub incarnation: i64,
 }
 
 #[cfg(test)]
@@ -243,6 +258,21 @@ mod tests {
                 what: "workflow_version"
             })
         );
+        // Versions must fit a signed 32-bit column in every store.
+        assert_eq!(WorkflowKey::MAX_VERSION, 2_147_483_647);
+        assert!(WorkflowKey::new("a", WorkflowKey::MAX_VERSION).is_ok());
+        assert_eq!(
+            WorkflowKey::new("a", WorkflowKey::MAX_VERSION + 1),
+            Err(ZaaminError::InvalidName {
+                what: "workflow_version"
+            })
+        );
+        let big = WorkflowKey {
+            name: "a".into(),
+            version: u32::MAX,
+        };
+        assert!(validate_keys(&[WorkflowKey::new("a", 1).unwrap()]).is_ok());
+        assert!(validate_keys(&[WorkflowKey::new("a", 1).unwrap(), big]).is_err());
         let a1 = WorkflowKey::new("a", 1).unwrap();
         let a2 = WorkflowKey::new("a", 2).unwrap();
         let b1 = WorkflowKey::new("b", 1).unwrap();

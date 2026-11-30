@@ -3,12 +3,12 @@
 use serde_json::json;
 
 use super::ContractEnv;
-use super::fixture::{Fx, Must, assert_err, promise};
+use super::fixture::{Fx, Must, assert_err, local, promise};
 use crate::error::ZaaminError;
 use crate::ids::RunId;
 use crate::promise::{PromiseSettlement, Rejection};
 use crate::state::{EntryKind, EntryState, PromiseState, RunStatus, WaitKind};
-use crate::store::{AwaitOutcome, NewEntry};
+use crate::store::{AwaitOutcome, NewEntry, PromiseCreated};
 
 fn create(seq: u32, name: &str) -> NewEntry {
     promise(seq, EntryKind::PromiseCreate, name)
@@ -52,7 +52,8 @@ pub async fn resolve_before_create(env: &dyn ContractEnv) {
         .store
         .promise_create(&lease, &[], create(0, "p"), None)
         .await
-        .must("create");
+        .must("create")
+        .settlement;
     let want = PromiseSettlement::Resolved(json!({"ok": true}));
     assert_eq!(s, Some(want.clone()));
     let e = fx.entry(id, 0).await;
@@ -141,7 +142,8 @@ pub async fn resolve_while_running_does_not_requeue(env: &dyn ContractEnv) {
         fx.store
             .promise_create(&lease, &[], create(0, "p"), None)
             .await
-            .must("create"),
+            .must("create")
+            .settlement,
         None
     );
     let before = fx.run(id).await;
@@ -269,6 +271,104 @@ pub async fn await_returns_settled_immediately(env: &dyn ContractEnv) {
     );
     let r = fx.run(id).await;
     assert_eq!((r.status, r.lease_epoch), (RunStatus::Running, 1));
+}
+
+/// `promise_create` reports the effective deadline (the minimum given so far) and journals it with its entry; a
+/// repeated call returns what the entry recorded and changes nothing, whatever happened to the promise since (agy
+/// M1 review Part 2 #2, Part 1 #5a).
+pub async fn promise_create_reports_effective_deadline(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    let (id, lease) = fx.running(json!(1)).await;
+    let now = fx.now().await;
+    let s = &fx.store;
+    let pending = |deadline_at_ms| PromiseCreated {
+        settlement: None,
+        deadline_at_ms,
+    };
+    let mut want = Vec::new();
+    for (seq, given, effective) in [
+        (0, None, None),
+        (1, Some(now + 100), Some(now + 100)),
+        (2, Some(now + 900), Some(now + 100)),
+        (3, None, Some(now + 100)),
+        (4, Some(now + 50), Some(now + 50)),
+    ] {
+        let got = s
+            .promise_create(&lease, &[], create(seq, "p"), given)
+            .await
+            .must("create");
+        assert_eq!(got, pending(effective), "seq {seq}");
+        assert_eq!(fx.entry(id, seq).await.wake_at_ms, effective);
+        want.push((seq, effective));
+    }
+    fx.advance(60).await;
+    let before = fx.snapshot().await;
+    for (seq, effective) in want {
+        let again = s
+            .promise_create(&lease, &[], create(seq, "p"), Some(now))
+            .await
+            .must("again");
+        assert_eq!(again, pending(effective), "replayed seq {seq}");
+    }
+    assert_eq!(
+        fx.snapshot().await,
+        before,
+        "a repeated call changes nothing"
+    );
+    // The deadline has passed: the next call settles and still reports the minimum.
+    let timed_out = s
+        .promise_create(&lease, &[], create(5, "p"), Some(now + 500))
+        .await
+        .must("due");
+    assert_eq!(
+        timed_out,
+        PromiseCreated {
+            settlement: Some(PromiseSettlement::TimedOut),
+            deadline_at_ms: Some(now + 50),
+        }
+    );
+    assert_eq!(fx.promise(id, "p").await.deadline_at_ms, Some(now + 50));
+}
+
+/// A repeated `promise_create` answers what its entry recorded, whatever happened to the promise since (it was
+/// resolved, or its deadline passed), and changes nothing but the flushed locals.
+pub async fn promise_create_retry_returns_recorded(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    let (id, lease) = fx.running(json!(1)).await;
+    let now = fx.now().await;
+    let s = &fx.store;
+    let pending = PromiseCreated {
+        settlement: None,
+        deadline_at_ms: None,
+    };
+    let first = s.promise_create(&lease, &[], create(0, "p"), None).await;
+    assert_eq!(first.must("p"), pending);
+    let due = PromiseCreated {
+        deadline_at_ms: Some(now + 100),
+        ..pending.clone()
+    };
+    let first = s
+        .promise_create(&lease, &[], create(1, "q"), Some(now + 100))
+        .await;
+    assert_eq!(first.must("q"), due);
+    s.resolve_promise(&id, "p", json!("late"), "t")
+        .await
+        .must("resolve");
+    fx.advance(200).await;
+    let before = fx.snapshot().await;
+    let again = s.promise_create(&lease, &[], create(0, "p"), None).await;
+    assert_eq!(again.must("p again"), pending);
+    let again = s
+        .promise_create(&lease, &[], create(1, "q"), Some(now + 100))
+        .await;
+    assert_eq!(again.must("q again"), due);
+    assert_eq!(fx.snapshot().await, before, "q is still pending");
+    let locals = [local(2, EntryKind::Random, json!(5))];
+    let again = s
+        .promise_create(&lease, &locals, create(0, "p"), None)
+        .await;
+    assert_eq!(again.must("with locals"), pending);
+    assert_eq!(fx.entry(id, 2).await.output, Some(json!(5)));
 }
 
 /// The effective deadline is the minimum of all deadlines given; it only shrinks.

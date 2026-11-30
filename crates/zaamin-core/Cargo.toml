@@ -28,7 +28,7 @@ futures     = { workspace = true }
 getrandom   = { workspace = true, optional = true }   # system::OsEntropy only
 jiff        = { workspace = true }
 serde       = { workspace = true }
-serde_json  = { workspace = true }
+serde_json  = { workspace = true, features = ["float_roundtrip"] }   # a parsed float is the float that was printed (spec 01 §3)
 sha2        = { workspace = true }
 thiserror   = { workspace = true }
 tokio       = { workspace = true, features = ["sync", "time", "rt", "macros"] }

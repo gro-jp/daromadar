@@ -12,7 +12,7 @@ use crate::cron::ScheduleSpec;
 use crate::error::ZaaminError;
 use crate::ids::{RunId, ScheduleId, WorkflowKey};
 use crate::limits::{self, DEFAULT_PAYLOAD_MAX_BYTES};
-use crate::promise::Rejection;
+use crate::promise::{PromiseSettlement, Rejection};
 use crate::state::RunStatus;
 use crate::store::{
     CancelOutcome, EnqueueOutcome, EnqueueRequest, JournalEntry, JournalStore, PromiseRecord,
@@ -22,10 +22,14 @@ use crate::wake::{WakeHint, WakeSignal};
 use crate::workflow::{Registry, Workflow};
 
 async fn publish_best_effort(wake: Option<&Arc<dyn WakeSignal>>, run: RunId) {
+    publish_hint(wake, Some(run)).await;
+}
+
+async fn publish_hint(wake: Option<&Arc<dyn WakeSignal>>, run_id: Option<RunId>) {
     if let Some(w) = wake
-        && let Err(e) = w.publish(&WakeHint { run_id: Some(run) }).await
+        && let Err(e) = w.publish(&WakeHint { run_id }).await
     {
-        tracing::warn!(run_id = %run, error = %e, "zaamin wake publish failed");
+        tracing::warn!(run_id = ?run_id, error = %e, "zaamin wake publish failed");
     }
 }
 
@@ -80,6 +84,8 @@ impl PromiseResolver {
         limits::validate_settled_by(by)?;
         let value =
             serde_json::to_value(value).map_err(|e| ZaaminError::codec("promise_value", &e))?;
+        // The stored form counts, as in the stores (spec 01 §3).
+        let value = limits::normalized_json(value);
         limits::check_payload("promise_value", &value, self.payload_max_bytes)?;
         let out = self.store.resolve_promise(run, name, value, by).await?;
         if out == ResolveOutcome::Settled {
@@ -89,7 +95,8 @@ impl PromiseResolver {
     }
 
     /// Rejects `(run, name)`; same rules as [`PromiseResolver::resolve`], and the rejection code must be
-    /// `[a-z0-9_]{1,64}` (the message has U+0000 removed and is truncated to 4 KiB).
+    /// `[a-z0-9_]{1,64}` (the message has U+0000 removed and is truncated to 4 KiB). The stored value
+    /// `{"code", "message"}` counts against the payload limit.
     pub async fn reject(
         &self,
         run: &RunId,
@@ -97,13 +104,15 @@ impl PromiseResolver {
         rejection: Rejection,
         by: &str,
     ) -> Result<ResolveOutcome, ZaaminError> {
-        limits::validate_user_promise_name(name)?;
-        limits::validate_settled_by(by)?;
-        limits::validate_failure_code(&rejection.code)?;
         let rejection = Rejection {
             message: limits::truncate_message(&rejection.message),
             ..rejection
         };
+        PromiseSettlement::Rejected(rejection.clone()).validate(
+            name,
+            by,
+            self.payload_max_bytes,
+        )?;
         let out = self.store.reject_promise(run, name, rejection, by).await?;
         if out == ResolveOutcome::Settled {
             publish_best_effort(self.wake.as_ref(), *run).await;
@@ -204,6 +213,8 @@ impl RunAdmin {
                     name: W::NAME.to_owned(),
                 })?;
         let input = serde_json::to_value(input).map_err(|e| ZaaminError::codec("input", &e))?;
+        // The stored form counts, as in the stores (spec 01 §3).
+        let input = limits::normalized_json(input);
         limits::check_payload("input", &input, self.payload_max_bytes)?;
         limits::check_storable("labels", &opts.labels)?;
         let req = EnqueueRequest {
@@ -272,9 +283,16 @@ impl RunAdmin {
         Ok(counts.into_iter().map(|((k, s), n)| (k, s, n)).collect())
     }
 
-    /// Validates and upserts a schedule by name; returns its stable id.
+    /// Validates and upserts a schedule by name; returns its stable id. The input has the payload limit of run
+    /// inputs. When the schedule is enabled, publishes a wake hint if `wake` is set.
     pub async fn schedule(&self, spec: ScheduleSpec) -> Result<ScheduleId, ZaaminError> {
-        spec.validate()?;
-        self.store.upsert_schedule(spec).await
+        let spec = spec.normalized();
+        spec.validate_for(self.payload_max_bytes)?;
+        let enabled = spec.enabled;
+        let id = self.store.upsert_schedule(spec).await?;
+        if enabled {
+            publish_hint(self.wake.as_ref(), None).await;
+        }
+        Ok(id)
     }
 }

@@ -13,6 +13,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use tokio::sync::oneshot;
+
 use crate::cron::{ScheduleRecord, ScheduleSpec, TickReport};
 use crate::error::{StoreError, ZaaminError};
 use crate::ids::{LeaseToken, RunId, ScheduleId, WorkerId, WorkflowKey};
@@ -21,8 +23,8 @@ use crate::promise::{PromiseSettlement, Rejection};
 use crate::step::StepFailure;
 use crate::store::{
     AwaitOutcome, CancelOutcome, ClaimedRun, EnqueueOutcome, EnqueueRequest, JournalEntry,
-    JournalStore, LockOutcome, NewEntry, PromiseRecord, RenewOutcome, ResolveOutcome, RetryOutcome,
-    RunFilter, RunRecord, StartOutcome, TimerOutcome, WorkerInfo,
+    JournalStore, LockOutcome, NewEntry, PromiseCreated, PromiseRecord, RenewOutcome,
+    ResolveOutcome, RetryOutcome, RunFilter, RunRecord, StartOutcome, TimerOutcome, WorkerInfo,
 };
 use crate::workflow::RunFailure;
 
@@ -37,6 +39,8 @@ pub enum FaultKind {
     Before,
     /// The inner store performs the call, then the caller gets a transient error: an ambiguous commit.
     AfterCommit,
+    /// The call never completes and the inner store never sees it: a stalled backend (a hung connection).
+    Stall,
 }
 
 /// One call that went through a [`FaultyStore`].
@@ -51,6 +55,8 @@ pub struct CallRecord {
     pub accepted: bool,
     /// The fault injected into this call, if any.
     pub injected: Option<FaultKind>,
+    /// The leases a `claim` granted, as `(run, epoch)` (empty for every other call).
+    pub claimed: Vec<(RunId, i64)>,
 }
 
 /// The calls of one or more [`FaultyStore`]s, in the order they completed.
@@ -107,67 +113,147 @@ impl CallLog {
     }
 }
 
-/// Holds every call of a [`FaultyStore`] until a permit is granted ([`Gate::open`]).
-#[derive(Debug)]
+/// Holds every call of a [`FaultyStore`] until a permit is granted: to the oldest waiting call ([`Gate::open`]), or
+/// to the oldest waiting call of one method ([`Gate::open_method`]).
+#[derive(Debug, Default)]
 pub struct Gate {
-    permits: tokio::sync::Semaphore,
-    waiting: Mutex<BTreeMap<u64, &'static str>>,
-    next_ticket: Mutex<u64>,
+    state: Mutex<GateState>,
+}
+
+#[derive(Debug, Default)]
+struct GateState {
+    /// Permits no call has been given yet.
+    permits: usize,
+    next_ticket: u64,
+    /// Calls that arrived and have not passed yet, by arrival.
+    waiting: BTreeMap<u64, WaitingCall>,
+}
+
+#[derive(Debug)]
+struct WaitingCall {
+    method: &'static str,
+    /// Taken when the call is given a permit (it passes when its future is polled next).
+    release: Option<oneshot::Sender<()>>,
+}
+
+impl WaitingCall {
+    /// Gives the call a permit. False when it already has one.
+    fn let_through(&mut self) -> bool {
+        match self.release.take() {
+            Some(tx) => {
+                let _ = tx.send(());
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// A call's place at the gate. Dropping it (the caller's future was dropped: a crash) leaves the queue and gives an
+/// unused permit back.
+struct Ticket<'a> {
+    gate: &'a Gate,
+    id: u64,
+    passed: bool,
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        let mut st = guard(&self.gate.state);
+        let had_permit = st
+            .waiting
+            .remove(&self.id)
+            .is_some_and(|w| w.release.is_none());
+        if had_permit && !self.passed {
+            st.grant(1);
+        }
+    }
+}
+
+impl GateState {
+    fn grant(&mut self, n: usize) {
+        self.permits = self.permits.saturating_add(n);
+        for w in self.waiting.values_mut() {
+            if self.permits == 0 {
+                break;
+            }
+            if w.let_through() {
+                self.permits -= 1;
+            }
+        }
+    }
 }
 
 impl Gate {
     /// A closed gate (no permits).
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            permits: tokio::sync::Semaphore::new(0),
-            waiting: Mutex::new(BTreeMap::new()),
-            next_ticket: Mutex::new(0),
-        })
+        Arc::new(Self::default())
     }
 
-    /// Lets `n` more calls through.
+    /// Lets `n` more calls through, oldest first; permits beyond the waiting calls are kept for later ones.
     pub fn open(&self, n: usize) {
-        self.permits.add_permits(n);
+        guard(&self.state).grant(n);
     }
 
-    /// Methods of the calls waiting for a permit, oldest first.
+    /// Lets the oldest waiting call of `method` through, ahead of older calls of other methods. False (and no
+    /// permit is granted) when none waits.
+    pub fn open_method(&self, method: &str) -> bool {
+        guard(&self.state)
+            .waiting
+            .values_mut()
+            .filter(|w| w.method == method)
+            .any(WaitingCall::let_through)
+    }
+
+    /// Methods of the calls that have not passed yet, oldest first.
     #[must_use]
     pub fn waiting(&self) -> Vec<&'static str> {
-        guard(&self.waiting).values().copied().collect()
+        guard(&self.state)
+            .waiting
+            .values()
+            .map(|w| w.method)
+            .collect()
     }
 
-    /// Permits granted but not taken yet.
+    /// Permits granted that no call has used yet.
     #[must_use]
     pub fn unused_permits(&self) -> usize {
-        self.permits.available_permits()
+        let st = guard(&self.state);
+        let given = st.waiting.values().filter(|w| w.release.is_none()).count();
+        st.permits.saturating_add(given)
     }
 
     /// True when at least one call waits and no permit is left: the callers cannot progress until
     /// [`Gate::open`].
     #[must_use]
     pub fn is_blocked(&self) -> bool {
-        self.unused_permits() == 0 && !guard(&self.waiting).is_empty()
+        self.unused_permits() == 0 && !guard(&self.state).waiting.is_empty()
     }
 
     async fn enter(&self, method: &'static str) {
-        let ticket = {
-            let mut n = guard(&self.next_ticket);
-            *n = n.wrapping_add(1);
-            *n
-        };
-        guard(&self.waiting).insert(ticket, method);
-        // Removes the ticket however the wait ends, including when the caller's future is dropped (a crash).
-        struct Leave<'a>(&'a Gate, u64);
-        impl Drop for Leave<'_> {
-            fn drop(&mut self) {
-                guard(&self.0.waiting).remove(&self.1);
+        let (tx, rx) = oneshot::channel();
+        let mut ticket = {
+            let mut st = guard(&self.state);
+            let id = st.next_ticket;
+            st.next_ticket = id.wrapping_add(1);
+            st.waiting.insert(
+                id,
+                WaitingCall {
+                    method,
+                    release: Some(tx),
+                },
+            );
+            // A permit kept for later is used by the oldest call without one.
+            st.grant(0);
+            Ticket {
+                gate: self,
+                id,
+                passed: false,
             }
-        }
-        let _leave = Leave(self, ticket);
-        if let Ok(permit) = self.permits.acquire().await {
-            permit.forget();
-        }
+        };
+        // The sender lives in the queue entry, which only this ticket removes.
+        ticket.passed = rx.await.is_ok();
     }
 }
 
@@ -233,6 +319,12 @@ impl FaultyStore {
         self.arm(method, FaultKind::AfterCommit, times);
     }
 
+    /// Makes the next `times` calls of `method` hang forever without reaching the inner store (`u32::MAX` = every
+    /// call).
+    pub fn stall_next(&self, method: &'static str, times: u32) {
+        self.arm(method, FaultKind::Stall, times);
+    }
+
     /// Arms `kind` for the next `times` calls of `method`, replacing what was armed for it.
     pub fn arm(&self, method: &'static str, kind: FaultKind, times: u32) {
         guard(&self.by_method).insert(
@@ -285,7 +377,7 @@ impl FaultyStore {
 
     fn injected(method: &'static str, kind: FaultKind) -> ZaaminError {
         let when = match kind {
-            FaultKind::Before => "before",
+            FaultKind::Before | FaultKind::Stall => "before",
             FaultKind::AfterCommit => "after commit of",
         };
         ZaaminError::Store(StoreError {
@@ -299,6 +391,7 @@ impl FaultyStore {
         &self,
         method: &'static str,
         lease: Option<&LeaseToken>,
+        claimed: fn(&T) -> Vec<(RunId, i64)>,
         f: F,
     ) -> Result<T, ZaaminError>
     where
@@ -309,12 +402,23 @@ impl FaultyStore {
         }
         let lease = lease.map(|l| (l.run_id, l.epoch));
         let fault = self.take_fault(method);
+        if fault == Some(FaultKind::Stall) {
+            self.log.push(CallRecord {
+                method,
+                lease,
+                accepted: false,
+                injected: fault,
+                claimed: Vec::new(),
+            });
+            return std::future::pending().await;
+        }
         if fault == Some(FaultKind::Before) {
             self.log.push(CallRecord {
                 method,
                 lease,
                 accepted: false,
                 injected: fault,
+                claimed: Vec::new(),
             });
             return Err(Self::injected(method, FaultKind::Before));
         }
@@ -324,6 +428,7 @@ impl FaultyStore {
             lease,
             accepted: r.is_ok(),
             injected: fault,
+            claimed: r.as_ref().map(claimed).unwrap_or_default(),
         });
         match (fault, r) {
             (Some(kind), Ok(_)) => Err(Self::injected(method, kind)),
@@ -332,8 +437,13 @@ impl FaultyStore {
     }
 }
 
-/// Implements every `JournalStore` method by delegation through [`FaultyStore::call`]; `lease` marks the fenced
-/// methods whose first argument is the lease token.
+/// What a `claim` granted.
+fn granted(c: &[ClaimedRun]) -> Vec<(RunId, i64)> {
+    c.iter().map(|c| (c.lease.run_id, c.lease.epoch)).collect()
+}
+
+/// Implements every `JournalStore` method by delegation through [`FaultyStore::call`]; `fenced` marks the methods
+/// whose first argument is the lease token, `claims` the one that grants leases.
 macro_rules! delegate {
     ($(
         $(#[$lease:ident])? fn $name:ident(&self $(, $arg:ident : $ty:ty)* ) -> $ret:ty;
@@ -344,13 +454,15 @@ macro_rules! delegate {
                 async fn $name(&self $(, $arg: $ty)*) -> Result<$ret, ZaaminError> {
                     let lease = delegate!(@lease $($lease)? ; $($arg),*);
                     let inner = Arc::clone(&self.inner);
-                    self.call(stringify!($name), lease, async move { inner.$name($($arg),*).await }).await
+                    self.call(stringify!($name), lease, delegate!(@claimed $($lease)?), async move { inner.$name($($arg),*).await }).await
                 }
             )*
         }
     };
     (@lease fenced ; $first:ident $(, $rest:ident)*) => { Some($first) };
-    (@lease ; $($arg:ident),*) => { None };
+    (@lease $($claims:ident)? ; $($arg:ident),*) => { None };
+    (@claimed claims) => { |c| granted(c) };
+    (@claimed $($fenced:ident)?) => { |_| Vec::new() };
 }
 
 delegate! {
@@ -364,7 +476,7 @@ delegate! {
     fn resolve_promise(&self, run_id: &RunId, name: &str, value: serde_json::Value, by: &str) -> ResolveOutcome;
     fn reject_promise(&self, run_id: &RunId, name: &str, rejection: Rejection, by: &str) -> ResolveOutcome;
     fn get_promise(&self, run_id: &RunId, name: &str) -> Option<PromiseRecord>;
-    fn claim(&self, worker: &WorkerId, registered: &[WorkflowKey], max: u32, lease_ms: u64) -> Vec<ClaimedRun>;
+    #[claims] fn claim(&self, worker: &WorkerId, registered: &[WorkflowKey], max: u32, lease_ms: u64) -> Vec<ClaimedRun>;
     #[fenced] fn renew(&self, lease: &LeaseToken, lease_ms: u64) -> RenewOutcome;
     #[fenced] fn load_journal(&self, lease: &LeaseToken) -> Vec<JournalEntry>;
     #[fenced] fn release_lease(&self, lease: &LeaseToken) -> ();
@@ -375,7 +487,7 @@ delegate! {
     #[fenced] fn record_step_retry(&self, lease: &LeaseToken, locals: &[NewEntry], entry: NewEntry, last_error: StepFailure, retry_at_ms: i64, park: bool) -> RetryOutcome;
     #[fenced] fn mark_indeterminate(&self, lease: &LeaseToken, locals: &[NewEntry], seq: u32) -> ();
     #[fenced] fn park_timer(&self, lease: &LeaseToken, locals: &[NewEntry], entry: NewEntry, wake_at_ms: i64) -> TimerOutcome;
-    #[fenced] fn promise_create(&self, lease: &LeaseToken, locals: &[NewEntry], entry: NewEntry, deadline_at_ms: Option<i64>) -> Option<PromiseSettlement>;
+    #[fenced] fn promise_create(&self, lease: &LeaseToken, locals: &[NewEntry], entry: NewEntry, deadline_at_ms: Option<i64>) -> PromiseCreated;
     #[fenced] fn promise_await(&self, lease: &LeaseToken, locals: &[NewEntry], entry: NewEntry, deadline_at_ms: Option<i64>) -> AwaitOutcome;
     #[fenced] fn promise_peek(&self, lease: &LeaseToken, locals: &[NewEntry], entry: NewEntry) -> Option<PromiseSettlement>;
     #[fenced] fn lock_acquire(&self, lease: &LeaseToken, locals: &[NewEntry], entry: NewEntry, key: &str) -> LockOutcome;
@@ -386,8 +498,8 @@ delegate! {
     #[fenced] fn finish_cancelled(&self, lease: &LeaseToken, locals: &[NewEntry]) -> ();
     #[fenced] fn block(&self, lease: &LeaseToken, reason: &BlockReason) -> ();
     fn sweep_expired_promises(&self, limit: u32) -> u64;
-    fn mark_version_missing(&self, registered: &[WorkflowKey], limit: u32) -> u64;
-    fn next_due_at(&self) -> Option<i64>;
+    fn mark_version_missing(&self, registered: &[WorkflowKey], worker_ttl_ms: u64, limit: u32) -> u64;
+    fn next_due_at(&self, after_ms: Option<i64>) -> Option<i64>;
     fn store_now_ms(&self) -> i64;
     fn upsert_schedule(&self, spec: ScheduleSpec) -> ScheduleId;
     fn set_schedule_enabled(&self, id: &ScheduleId, enabled: bool) -> ();
@@ -467,6 +579,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stalled_call_never_completes_and_never_reaches_the_store() {
+        let m = mem();
+        let f = FaultyStore::new(m.clone());
+        f.stall_next("enqueue", 1);
+        {
+            let mut call = pin!(f.enqueue(req()));
+            for _ in 0..3 {
+                assert!(futures::poll!(call.as_mut()).is_pending());
+            }
+        }
+        assert!(m.list_runs(&RunFilter::default()).await.unwrap().is_empty());
+        let r = f.log().records();
+        assert_eq!(
+            (r[0].method, r[0].accepted, r[0].injected),
+            ("enqueue", false, Some(FaultKind::Stall))
+        );
+        assert!(f.enqueue(req()).await.is_ok(), "disarmed after one call");
+        assert!(
+            FaultyStore::injected("x", FaultKind::Stall)
+                .to_string()
+                .contains("before")
+        );
+    }
+
+    #[tokio::test]
     async fn fenced_calls_record_their_lease() {
         let m = mem();
         let f = FaultyStore::new(m.clone());
@@ -497,6 +634,11 @@ mod tests {
             .find(|r| r.method == "complete")
             .unwrap();
         assert_eq!(complete.lease, Some((id, 1)));
+        // A claim records the leases it granted.
+        for r in f.log().records() {
+            let want: &[(RunId, i64)] = if r.method == "claim" { &[(id, 1)] } else { &[] };
+            assert_eq!(r.claimed, want, "{}", r.method);
+        }
     }
 
     #[tokio::test]
@@ -513,7 +655,7 @@ mod tests {
         // The dropped caller left the queue.
         assert!(gate.waiting().is_empty());
         assert!(!gate.is_blocked());
-        let mut call = pin!(f.next_due_at());
+        let mut call = pin!(f.next_due_at(None));
         assert!(futures::poll!(call.as_mut()).is_pending());
         gate.open(1);
         assert_eq!(futures::poll!(call.as_mut()), Poll::Ready(Ok(None)));
@@ -521,5 +663,45 @@ mod tests {
         assert_eq!(gate.unused_permits(), 1);
         assert_eq!(f.store_now_ms().await, Ok(1_000));
         assert_eq!(gate.unused_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_gate_lets_one_method_through_ahead_of_older_calls() {
+        let m = mem();
+        let gate = Gate::new();
+        let f = FaultyStore::with_parts(m, CallLog::new(), Some(Arc::clone(&gate)));
+        let mut older = pin!(f.store_now_ms());
+        let mut newer = pin!(f.next_due_at(None));
+        assert!(futures::poll!(older.as_mut()).is_pending());
+        assert!(futures::poll!(newer.as_mut()).is_pending());
+        assert!(!gate.open_method("renew"), "no such call waits");
+        assert_eq!(gate.unused_permits(), 0);
+        assert!(gate.open_method("next_due_at"));
+        assert!(!gate.open_method("next_due_at"), "it has a permit already");
+        assert_eq!(gate.unused_permits(), 1);
+        assert_eq!(gate.waiting(), vec!["store_now_ms", "next_due_at"]);
+        assert!(futures::poll!(older.as_mut()).is_pending());
+        assert_eq!(futures::poll!(newer.as_mut()), Poll::Ready(Ok(None)));
+        assert!(gate.is_blocked());
+        gate.open(1);
+        assert_eq!(futures::poll!(older.as_mut()), Poll::Ready(Ok(1_000)));
+        assert!(gate.waiting().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_caller_gives_its_unused_permit_to_the_next_call() {
+        let gate = Gate::new();
+        let f = FaultyStore::with_parts(mem(), CallLog::new(), Some(Arc::clone(&gate)));
+        let mut second = pin!(f.next_due_at(None));
+        {
+            let mut first = pin!(f.store_now_ms());
+            assert!(futures::poll!(first.as_mut()).is_pending());
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            gate.open(1);
+        }
+        assert_eq!(gate.waiting(), vec!["next_due_at"]);
+        assert_eq!(futures::poll!(second.as_mut()), Poll::Ready(Ok(None)));
+        assert_eq!(gate.unused_permits(), 0);
+        let _ = format!("{gate:?}");
     }
 }

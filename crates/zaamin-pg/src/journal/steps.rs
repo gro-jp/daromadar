@@ -1,9 +1,9 @@
 //! Fenced step and timer writes (spec 01 §5.1, §5.3, §10.4).
 
-use zaamin_core::state::validate_entry_transition;
+use zaamin_core::state::{require_entry, require_step_result, validate_entry_transition};
 use zaamin_core::{
     EntryKind, EntryState, JournalEntry, LeaseToken, NewEntry, RetryOutcome, StartOutcome,
-    StepFailure, TimerOutcome, WaitKind, ZaaminError,
+    StepFailure, TimerOutcome, WaitKind, ZaaminError, limits,
 };
 
 use super::common::{
@@ -65,7 +65,9 @@ pub(crate) async fn commit_entries(
     lease: &LeaseToken,
     locals: &[NewEntry],
 ) -> Result<(), TxError> {
-    fence_and_locals(tx, lease, locals).await.map(|_| ())
+    fence_and_locals(tx, lease, locals, Ok(()))
+        .await
+        .map(|_| ())
 }
 
 /// `record_step_started`: the `step_amo` start marker, unless a cancel was requested.
@@ -75,19 +77,31 @@ pub(crate) async fn record_started(
     locals: &[NewEntry],
     entry: &NewEntry,
 ) -> Result<StartOutcome, TxError> {
-    require(
-        entry.kind == EntryKind::StepAmo && entry.state == EntryState::Started,
-        entry,
-    )?;
-    let f = fence_and_locals(tx, lease, locals).await?;
+    let args = require_entry(
+        entry.kind,
+        entry.state,
+        EntryKind::StepAmo,
+        &[EntryState::Started],
+    );
+    let f = fence_and_locals(tx, lease, locals, args).await?;
     if f.cancel_requested {
         return Ok(StartOutcome::Cancelled);
+    }
+    let marker = NewEntry {
+        output: None,
+        ..entry.clone()
+    };
+    match get_entry(tx, lease.run_id, entry.seq).await? {
+        // Only the call that inserts the marker may invoke the closure (G3, codex M1 review Part 1 #3).
+        Some(existing) if marker.matches(&existing) => return Ok(StartOutcome::AlreadyStarted),
+        Some(_) => return Err(ZaaminError::JournalConflict { seq: entry.seq }.into()),
+        None => {}
     }
     let extra = EntryExtra {
         started_at_ms: Some(f.now),
         ..EntryExtra::default()
     };
-    write_step_state(tx, lease, entry, &extra, f.now).await?;
+    insert_entry(tx, lease.run_id, lease.epoch, f.now, &marker, &extra).await?;
     Ok(StartOutcome::Started)
 }
 
@@ -100,13 +114,13 @@ pub(crate) async fn record_result(
     entry: &NewEntry,
     failure: Option<StepFailure>,
 ) -> Result<(), TxError> {
-    require(
-        matches!(entry.kind, EntryKind::Step | EntryKind::StepAmo)
-            && matches!(entry.state, EntryState::Completed | EntryState::Failed)
-            && (entry.state == EntryState::Failed) == failure.is_some(),
-        entry,
-    )?;
-    let f = fence_and_locals(tx, lease, locals).await?;
+    let args = require_step_result(entry.kind, entry.state, failure.is_some()).and_then(|()| {
+        entry
+            .output
+            .as_ref()
+            .map_or(Ok(()), |out| limits::check_storable("step_output", out))
+    });
+    let f = fence_and_locals(tx, lease, locals, args).await?;
     let extra = EntryExtra {
         failure,
         ..EntryExtra::default()
@@ -124,17 +138,23 @@ pub(crate) async fn record_retry(
     retry_at_ms: i64,
     park_run: bool,
 ) -> Result<RetryOutcome, TxError> {
-    require(
-        entry.kind == EntryKind::Step && entry.state == EntryState::RetryWait,
-        entry,
-    )?;
-    let f = fence_and_locals(tx, lease, locals).await?;
+    let args = require_entry(
+        entry.kind,
+        entry.state,
+        EntryKind::Step,
+        &[EntryState::RetryWait],
+    );
+    let f = fence_and_locals(tx, lease, locals, args).await?;
     let extra = EntryExtra {
         failure: Some(last_error),
         retry_at_ms: Some(retry_at_ms),
         ..EntryExtra::default()
     };
-    write_step_state(tx, lease, entry, &extra, f.now).await?;
+    let entry = NewEntry {
+        output: None,
+        ..entry.clone()
+    };
+    write_step_state(tx, lease, &entry, &extra, f.now).await?;
     if !park_run {
         return Ok(RetryOutcome::Recorded);
     }
@@ -153,7 +173,7 @@ pub(crate) async fn mark_indeterminate(
     locals: &[NewEntry],
     seq: u32,
 ) -> Result<(), TxError> {
-    let f = fence_and_locals(tx, lease, locals).await?;
+    let f = fence_and_locals(tx, lease, locals, Ok(())).await?;
     let conflict = || TxError::from(ZaaminError::JournalConflict { seq });
     let existing = get_entry(tx, lease.run_id, seq)
         .await?
@@ -189,8 +209,9 @@ pub(crate) async fn park_timer(
     entry: &NewEntry,
     wake_at_ms: i64,
 ) -> Result<TimerOutcome, TxError> {
-    require(entry.kind == EntryKind::Timer, entry)?;
-    let f = fence_and_locals(tx, lease, locals).await?;
+    let args = require_entry(entry.kind, entry.state, EntryKind::Timer, &[])
+        .and_then(|()| limits::validate_op_name("timer_name", &entry.name));
+    let f = fence_and_locals(tx, lease, locals, args).await?;
     let run = lease.run_id;
     forbid_locks(tx, run).await?;
     let wake_at = match prior_entry(tx, run, entry).await? {
@@ -231,15 +252,6 @@ pub(crate) async fn park_timer(
     }
     park(tx, lease, WaitKind::Timer, None, Some(wake_at), f.now).await?;
     Ok(TimerOutcome::Parked)
-}
-
-/// `JournalConflict` for an entry that the method cannot write (wrong kind or state).
-fn require(ok: bool, entry: &NewEntry) -> Result<(), ZaaminError> {
-    if ok {
-        Ok(())
-    } else {
-        Err(ZaaminError::JournalConflict { seq: entry.seq })
-    }
 }
 
 #[cfg(test)]
@@ -301,14 +313,5 @@ mod tests {
         let mut other = e.clone();
         other.output = Some(json!(1));
         assert!(!same_row(&other, &extra, &stored(&e, Some(f), Some(9))));
-    }
-
-    #[test]
-    fn require_rule() {
-        assert!(require(true, &entry()).is_ok());
-        assert_eq!(
-            require(false, &entry()),
-            Err(ZaaminError::JournalConflict { seq: 2 })
-        );
     }
 }

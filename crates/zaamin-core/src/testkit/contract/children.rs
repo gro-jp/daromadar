@@ -3,12 +3,13 @@
 use serde_json::json;
 
 use super::ContractEnv;
-use super::fixture::{Fx, Must, child_entry, promise, req};
+use super::fixture::{Fx, Must, assert_err, child_entry, local, promise, req};
+use crate::error::ZaaminError;
 use crate::handles::child_idempotency_key;
 use crate::ids::{LeaseToken, RunId};
 use crate::promise::{PromiseSettlement, Rejection};
 use crate::state::{EntryKind, RunStatus};
-use crate::store::{AwaitOutcome, EnqueueRequest, ParentLink, RunFilter};
+use crate::store::{AwaitOutcome, EnqueueRequest, NewEntry, ParentLink, RunFilter};
 use crate::workflow::RunFailure;
 
 fn child_id(n: u128) -> RunId {
@@ -179,4 +180,165 @@ pub async fn child_failure_rejects_parent_promise(env: &dyn ContractEnv) {
         RunStatus::Running,
         "parent not parked: not requeued"
     );
+}
+
+/// A repeated `enqueue_child` (a retry after an ambiguous commit) answers the recorded child and inserts nothing:
+/// also when the request names neither an id nor a key, and after retention deleted the child. Locals are flushed.
+pub async fn enqueue_child_retry_returns_recorded_child(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    let (p, lp) = fx.running(json!("parent")).await;
+    // Without an id and a key, only the entry identifies the child.
+    let anonymous = || EnqueueRequest {
+        run_id: None,
+        idempotency_key: None,
+        ..child_req(p, child_id(3))
+    };
+    let entry = || NewEntry {
+        output: None,
+        ..child_entry(0, "c", child_id(3))
+    };
+    let enqueue = async |locals: Vec<NewEntry>| {
+        fx.store
+            .enqueue_child(&lp, &locals, entry(), anonymous())
+            .await
+    };
+    let first = enqueue(vec![]).await.must("first");
+    assert_eq!(fx.entry(p, 0).await.output, Some(json!(first.to_string())));
+    assert_eq!(enqueue(vec![]).await.must("retry"), first);
+    assert_eq!(fx.all_runs().await.len(), 2, "no second child");
+    // The same after the child finished and retention deleted it; only the locals are written.
+    let lc = fx.claim_only(first, 2).await.lease;
+    fx.store.complete(&lc, &[], json!(1)).await.must("complete");
+    fx.advance(1).await;
+    let cutoff = fx.now().await;
+    let deleted = fx.store.delete_terminal_before(cutoff, 10).await;
+    assert_eq!(deleted.must("retention"), 1);
+    let locals = vec![local(1, EntryKind::Random, json!(7))];
+    assert_eq!(enqueue(locals).await.must("late retry"), first);
+    assert_eq!(fx.entry(p, 1).await.output, Some(json!(7)));
+    assert_eq!(fx.all_runs().await.len(), 1, "no second child");
+    // The same with a caller-chosen id and key, which retention freed too.
+    let c = child_id(4);
+    let req = || EnqueueRequest {
+        idempotency_key: Some(child_idempotency_key(&p, "d")),
+        ..child_req(p, c)
+    };
+    for _ in 0..2 {
+        let got = fx
+            .store
+            .enqueue_child(&lp, &[], child_entry(2, "d", c), req())
+            .await
+            .must("caller-chosen id");
+        assert_eq!(got, c);
+    }
+    fx.store.cancel_run(&c, "x").await.must("cancel");
+    fx.advance(1).await;
+    let cutoff = fx.now().await;
+    let deleted = fx.store.delete_terminal_before(cutoff, 10).await;
+    assert_eq!(deleted.must("retention"), 1);
+    let before = fx.snapshot().await;
+    let again = fx
+        .store
+        .enqueue_child(&lp, &[], child_entry(2, "d", c), req())
+        .await
+        .must("late retry with an id");
+    assert_eq!(again, c);
+    // Another operation, or another child, at the recorded position is a conflict.
+    let conflict = ZaaminError::JournalConflict { seq: 2 };
+    for (entry, req) in [
+        (child_entry(2, "e", c), req()),
+        (child_entry(2, "d", child_id(5)), req()),
+        (child_entry(2, "d", c), child_req(p, child_id(5))),
+    ] {
+        assert_err(
+            fx.store.enqueue_child(&lp, &[], entry, req).await,
+            &conflict,
+            "another child",
+        );
+    }
+    assert_eq!(fx.snapshot().await, before);
+}
+
+/// The `child` entry records the id `enqueue_child` returns; an entry that names another run is refused.
+pub async fn enqueue_child_records_the_child_it_returns(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    let (p, lp) = fx.running(json!("parent")).await;
+    let before = fx.snapshot().await;
+    let wrong = child_entry(0, "c", child_id(8));
+    assert_err(
+        fx.store
+            .enqueue_child(&lp, &[], wrong, child_req(p, child_id(7)))
+            .await,
+        &ZaaminError::JournalConflict { seq: 0 },
+        "the entry names another run",
+    );
+    assert_eq!(fx.snapshot().await, before);
+    // The key already names the child: its id is returned and recorded.
+    let c = child_id(7);
+    let entry = || NewEntry {
+        output: None,
+        ..child_entry(0, "c", c)
+    };
+    let got = fx
+        .store
+        .enqueue_child(&lp, &[], entry(), child_req(p, c))
+        .await
+        .must("by id");
+    assert_eq!(got, c);
+    let by_key = EnqueueRequest {
+        run_id: None,
+        ..child_req(p, c)
+    };
+    let second = NewEntry { seq: 1, ..entry() };
+    let got = fx
+        .store
+        .enqueue_child(&lp, &[], second, by_key)
+        .await
+        .must("by key");
+    assert_eq!(got, c);
+    for seq in [0, 1] {
+        assert_eq!(fx.entry(p, seq).await.output, Some(json!(c.to_string())));
+    }
+}
+
+/// Only `enqueue_child` makes a child: `enqueue` refuses a parent link and a child's idempotency key, and writes
+/// nothing. A forged child would miss the parent's journal and its termination, and a taken key would stop the real
+/// child from being enqueued.
+pub async fn external_child_links_rejected(env: &dyn ContractEnv) {
+    let fx = Fx::new(env);
+    let (p, lp) = fx.running(json!("parent")).await;
+    let c = child_id(1);
+    let before = fx.snapshot().await;
+    let linked = EnqueueRequest {
+        idempotency_key: None,
+        ..child_req(p, c)
+    };
+    assert_err(
+        fx.store.enqueue(linked).await,
+        &ZaaminError::InvalidName { what: "parent" },
+        "a parent link",
+    );
+    for key in [child_idempotency_key(&p, "c"), "child:".to_owned()] {
+        let keyed = EnqueueRequest {
+            idempotency_key: Some(key),
+            ..req(json!({"child": "c"}))
+        };
+        assert_err(
+            fx.store.enqueue(keyed).await,
+            &ZaaminError::ReservedName,
+            "a child's key",
+        );
+    }
+    assert_eq!(fx.snapshot().await, before);
+    // Keys that merely look similar are the caller's, and the engine's own path is unchanged.
+    let similar = EnqueueRequest {
+        idempotency_key: Some("children".to_owned()),
+        ..req(json!(1))
+    };
+    fx.store.enqueue(similar).await.must("another key");
+    fx.store
+        .enqueue_child(&lp, &[], child_entry(0, "c", c), child_req(p, c))
+        .await
+        .must("enqueue_child");
+    assert_eq!(fx.run(c).await.parent_run_id, Some(p));
 }

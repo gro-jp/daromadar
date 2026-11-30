@@ -13,8 +13,8 @@ use zaamin_core::{
 };
 
 use super::common::{
-    EntryExtra, fence, insert_entry, insert_locals, lock_keys, lock_runs, park, prior_entry,
-    requeue_if_parked, update_entry,
+    EntryExtra, fence, fence_then, insert_entry, insert_locals, lock_keys, lock_runs, park,
+    prior_entry, requeue_if_parked, update_entry,
 };
 use super::promises::expect_kind;
 use crate::error::TxError;
@@ -104,6 +104,18 @@ pub(crate) async fn release_key(
     Ok(d)
 }
 
+/// Ends a call with refused arguments before any other lock is taken: the fence first, then the refusal.
+async fn refuse(
+    tx: &mut Tx,
+    lease: &LeaseToken,
+    args: Result<(), ZaaminError>,
+) -> Result<(), TxError> {
+    if args.is_err() {
+        fence_then(tx, lease, args).await?;
+    }
+    Ok(())
+}
+
 /// Fenced `lock_acquire`.
 pub(crate) async fn acquire(
     tx: &mut Tx,
@@ -112,8 +124,11 @@ pub(crate) async fn acquire(
     entry: &NewEntry,
     key: &str,
 ) -> Result<LockOutcome, TxError> {
-    expect_kind(entry, EntryKind::LockAcquire)?;
+    let args = expect_kind(entry, EntryKind::LockAcquire)
+        .and_then(|()| zaamin_core::limits::validate_lock_key(key));
     let run = lease.run_id;
+    // An invalid key never reaches a statement (the server refuses U+0000), and the fence still comes first.
+    refuse(tx, lease, args).await?;
     lock_keys(tx, &BTreeSet::from([key.to_owned()])).await?;
     let f = fence(tx, lease).await?;
     insert_locals(tx, run, lease.epoch, f.now, locals).await?;
@@ -204,8 +219,10 @@ pub(crate) async fn release(
     entry: &NewEntry,
     key: &str,
 ) -> Result<(), TxError> {
-    expect_kind(entry, EntryKind::LockRelease)?;
+    let args = expect_kind(entry, EntryKind::LockRelease)
+        .and_then(|()| zaamin_core::limits::validate_lock_key(key));
     let run = lease.run_id;
+    refuse(tx, lease, args).await?;
     lock_keys(tx, &BTreeSet::from([key.to_owned()])).await?;
     // The waiter set of `key` cannot change while its advisory lock is held, so this read stays valid.
     let waiter = first_waiter(tx, key, Some(run)).await?;

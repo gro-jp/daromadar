@@ -1,10 +1,12 @@
 //! Terminal transitions and `cancel_run` (spec 01 §7.1 finalize list, §10.7).
 //!
 //! A terminal transition touches lock keys (hand-off), other runs (waiters that receive a key, the parent whose
-//! `child:{name}` promise settles, children that get a cancel request) and, for blocked children with
-//! `cancel_with_parent`, finalizes those children in the same transaction. Everything involved is first read
-//! without locks into a [`Plan`]; then the advisory locks of all keys are taken in hash order, then all run rows in
-//! `run_id` order (spec 01 §10.2); then the plan is read again and a difference restarts the transaction.
+//! `child:{name}` promise settles, running children that get a cancel request) and finalizes its queued, waiting
+//! and blocked `cancel_with_parent` children (and theirs) in the same transaction. Everything involved is first read
+//! without locks into a [`Plan`]; then the advisory locks of all its keys are taken in hash order and the plan is read
+//! again, now with waiters that cannot change; then all its run rows are locked in `run_id` order (spec 01 §10.2) and
+//! the plan is read once more. A key that came or went before the first locks, or any difference after the second,
+//! restarts the transaction.
 
 use std::collections::BTreeSet;
 
@@ -15,7 +17,7 @@ use zaamin_core::{
     ZaaminError, child_settlement,
 };
 
-use super::common::{fence, insert_locals, lock_keys, lock_runs, store_now};
+use super::common::{fence, fence_then, insert_locals, lock_keys, lock_runs, store_now};
 use super::locks::release_key;
 use super::promises::{BY_CHILD, BY_TERMINAL, settle};
 use crate::error::TxError;
@@ -58,7 +60,7 @@ impl Terminal {
 /// Everything a terminal transition of `finalize[0]` touches.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Plan {
-    /// Runs finalized by this transaction: the root, then blocked `cancel_with_parent` descendants.
+    /// Runs finalized by this transaction: the root, then its non-running `cancel_with_parent` descendants.
     pub(crate) finalize: Vec<RunId>,
     /// Keys held or waited for by those runs.
     pub(crate) keys: BTreeSet<String>,
@@ -120,9 +122,9 @@ pub(crate) async fn plan(tx: &mut Tx, root: RunId) -> Result<Plan, TxError> {
             let id = RunId(c.try_get("run_id")?);
             let st = RunStatus::parse(&c.try_get::<String, _>("status")?)?;
             p.rows.insert(id);
-            if matches!(st, RunStatus::VersionMissing | RunStatus::Nondeterministic)
-                && !p.finalize.contains(&id)
-            {
+            // Only a running child can still observe a cancel request; any other is finalized here, so that its
+            // waiter rows go in this transaction (a requeued child would keep them and receive keys).
+            if st != RunStatus::Running && !p.finalize.contains(&id) {
                 p.finalize.push(id);
                 queue.push(id);
             }
@@ -131,10 +133,33 @@ pub(crate) async fn plan(tx: &mut Tx, root: RunId) -> Result<Plan, TxError> {
     Ok(p)
 }
 
-/// Takes the locks of `p` in canonical order and returns the status of each locked row.
-async fn lock_plan(tx: &mut Tx, p: &Plan) -> Result<Vec<(RunId, RunStatus)>, TxError> {
-    lock_keys(tx, &p.keys).await?;
-    lock_runs(tx, &p.rows).await
+/// The plan of finalizing `root` with its locks taken in canonical order, and the status of each locked row. The
+/// caller reads the plan again ([`unchanged`]) before it applies it.
+///
+/// Waiters of a held key come and go all the time under contention, and each of them is a row of the plan. They are
+/// read under the keys' advisory locks, so they do not restart the transaction: without that second read a holder
+/// of contended keys could use up every retry.
+async fn locked_plan(tx: &mut Tx, root: RunId) -> Result<(Plan, Vec<(RunId, RunStatus)>), TxError> {
+    let mut p = plan(tx, root).await?;
+    if !p.keys.is_empty() {
+        lock_keys(tx, &p.keys).await?;
+        let keys = std::mem::take(&mut p.keys);
+        p = plan(tx, root).await?;
+        if p.keys != keys {
+            return Err(TxError::Restart);
+        }
+    }
+    let locked = lock_runs(tx, &p.rows).await?;
+    Ok((p, locked))
+}
+
+/// Restarts the transaction unless the plan of `root` is still `p` (all locks held).
+async fn unchanged(tx: &mut Tx, root: RunId, p: &Plan) -> Result<(), TxError> {
+    if plan(tx, root).await? == *p {
+        Ok(())
+    } else {
+        Err(TxError::Restart)
+    }
 }
 
 /// Applies the finalize list to every run of `p` (all locks held). `root_cancel_reason` is set for a root that is
@@ -246,15 +271,12 @@ async fn finalize_one(
         )
         .await?;
     }
-    // Cancel request for `cancel_with_parent` children; queued/waiting ones are requeued so a worker finalizes
-    // them (spec 01 §9.2 execute step 2). Blocked children are in the plan and finalized by the caller.
+    // Cancel request for running `cancel_with_parent` children (seen at renewal or their next parking
+    // transition, spec 01 §5.6). The other non-terminal ones are in the plan and finalized by the caller.
     let children: Vec<uuid::Uuid> = sqlx::query_scalar(
         "UPDATE zaamin.runs SET cancel_requested_at_ms = COALESCE(cancel_requested_at_ms, $2), \
-         cancel_reason = COALESCE(cancel_reason, $3), \
-         status = CASE WHEN status = 'running' THEN 'running' ELSE 'queued' END, \
-         wait_kind = NULL, wait_ref = NULL, \
-         next_wake_at_ms = CASE WHEN status = 'running' THEN next_wake_at_ms ELSE $2 END, updated_at_ms = $2 \
-         WHERE parent_run_id = $1 AND cancel_with_parent AND status IN ('queued','waiting','running') \
+         cancel_reason = COALESCE(cancel_reason, $3), updated_at_ms = $2 \
+         WHERE parent_run_id = $1 AND cancel_with_parent AND status = 'running' \
          RETURNING run_id",
     )
     .bind(run.0)
@@ -268,22 +290,53 @@ async fn finalize_one(
     Ok(())
 }
 
-/// Fenced `complete` / `fail` / `finish_cancelled`.
+/// Fenced `complete` / `fail` / `finish_cancelled`. A `complete` output is checked against `payload_max` after the
+/// fence.
 pub(crate) async fn finish(
     tx: &mut Tx,
     lease: &LeaseToken,
     locals: &[NewEntry],
     t: &Terminal,
+    payload_max: u32,
 ) -> Result<(), TxError> {
+    let args = match t {
+        Terminal::Completed(out) => zaamin_core::limits::check_payload("output", out, payload_max),
+        Terminal::Failed(_) | Terminal::Cancelled => Ok(()),
+    };
     let root = lease.run_id;
-    let p = plan(tx, root).await?;
-    lock_plan(tx, &p).await?;
-    let f = fence(tx, lease).await?;
-    if plan(tx, root).await? != p {
-        return Err(TxError::Restart);
-    }
+    let (p, _) = locked_plan(tx, root).await?;
+    let f = fence_then(tx, lease, args).await?;
+    unchanged(tx, root, &p).await?;
     insert_locals(tx, root, lease.epoch, f.now, locals).await?;
     apply(tx, &p, t, None, f.now).await
+}
+
+/// Fenced `block` (spec 01 §5.6, §10.7): `nondeterministic` with `block_detail`, keeping the locks. Under the
+/// cancellation fence the run is finalized `cancelled` instead, so the plan's locks are taken first.
+pub(crate) async fn block(
+    tx: &mut Tx,
+    lease: &LeaseToken,
+    reason: &zaamin_core::BlockReason,
+) -> Result<(), TxError> {
+    let root = lease.run_id;
+    let (p, _) = locked_plan(tx, root).await?;
+    let f = fence(tx, lease).await?;
+    if f.cancel_requested {
+        unchanged(tx, root, &p).await?;
+        return apply(tx, &p, &Terminal::Cancelled, None, f.now).await;
+    }
+    let detail = rows::to_json("block_detail", reason)?;
+    sqlx::query(
+        "UPDATE zaamin.runs SET status = 'nondeterministic', block_detail = $2, wait_kind = NULL, wait_ref = NULL, \
+         next_wake_at_ms = NULL, lease_worker_id = NULL, lease_expires_at_ms = NULL, updated_at_ms = $3 \
+         WHERE run_id = $1",
+    )
+    .bind(root.0)
+    .bind(detail)
+    .bind(f.now)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
 }
 
 /// `cancel_run` (spec 01 §10.7).
@@ -322,17 +375,14 @@ pub(crate) async fn cancel(
         tx.notify(Some(run)).await?;
         return Ok(CancelOutcome::Requested);
     }
-    let p = plan(tx, run).await?;
-    let locked = lock_plan(tx, &p).await?;
+    let (p, locked) = locked_plan(tx, run).await?;
     match locked.iter().find(|(r, _)| *r == run).map(|(_, s)| *s) {
         None => return Err(ZaaminError::RunNotFound { run_id: run }.into()),
         Some(s) if s.is_terminal() => return Ok(CancelOutcome::AlreadyTerminal(s)),
         Some(RunStatus::Running) => return Err(TxError::Restart),
         Some(_) => {}
     }
-    if plan(tx, run).await? != p {
-        return Err(TxError::Restart);
-    }
+    unchanged(tx, run, &p).await?;
     let now = store_now(tx).await?;
     apply(tx, &p, &Terminal::Cancelled, Some(reason), now).await?;
     Ok(CancelOutcome::Finalized)

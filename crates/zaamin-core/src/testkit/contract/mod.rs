@@ -50,6 +50,9 @@ pub trait ContractEnv: Send + Sync {
     async fn now_ms(&self) -> i64;
     /// Moves the store clock forward (PostgreSQL: updates `zaamin_test.fake_clock`).
     async fn advance_ms(&self, ms: u64);
+    /// A store of the same environment (its clock and id generator) with the payload limit `max_bytes`. A case that
+    /// uses it uses only it: whether it shares its tables with [`ContractEnv::store`] is up to the environment.
+    fn store_with_payload_max(&self, max_bytes: u32) -> Arc<dyn JournalStore>;
     /// The wake signal the worker scenarios subscribe to. Its `wait` must block up to `max_wait_ms` (the
     /// worker loop of `graceful_shutdown_releases_leases` waits on it). The default is an unconnected in-memory
     /// signal without a sleeper, whose `wait` returns at once; override it.
@@ -100,19 +103,21 @@ pub mod cases {
         expired_lease_fail_rejected, expired_lease_finish_cancelled_rejected,
         expired_lease_load_journal_rejected, expired_lease_lock_acquire_rejected,
         expired_lease_lock_release_rejected, expired_lease_mark_indeterminate_rejected,
-        expired_lease_park_timer_rejected, expired_lease_promise_await_rejected,
-        expired_lease_promise_create_rejected, expired_lease_promise_peek_rejected,
-        expired_lease_record_step_result_rejected, expired_lease_record_step_retry_rejected,
-        expired_lease_record_step_started_rejected, expired_lease_release_lease_rejected,
-        expired_lease_renew_rejected, same_worker_id_old_epoch_rejected,
-        zombie_block_rejected_after_reclaim, zombie_commit_entries_rejected_after_reclaim,
-        zombie_complete_rejected_after_reclaim, zombie_enqueue_child_rejected_after_reclaim,
-        zombie_fail_rejected_after_reclaim, zombie_finish_cancelled_rejected_after_reclaim,
-        zombie_load_journal_rejected_after_reclaim, zombie_lock_acquire_rejected_after_reclaim,
-        zombie_lock_release_rejected_after_reclaim,
-        zombie_mark_indeterminate_rejected_after_reclaim, zombie_park_timer_rejected_after_reclaim,
-        zombie_promise_await_rejected_after_reclaim, zombie_promise_create_rejected_after_reclaim,
-        zombie_promise_peek_rejected_after_reclaim,
+        expired_lease_park_rejected_without_locks, expired_lease_park_timer_rejected,
+        expired_lease_promise_await_rejected, expired_lease_promise_create_rejected,
+        expired_lease_promise_peek_rejected, expired_lease_record_step_result_rejected,
+        expired_lease_record_step_retry_rejected, expired_lease_record_step_started_rejected,
+        expired_lease_release_lease_rejected, expired_lease_renew_rejected,
+        fenced_calls_succeed_under_a_valid_lease, invalid_arguments_rejected_identically,
+        lease_token_not_reused_after_retention, same_worker_id_old_epoch_rejected,
+        stale_lease_fenced_before_argument_checks, zombie_block_rejected_after_reclaim,
+        zombie_commit_entries_rejected_after_reclaim, zombie_complete_rejected_after_reclaim,
+        zombie_enqueue_child_rejected_after_reclaim, zombie_fail_rejected_after_reclaim,
+        zombie_finish_cancelled_rejected_after_reclaim, zombie_load_journal_rejected_after_reclaim,
+        zombie_lock_acquire_rejected_after_reclaim, zombie_lock_release_rejected_after_reclaim,
+        zombie_mark_indeterminate_rejected_after_reclaim, zombie_park_rejected_without_locks,
+        zombie_park_timer_rejected_after_reclaim, zombie_promise_await_rejected_after_reclaim,
+        zombie_promise_create_rejected_after_reclaim, zombie_promise_peek_rejected_after_reclaim,
         zombie_record_step_result_rejected_after_reclaim,
         zombie_record_step_retry_rejected_after_reclaim,
         zombie_record_step_started_rejected_after_reclaim,
@@ -162,12 +167,15 @@ macro_rules! assert_journal_contract {
             enqueue_with_caller_run_id_idempotent, enqueue_caller_run_id_conflict,
             enqueue_caller_run_id_and_key_name_different_runs_conflict,
             enqueue_caller_run_id_with_key_already_used_conflict, enqueue_caller_run_id_concurrent_one_row,
-            enqueue_nil_run_id_rejected, enqueue_not_before_not_claimable_early, payload_too_large_rejected,
-            nul_in_payload_handled_identically,
+            enqueue_nil_run_id_rejected, generated_run_id_collision_draws_fresh_id,
+            enqueue_not_before_not_claimable_early, payload_too_large_rejected,
+            nul_in_payload_handled_identically, deep_payloads_rejected_identically,
+            numbers_normalized_identically, failure_codes_sanitized_identically,
+            payload_limit_applied_identically, reserved_tick_keys_rejected,
             // claim / lease
             claim_increments_epoch, claim_respects_registered_keys, concurrent_claims_disjoint,
             claim_order_priority_then_due, expired_lease_reclaimed_counts_reclaim, renew_extends_lease,
-            renew_reports_cancel, release_lease_requeues, expire_worker_leases_makes_claimable,
+            renew_reports_cancel, huge_lease_ms_saturates, release_lease_requeues, expire_worker_leases_makes_claimable,
             starvation_old_due_run_claimed_within_n_passes,
             // fencing / zombie
             zombie_renew_rejected_after_reclaim, expired_lease_renew_rejected,
@@ -189,19 +197,24 @@ macro_rules! assert_journal_contract {
             zombie_fail_rejected_after_reclaim, expired_lease_fail_rejected,
             zombie_finish_cancelled_rejected_after_reclaim, expired_lease_finish_cancelled_rejected,
             zombie_block_rejected_after_reclaim, expired_lease_block_rejected,
-            same_worker_id_old_epoch_rejected,
+            same_worker_id_old_epoch_rejected, lease_token_not_reused_after_retention,
+            stale_lease_fenced_before_argument_checks, invalid_arguments_rejected_identically,
+            zombie_park_rejected_without_locks, expired_lease_park_rejected_without_locks,
+            fenced_calls_succeed_under_a_valid_lease,
             // steps and journaled values
             step_result_replayed_not_rerun, step_terminal_failure_replayed,
             retry_wait_parks_and_wakes_at_retry_at, retry_attempt_counter_persists,
             locals_flushed_atomically_with_write, journal_conflict_on_different_entry,
-            identical_reinsert_idempotent, journaled_values_replay_identically,
+            identical_reinsert_idempotent, journaled_values_replay_identically, step_failure_retry_must_match,
             // at-most-once
             amo_marker_then_result, amo_marker_without_result_becomes_indeterminate,
             amo_marker_requires_valid_lease, amo_started_marked_indeterminate_on_cancel,
+            amo_second_start_never_invokes,
             // promises
             resolve_before_create, resolve_before_await, resolve_while_parked_wakes,
             resolve_while_running_does_not_requeue, reject_wins_over_later_resolve, identical_resolve_duplicate,
             different_resolve_conflict, await_returns_settled_immediately, deadline_shrinks_only,
+            promise_create_reports_effective_deadline, promise_create_retry_returns_recorded,
             await_after_deadline_times_out, resolve_after_deadline_unswept_gets_timed_out,
             sweep_times_out_and_wakes, deadline_race_resolve_first, deadline_race_sweep_first,
             resolve_unknown_run_not_found, resolve_terminal_run_rejected, pending_promises_cancelled_on_terminal,
@@ -220,20 +233,26 @@ macro_rules! assert_journal_contract {
             cancel_then_timer_park_returns_cancelled, cancel_then_lock_contended_returns_cancelled_no_waiter,
             cancel_then_retry_park_returns_cancelled, park_then_cancel_finalizes_directly,
             cancel_then_amo_start_not_started, complete_after_cancel_request_completes,
+            parent_terminal_child_lock_waiter_removed, cancel_then_block_finalizes_cancelled,
+            cancel_requested_run_claimed_whatever_its_version,
             // versions
             unregistered_due_run_marked_version_missing, version_missing_not_replayed,
             requeue_version_missing_on_register, requeue_blocked_nondeterministic,
+            version_served_by_live_worker_not_marked_missing, workflow_version_above_i32_max_rejected,
             // children
             enqueue_child_idempotent_on_replay, child_completion_settles_parent_promise,
-            child_failure_rejects_parent_promise,
+            child_failure_rejects_parent_promise, enqueue_child_retry_returns_recorded_child,
+            enqueue_child_records_the_child_it_returns, external_child_links_rejected,
             // cron
             upsert_same_name_returns_same_id, set_enabled_false_stops_ticks, tick_materialized_once,
             concurrent_materializers_one_run_per_tick, misfire_skip_within_grace, misfire_skip_beyond_grace,
             misfire_skip_beyond_grace_keeps_last_tick_ms, misfire_run_once, misfire_run_all_capped,
             disabled_schedule_not_fired, unregistered_workflow_tick_left_due,
             left_due_schedules_do_not_starve_registered, dst_gap_and_overlap,
+            schedule_input_payload_limit, schedule_changes_publish_a_hint,
             // maintenance
             retention_deletes_only_old_terminal, retention_detaches_children, next_due_at_reports_min,
+            next_due_at_includes_schedules,
             // worker scenarios
             replay_after_crash_between_steps, determinism_violation_by_name, determinism_violation_by_input_hash,
             determinism_violation_by_kind, trailing_entries_violation, at_most_once_crash_after_effect_indeterminate,
@@ -243,6 +262,9 @@ macro_rules! assert_journal_contract {
             amo_cancel_during_closure_records_result, amo_cancel_then_crash_finalizes_indeterminate,
             cancel_between_renewal_and_park_finalizes, graceful_shutdown_releases_leases,
             nul_outputs_fail_cleanly, store_refused_output_fails_run,
+            cancel_of_unregistered_version_finalized_by_worker, version_missing_requeued_by_running_worker,
+            step_numbers_replay_identically, undecodable_step_output_is_a_step_failure,
+            journal_hole_blocks_before_running_code, determinism_checked_before_lock_misuse,
         );
     };
 }
