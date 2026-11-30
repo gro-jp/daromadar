@@ -2073,10 +2073,13 @@ Integration tier:
       alone also covers unrelated configuration and permission errors.
     - The T-2/T-3 regression test has a milestone (M0, before M1). The clippy fixture also covers the `elapsed`
       reads that spec 00 §5 now disallows.
-51. Branch and tag protection (owner request 2026-11-30, "protect main branch on github"). The `main` ruleset also
-    requires linear history and the six CI checks on a head that is up to date with `main`, so a pull request with
-    red or stale CI cannot be merged (§4). A tag ruleset blocks deleting or moving `v*` tags, so a published version
-    always points at the commit it was built from; the release workflow only ever creates tags (§8.2).
+51. Branch and tag protection. The owner asked on 2026-11-30: "protect main branch on github". The `main` ruleset
+    therefore also requires linear history and the six CI checks on a head that is up to date with `main`, so a pull
+    request with red or stale CI cannot be merged (§4). The tag ruleset was not part of that request: the agent added
+    it, and this entry first recorded it as the owner's request by mistake. Asked afterwards, the owner answered
+    "Keep it (Recommended)" (2026-11-30). It blocks deleting or moving `v*` tags, with no bypass, so a published
+    version always points at the commit it was built from; the release workflow only ever creates tags (§8.2).
+    Deleting a bad tag means disabling the ruleset in the repository settings first.
 52. The fast-tier budget is robust to machine load (§5.2, 2026-11-30). nextest runs each test in its own process,
     and its JUnit time includes process start-up. On the Intel Mac dev machine, under heavy unrelated load (load
     average 50–250 on 16 threads), trivial tests measured 100–425 ms although each takes under 75 ms alone. So the
