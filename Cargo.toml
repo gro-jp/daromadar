@@ -205,5 +205,8 @@ opt-level = 2                    # slow-tier recall matrix (spec 02 §22); "*" a
 [profile.dev.package.nuqta-hnsw]
 opt-level = 2
 
+[profile.dev.package.xtask]
+opt-level = 1                    # the fast tier's 100 ms per test (spec 11 §5.2); measured in spec 00's decisions
+
 [profile.release]
 lto = "thin"
