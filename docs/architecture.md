@@ -1,7 +1,7 @@
 # Architecture
 
-> **Status: pre-alpha.** The specification suite is complete and reviewed. Implementation starts with milestone M0
-> (scaffold) and M1 (the zaamin engine), followed by M2, the first end-to-end slice. Nothing described here is
+> **Status: pre-alpha.** The specification suite is complete and reviewed. Milestones M0 (scaffold) and M1 (the zaamin
+> engine, a Rust library) are done; M2, the first end-to-end slice, is next. The agent described here is not
 > installable or runnable yet. Every command on this page is the planned interface from
 > [spec 09](../specs/09-CONSOLE-CLI-AND-API.md) and is marked with the milestone that is planned to deliver it.
 

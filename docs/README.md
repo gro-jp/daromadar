@@ -3,10 +3,10 @@
 This page is the map of the documentation. It tells you where to start for what you want to do, and lists every
 document in the repository with one line on what it covers.
 
-> **Status: pre-alpha.** The specification suite is complete and reviewed. Implementation starts with milestone M0
-> (workspace scaffold) and M1 (the `zaamin` engine), followed by M2, the first end-to-end slice. Nothing is
-> installable or runnable yet. Every command shown in these documents is the planned interface and is labelled with
-> the milestone in which it becomes available.
+> **Status: pre-alpha.** The specification suite is complete and reviewed. Milestones M0 (workspace scaffold) and M1
+> (the `zaamin` engine, a Rust library: [zaamin chapter](developer-guide/zaamin.md)) are done; M2, the first end-to-end
+> slice, is next. The agent itself is not installable or runnable yet. Every `daromadar` command shown in these
+> documents is the planned interface and is labelled with the milestone in which it becomes available.
 
 ## Start here
 
@@ -85,6 +85,7 @@ a contributor can follow the reasoning without the chat.
 | [review/consult/round1-context.md](review/consult/round1-context.md) | the context file of verified facts given to both reviewers |
 | [review/consult/round1-codex.md](review/consult/round1-codex.md) | first independent review |
 | [review/consult/round1-agy.md](review/consult/round1-agy.md) | second independent review |
+| review/consult/ `round2-*`, `m0-*`, `m1-*` | the question and both answers of the later rounds: the rewritten specs, the M0 scaffold and the M1 engine |
 
 Specs cite this material as `[research: <track> <id>]` and `[consult: <reviewer> Q<n>]`; the citation conventions
 are in [§2.6 of the review record](review/REVIEW-2026-11-29.md#26-citation-conventions-in-this-file).

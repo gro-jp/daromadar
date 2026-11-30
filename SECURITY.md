@@ -6,14 +6,13 @@ what to expect afterwards.
 
 ## Supported versions
 
-daromadar is **pre-alpha**. No version has been released, and nothing is installable yet.
+daromadar is **pre-alpha**. The releases so far (v0.0.x) hold two programs that only print their version and, from M1
+on, the zaamin engine as a Rust library; the agent itself does not exist yet.
 
 | Version | Supported |
 |---|---|
 | `main` branch | yes |
-| anything else | no releases exist yet |
-
-When releases exist, this table will list which ones receive security fixes.
+| releases v0.0.x | no: they are snapshots of `main`; a fix is in the next one |
 
 ## How to report a vulnerability
 

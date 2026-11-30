@@ -1515,9 +1515,9 @@ cli = "github-actions"
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M1"]
-result = ""
+result = "2026-11-30, from the GitHub Actions record of M0's merge to main (release run 46282724960, 2026-11-29): job `build (aarch64-unknown-linux-gnu)` ran on runner label `ubuntu-24.04-arm` and succeeded; job `build (x86_64-apple-darwin)` ran on `macos-26` (arm64, cross build) and succeeded. Both parts confirmed."
 
 # ==== group Z ===================================================================================================
 
@@ -1556,9 +1556,9 @@ method = "Settle against the pinned version (spec 00, marker near line 1193)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M1"]
-result = ""
+result = "2026-11-30, sqlx-core 0.9.1 source: `Migrator` has `dangerous_set_table_name` (schema-qualified names allowed), so a per-schema table is possible; its table layout (`version, description, installed_on, success, checksum, execution_time`) and its lock (`pg_advisory_lock` keyed by the database name) differ from the `<schema>._migrations` layout and per-schema lock key of spec 01 §10.1 and spec 13 §3.4, so zaamin-pg runs its own migrator (crates/zaamin-pg/src/migrate.rs) and the sqlx `migrate` feature stays off."
 
 [[probe]]
 id = "PZ-00-4"
@@ -1634,9 +1634,9 @@ method = "Settle against the pinned version (spec 01, marker near line 1278)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M1"]
-result = ""
+result = "2026-11-30, sqlx-postgres 0.9.1 source and the zaamin-pg integration tier: `PgListener::{connect, connect_with, listen, recv, try_recv, eager_reconnect}` exist; `try_recv` returns `Ok(None)` when the connection was lost. zaamin-pg sets `eager_reconnect(false)`, reconnects itself and then reports `WakeEvent::Gap` (tests pg::wake::listener_restart_reports_gap_then_resumes, pg::worker::listen_drop_reconnects_rescans_and_loses_no_wake pass on PostgreSQL 18.7)."
 
 [[probe]]
 id = "PZ-01-2"
@@ -1647,9 +1647,9 @@ method = "Settle against the pinned version (spec 01, marker near line 1306)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30, integration tier on PostgreSQL 18.7 (dev machine): contract case `enqueue_caller_run_id_concurrent_one_row` and pg::store::enqueue_caller_run_id_concurrent_one_row pass: concurrent starts with one caller-chosen id give one row, one `Created` and one `Existing` (`ON CONFLICT DO NOTHING` waits for the uncommitted insert, the next SELECT sees it). CI re-runs it on PostgreSQL 16 and 18."
 
 [[probe]]
 id = "PZ-01-3"
@@ -1673,9 +1673,9 @@ method = "Settle against the pinned version (spec 01, marker near line 1348)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M1"]
-result = ""
+result = "2026-11-30, croner 5.0.1 source with features `std`,`jiff`: `CronParser::builder().seconds(Seconds::Optional).build().parse(expr)` accepts 5 fields or 6 with a leading seconds field (years disabled); `Cron::find_next_occurrence(&T, inclusive)` over `jiff::civil::DateTime`/`Zoned`. croner's own zoned search fires both halves of an autumn overlap for interval patterns and handles gaps differently, so zaamin_core::cron matches on the wall clock and maps through jiff with zaamin's rule (gap → first instant after the gap, overlap → first occurrence); pinned by cron::tests::probe_croner_native_behaviour, dst_gap_new_york_2026_03_08 and dst_overlap_new_york_2026_11_01."
 
 [[probe]]
 id = "PZ-01-5"
@@ -1686,9 +1686,9 @@ method = "Settle against the pinned version (spec 01, marker near line 1353)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M1"]
-result = ""
+result = "2026-11-30, croner 5.0.1 source: `Cron::find_previous_occurrence(&T, inclusive)` exists (backward search); `CronExpr::latest_at_or_before` uses it, so the doubling-window fallback of spec 01 §12 is not needed."
 
 [[probe]]
 id = "PZ-02-1"
@@ -2752,9 +2752,9 @@ method = "Settle against the pinned version (spec 13, marker near line 159)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30, zaamin-pg integration tier on PostgreSQL 18.7: `sqlx::raw_sql` executes the multi-statement `0001_init.sql` inside an open transaction (`conn.begin()` … `tx.commit()`, crates/zaamin-pg/src/migrate.rs), and a failing file rolls back as a whole (pg::migrate tests). No statement marker is needed."
 
 [[probe]]
 id = "PZ-13-2"

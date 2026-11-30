@@ -14,7 +14,7 @@
 # `cargo xtask invariants` fails on a SEC id missing here, a row spec 14 does not define, a duplicate id,
 # or a milestone that differs from spec 11 §10.2.
 
-closed = ["M0"]
+closed = ["M0", "M1"]
 
 # ---- LEAK ----
 

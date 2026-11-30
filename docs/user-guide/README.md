@@ -3,7 +3,7 @@
 This guide is for people who want to run daromadar on their own computer. You do not need to write code, but in v1
 you need to be comfortable with a terminal, installing developer tools and editing short text configuration files.
 
-> **Status: pre-alpha. Nothing is installable or runnable yet.** This page is the table of contents written ahead of
+> **Status: pre-alpha. The agent is not installable or runnable yet.** This page is the table of contents written ahead of
 > the code, so you can see the whole planned experience. Each chapter is written when the milestone that ships its
 > feature closes. Every command below is the planned interface from
 > [spec 09](../../specs/09-CONSOLE-CLI-AND-API.md) and is labelled with that milestone. Milestones are defined in

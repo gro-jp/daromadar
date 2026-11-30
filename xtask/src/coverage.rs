@@ -856,11 +856,11 @@ mod tests {
 
     #[test]
     fn active_crate_without_lines_fails_and_skeletons_never_fail() {
-        let rows = evaluate_fast(&sums(&lcov_record("crates/zaamin-core/src/lib.rs", 100, 0)));
+        let rows = evaluate_fast(&sums(&lcov_record("crates/nuqta-core/src/lib.rs", 100, 0)));
         let types = rows.iter().find(|r| r.name == "daromadar-types").unwrap();
         assert_eq!(types.verdict, Verdict::NoData);
-        let zaamin = rows.iter().find(|r| r.name == "zaamin-core").unwrap();
-        assert_eq!(zaamin.verdict, Verdict::Inactive);
+        let skeleton = rows.iter().find(|r| r.name == "nuqta-core").unwrap();
+        assert_eq!(skeleton.verdict, Verdict::Inactive);
         assert_eq!(rows.len(), 22);
         let rendered = render_fast(&rows);
         assert!(
@@ -871,7 +871,7 @@ mod tests {
         assert!(
             rendered
                 .iter()
-                .any(|l| l.contains("zaamin-core") && l.contains("skeleton"))
+                .any(|l| l.contains("nuqta-core") && l.contains("skeleton"))
         );
     }
 
@@ -882,7 +882,8 @@ mod tests {
         let good = dir.join("good.lcov");
         std::fs::write(
             &good,
-            lcov_record("crates/daromadar-types/src/lib.rs", 100, 95),
+            lcov_record("crates/daromadar-types/src/lib.rs", 100, 95)
+                + &lcov_record("crates/zaamin-core/src/lib.rs", 100, 96),
         )
         .unwrap();
         let mut exec = FakeExec::new();
@@ -891,7 +892,8 @@ mod tests {
         let bad = dir.join("bad.lcov");
         std::fs::write(
             &bad,
-            lcov_record("crates/daromadar-types/src/lib.rs", 100, 94),
+            lcov_record("crates/daromadar-types/src/lib.rs", 100, 94)
+                + &lcov_record("crates/zaamin-core/src/lib.rs", 100, 96),
         )
         .unwrap();
         let err = fast(&mut exec, root, Some(&bad)).unwrap_err();
@@ -1142,25 +1144,27 @@ mod tests {
         let file = dir.join(ratchet::RATCHET_FILE);
         std::fs::write(
             &file,
-            "# header\n[floors]\n\"zaamin-pg\" = { lines = 91.3, commit = \"c\", date = \"d\" }\n",
+            "# header\n[floors]\n\"nuqta-pg\" = { lines = 91.3, commit = \"c\", date = \"d\" }\n\
+             \"zaamin-pg\" = { lines = 90.0, commit = \"c\", date = \"d\" }\n",
         )
         .unwrap();
         let mut exec = FakeExec::new();
         exec.reply(0, "abc1234\n", "");
-        ratchet_command(&mut exec, &dir, None, Some("zaamin-pg=88.0"), Some("flaky")).unwrap();
+        ratchet_command(&mut exec, &dir, None, Some("nuqta-pg=88.0"), Some("flaky")).unwrap();
         let floors = ratchet::parse_floors(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(floors["zaamin-pg"].tenths, 880);
-        assert_eq!(floors["zaamin-pg"].commit, "abc1234");
-        assert_eq!(floors["zaamin-pg"].reason.as_deref(), Some("flaky"));
+        assert_eq!(floors["nuqta-pg"].tenths, 880);
+        assert_eq!(floors["nuqta-pg"].commit, "abc1234");
+        assert_eq!(floors["nuqta-pg"].reason.as_deref(), Some("flaky"));
         // Raising needs a merged report; none exists here.
         let err = ratchet_command(&mut exec, &dir, None, None, None).unwrap_err();
         assert!(err.to_string().contains("no merged report"));
-        // With a report whose crates are all inactive, nothing changes and nothing fails.
+        // With a report whose crates are all inactive (and active entries that already have floors but no lines
+        // in it), nothing changes and nothing fails.
         let report = dir.join("merged.lcov");
         std::fs::write(
             &report,
             format!(
-                "SF:{}/crates/zaamin-pg/src/lib.rs\nLF:100\nLH:100\nend_of_record\n",
+                "SF:{}/crates/nuqta-pg/src/lib.rs\nLF:100\nLH:100\nend_of_record\n",
                 dir.display()
             ),
         )
@@ -1168,7 +1172,7 @@ mod tests {
         ratchet_command(&mut exec, &dir, Some(&report), None, None).unwrap();
         let after = ratchet::parse_floors(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(after, floors);
-        assert!(ratchet_command(&mut exec, &dir, None, Some("zaamin-pg=1.0"), None).is_err());
+        assert!(ratchet_command(&mut exec, &dir, None, Some("nuqta-pg=1.0"), None).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

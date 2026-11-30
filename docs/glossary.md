@@ -4,7 +4,8 @@ Terms you meet in the daromadar docs and specifications, in alphabetical order. 
 owns the term; that spec is the authority. For how the pieces fit together, read the
 [architecture overview](architecture.md).
 
-daromadar is pre-alpha: the specifications are complete and reviewed, but nothing is installable or runnable yet.
+daromadar is pre-alpha: the specifications are complete and reviewed, and the zaamin engine exists as a Rust library,
+but the agent itself is not installable or runnable yet.
 Commands named below are the planned interface from [spec 09](../specs/09-CONSOLE-CLI-AND-API.md) and the build
 plan in [spec 11](../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md); each is labelled with the milestone it is planned
 for.
