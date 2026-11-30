@@ -177,10 +177,12 @@ pub struct ScheduleRecord {
     pub created_at_ms: i64,
     /// Store time of the last update.
     pub updated_at_ms: i64,
-    /// The stored row cannot be read (after an upgrade, or a change behind the store's back): its expression or zone
-    /// does not parse, or a field of `spec` does not and holds its default here. It never fires. `list_schedules`
-    /// shows it, so that the owner can switch it off, save it again under its name, or delete it.
-    pub unreadable: bool,
+    /// The fields of `spec` that cannot be read or used in the stored row (after an upgrade, or a change behind the
+    /// store's back); empty for a sound schedule. Such a schedule never fires. `list_schedules` shows it, so that the
+    /// owner can switch it off, save it again under its name, or delete it. A field named here holds a default, not
+    /// what was stored, unless it is `cron_expr` (an expression or zone that does not parse): do not save `spec` back
+    /// without giving every field named here its value again.
+    pub unreadable: Vec<&'static str>,
 }
 
 /// One tick turned into a run.
@@ -217,19 +219,10 @@ pub struct TickReport {
 
 impl TickReport {
     /// The report of a schedule whose row cannot be read ([`ScheduleRecord::unreadable`]): it is left due at
-    /// `next_tick_ms`.
+    /// `next_tick_ms`. The store logs it (event `cron_schedule_unreadable`).
     #[must_use]
     pub fn unreadable(schedule_id: ScheduleId, next_tick_ms: Option<i64>) -> Self {
         Self::left(schedule_id, next_tick_ms, None)
-    }
-
-    /// Logs the report of an unreadable row (event `cron_schedule_unreadable`, by schedule id only).
-    pub fn log_unreadable(&self) {
-        tracing::error!(
-            event = "cron_schedule_unreadable",
-            schedule_id = %self.schedule_id,
-            "zaamin schedule left due: its row cannot be read; switch it off, save it again under its name, or delete it"
-        );
     }
 
     /// The report of a schedule that was left due at `next_tick_ms`, with the run in the way, if that is the reason.

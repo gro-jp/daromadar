@@ -529,8 +529,9 @@ store.set_schedule_enabled(&id, false).await?;
   that fires every second also works with a longer `poll_interval_ms`.
 - A schedule whose workflow is not registered stays due and fires by its misfire policy once it is.
 - A schedule whose stored row cannot be read (after an upgrade or a change by SQL) does not fire and is logged once
-  (`cron_schedule_unreadable`); the other schedules fire. `list_schedules` shows it as `unreadable`: switch it off, save
-  it again under its name, or delete it.
+  (`cron_schedule_unreadable`); the other schedules fire. `list_schedules` names the bad fields in
+  `ScheduleRecord::unreadable`: switch it off, save it again under its name with those fields filled in (they are listed
+  with default values), or delete it.
 - `plan_ticks` walks at most `TICK_WALK_CAP` (100 000) missed ticks; beyond that the skip count is a lower bound and
   `cron_skip_count_saturated` is logged.
 

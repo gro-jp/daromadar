@@ -188,7 +188,7 @@ zaamin-pg itself has nothing to configure beyond the pool you pass in and the pa
 | `zaamin.steps` | the journal: `(run_id, seq)`, kind, name, input hash, state, output, failure, retry and wake times, writer epoch |
 | `zaamin.promises` | `(run_id, name)`, state, value, value digest, deadline, `settled_by` (`zaamin:deadline`, `zaamin:terminal`, `zaamin:child` or the resolver's label) |
 | `zaamin.locks`, `zaamin.lock_waiters` | key holders and FIFO waiters (`lock_waiter_order` sequence) |
-| `zaamin.schedules` | cron schedules with `next_tick_ms`, `last_tick_ms`, `skipped_ticks` |
+| `zaamin.schedules` | cron schedules with `next_tick_ms`, `last_tick_ms`, `skipped_ticks`; a row that cannot be read does not fire, is logged once (`cron_schedule_unreadable`) and is listed with the names of the bad fields |
 | `zaamin.workers` | heartbeats (`host`, `pid`, registered keys, `stopped_at_ms`); the version sweep reads the registered keys of live rows |
 | `zaamin.timers` | a view: the timer entries of `zaamin.steps` with their run status |
 | `zaamin._migrations` | `(version, name, checksum, applied_at_ms)` |

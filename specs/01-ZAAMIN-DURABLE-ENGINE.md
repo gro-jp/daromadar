@@ -893,12 +893,14 @@ impl Worker {
 1. `heartbeat_worker`. From here to the end, beside everything else, two loops that nothing in the other steps can
    delay as long as the store answers them (with a used-up connection pool it does not): other workers park the runs of
    a worker whose heartbeat lapses (§9.4). Both are timed by the sleeper, not by the worker clock.
-   - Heartbeat: every `heartbeat_every_ms`. One that does not answer within half a period is sent again at once, one
-     that fails after at most `min(heartbeat_every_ms / 2, poll_interval_ms)`.
+   - Heartbeat: every `heartbeat_every_ms`. One that has not answered after half a period gets another one beside it
+     (at most four; then they are given up), one that fails is sent again after at most `min(heartbeat_every_ms / 2,
+     poll_interval_ms)`. So a lost call, a slow store or a long poll interval does not cost the worker its liveness.
    - Requeue: `requeue_version_missing(registry.keys())` every `heartbeat_every_ms` (after a failure at most
      `poll_interval_ms`), so a run that another worker parked while this worker's heartbeat had lapsed resumes without
-     a restart. One that requeued runs wakes the loop. It is not part of the heartbeat, because it can take long.
-2. `sub = wake.subscribe()` (**listen first**), then `requeue_version_missing(registry.keys())`.
+     a restart. One that requeued runs wakes the loop. It is not part of the heartbeat, because it can take long; like
+     the loop's other store calls it has no time limit of its own.
+2. `sub = wake.subscribe()` (**listen first**), then `requeue_version_missing(registry.keys())`; shutdown ends both.
 3. Loop until shutdown:
    a. `run_once()` without its heartbeat: while free slots: `claim(.., min(free, claim_batch), lease_ms)`; spawn
       `execute(claimed)` per run. Then maintenance: `sweep_expired_promises`, `mark_version_missing(registry.keys(),
@@ -913,10 +915,10 @@ impl Worker {
 4. Shutdown: stop claiming; give in-flight runs `shutdown_grace_ms` to reach a park/finish point; then fire their
    `CancelSignal`s, drop them and `release_lease` each; `stop_worker`.
 
-`run_once`, for tests and tools, is one pass that awaits the runs it claimed. It heartbeats beside the pass once the
-pass takes longer than a heartbeat period, and at its end, if they are due, heartbeats and requeues, also when a step
-failed (it returns the first failure). Between passes, and before the end of its first one, it has no heartbeat: other
-workers may park its due runs, and the end of its next pass requeues them. With several workers, use `run`.
+`run_once`, for tests and tools, is one pass that awaits the runs it claimed. At its end it heartbeats and requeues,
+each if it is due and also when an earlier step failed (it returns the first failure), and once all that takes longer
+than a heartbeat period it heartbeats beside it. Between passes, and before the end of its first one, it has no
+heartbeat: other workers may park its due runs, and a later pass requeues them. With several workers, use `run`.
 
 `execute(claimed)`:
 1. If `cancel_requested` → `finish_cancelled` (the body is not replayed; see §5.6). It comes first: a cancel that was
@@ -1553,12 +1555,13 @@ pub fn plan_ticks(expr: &CronExpr, next_tick_ms: i64, now_ms: i64, policy: Misfi
 - The schedule input has the limit of run inputs (§3), applied at `upsert_schedule` by the store and before it by
   `RunAdmin::schedule`. `upsert_schedule` of an enabled schedule and `set_schedule_enabled(true)` that changes it
   publish a wake hint without a run id.
-- A schedule row that cannot be read (its expression or zone, or a field, does not parse, for example after an upgrade
-  or a change by direct SQL) is left due: `TickReport { left_due: true }`, and one log event `cron_schedule_unreadable`
-  per row and process (by schedule id). It does not count against `limit`, so the schedules behind it fire in the same
-  call; each such row costs one short transaction per pass. `list_schedules` shows it with
-  `ScheduleRecord::unreadable` (a field that does not parse holds its default), and `set_schedule_enabled(false)`,
-  `upsert_schedule` and `delete_schedule` work on it. A row repaired by any means fires at the next pass.
+- A schedule row that cannot be read or that `ScheduleSpec::validate` refuses (after an upgrade or a change by direct
+  SQL) is left due: `TickReport { left_due: true }`, and one log event `cron_schedule_unreadable` per process until the
+  schedule is saved, switched or fires again (by schedule id, with the names of the fields). It does not count against
+  `limit`, so the schedules behind it fire in the same call; each such row costs one short transaction per pass, with no
+  upper bound. `list_schedules` shows it with the names of the fields in `ScheduleRecord::unreadable` (they hold
+  defaults), and `set_schedule_enabled(false)`, `upsert_schedule` and `delete_schedule` work on it. A row repaired by
+  any means fires at the next pass.
 - A schedule whose workflow name is not in the worker's `current` keys is left due (not advanced) and logged; it
   fires according to its misfire policy once registered.
 - `upsert_schedule` (and `RunAdmin::schedule`) is keyed by `name`: a new name inserts a row with a fresh
@@ -2049,7 +2052,9 @@ Integration tier (`crates/zaamin-pg/tests/`, gated by `DAROMADAR_IT_PG_URL`; Pos
       worker clock that was set back stopped it. A live worker could so be taken for dead and its runs parked
       `version_missing`. The first fix patched each of these in the pass and left gaps; the second gave the heartbeat
       its own loop but tied the requeue to it, so that a long requeue could never finish and one lost call could cost
-      the worker its liveness. §9.2 now has two loops, one for each, from the startup to the last run. `run_once` keeps
+      the worker its liveness. §9.2 now has two loops, one for each, from the startup to the last run, and a slow store
+      is not mistaken for a lost call. Not taken from the reviews: a time limit for the requeue, because no other store
+      call of the loop has one and a hung connection is the store's to end (TCP keepalive, `statement_timeout`). `run_once` keeps
       its call order (a heartbeat at its start cost the simulator more than half of its zombie writes in the fast
       tier), so its limits are stated instead. Tests of `worker::tests_engine` with `heartbeat`, `requeue` or
       `long_pass` in their names.
@@ -2061,7 +2066,8 @@ Integration tier (`crates/zaamin-pg/tests/`, gated by `DAROMADAR_IT_PG_URL`; Pos
   33. Unreadable schedules (code reviews). One schedule row that does not parse ended every materialization, and with
       it cron for every schedule; it also failed `list_schedules`, and could not be switched off. §12 says what happens
       now. A version that remembered such rows, so as not to read them again, was dropped: a repair that did not touch
-      `updated_at_ms` went unnoticed, and the owner could not see the rows. Integration tests
+      `updated_at_ms` went unnoticed, and the owner could not see the rows. Not taken from the reviews: a bound on such
+      rows per pass, because both bounds that were tried delayed healthy schedules or missed repairs. Integration tests
       `unreadable_schedules_do_not_block_the_others`, `unreadable_schedules_do_not_use_up_the_batch`.
   34. Child inputs (code review). `enqueue_child` measured the input before normalization, so it refused one that fits
       in stored form (entry 24). Test `a_child_input_is_measured_in_stored_form`.

@@ -296,64 +296,61 @@ pg_test!(existing_runs_of_a_tick_are_checked, |env| {
 // up the batch.
 pg_test!(unreadable_schedules_do_not_block_the_others, |env| {
     let s = env.store.as_ref();
+    let deep = format!("{}0{}", "[".repeat(300), "]".repeat(300));
+    let broken = [
+        ("b1", "cron_expr = 'every day'".to_owned(), "cron_expr"),
+        ("b2", "time_zone = 'Mars/Olympus'".to_owned(), "cron_expr"),
+        ("b3", format!("input = '{deep}'::jsonb"), "input"),
+        ("b4", "workflow_version = 0".to_owned(), "workflow_version"),
+    ];
     let mut ids = Vec::new();
-    for name in ["s1", "s2", "s3", "s4", "s5"] {
+    for name in ["b1", "b2", "b3", "b4", "c1", "c2"] {
         ids.push(s.upsert_schedule(spec(name)).await.unwrap());
-        // Distinct due times: s1 is the oldest.
+        // Distinct due times: b1 is the oldest.
         env.advance(60_000).await;
     }
-    let deep = format!("{}0{}", "[".repeat(300), "]".repeat(300));
-    for (id, set) in [
-        (ids[0], "cron_expr = 'every day'".to_owned()),
-        (ids[1], "time_zone = 'Mars/Olympus'".to_owned()),
-        (ids[2], format!("input = '{deep}'::jsonb")),
-    ] {
-        let sql = format!("UPDATE zaamin.schedules SET {set} WHERE schedule_id = $1");
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(id.0)
-            .execute(&env.owner)
-            .await
-            .unwrap();
+    for (name, set, _) in &broken {
+        let sql = format!("UPDATE zaamin.schedules SET {set} WHERE name = $1");
+        let sql = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(*name);
+        sql.execute(&env.owner).await.unwrap();
     }
+    // A counter that makes no sense is no reason not to fire.
+    sqlx::query("UPDATE zaamin.schedules SET skipped_ticks = -1 WHERE name = 'c2'")
+        .execute(&env.owner)
+        .await
+        .unwrap();
     let reports = s.materialize_due_ticks(&registered(), 4).await.unwrap();
     let seen: Vec<(ScheduleId, bool, usize)> = reports
         .iter()
         .map(|r| (r.schedule_id, r.left_due, r.fired.len()))
         .collect();
-    assert_eq!(
-        seen,
-        vec![
-            (ids[0], true, 0),
-            (ids[1], true, 0),
-            (ids[2], true, 0),
-            (ids[3], false, 1),
-            (ids[4], false, 1),
-        ]
-    );
+    let want: Vec<(ScheduleId, bool, usize)> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, id)| (*id, n < 4, usize::from(n >= 4)))
+        .collect();
+    assert_eq!(seen, want);
     assert_eq!(reports[0].next_tick_ms, Some(START_MS + 60_000));
     // They stay where they were; nothing else is due.
     let reports = s.materialize_due_ticks(&registered(), 4).await.unwrap();
     assert!(reports.iter().all(|r| r.left_due), "{reports:?}");
-    // The owner sees every one of them, and can switch them off, save them again or delete them.
-    let listed: Vec<(String, bool)> = s
+    // The owner sees every one of them and what is wrong, and can switch them off, save them again or delete them.
+    for (rec, name) in s
         .list_schedules()
         .await
         .unwrap()
-        .into_iter()
-        .map(|r| (r.spec.name, r.unreadable))
-        .collect();
-    let want = [
-        ("s1", true),
-        ("s2", true),
-        ("s3", true),
-        ("s4", false),
-        ("s5", false),
-    ];
-    assert_eq!(listed, want.map(|(n, bad)| (n.to_owned(), bad)));
+        .iter()
+        .zip(["b1", "b2", "b3", "b4", "c1", "c2"])
+    {
+        let bad = broken.iter().find(|b| b.0 == name).map(|b| b.2);
+        let bad: Vec<&str> = bad.into_iter().collect();
+        assert_eq!((rec.spec.name.as_str(), &rec.unreadable), (name, &bad));
+    }
     s.set_schedule_enabled(&ids[0], false).await.unwrap();
     assert!(s.set_schedule_enabled(&ids[0], true).await.is_err());
-    assert_eq!(s.upsert_schedule(spec("s2")).await.unwrap(), ids[1]);
+    assert_eq!(s.upsert_schedule(spec("b2")).await.unwrap(), ids[1]);
     s.delete_schedule(&ids[2]).await.unwrap();
+    assert_eq!(s.upsert_schedule(spec("b4")).await.unwrap(), ids[3]);
     env.advance(60_000).await;
     let reports = s.materialize_due_ticks(&registered(), 10).await.unwrap();
     let mut fired: Vec<ScheduleId> = reports
@@ -362,9 +359,9 @@ pg_test!(unreadable_schedules_do_not_block_the_others, |env| {
         .map(|r| r.schedule_id)
         .collect();
     fired.sort();
-    let mut want = vec![ids[1], ids[3], ids[4]];
+    let mut want = vec![ids[1], ids[3], ids[4], ids[5]];
     want.sort();
-    assert_eq!(fired, want, "s2 was repaired");
+    assert_eq!(fired, want, "b2 and b4 were repaired");
 });
 
 // However many unreadable rows have older ticks, the readable ones behind them fire in the same call, up to the limit;

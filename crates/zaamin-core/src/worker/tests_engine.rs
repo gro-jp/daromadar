@@ -1289,6 +1289,9 @@ async fn a_failing_step_of_the_pass_does_not_stop_the_heartbeat() {
             h.clock.advance_ms(h.worker.config().heartbeat_every_ms);
             assert!(h.worker.run_once().await.is_err(), "{method}");
             assert_eq!(last_seen(&h), T0 + period * 10_000, "{method}");
+            // Nor the requeue.
+            let requeues = flaky.log().count("requeue_version_missing");
+            assert_eq!(i64::try_from(requeues).unwrap(), 1 + period, "{method}");
         }
     }
 }
@@ -1695,4 +1698,86 @@ async fn run_once_requeues_once_per_period() {
     h.clock.advance_ms(7_000);
     h.pass().await;
     assert_eq!(flaky.log().count("requeue_version_missing"), 2);
+}
+
+/// A heartbeat that has not answered after half a period gets another one beside it and is not given up for it, so a
+/// slow store does not cost the worker its liveness. At most four are outstanding.
+#[tokio::test]
+async fn unanswered_heartbeats_wait_beside_each_other() {
+    let h = Harness::with_config(
+        |r| r.register(echo()).unwrap(),
+        |c| c.heartbeat_every_ms = 1_000,
+    );
+    let gate = crate::testkit::Gate::new();
+    let store: Arc<dyn crate::store::JournalStore> = crate::testkit::FaultyStore::with_parts(
+        Arc::clone(&h.mem) as Arc<dyn crate::store::JournalStore>,
+        crate::testkit::CallLog::new(),
+        Some(Arc::clone(&gate)),
+    );
+    let cfg = h.worker.config().clone();
+    let w = Harness::worker_with(&h.clock, &store, &h.wake, &h.ids, &h.registry, cfg);
+    let (_src, shutdown) = CancelSignal::pair();
+    let mut run = std::pin::pin!(w.run(shutdown));
+    let waiting = || {
+        let names = gate.waiting();
+        names.iter().filter(|m| **m == "heartbeat_worker").count()
+    };
+    assert!(futures::poll!(run.as_mut()).is_pending());
+    assert!(
+        gate.open_method("heartbeat_worker"),
+        "the first one, at startup"
+    );
+    // Nothing is answered: one more every half period, from 1,000 ms on, and four at most.
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        assert!(futures::poll!(run.as_mut()).is_pending());
+        seen.push(waiting());
+        h.clock.advance_ms(500);
+    }
+    assert_eq!(seen, [0, 0, 1, 2, 3, 4, 1, 2]);
+    // The oldest one answers: it counts, and the next one is sent a period later.
+    assert!(gate.open_method("heartbeat_worker"));
+    assert!(futures::poll!(run.as_mut()).is_pending());
+    let now = h.clock.now_ms();
+    assert_eq!(last_seen(&h), now);
+    let left = waiting();
+    for _ in 0..9 {
+        h.clock.advance_ms(100);
+        assert!(futures::poll!(run.as_mut()).is_pending());
+        assert_eq!(waiting(), left);
+    }
+    h.clock.advance_ms(100);
+    assert!(futures::poll!(run.as_mut()).is_pending());
+    assert_eq!(waiting(), left + 1);
+}
+
+/// A shutdown ends a startup that does not answer.
+#[tokio::test]
+async fn a_shutdown_ends_a_startup_that_does_not_answer() {
+    let (h, flaky) = Harness::flaky(|r| r.register(echo()).unwrap(), |_| {});
+    flaky.stall_next("requeue_version_missing", u32::MAX);
+    let (src, shutdown) = CancelSignal::pair();
+    let run = h.worker.run(shutdown);
+    let stop = async {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        src.fire();
+    };
+    let (r, ()) = tokio::join!(run, stop);
+    r.unwrap();
+    let row = h.mem.worker_row(&WorkerId("w1".into())).unwrap();
+    assert!(row.stopped_at_ms.is_some());
+}
+
+/// The requeue at the end of a single pass may take long; the pass heartbeats beside it.
+#[tokio::test]
+async fn a_single_pass_heartbeats_beside_its_requeue() {
+    let (h, flaky) = Harness::flaky(
+        |r| r.register(echo()).unwrap(),
+        |c| c.heartbeat_every_ms = 500,
+    );
+    flaky.stall_next("requeue_version_missing", u32::MAX);
+    assert!(!run_while(&h, 2_100, h.worker.run_once()).await);
+    assert!(last_seen(&h) >= T0 + 1_500, "{}", last_seen(&h) - T0);
 }

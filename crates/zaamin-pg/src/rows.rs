@@ -1,11 +1,12 @@
 //! Decoding of `zaamin.*` rows into the zaamin-core record types, and integer conversions.
 //!
 //! Unknown enum strings, wrong digest lengths and out-of-range integers are `ZaaminError::Corrupt`: the DDL checks
-//! make them impossible unless the schema was changed by hand.
+//! make them impossible unless the schema was changed by hand. A schedule row is the exception: what cannot be read in
+//! it is named in the record, so that one bad row stops neither the listing nor the other schedules.
 
 use sqlx::Row;
 use sqlx::postgres::PgRow;
-use zaamin_core::cron::{CronExpr, ScheduleRecord};
+use zaamin_core::cron::ScheduleRecord;
 use zaamin_core::{
     EntryKind, EntryState, JournalEntry, MisfirePolicy, PromiseRecord, PromiseSettlement,
     PromiseState, RunFailure, RunId, RunRecord, RunStatus, ScheduleId, ScheduleSpec, StepFailure,
@@ -174,48 +175,63 @@ pub(crate) fn promise_record(r: &PgRow) -> Result<PromiseRecord, TxError> {
     })
 }
 
-/// `value`, or the default with `bad` set when it does not decode.
-fn or_default<T: Default, E>(value: Result<T, E>, bad: &mut bool) -> T {
+/// `value`, or the default with `field` noted in `bad` when it does not decode.
+fn or_default<T: Default, E>(
+    field: &'static str,
+    value: Result<T, E>,
+    bad: &mut Vec<&'static str>,
+) -> T {
     value.unwrap_or_else(|_| {
-        *bad = true;
+        bad.push(field);
         T::default()
     })
 }
 
-/// Decodes a row selected with [`SCHEDULE_COLS`]. A field that does not decode, or an expression or zone that does not
-/// parse, makes the record [`ScheduleRecord::unreadable`] instead of an error, so that one bad row stops neither the
-/// listing nor the other schedules.
+/// Decodes a row selected with [`SCHEDULE_COLS`]. Fields that do not decode, and a spec that the store would not accept
+/// today, are named in [`ScheduleRecord::unreadable`] instead of being errors.
 pub(crate) fn schedule_record(r: &PgRow) -> Result<ScheduleRecord, TxError> {
-    let mut bad = false;
+    let mut bad = Vec::new();
     let version = r.try_get::<Option<i32>, _>("workflow_version")?;
     let policy = MisfirePolicy::parse(&r.try_get::<String, _>("misfire_policy")?);
+    let grace = from_i64("misfire_grace_ms", r.try_get("misfire_grace_ms")?);
+    let catchup = from_i32("max_catchup", r.try_get("max_catchup")?);
     let spec = ScheduleSpec {
         name: r.try_get("name")?,
         cron_expr: r.try_get("cron_expr")?,
         time_zone: r.try_get("time_zone")?,
         workflow_name: r.try_get("workflow_name")?,
-        workflow_version: version.map(|v| or_default(from_i32("workflow_version", v), &mut bad)),
-        input: or_default(r.try_get("input"), &mut bad),
+        workflow_version: version.map(|v| {
+            or_default(
+                "workflow_version",
+                from_i32("workflow_version", v),
+                &mut bad,
+            )
+        }),
+        input: or_default("input", r.try_get("input"), &mut bad),
         priority: r.try_get("priority")?,
-        misfire_policy: or_default(policy, &mut bad),
-        misfire_grace_ms: or_default(
-            from_i64("misfire_grace_ms", r.try_get("misfire_grace_ms")?),
-            &mut bad,
-        ),
-        max_catchup: or_default(from_i32("max_catchup", r.try_get("max_catchup")?), &mut bad),
+        misfire_policy: or_default("misfire_policy", policy, &mut bad),
+        misfire_grace_ms: or_default("misfire_grace_ms", grace, &mut bad),
+        max_catchup: or_default("max_catchup", catchup, &mut bad),
         enabled: r.try_get("enabled")?,
-        labels: or_default(r.try_get("labels"), &mut bad),
+        labels: or_default("labels", r.try_get("labels"), &mut bad),
     };
-    bad |= CronExpr::parse(&spec.cron_expr, &spec.time_zone).is_err();
+    match spec.validate() {
+        Ok(()) => {}
+        Err(ZaaminError::InvalidSchedule { field }) if bad.contains(&field) => {}
+        Err(ZaaminError::InvalidSchedule { field }) => bad.push(field),
+        Err(ZaaminError::InvalidName { .. }) => bad.push("workflow_name"),
+        Err(ZaaminError::PayloadTooDeep { what, .. } | ZaaminError::NulCharacter { what }) => {
+            bad.push(what);
+        }
+        Err(_) => bad.push("cron_expr"),
+    }
     Ok(ScheduleRecord {
         schedule_id: ScheduleId(r.try_get("schedule_id")?),
         spec,
         next_tick_ms: r.try_get("next_tick_ms")?,
         last_tick_ms: r.try_get("last_tick_ms")?,
-        skipped_ticks: or_default(
-            from_i64("skipped_ticks", r.try_get("skipped_ticks")?),
-            &mut bad,
-        ),
+        // A counter only: a bad one is no reason not to fire.
+        skipped_ticks: from_i64("skipped_ticks", r.try_get("skipped_ticks")?).unwrap_or(0),
         created_at_ms: r.try_get("created_at_ms")?,
         updated_at_ms: r.try_get("updated_at_ms")?,
         unreadable: bad,
