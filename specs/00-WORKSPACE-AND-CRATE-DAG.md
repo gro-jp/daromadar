@@ -1946,8 +1946,8 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   `nuqta-hnsw` so the slow-tier recall matrix (spec 02 §22) runs in reasonable time; their fast-tier coverage is
   measured on that optimised build. `xtask` has `opt-level = 1` (2026-11-30): on the dev machine (8 physical cores) the
   test that checks the probe registry against all specs takes 35 ms of CPU instead of 55 (it took 102 ms of wall time
-  alone at a load of 37, against the fast tier's 100 ms). Most other tests of `xtask` gain little. No coverage gate
-  covers `xtask`.
+  alone at a load of 37, against the fast tier's 100 ms). Most older tests of `xtask` gain little; the table tests of the
+  step P evaluators took 60 to 94 ms of CPU without it and take 37 ms or less. No coverage gate covers `xtask`.
 - `age` is a default-off feature of `tijori-core`; `tijori-cli` enables it by default, `daromadar-daemon` forwards
   it as its own default-off feature `age`, and `daromadar-cli` enables `daromadar-daemon/age` by default for
   encrypted backups (resolutions B4, B10). The `age` crate stays wrapped to `tijori-core` in `[bans]`, so backup

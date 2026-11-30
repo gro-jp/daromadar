@@ -127,11 +127,6 @@ fn no_prompt_is_written_for_a_cli_that_has_exited() {
     writes_no_prompt("PC-13");
 }
 
-#[test]
-fn pc_10_writes_no_prompt_for_a_cli_that_has_exited() {
-    writes_no_prompt("PC-10");
-}
-
 /// Runs PC-10 against a CLI that exits by itself in the middle of its turn.
 fn sends_no_signal(name: &str, server: &FakeServer, note: &str) {
     let child = leaves_a_helper(&[TOOL_USE], 1);
@@ -305,6 +300,11 @@ fn no_prompt_is_written_once_stdout_is_closed() {
 mod slow {
     use std::process::Command;
     use std::sync::mpsc;
+
+    #[test]
+    fn pc_10_writes_no_prompt_for_a_cli_that_has_exited() {
+        writes_no_prompt("PC-10");
+    }
 
     use super::super::spawn::SystemSpawner;
     use super::*;

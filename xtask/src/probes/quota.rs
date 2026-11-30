@@ -112,12 +112,20 @@ pub fn refuse_old_ledger(root: &Path, data_dir: &Path) -> anyhow::Result<()> {
     )
 }
 
-/// Makes what was created or renamed in `dir` survive a power loss. (A sync takes 20 ms on a Mac, and the fast tier
-/// has 100 ms for a test with several reservations: a test build opens the directory and leaves the sync out; the
-/// slow tier checks that a directory can be synced.)
+/// `File::sync_all`: what was written survives a power loss. A sync takes 20 ms on a Mac, and the fast tier has 100 ms
+/// for a test with several reservations, so a test leaves it out unless it asks for it (the slow tier does).
+fn sync(file: &File) -> std::io::Result<()> {
+    #[cfg(test)]
+    if !tests::SYNC.get() {
+        return Ok(());
+    }
+    file.sync_all()
+}
+
+/// Makes what was created or renamed in `dir` survive a power loss.
 fn sync_dir(dir: &Path) -> anyhow::Result<()> {
     File::open(dir)
-        .and_then(|dir| if cfg!(test) { Ok(()) } else { dir.sync_all() })
+        .and_then(|dir| sync(&dir))
         .with_context(|| format!("syncing {}", dir.display()))
 }
 
@@ -335,7 +343,7 @@ impl QuotaLedger {
                 .open(&tmp)
                 .with_context(|| format!("creating {}", tmp.display()))?;
             file.write_all(text.as_bytes())
-                .and_then(|()| file.sync_all())
+                .and_then(|()| sync(&file))
                 .with_context(|| format!("writing {}", tmp.display()))?;
             fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
             sync_dir(dir)
@@ -435,6 +443,11 @@ impl QuotaLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Whether [`sync`] syncs in this test.
+        pub(super) static SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     #[test]
     fn reservation_past_the_cap_is_refused_and_changes_nothing() {
@@ -627,9 +640,22 @@ mod tests {
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
             // Root may open everything.
             assert!(readable || saved.is_err());
-            // What `sync_dir` does outside a test build.
-            File::open(&dir).and_then(|dir| dir.sync_all()).unwrap();
             assert_eq!(QuotaLedger::load(&path).unwrap(), ledger);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// The real syncs, of the file, its directory and the directory above a new one.
+        #[test]
+        fn a_ledger_is_saved_and_loaded_with_every_sync() {
+            SYNC.set(true);
+            let dir = crate::verify::exec::scratch_dir("quota-real-sync");
+            let path = dir.join("probes").join("turns.toml");
+            let mut ledger = QuotaLedger::default();
+            ledger.reserve("PC-6", "P", 1, 40, 7).unwrap();
+            ledger.save(&path).unwrap();
+            assert_eq!(QuotaLedger::load(&path).unwrap(), ledger);
+            let ledger = QuotaLedger::reserve_on_disk(&path, "PC-7", "P", 1, 40, 8).unwrap();
+            assert_eq!(ledger.used("P"), 2);
             fs::remove_dir_all(&dir).unwrap();
         }
 

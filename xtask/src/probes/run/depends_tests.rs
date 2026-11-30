@@ -164,60 +164,6 @@ fn judged_against_the_same_session(verdict: &Verdict) -> bool {
         .any(|e| e.label == "same session id as PC-6" && e.observed == "true")
 }
 
-#[test]
-fn an_empty_rerun_does_not_hide_the_earlier_capture() {
-    resumes_the_good_run("empty", |env| {
-        fs::create_dir_all(raw_at(env, "PC-6", day_1)).unwrap();
-    });
-}
-
-#[test]
-fn a_rerun_without_a_result_does_not_hide_the_earlier_capture() {
-    resumes_the_good_run("no-result", |env| {
-        let server = FakeServer::new();
-        run_at(env, day_1, "PC-6", vec![no_result("sess-new")], &server).unwrap();
-    });
-}
-
-#[test]
-fn a_rerun_without_a_session_does_not_hide_the_earlier_capture() {
-    resumes_the_good_run("no-session", |env| {
-        let child = FakeChild {
-            stdout: vec![r#"{"type":"result","subtype":"success"}"#.to_owned()],
-            exit: exit(0),
-            ..FakeChild::default()
-        };
-        run_at(env, day_1, "PC-6", vec![child], &FakeServer::new()).unwrap();
-    });
-}
-
-#[test]
-fn an_interrupted_rerun_does_not_hide_the_earlier_capture() {
-    resumes_the_good_run("interrupted", |env| {
-        interrupted_rerun(env, day_1, "PC-6", &FakeServer::new());
-    });
-}
-
-#[test]
-fn an_unreadable_rerun_does_not_hide_the_earlier_capture() {
-    resumes_the_good_run("unreadable", |env| {
-        let dir = raw_at(env, "PC-6", day_1).join("main");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("exit.toml"), "order = ").unwrap();
-    });
-}
-
-#[test]
-fn a_rerun_that_lost_its_log_does_not_hide_the_earlier_capture() {
-    resumes_the_good_run("log-lost", |env| {
-        let mut server = FakeServer::new();
-        server.log_unreadable = true;
-        let children = vec![turn_child("sess-new")];
-        assert!(run_at(env, day_1, "PC-6", children, &server).is_err());
-        assert!(raw_at(env, "PC-6", day_1).join("main/exit.toml").is_file());
-    });
-}
-
 /// The session that PC-7 resumes on day 3.
 fn session_of_pc_7(env: &Env, session: &str) -> String {
     let children = vec![turn_child(session)];
@@ -243,43 +189,6 @@ fn error_result(session: &str) -> FakeChild {
 }
 
 #[test]
-fn the_newest_usable_run_is_the_one_that_is_resumed() {
-    let env = Env::new("dep-newest");
-    good_pc6(&env);
-    let newer = vec![turn_child("sess-1")];
-    run_at(&env, day_1, "PC-6", newer, &FakeServer::new()).unwrap();
-    assert_eq!(session_of_pc_7(&env, "sess-1"), "sess-1");
-}
-
-#[test]
-fn a_turn_that_ended_in_an_error_does_not_hide_a_better_one() {
-    let env = Env::new("dep-error");
-    good_pc6(&env);
-    let failed = vec![error_result("sess-1")];
-    run_at(&env, day_1, "PC-6", failed, &FakeServer::new()).unwrap();
-    assert_eq!(session_of_pc_7(&env, "sess-6"), "sess-6");
-}
-
-#[test]
-fn a_turn_that_ended_in_an_error_is_resumed_when_there_is_no_other() {
-    let env = Env::new("dep-error-only");
-    let failed = vec![error_result("sess-1")];
-    run_at(&env, day_1, "PC-6", failed, &FakeServer::new()).unwrap();
-    assert_eq!(session_of_pc_7(&env, "sess-1"), "sess-1");
-}
-
-#[test]
-fn a_record_with_a_gap_is_resumed_when_there_is_no_other() {
-    // A session and a result are all that a resume needs.
-    let env = Env::new("dep-gap-only");
-    let mut server = FakeServer::new();
-    server.log_unreadable = true;
-    let children = vec![turn_child("sess-1")];
-    assert!(run_at(&env, day_1, "PC-6", children, &server).is_err());
-    assert_eq!(session_of_pc_7(&env, "sess-1"), "sess-1");
-}
-
-#[test]
 fn a_probe_without_a_usable_dependency_burns_no_turn() {
     for (name, ids) in [
         ("dep-none", &["PC-7"][..]),
@@ -300,40 +209,6 @@ fn a_probe_without_a_usable_dependency_burns_no_turn() {
             assert!(!raw.exists(), "{name}: {}", raw.display());
         }
     }
-}
-
-#[test]
-fn a_dependency_that_failed_in_the_same_run_costs_the_others_nothing() {
-    // PC-7 is left out without a turn; PC-13 does not need PC-6 and runs; the run fails at its end.
-    let env = Env::new("dep-same-run");
-    let children = vec![no_result("sess-6"), turn_child("sess-13")];
-    let ids = ["PC-6", "PC-7", "PC-13"];
-    let selected = select_and_run(&env, &ids, children, &FakeServer::new());
-    assert_eq!(selected.spawned.len(), 2);
-    assert!(!selected.spawned[1].args.iter().any(|a| a == "--resume"));
-    assert_eq!(selected.used, 2, "PC-6's turn and PC-13's");
-    let err = selected.error();
-    assert!(
-        err.contains("PC-7 cannot run") && err.contains("run PC-6"),
-        "{err}"
-    );
-    for (id, ran) in [("PC-6", true), ("PC-7", false), ("PC-13", true)] {
-        let raw = raw_at(&env, id, day_3);
-        assert_eq!(raw.join("verdict.toml").is_file(), ran, "{id}");
-        assert_eq!(raw.exists(), ran, "{id}");
-    }
-}
-
-#[test]
-fn a_dependency_that_failed_in_the_same_run_leaves_the_earlier_session() {
-    let env = Env::new("dep-same-run-earlier");
-    good_pc6(&env);
-    let children = vec![no_result("sess-new"), turn_child("sess-6")];
-    let selected = select_and_run(&env, &["PC-6", "PC-7"], children, &FakeServer::new());
-    assert_eq!(resumed(&selected.spawned[1]), "sess-6");
-    let results = selected.outcome.unwrap();
-    let verdict = &results[1].1;
-    assert!(judged_against_the_same_session(verdict), "{verdict:#?}");
 }
 
 #[test]
@@ -370,56 +245,11 @@ fn signalled(session: &str, code: i32) -> FakeChild {
 }
 
 #[test]
-fn a_derived_probe_reads_the_newest_whole_run() {
-    let server = FakeServer::with_tool_call("probe_sleep");
-    let env = Env::new("dep-derived");
-    let both = vec![signalled("s", 130), signalled("s", 143)];
-    run_at(&env, day_1, "PC-10", both, &server).unwrap();
-    // A rerun that was stopped has no second variant.
-    interrupted_rerun(&env, day_2, "PC-10", &server);
-    let summary = select_and_run(&env, &["PR-16-12"], Vec::new(), &server).summary();
-    assert!(
-        summary.contains("sigint: no notifications/cancelled")
-            && summary.contains("sigterm: no notifications/cancelled"),
-        "{summary}"
-    );
-}
-
-#[test]
-fn a_stopped_run_with_every_variant_is_not_a_whole_one() {
-    // PC-1 has one variant, and an interrupted turn has a capture of it, with the requests so far.
-    let env = Env::new("dep-derived-stopped");
-    let server = FakeServer::with_tool_call("probe_echo");
-    run_at(&env, day_1, "PC-1", vec![turn_child("s")], &server).unwrap();
-    interrupted_rerun(&env, day_2, "PC-1", &FakeServer::new());
-    let summary = select_and_run(&env, &["PR-16-01"], Vec::new(), &server).summary();
-    assert!(!summary.contains("sent no request"), "{summary}");
-    assert!(!summary.contains("run PC-1 first"), "{summary}");
-}
-
-#[test]
 fn a_run_that_was_cut_short_is_no_evidence_for_a_derived_probe() {
     let server = FakeServer::with_tool_call("probe_sleep");
     let env = Env::new("dep-derived-none");
     interrupted_rerun(&env, day_2, "PC-10", &server);
     let summary = select_and_run(&env, &["PR-16-12"], Vec::new(), &server).summary();
-    assert!(summary.contains("run PC-10 first"), "{summary}");
-}
-
-#[test]
-fn an_older_run_does_not_take_the_place_of_one_of_this_invocation_that_was_cut_short() {
-    // The derived verdict is printed next to this invocation's, so it must not be about another run.
-    let server = FakeServer::with_tool_call("probe_sleep");
-    let env = Env::new("dep-derived-now");
-    let both = vec![signalled("s", 130), signalled("s", 143)];
-    run_at(&env, day_1, "PC-10", both, &server).unwrap();
-    let cut = FakeChild {
-        read_error_before: Some(2),
-        ..signalled("s", 130)
-    };
-    let children = vec![cut, signalled("s", 143)];
-    let selected = select_and_run(&env, &["PC-10", "PR-16-12"], children, &server);
-    let summary = selected.summary();
     assert!(summary.contains("run PC-10 first"), "{summary}");
 }
 
@@ -456,4 +286,179 @@ fn a_run_is_whole_only_with_every_variant_it_always_has() {
         None,
         "a session without a result"
     );
+}
+
+/// Tests that write many files: what they cost depends on how busy the disk is.
+mod slow {
+    use super::*;
+
+    #[test]
+    fn a_dependency_that_failed_in_the_same_run_leaves_the_earlier_session() {
+        let env = Env::new("dep-same-run-earlier");
+        good_pc6(&env);
+        let children = vec![no_result("sess-new"), turn_child("sess-6")];
+        let selected = select_and_run(&env, &["PC-6", "PC-7"], children, &FakeServer::new());
+        assert_eq!(resumed(&selected.spawned[1]), "sess-6");
+        let results = selected.outcome.unwrap();
+        let verdict = &results[1].1;
+        assert!(judged_against_the_same_session(verdict), "{verdict:#?}");
+    }
+
+    #[test]
+    fn a_rerun_without_a_session_does_not_hide_the_earlier_capture() {
+        resumes_the_good_run("no-session", |env| {
+            let child = FakeChild {
+                stdout: vec![r#"{"type":"result","subtype":"success"}"#.to_owned()],
+                exit: exit(0),
+                ..FakeChild::default()
+            };
+            run_at(env, day_1, "PC-6", vec![child], &FakeServer::new()).unwrap();
+        });
+    }
+
+    #[test]
+    fn an_older_run_does_not_take_the_place_of_one_of_this_invocation_that_was_cut_short() {
+        // The derived verdict is printed next to this invocation's, so it must not be about another run.
+        let server = FakeServer::with_tool_call("probe_sleep");
+        let env = Env::new("dep-derived-now");
+        let both = vec![signalled("s", 130), signalled("s", 143)];
+        run_at(&env, day_1, "PC-10", both, &server).unwrap();
+        let cut = FakeChild {
+            read_error_before: Some(2),
+            ..signalled("s", 130)
+        };
+        let children = vec![cut, signalled("s", 143)];
+        let selected = select_and_run(&env, &["PC-10", "PR-16-12"], children, &server);
+        let summary = selected.summary();
+        assert!(summary.contains("run PC-10 first"), "{summary}");
+    }
+
+    #[test]
+    fn a_rerun_that_lost_its_log_does_not_hide_the_earlier_capture() {
+        resumes_the_good_run("log-lost", |env| {
+            let mut server = FakeServer::new();
+            server.log_unreadable = true;
+            let children = vec![turn_child("sess-new")];
+            assert!(run_at(env, day_1, "PC-6", children, &server).is_err());
+            assert!(raw_at(env, "PC-6", day_1).join("main/exit.toml").is_file());
+        });
+    }
+
+    #[test]
+    fn a_stopped_run_with_every_variant_is_not_a_whole_one() {
+        // PC-1 has one variant, and an interrupted turn has a capture of it, with the requests so far.
+        let env = Env::new("dep-derived-stopped");
+        let server = FakeServer::with_tool_call("probe_echo");
+        run_at(&env, day_1, "PC-1", vec![turn_child("s")], &server).unwrap();
+        interrupted_rerun(&env, day_2, "PC-1", &FakeServer::new());
+        let summary = select_and_run(&env, &["PR-16-01"], Vec::new(), &server).summary();
+        assert!(!summary.contains("sent no request"), "{summary}");
+        assert!(!summary.contains("run PC-1 first"), "{summary}");
+    }
+
+    #[test]
+    fn an_interrupted_rerun_does_not_hide_the_earlier_capture() {
+        resumes_the_good_run("interrupted", |env| {
+            interrupted_rerun(env, day_1, "PC-6", &FakeServer::new());
+        });
+    }
+
+    #[test]
+    fn a_rerun_without_a_result_does_not_hide_the_earlier_capture() {
+        resumes_the_good_run("no-result", |env| {
+            let server = FakeServer::new();
+            run_at(env, day_1, "PC-6", vec![no_result("sess-new")], &server).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_derived_probe_reads_the_newest_whole_run() {
+        let server = FakeServer::with_tool_call("probe_sleep");
+        let env = Env::new("dep-derived");
+        let both = vec![signalled("s", 130), signalled("s", 143)];
+        run_at(&env, day_1, "PC-10", both, &server).unwrap();
+        // A rerun that was stopped has no second variant.
+        interrupted_rerun(&env, day_2, "PC-10", &server);
+        let summary = select_and_run(&env, &["PR-16-12"], Vec::new(), &server).summary();
+        assert!(
+            summary.contains("sigint: no notifications/cancelled")
+                && summary.contains("sigterm: no notifications/cancelled"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn a_turn_that_ended_in_an_error_does_not_hide_a_better_one() {
+        let env = Env::new("dep-error");
+        good_pc6(&env);
+        let failed = vec![error_result("sess-1")];
+        run_at(&env, day_1, "PC-6", failed, &FakeServer::new()).unwrap();
+        assert_eq!(session_of_pc_7(&env, "sess-6"), "sess-6");
+    }
+
+    #[test]
+    fn an_unreadable_rerun_does_not_hide_the_earlier_capture() {
+        resumes_the_good_run("unreadable", |env| {
+            let dir = raw_at(env, "PC-6", day_1).join("main");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("exit.toml"), "order = ").unwrap();
+        });
+    }
+
+    #[test]
+    fn the_newest_usable_run_is_the_one_that_is_resumed() {
+        let env = Env::new("dep-newest");
+        good_pc6(&env);
+        let newer = vec![turn_child("sess-1")];
+        run_at(&env, day_1, "PC-6", newer, &FakeServer::new()).unwrap();
+        assert_eq!(session_of_pc_7(&env, "sess-1"), "sess-1");
+    }
+
+    #[test]
+    fn an_empty_rerun_does_not_hide_the_earlier_capture() {
+        resumes_the_good_run("empty", |env| {
+            fs::create_dir_all(raw_at(env, "PC-6", day_1)).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_record_with_a_gap_is_resumed_when_there_is_no_other() {
+        // A session and a result are all that a resume needs.
+        let env = Env::new("dep-gap-only");
+        let mut server = FakeServer::new();
+        server.log_unreadable = true;
+        let children = vec![turn_child("sess-1")];
+        assert!(run_at(&env, day_1, "PC-6", children, &server).is_err());
+        assert_eq!(session_of_pc_7(&env, "sess-1"), "sess-1");
+    }
+
+    #[test]
+    fn a_dependency_that_failed_in_the_same_run_costs_the_others_nothing() {
+        // PC-7 is left out without a turn; PC-13 does not need PC-6 and runs; the run fails at its end.
+        let env = Env::new("dep-same-run");
+        let children = vec![no_result("sess-6"), turn_child("sess-13")];
+        let ids = ["PC-6", "PC-7", "PC-13"];
+        let selected = select_and_run(&env, &ids, children, &FakeServer::new());
+        assert_eq!(selected.spawned.len(), 2);
+        assert!(!selected.spawned[1].args.iter().any(|a| a == "--resume"));
+        assert_eq!(selected.used, 2, "PC-6's turn and PC-13's");
+        let err = selected.error();
+        assert!(
+            err.contains("PC-7 cannot run") && err.contains("run PC-6"),
+            "{err}"
+        );
+        for (id, ran) in [("PC-6", true), ("PC-7", false), ("PC-13", true)] {
+            let raw = raw_at(&env, id, day_3);
+            assert_eq!(raw.join("verdict.toml").is_file(), ran, "{id}");
+            assert_eq!(raw.exists(), ran, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_turn_that_ended_in_an_error_is_resumed_when_there_is_no_other() {
+        let env = Env::new("dep-error-only");
+        let failed = vec![error_result("sess-1")];
+        run_at(&env, day_1, "PC-6", failed, &FakeServer::new()).unwrap();
+        assert_eq!(session_of_pc_7(&env, "sess-1"), "sess-1");
+    }
 }

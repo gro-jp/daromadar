@@ -60,30 +60,6 @@ fn captures_never_land_behind_a_symlink_below_the_raw_directory() {
 }
 
 #[test]
-fn a_session_is_never_read_from_behind_a_symlink() {
-    for link in [
-        "PC-6",
-        "PC-6/20251130T000000Z",
-        "PC-6/20251130T000000Z/main",
-    ] {
-        let env = Env::new("place-read-link");
-        let mut spawner = FakeSpawner::new(vec![turn_child("sess-6")]);
-        let server = FakeServer::new();
-        let pc6 = run_one(&env, "PC-6", &mut spawner, &server, &BTreeMap::new()).unwrap();
-        assert!(pc6.raw_dir.ends_with("20251130T000000Z"));
-        // The capture is a whole one; it only lies somewhere else.
-        let stash = vendor(&env).join("stash");
-        let raw = env.ctx.root.join(capture::RAW_ROOT).join(link);
-        fs::rename(&raw, &stash).unwrap();
-        symlink(&stash, &raw).unwrap();
-        let mut ctx = env.ctx.clone();
-        ctx.clock = || NOW_MS + 86_400_000;
-        let (_, spawned, used) = refused(&ctx, &env, &["PC-7"]);
-        assert_eq!((spawned, used), (0, 0), "{link}");
-    }
-}
-
-#[test]
 fn a_file_of_a_capture_that_is_a_symlink_is_not_read() {
     let env = Env::new("place-file-link");
     let mut spawner = FakeSpawner::new(vec![turn_child("sess-6")]);
@@ -219,16 +195,6 @@ fn reads_no_run_of_another(which: usize) {
 }
 
 #[test]
-fn a_dependent_probe_reads_no_run_of_another_binary() {
-    reads_no_run_of_another(0);
-}
-
-#[test]
-fn a_dependent_probe_reads_no_run_of_another_data_directory() {
-    reads_no_run_of_another(1);
-}
-
-#[test]
 fn what_a_run_came_from_is_read_back_with_it() {
     let env = Env::new("place-source");
     let ctx = others(&env).swap_remove(0);
@@ -242,6 +208,40 @@ fn what_a_run_came_from_is_read_back_with_it() {
 
 mod slow {
     use std::io::{Read as _, Write as _};
+
+    #[test]
+    fn a_dependent_probe_reads_no_run_of_another_binary() {
+        reads_no_run_of_another(0);
+    }
+
+    #[test]
+    fn a_session_is_never_read_from_behind_a_symlink() {
+        for link in [
+            "PC-6",
+            "PC-6/20251130T000000Z",
+            "PC-6/20251130T000000Z/main",
+        ] {
+            let env = Env::new("place-read-link");
+            let mut spawner = FakeSpawner::new(vec![turn_child("sess-6")]);
+            let server = FakeServer::new();
+            let pc6 = run_one(&env, "PC-6", &mut spawner, &server, &BTreeMap::new()).unwrap();
+            assert!(pc6.raw_dir.ends_with("20251130T000000Z"));
+            // The capture is a whole one; it only lies somewhere else.
+            let stash = vendor(&env).join("stash");
+            let raw = env.ctx.root.join(capture::RAW_ROOT).join(link);
+            fs::rename(&raw, &stash).unwrap();
+            symlink(&stash, &raw).unwrap();
+            let mut ctx = env.ctx.clone();
+            ctx.clock = || NOW_MS + 86_400_000;
+            let (_, spawned, used) = refused(&ctx, &env, &["PC-7"]);
+            assert_eq!((spawned, used), (0, 0), "{link}");
+        }
+    }
+
+    #[test]
+    fn a_dependent_probe_reads_no_run_of_another_data_directory() {
+        reads_no_run_of_another(1);
+    }
 
     use super::*;
     use crate::probes::server::{ServerConfig, start};

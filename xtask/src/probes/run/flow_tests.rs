@@ -963,35 +963,6 @@ fn a_runner_side_error_mid_turn_keeps_the_capture_and_stops_the_cli() {
 }
 
 #[test]
-fn the_token_file_is_removed_when_the_spawn_or_the_server_fails() {
-    let failing_spawn = FakeChild {
-        fail_spawn: true,
-        ..FakeChild::default()
-    };
-    for (name, child, broken) in [
-        ("token-spawn", failing_spawn, false),
-        ("token-server", turn_child("s"), true),
-    ] {
-        let env = Env::new(name);
-        let mut server = FakeServer::new();
-        server.broken = broken;
-        let mut spawner = FakeSpawner::new(vec![child]);
-        assert!(run_one(&env, "PC-1", &mut spawner, &server, &BTreeMap::new()).is_err());
-        assert!(
-            !Env::all_text(&env.ctx.data_dir).contains("dmcp_"),
-            "{name}: a token was left behind"
-        );
-        assert_eq!(
-            fs::read_dir(claude_config_dir(&env.ctx.data_dir))
-                .unwrap()
-                .count(),
-            0,
-            "{name}: canaries were left behind"
-        );
-    }
-}
-
-#[test]
 fn the_server_log_slice_never_carries_a_bearer() {
     let env = Env::new("log-secret");
     let server = FakeServer::with_tool_call("probe_echo");
@@ -1582,4 +1553,38 @@ fn a_dry_run_reports_the_count_of_the_data_directory_and_creates_nothing() {
     // A ledger that cannot be read is an error, not a count of 0.
     fs::write(&ledger, "counts = 3\n").unwrap();
     assert!(dry_run_report(&env.ctx, &[pc10]).is_err());
+}
+
+/// Tests that write many files: what they cost depends on how busy the disk is.
+mod slow {
+    use super::*;
+
+    #[test]
+    fn the_token_file_is_removed_when_the_spawn_or_the_server_fails() {
+        let failing_spawn = FakeChild {
+            fail_spawn: true,
+            ..FakeChild::default()
+        };
+        for (name, child, broken) in [
+            ("token-spawn", failing_spawn, false),
+            ("token-server", turn_child("s"), true),
+        ] {
+            let env = Env::new(name);
+            let mut server = FakeServer::new();
+            server.broken = broken;
+            let mut spawner = FakeSpawner::new(vec![child]);
+            assert!(run_one(&env, "PC-1", &mut spawner, &server, &BTreeMap::new()).is_err());
+            assert!(
+                !Env::all_text(&env.ctx.data_dir).contains("dmcp_"),
+                "{name}: a token was left behind"
+            );
+            assert_eq!(
+                fs::read_dir(claude_config_dir(&env.ctx.data_dir))
+                    .unwrap()
+                    .count(),
+                0,
+                "{name}: canaries were left behind"
+            );
+        }
+    }
 }
