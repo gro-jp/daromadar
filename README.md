@@ -66,10 +66,14 @@ daromadar is **pre-alpha**. Today the repository holds:
 - the user, developer and contributor documentation in [`docs/`](docs/) and the root (this README,
   [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CLAUDE.md](CLAUDE.md));
 - the licence files;
-- from milestone M0: the Cargo workspace with all 32 crates plus the `xtask` tool. One crate, `daromadar-types` (the
-  shared vocabulary: ids, clock, taint, canonical encoding, paths), is implemented and tested. The others are empty
-  shells that their milestones fill in. The repository tooling `cargo xtask` and the GitHub workflows run the
-  automatic checks (formatting, lints, licences, dependency rules, tests, coverage) and the releases.
+- from milestone M0: the Cargo workspace with all 32 crates plus the `xtask` tool. `daromadar-types` (the shared
+  vocabulary: ids, clock, taint, canonical encoding, paths) is implemented and tested. The repository tooling
+  `cargo xtask` and the GitHub workflows run the automatic checks (formatting, lints, licences, dependency rules,
+  tests, coverage) and the releases;
+- from milestone M1: the first engine, **zaamin** (durable execution), in memory
+  ([`zaamin-core`](crates/zaamin-core/README.md)) and on PostgreSQL ([`zaamin-pg`](crates/zaamin-pg/README.md)). It is
+  a Rust library that you can use in your own project; the [zaamin chapter](docs/developer-guide/zaamin.md) of the
+  developer guide explains it. The other crates are empty shells that their milestones fill in.
 
 There is no working agent yet: the `daromadar` and `tijori` programs only answer `--version`, and no performance
 figure exists. Releases start with milestone M0: from then on every change merged into `main` is built and
@@ -104,7 +108,7 @@ Technical terms in the table (crate, taint, tribunal, redb, Valkey and others) a
 | M7 | The web console, and the operations commands (`doctor`, infrastructure setup, background service, backup and restore, uninstall). |
 | M8 | Optional Qdrant and Valkey adapters, vector quantization, the full security test suite, and documentation. |
 
-Implementation starts with M0 and M1, then M2.
+M0 and M1 are done. M2 is next; step P runs alongside it.
 
 ## Building from source
 

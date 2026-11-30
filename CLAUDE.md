@@ -15,10 +15,10 @@ execution on PostgreSQL), **nuqta** (vector index), **silsila** (bi-temporal gra
 vault). The Cargo workspace has 33 members: 32 crates plus `xtask` ([spec 00 §2](specs/00-WORKSPACE-AND-CRATE-DAG.md)).
 Licence: `MIT OR Apache-2.0`.
 
-**Status: pre-alpha.** The specification suite (00–16) is complete and reviewed. No code exists yet: there is no
-`Cargo.toml`, no `crates/` and no `xtask/`. Work starts with milestone M0 (scaffold and gates), then M1 (zaamin), then
-M2 (first end-to-end slice); see [spec 11 §2](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md). The commands below apply
-from M0 on. In user-facing docs, label every `daromadar` command "planned (available from milestone Mx)" until it works.
+**Status: pre-alpha.** The specification suite (00–16) is complete and reviewed. Milestones M0 (scaffold and gates) and
+M1 (zaamin) are done: `daromadar-types`, `zaamin-core`, `zaamin-pg` and `xtask` hold working code, the other crates are
+skeletons. M2 (first end-to-end slice) is next; see [spec 11 §2](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md). In
+user-facing docs, label every `daromadar` command "planned (available from milestone Mx)" until it works.
 
 Provenance: the first draft of the specs came from a design chat with another AI model. It was fact-checked against
 primary sources (`docs/review/research/`), reviewed by two independent AI reviewers (`docs/review/consult/`), and
