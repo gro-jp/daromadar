@@ -22,9 +22,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::scrub::{
-    MCP_PLACEHOLDER, SCRUB_VERSION, SECRET_KEYS, UUID_PATTERN, UUID_PLACEHOLDER_PATTERN,
-    VENDOR_TOKEN_PATTERN, escaped_json_pair, is_example_invalid, is_token_placeholder, json_pair,
-    secret_header_pattern,
+    HOME_IN_DIR_NAME, MCP_PLACEHOLDER, SCRUB_VERSION, SECRET_KEYS, UUID_PATTERN,
+    UUID_PLACEHOLDER_PATTERN, VENDOR_TOKEN_PATTERN, escaped_json_pair, is_example_invalid,
+    is_token_placeholder, json_pair, secret_header_pattern,
 };
 
 /// The keys every `meta.toml` holds besides `probe` or `golden` (spec 11 §9), with their TOML types.
@@ -152,6 +152,12 @@ pub fn check_text(file: &str, text: &str, local_user: Option<&str>) -> Vec<Findi
         }
         for m in HOME_HOME.find_iter(line) {
             hit(m.start(), "home path `/home/<name>` (scrub to /HOME)");
+        }
+        for m in HOME_IN_DIR_NAME.find_iter(line) {
+            hit(
+                m.start(),
+                "home path in a directory name, `-Users-<name>` or `-home-<name>` (scrub to -HOME)",
+            );
         }
         for c in EMAIL.captures_iter(line) {
             if !is_example_invalid(&c[1]) {

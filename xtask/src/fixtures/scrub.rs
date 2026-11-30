@@ -131,8 +131,16 @@ static SESSION_HEADER: LazyLock<Regex> =
 static UUID: LazyLock<Regex> = LazyLock::new(|| re(UUID_PATTERN));
 static UUID_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| re(UUID_PLACEHOLDER_PATTERN));
 static HOME_PATH: LazyLock<Regex> = LazyLock::new(|| re(r#"/(?:Users|home)/[^/\s"'<>`]+"#));
-static HOME_IN_DIR_NAME: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"([/"'=\s]|^)-(?:Users|home)-[^-/\s"'<>`]+-"#));
+/// What may come before the home in such a name: macOS has two spellings of the same directory.
+const DIR_NAME_PREFIX: &str = "(?:-System-Volumes-Data|-private)?";
+
+/// A home path as Claude writes it into the name of a project directory, up to the first dash of the login name.
+/// Group 1 is what comes before it. A flag (`--home-dir`) and a word (`a-home-run`) are not one.
+pub static HOME_IN_DIR_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r"(?m)(^|[^A-Za-z0-9-]|\\[nrt]){DIR_NAME_PREFIX}-(?:Users|home)-[A-Za-z0-9]+"
+    ))
+});
 static TEMP_PATH: LazyLock<Regex> = LazyLock::new(|| {
     re(r#"(?:/private)?/var/folders/[^/\s"'<>`]+/[^/\s"'<>`]+/T\b|(?:/private)?/tmp\b"#)
 });
@@ -158,6 +166,8 @@ static UUID_COUNTER: LazyLock<Regex> = LazyLock::new(|| re(r"00000000-0000-7000-
 pub struct ScrubContext {
     /// Host names of the dev machine (for example the output of `hostname`), replaced by `HOST-<n>`.
     pub host_names: Vec<String>,
+    /// The home directory of the dev machine, for its form in the names of project directories.
+    pub home: Option<String>,
 }
 
 /// One numbered placeholder family: a counter and the value → placeholder map.
@@ -273,7 +283,7 @@ fn is_numbered(value: &str, prefix: &str) -> bool {
 
 /// The scrubber's own placeholders, which rule 9 must never rewrite (case-insensitive like the host
 /// names; `REDACTED-TOKEN-<n>` before `REDACTED`).
-const PROTECTED_PLACEHOLDERS: &str = r"HOST-[0-9]+|REDACTED-TOKEN-[0-9]+|REDACTED|ACCOUNT-[0-9]+|00000000-0000-7000-8000-[0-9]{12}|dmcp_A{43}|user@example\.invalid|/HOME\b|/TMP\b";
+const PROTECTED_PLACEHOLDERS: &str = r"HOST-[0-9]+|REDACTED-TOKEN-[0-9]+|REDACTED|ACCOUNT-[0-9]+|00000000-0000-7000-8000-[0-9]{12}|dmcp_A{43}|user@example\.invalid|/HOME\b|-HOME\b|/TMP\b";
 
 /// The compiled-size limit of rule 9's regex, in bytes. Two host names of the longest form
 /// `hostname` prints (255 and 63 characters) compile to about 85 KB, so real names fit with room
@@ -285,6 +295,8 @@ pub const HOST_PATTERN_SIZE_LIMIT: usize = 256 * 1024;
 #[derive(Debug, Clone)]
 pub struct HostMatcher {
     re: Option<Regex>,
+    /// This machine's home in the name of a project directory.
+    home: Option<Regex>,
 }
 
 impl HostMatcher {
@@ -305,8 +317,19 @@ impl HostMatcher {
             .collect();
         names.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
         names.dedup();
+        let home = match &ctx.home {
+            Some(home) if home.len() > 1 => {
+                let name = crate::probes::canary::project_name(std::path::Path::new(home));
+                let pattern = format!(
+                    r"{DIR_NAME_PREFIX}{}(?P<end>[^A-Za-z0-9]|$)",
+                    regex::escape(&name)
+                );
+                Some(Regex::new(&pattern).context("cannot build the home scrub rule (rule 7)")?)
+            }
+            _ => None,
+        };
         if names.is_empty() {
-            return Ok(Self { re: None });
+            return Ok(Self { re: None, home });
         }
         let hosts: Vec<String> = names.iter().map(|n| regex::escape(n)).collect();
         let pattern = format!(
@@ -325,7 +348,16 @@ impl HostMatcher {
                     names.iter().map(|n| n.chars().count()).max().unwrap_or(0)
                 )
             })?;
-        Ok(Self { re: Some(re) })
+        Ok(Self { re: Some(re), home })
+    }
+
+    /// Replaces this machine's home in the names of project directories (rule 7), whole: [`HOME_IN_DIR_NAME`] cannot
+    /// know where a login name with a dot or a dash ends.
+    fn replace_home_dir_name(&self, text: &str) -> String {
+        match &self.home {
+            None => text.to_string(),
+            Some(re) => re.replace_all(text, "-HOME${end}").into_owned(),
+        }
     }
 
     /// Replaces every host name of `text` that is not part of a placeholder.
@@ -447,7 +479,8 @@ fn scrub_with_hosts(text: &str, state: &mut ScrubState, hosts: &HostMatcher) -> 
     let text = UUID.replace_all(&text, |c: &Captures<'_>| state.uuid(&c[0]));
     // 7. Home and temp paths.
     let text = HOME_PATH.replace_all(&text, "/HOME");
-    let text = HOME_IN_DIR_NAME.replace_all(&text, "${1}-HOME-");
+    let text = hosts.replace_home_dir_name(&text);
+    let text = HOME_IN_DIR_NAME.replace_all(&text, "${1}-HOME");
     let text = TEMP_PATH.replace_all(&text, "/TMP");
     // 8. E-mail addresses.
     let text = EMAIL.replace_all(&text, |c: &Captures<'_>| {
@@ -655,6 +688,7 @@ mod tests {
     fn oversized_host_context() -> ScrubContext {
         ScrubContext {
             host_names: vec!["devbox".to_string(), "a".repeat(4_096)],
+            ..ScrubContext::default()
         }
     }
 
@@ -678,6 +712,7 @@ mod tests {
         // The same names under the limit scrub normally.
         let ok = ScrubContext {
             host_names: vec!["devbox".to_string(), "a".repeat(255)],
+            ..ScrubContext::default()
         };
         let mut state = ScrubState::for_fixture(["on devbox\n"]);
         assert_eq!(
@@ -740,24 +775,55 @@ mod tests {
     }
 
     /// Claude names a project directory after its path, with every other character turned into `-`: the home path in
-    /// that form holds the owner's login name too.
+    /// that form holds the owner's login name too, and a name with a dot or a dash in it has lost its end.
     #[test]
     fn home_paths_in_project_directory_names_are_redacted() {
-        let text = "path = \"/Users/someone/Library/x/projects/-Users-someone-Library-Application-Support-daromadar-run-1/memory/MEMORY.md\"\n\
-                    {\"dir\":\"/home/else_where/.claude/projects/-home-else-where-run-2\"}\n";
-        let scrubbed = scrub_one(text);
-        assert!(!scrubbed.contains("someone"), "{scrubbed}");
-        assert!(
-            scrubbed.contains(
-                "/HOME/Library/x/projects/-HOME-Library-Application-Support-daromadar-run-1/memory"
-            ),
-            "{scrubbed}"
-        );
-        assert!(scrubbed.contains("projects/-HOME-"), "{scrubbed}");
-        assert_eq!(scrub_one(&scrubbed), scrubbed);
-        // Text that only looks similar stays.
-        for same in ["see -Users for the flag", "a-home-run", "--home-dir x"] {
-            assert_eq!(scrub_one(same), same);
+        let text = |dir: &str| format!("path = \"/x/projects/{dir}/memory/MEMORY.md\"\n");
+        let clean =
+            |line: &str| crate::fixtures::check::check_text("f.toml", line, None).is_empty();
+        // Any home, whatever comes before and after the name.
+        for dir in [
+            "-Users-someone-Library-run-1",
+            "-home-someone-run-2",
+            "-Users-someone",
+            "-System-Volumes-Data-Users-someone-x",
+        ] {
+            let once = scrub_one(&text(dir));
+            assert!(!once.contains("someone"), "{once}");
+            assert!(once.contains("/projects/-HOME"), "{once}");
+            assert_eq!(scrub_one(&once), once);
+            assert!(!clean(&text(dir)), "{dir}");
+            assert!(clean(&once), "{once}");
+        }
+        for around in [
+            "(-Users-someone-x)",
+            "[-Users-someone]",
+            r#""a\n-Users-someone-x""#,
+            "-Users-someone",
+        ] {
+            assert!(!scrub_one(around).contains("someone"), "{around}");
+            assert!(!clean(around), "{around}");
+        }
+        // This machine's home, exactly: nothing of a name with a dot, a dash or an underscore is left.
+        let ctx = ScrubContext {
+            home: Some("/Users/jo.van_der-x".to_owned()),
+            ..ScrubContext::default()
+        };
+        for prefix in ["", "-System-Volumes-Data", "-private"] {
+            let line = text(&format!("{prefix}-Users-jo-van-der-x-Library-run"));
+            let once = scrub_with(&line, &ctx);
+            assert_eq!(once, text("-HOME-Library-run"));
+            assert_eq!(scrub_with(&once, &ctx), once);
+        }
+        // Text that only looks similar stays, and is no finding.
+        for same in [
+            "see -Users for the flag",
+            "a-home-run",
+            "--home-dir x",
+            "x-Users-y",
+        ] {
+            assert_eq!(scrub_with(same, &ctx), same);
+            assert!(clean(same), "{same}");
         }
     }
 
@@ -767,6 +833,7 @@ mod tests {
         assert_eq!(scrub_one(&once), once);
         let ctx = ScrubContext {
             host_names: vec!["devbox".to_string()],
+            ..ScrubContext::default()
         };
         let raw =
             "host devbox.local and DEVBOX; 2026-11-29T10:00:00+09:00 and 2026-11-29T02:00:01Z\n";
@@ -849,6 +916,7 @@ mod tests {
     fn host_names_are_numbered_case_insensitively() {
         let ctx = ScrubContext {
             host_names: vec!["devbox".to_string(), "x".to_string(), "lab-mac".to_string()],
+            ..ScrubContext::default()
         };
         assert_eq!(
             scrub_with("devbox.local DEVBOX lab-mac x", &ctx),
@@ -856,6 +924,7 @@ mod tests {
         );
         let full = ScrubContext {
             host_names: vec!["devbox.local".to_string(), "devbox".to_string()],
+            ..ScrubContext::default()
         };
         assert_eq!(scrub_with("devbox.local DEVBOX", &full), "HOST-1 HOST-2");
     }
@@ -864,6 +933,7 @@ mod tests {
     fn host_rule_is_idempotent_for_overlapping_names() {
         let ctx = ScrubContext {
             host_names: vec!["host.local".to_string(), "host".to_string()],
+            ..ScrubContext::default()
         };
         let once = scrub_with("machine host.local and HOST", &ctx);
         assert_eq!(once, "machine HOST-1 and HOST-2");
@@ -878,11 +948,13 @@ mod tests {
     fn assert_host_rule_keeps_placeholders(name: &str) {
         let raw = concat!(
             r#"{"email":"someone@corp.example.com","x-api-key":"k-123","account_id":"acct_9","#,
-            r#""cwd":"/Users/someone/w","tmp":"/tmp/run-1","id":"0190c3a1-2b3c-7d4e-8f50-123456789abc"}"#,
+            r#""cwd":"/Users/someone/w","tmp":"/tmp/run-1","id":"0190c3a1-2b3c-7d4e-8f50-123456789abc","#,
+            r#""dir":"/x/-Users-someone-w"}"#,
             "\n",
         );
         let ctx = ScrubContext {
             host_names: vec![name.to_string()],
+            ..ScrubContext::default()
         };
         let once = scrub_with(raw, &ctx);
         for kept in [
@@ -890,6 +962,7 @@ mod tests {
             "REDACTED-TOKEN-1",
             "ACCOUNT-1",
             "/HOME/",
+            "/x/-HOME-w",
             "/TMP/",
             "00000000-0000-7000-8000-000000000001",
         ] {

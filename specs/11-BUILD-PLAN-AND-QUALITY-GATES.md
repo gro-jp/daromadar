@@ -2210,14 +2210,17 @@ Integration tier:
       authenticated. §3.2 and spec 16 §13 already required both values; no rule connected them. It also rebases the
       epoch keys of the raw captures. `scrub_version` stays 1: no fixture had been produced with the earlier rules.
       The home rule covers the home path as Claude writes it into the name of a project directory
-      (`-Users-<name>-…` → `-HOME-…`): `canaries.toml` and `system/init` hold such paths.
-    - From the review of the pull request: the server holds back the end of a connection until what was read from it
+      (`-Users-<name>-…` → `-HOME-…`), because `canaries.toml` and `system/init` hold such paths: this machine's home
+      whole, so that nothing of a name with a dot or a dash is left, and any other up to the first dash. `fixtures
+      check` refuses such a path.
+    - From the reviews of the pull request: the server holds back the end of a connection until what was read from it
       is logged (hyper drops a request whose client has gone before the handler first ran; 8 of 8 were lost in the
-      test), and the marker connection of a log slice is not taken for an older one with the same port; the data
-      directory is resolved before it is used, because `system/init` reports the resolved working directory; a CLI
-      whose size or modification time changed ends the run before the next spawn and marks the capture of a turn
-      during which it changed incomplete; PC-7 runs before P-CL-10 and refuses a PC-6 session to which another run
-      added a turn.
+      test). It does so for one request at a time, which is what Claude's client sends; a client that sends two in one
+      piece and closes can lose the second. The marker connection of a log slice is not taken for an older one with the
+      same port. The data directory is resolved before it is used, because `system/init` reports the resolved working
+      directory. A CLI whose size or modification time changed ends the run before a turn is counted, and marks a
+      capture during which it changed incomplete; P-CL-12 still runs then, because it is there to see just that. PC-7
+      runs before P-CL-10 and refuses a PC-6 session to which another run added a turn, or may have.
     - Every directory of a raw capture that holds files has its own `meta.toml`, and `env.json` holds `user` for `USER`
       and `LOGNAME`, so a scrubbed capture passes `fixtures check` without hand edits.
     - PC-2's registry `turns` is 2: the rerun follows a first child that ended without `system/init` and `result`, and

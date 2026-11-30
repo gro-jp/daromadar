@@ -1148,10 +1148,12 @@ mod tests {
         }
 
         /// A leader that starts a child ignoring TERM, INT and HUP, prints that child's pid and then
-        /// runs `rest` (a shell fragment).
+        /// runs `rest` (a shell fragment). The child inherits the ignored signals, so it has them from its first
+        /// moment: one that set them itself could be signalled before it did.
         fn leader_with_stubborn_child(rest: &str) -> SpawnSpec {
             let script = format!(
-                "(trap '' TERM INT HUP; exec /bin/sleep 300) > /dev/null 2>&1 < /dev/null & echo $!; {rest}"
+                "trap '' TERM INT HUP; /bin/sleep 300 > /dev/null 2>&1 < /dev/null & pid=$!; \
+                 trap - TERM INT HUP; echo $pid; {rest}"
             );
             spec(
                 PathBuf::from("/bin/sh"),

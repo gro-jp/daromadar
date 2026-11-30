@@ -402,16 +402,142 @@ mod slow {
         );
     }
 
-    /// A CLI that updates itself during the run: a capture must not say that the old one made it.
+    /// The server of a run during which the CLI updates itself: while the log of its first variant is read.
+    struct Updating<'a> {
+        inner: FakeServer,
+        cli: &'a Path,
+    }
+
+    impl ProbeServerPort for Updating<'_> {
+        fn port(&self) -> u16 {
+            self.inner.port()
+        }
+        fn token(&self) -> &ProbeToken {
+            self.inner.token()
+        }
+        fn log_mark(&self) -> anyhow::Result<u64> {
+            self.inner.log_mark()
+        }
+        fn log_since(&self, from: u64) -> anyhow::Result<Vec<LogEntry>> {
+            fs::write(self.cli, "#!/bin/sh\n# another version\n").unwrap();
+            self.inner.log_since(from)
+        }
+        fn set_controls(&self, controls: ServerControls) -> anyhow::Result<()> {
+            self.inner.set_controls(controls)
+        }
+    }
+
+    fn version_child() -> FakeChild {
+        FakeChild {
+            stdout: vec!["2.1.400 (Claude Code)".to_owned()],
+            exit: exit(0),
+            ..FakeChild::default()
+        }
+    }
+
+    /// The verdict that P-CL-12 wrote, if it ran.
+    fn p_cl_12(env: &Env) -> Option<String> {
+        let dir = capture::latest_raw_dir(&env.ctx.root, "P-CL-12").unwrap()?;
+        Some(fs::read_to_string(dir.join(capture::files::VERDICT)).unwrap())
+    }
+
+    /// A CLI that updated itself before a probe: nothing is reserved, deleted or started for it, and P-CL-12, which
+    /// is there to see that, still runs.
     #[test]
     fn a_binary_that_changed_ends_the_run_before_the_next_turn() {
-        let env = Env::new("place-binary-changed");
+        for ids in [["PC-13", "P-CL-12"], ["PC-11", "P-CL-12"]] {
+            let env = Env::new(&format!("place-binary-before-{}", ids[0]));
+            let mut ctx = env.ctx.clone();
+            ctx.binary_start = Some(binary(&env));
+            fs::write(&ctx.cli_bin, "#!/bin/sh\n# another version\n").unwrap();
+            let (outcome, spawned, used) = select_and_run(&ctx, &env, &ids, vec![version_child()]);
+            let err = format!("{:#}", outcome.unwrap_err());
+            assert!(err.contains("changed during the run"), "{err}");
+            assert_eq!((spawned, used), (1, 0), "only P-CL-12's --version");
+            assert!(capture::raw_dirs(&ctx.root, ids[0]).unwrap().is_empty());
+            let verdict = p_cl_12(&env).unwrap();
+            assert!(
+                verdict.contains("the binary changed during the run"),
+                "{verdict}"
+            );
+        }
+    }
+
+    /// The same when the CLI updates itself during a turn: the turn's capture is kept and says that it is not whole.
+    #[test]
+    fn a_binary_that_changes_during_a_turn_marks_its_capture() {
+        let env = Env::new("place-binary-during");
         let mut ctx = env.ctx.clone();
         ctx.binary_start = Some(binary(&env));
-        fs::write(&ctx.cli_bin, "#!/bin/sh\n# another version\n").unwrap();
-        let (err, spawned, _) = refused(&ctx, &env, &["PC-13"]);
-        assert!(err.contains("changed during the run"), "{err}");
-        assert_eq!(spawned, 0);
+        let server = Updating {
+            inner: FakeServer::with_tool_call("probe_echo"),
+            cli: &env.ctx.cli_bin,
+        };
+        let probes: Vec<&Probe> = ["PC-14", "PC-13", "P-CL-12"]
+            .iter()
+            .map(|i| registry().resolve(i).unwrap())
+            .collect();
+        let mut spawner = FakeSpawner::new(vec![turn_child("s"), version_child()]);
+        let err = run_selection(&ctx, &probes, &mut spawner, &server, &env.ledger()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed during the run"),
+            "{err:#}"
+        );
+        let dirs = capture::raw_dirs(&ctx.root, "PC-13").unwrap();
+        let first = capture::raw_dirs(&ctx.root, "PC-14").unwrap();
+        let run = capture::read_run(dirs.first().or(first.first()).unwrap()).unwrap();
+        assert!(!run.captures[0].incomplete.is_empty());
+        assert!(
+            dirs.is_empty() || first.is_empty(),
+            "only the first probe ran"
+        );
+        assert!(
+            p_cl_12(&env)
+                .unwrap()
+                .contains("the binary changed during the run")
+        );
+    }
+
+    thread_local! {
+        /// The CLI that [`updating_clock`] replaces, and at which of its calls.
+        static UPDATE: std::cell::RefCell<(PathBuf, u32)> = const { std::cell::RefCell::new((PathBuf::new(), 0)) };
+    }
+
+    /// A clock at whose `n`-th call the CLI updates itself.
+    fn updating_clock() -> i64 {
+        UPDATE.with_borrow_mut(|(cli, calls)| {
+            *calls = calls.wrapping_sub(1);
+            if *calls == 0 {
+                fs::write(cli, "#!/bin/sh\n# another version\n").unwrap();
+            }
+        });
+        NOW_MS
+    }
+
+    /// Whenever the CLI updates itself around a command of its own (PC-11), no capture of it looks whole.
+    #[test]
+    fn a_command_of_a_binary_that_changed_is_no_whole_capture() {
+        let mut seen = (0, 0);
+        // Before the turn is reserved, when it is, and when the command starts. Later it has ended.
+        for at in 1..=3 {
+            let env = Env::new(&format!("place-binary-command-{at}"));
+            let mut ctx = env.ctx.clone();
+            ctx.binary_start = Some(binary(&env));
+            ctx.clock = updating_clock;
+            UPDATE.set((env.ctx.cli_bin.clone(), at));
+            let (outcome, ..) = select_and_run(&ctx, &env, &["PC-11"], vec![version_child()]);
+            assert!(binary_changed(&ctx).is_some(), "call {at}");
+            let err = outcome.err().map(|err| format!("{err:#}"));
+            for dir in capture::raw_dirs(&ctx.root, "PC-11").unwrap() {
+                for capture in capture::read_run(&dir).map_or(Vec::new(), |run| run.captures) {
+                    assert!(!capture.incomplete.is_empty(), "call {at}");
+                    seen.0 += 1;
+                }
+            }
+            assert!(err.unwrap().contains("changed during the run"), "call {at}");
+            seen.1 += 1;
+        }
+        assert_eq!(seen, (1, 3));
     }
 
     /// PC-7 compares the totals of PC-6's turn with those of its own, so nothing may have been added to that session.
@@ -445,6 +571,68 @@ mod slow {
             assert!(err.contains("run PC-6 again"), "{between}: {err}");
             assert_eq!((spawned, after), (0, used), "{between}");
         }
+        // A resuming run of which nobody knows whether it added a turn is taken for one that did.
+        for lost in ["empty", "unreadable", "kept elsewhere"] {
+            let env = Env::new(&format!("place-resumed-{}", lost.replace(' ', "-")));
+            run_one(
+                &env,
+                "PC-6",
+                &mut FakeSpawner::new(vec![turn_child("sess-6")]),
+                &server,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            let label = timestamp_label(NOW_MS + 86_400_000);
+            let raw = env
+                .ctx
+                .root
+                .join(capture::RAW_ROOT)
+                .join("P-CL-10")
+                .join(&label);
+            match lost {
+                "empty" => fs::create_dir_all(&raw).unwrap(),
+                "unreadable" => {
+                    fs::create_dir_all(raw.join("main")).unwrap();
+                    fs::write(raw.join("main/exit.toml"), "not toml").unwrap();
+                }
+                _ => {
+                    let dir = format!("run/probe-P-CL-10-{label}/capture/main");
+                    fs::create_dir_all(env.ctx.data_dir.join(dir)).unwrap();
+                }
+            }
+            let mut later = env.ctx.clone();
+            later.clock = || NOW_MS + 2 * 86_400_000;
+            let used = QuotaLedger::load(&env.ledger()).unwrap().used("P");
+            let (err, spawned, after) = refused(&later, &env, &["PC-7"]);
+            assert!(err.contains("run PC-6 again"), "{lost}: {err}");
+            assert_eq!((spawned, after), (0, used), "{lost}");
+        }
+        // A resuming run that never wrote its prompt added none, and one before PC-6's run was of another session.
+        let env = Env::new("place-resumed-unprompted");
+        let failed = FakeChild {
+            exit: exit(1),
+            ..FakeChild::default()
+        };
+        run_one(
+            &env,
+            "PC-6",
+            &mut FakeSpawner::new(vec![turn_child("sess-6")]),
+            &server,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let older = timestamp_label(NOW_MS - 86_400_000);
+        let raw = env.ctx.root.join(capture::RAW_ROOT);
+        fs::create_dir_all(raw.join("P-CL-10").join(older)).unwrap();
+        let mut spawner = FakeSpawner::new(vec![failed]);
+        let mut ctx = env.ctx.clone();
+        ctx.clock = || NOW_MS + 86_400_000;
+        let pc_7 = [registry().resolve("PC-7").unwrap()];
+        run_selection(&ctx, &pc_7, &mut spawner, &server, &env.ledger()).unwrap();
+        ctx.clock = || NOW_MS + 2 * 86_400_000;
+        let mut spawner = FakeSpawner::new(vec![turn_child("sess-6")]);
+        run_selection(&ctx, &pc_7, &mut spawner, &server, &env.ledger()).unwrap();
+        assert_eq!(spawner.snapshot().spawned.len(), 1);
         // P-CL-10 does not compare totals, so an earlier resume does not matter to it.
         let env = Env::new("place-resumed-cl10");
         run_one(

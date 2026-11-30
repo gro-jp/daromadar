@@ -1635,48 +1635,90 @@ fn check_sessions(
 ) -> anyhow::Result<()> {
     for from_probe in resumed_probes(plan) {
         find_session(ctx, runs, from_probe)
-            .and_then(|(_, capture)| check_untouched(ctx, plan.id, from_probe, &capture))
+            .and_then(|(run, capture)| check_untouched(ctx, plan.id, &run, &capture))
             .with_context(|| format!("{} cannot run", plan.id))?;
     }
     Ok(())
 }
 
 /// PC-7 compares the totals of a session's first turn with those of its own: refuses a session to which another run
-/// has added a turn since.
+/// has added a turn since, or may have (its directory is empty or cannot be read, or its capture had to be kept
+/// elsewhere). A run that never wrote its prompt added none, and one that is older than `run` resumed another session.
 fn check_untouched(
     ctx: &RunContext,
     probe: &str,
-    from_probe: &str,
+    run: &ProbeRun,
     capture: &Capture,
 ) -> anyhow::Result<()> {
     if !plan::COMPARES_TOTALS.contains(&probe) {
         return Ok(());
     }
-    let Some(session) = session_id_of(capture) else {
-        return Ok(());
+    let label = |dir: &Path| -> String {
+        let name = dir.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
     };
-    for resuming in plan::PLANS
+    let since = label(&run.raw_dir);
+    let session = session_id_of(capture);
+    let resuming = plan::PLANS
         .iter()
-        .filter(|p| resumed_probes(p).any(|from| from == from_probe))
-    {
+        .filter(|p| resumed_probes(p).any(|from| from == run.probe));
+    for resuming in resuming {
+        let mut may_have_touched: Vec<PathBuf> = kept_elsewhere(ctx, resuming.id, &since)?;
         for dir in capture::raw_dirs(&ctx.root, resuming.id)? {
-            let resumed = capture::read_run(&dir).is_ok_and(|run| {
-                run.captures.iter().any(|c| {
-                    c.argv
-                        .windows(2)
-                        .any(|w| w[0] == "--resume" && w[1] == session)
-                })
-            });
-            if resumed {
-                bail!(
-                    "probes run: {} of {} added a turn to {from_probe}'s session, so the totals cannot be compared; run {from_probe} again",
-                    dir.file_name().unwrap_or_default().to_string_lossy(),
-                    resuming.id
-                );
+            let older = label(&dir) <= since;
+            if !older && may_have_added_a_turn(&dir, session.as_deref()) {
+                may_have_touched.push(dir);
             }
+        }
+        if let Some(dir) = may_have_touched.first() {
+            bail!(
+                "probes run: the {} run of {} added a turn to {}'s session, or may have, so the totals cannot be compared; run {} again",
+                resuming.id,
+                dir.display(),
+                run.probe,
+                run.probe
+            );
         }
     }
     Ok(())
+}
+
+/// Whether the run in `dir` wrote a prompt to `session`, or nobody knows.
+fn may_have_added_a_turn(dir: &Path, session: Option<&str>) -> bool {
+    let Ok(run) = capture::read_run(dir) else {
+        return true;
+    };
+    run.captures.is_empty()
+        || run.captures.iter().any(|c| {
+            let prompted = !c.stdin.is_empty() || c.timings.prompt_written_ms.is_some();
+            let resumes = |w: &[String]| w[0] == "--resume" && Some(w[1].as_str()) == session;
+            prompted && c.argv.windows(2).any(resumes)
+        })
+}
+
+/// The captures of runs of `probe` after `since` that [`keep_elsewhere`] put into the data directory, because the raw
+/// directory took nothing: it may be gone with what it had.
+fn kept_elsewhere(ctx: &RunContext, probe: &str, since: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let prefix = format!("probe-{probe}-");
+    let root = ctx.data_dir.join("run");
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).with_context(|| format!("listing {}", root.display())),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("listing {}", root.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let newer = name
+            .strip_prefix(&prefix)
+            .is_some_and(|label| label > since);
+        let capture = entry.path().join("capture");
+        if newer && capture.exists() {
+            out.push(capture);
+        }
+    }
+    Ok(out)
 }
 
 /// Checks the sessions that probes of a selection resume from probes outside it: before anything is
@@ -1686,7 +1728,7 @@ fn check_outside_sessions(ctx: &RunContext, selection: &[&Probe]) -> anyhow::Res
         for from_probe in plan::plan(&probe.id).into_iter().flat_map(resumed_probes) {
             if !selection.iter().any(|p| p.id == from_probe) {
                 let session = find_session(ctx, &BTreeMap::new(), from_probe)
-                    .and_then(|(_, capture)| check_untouched(ctx, &probe.id, from_probe, &capture));
+                    .and_then(|(run, capture)| check_untouched(ctx, &probe.id, &run, &capture));
                 session.with_context(|| {
                     format!(
                         "{} cannot run; nothing was spawned and no turn was counted",
@@ -2115,6 +2157,8 @@ fn cli_variant(
     server: &dyn ProbeServerPort,
     earlier: &BTreeMap<String, ProbeRun>,
 ) -> anyhow::Result<VariantOutcome> {
+    // Before anything is deleted or written for it, and again right before the spawn.
+    refuse_changed_binary(ctx)?;
     let mut notes = Vec::new();
     let (dirs, session, reuse) = match variant.method {
         Method::Resume {
@@ -2220,9 +2264,7 @@ fn cli_variant(
     })?;
     let mark = server.log_mark()?;
 
-    if let Some(changed) = binary_changed(ctx) {
-        bail!("probes run: {changed}; nothing was spawned");
-    }
+    refuse_changed_binary(ctx)?;
     let driven = drive(ctx, variant, &spec, spawner, server, mark, secrets.clone());
 
     // Token-bearing files first (spec 05 §4.4 step 9), whatever happened. A turn may have been paid for:
@@ -2242,9 +2284,7 @@ fn cli_variant(
     };
     let mut lost: Vec<String> = Vec::new();
     if let Some(changed) = binary_changed(ctx) {
-        lost.push(format!(
-            "which version this capture is of is not known: {changed}"
-        ));
+        lost.push(unknown_version(&changed));
     }
     if let Err(err) = reset {
         lost.push(format!(
@@ -2448,6 +2488,18 @@ fn run_command(
             Ok(driver)
         }
     }
+}
+
+/// What is missing from a capture during which the CLI changed.
+fn unknown_version(changed: &str) -> String {
+    format!("which version this capture is of is not known: {changed}")
+}
+
+/// Refuses to start a CLI that changed ([`binary_changed`]).
+fn refuse_changed_binary(ctx: &RunContext) -> anyhow::Result<()> {
+    binary_changed(ctx).map_or(Ok(()), |changed| {
+        bail!("probes run: {changed}; nothing was spawned")
+    })
 }
 
 /// What says that the CLI is not the binary any more that was observed at the start of the invocation (it updated
@@ -2715,10 +2767,15 @@ fn vendor_command(
     let env = command_env(ctx, &dirs.tmp_dir);
     check_env(&env)?;
     let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    refuse_changed_binary(ctx)?;
     let driver = run_command(ctx, spawner, &ctx.cli_bin, &args, &env, &dirs.turn_dir)?;
+    let mut problems = Vec::new();
+    if let Some(changed) = binary_changed(ctx) {
+        problems.push(unknown_version(&changed));
+    }
     let mut argv = vec![ctx.cli_bin.to_string_lossy().into_owned()];
     argv.extend(args);
-    let (capture, notes, _) = capture_of(
+    let (mut capture, notes, _) = capture_of(
         probe,
         variant,
         "vendor_command",
@@ -2727,6 +2784,7 @@ fn vendor_command(
         dirs.turn_dir.clone(),
         driver,
     );
+    capture.incomplete.extend(problems.iter().cloned());
     Ok(VariantOutcome {
         capture,
         extra: VariantExtra {
@@ -2735,7 +2793,7 @@ fn vendor_command(
             notes,
             ..VariantExtra::default()
         },
-        problems: Vec::new(),
+        problems,
     })
 }
 
@@ -2814,8 +2872,22 @@ pub fn run_selection(
     let mut runs: BTreeMap<String, ProbeRun> = BTreeMap::new();
     let mut out = Vec::with_capacity(ordered.len());
     let mut left_out: Vec<String> = Vec::new();
+    // Why nothing more is started, except the observation of the binary (P-CL-12): it is there to see just that, and
+    // the next invocation would find the new binary at its start and at its end.
+    let mut stopped: Option<anyhow::Error> = None;
     for (probe, plan) in ordered.iter().zip(plans) {
         ctx.interrupt.check()?;
+        if stopped.is_none()
+            && let Some(changed) = binary_changed(ctx)
+        {
+            stopped = Some(anyhow::anyhow!(
+                "probes run: {changed}; no turn was counted and nothing was started from {} on",
+                probe.id
+            ));
+        }
+        if stopped.is_some() && !observes_binary(probe) {
+            continue;
+        }
         let mut earlier = available_runs(ctx, plan, &runs);
         if let Err(err) = check_sessions(ctx, plan, &earlier) {
             output::notice(&format!("{err:#}; no turn was counted for it"));
@@ -2831,7 +2903,15 @@ pub fn run_selection(
             ctx.max_turns,
             (ctx.clock)(),
         )?;
-        let run = run_prepared(ctx, probe, plan, prepared, spawner, server, &earlier)?;
+        let run = match run_prepared(ctx, probe, plan, prepared, spawner, server, &earlier) {
+            Ok(run) => run,
+            Err(err) if binary_changed(ctx).is_some() && stopped.is_none() => {
+                ctx.interrupt.check()?;
+                stopped = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         // The evaluator reads the runs that the probe itself was given.
         earlier.remove(&probe.id);
         let verdict = checks::evaluate(
@@ -2849,6 +2929,9 @@ pub fn run_selection(
         output::line_lossy(&result_line(&verdict));
         runs.insert(probe.id.clone(), run.clone());
         out.push((run, verdict));
+    }
+    if let Some(err) = stopped {
+        return Err(err);
     }
     if !left_out.is_empty() {
         bail!(
