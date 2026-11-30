@@ -14,8 +14,9 @@ workspace = true
 
 [dependencies]
 # Tooling only: xtask is outside the closure rules (spec 00 §9.1). Its one allowed workspace edge,
-# nuqta-embed (default features off), is added by `m3-nuqta-core` for the model cache (spec 00 row 33),
-# together with `sha2` for the model digests; no M0 module needs either.
+# nuqta-embed (default features off), is added by `m3-nuqta-core` for the model cache (spec 00 row 33).
+# `sha2` (row 33) is used by step P for `recipe_sha256` and vendor-binary digests (spec 11 §9), and later by
+# the model cache.
 anyhow         = { workspace = true }
 cargo_metadata = { workspace = true }
 clap           = { workspace = true }
@@ -23,6 +24,13 @@ regex          = { workspace = true }
 semver         = { workspace = true }
 serde          = { workspace = true }
 serde_json     = { workspace = true }
+sha2           = { workspace = true }
 toml           = { workspace = true }
 toml_edit      = { workspace = true }
 walkdir        = { workspace = true }
+# Probe server only (`cargo xtask probes server|run`, spec 11 §3.2; spec 00 row 33, owner decision
+# 2026-11-30). rmcp keeps the workspace line's `server` + `transport-streamable-http-server` features
+# (default features off: they pull chrono). tokio adds only what the probe server and its tests use.
+axum           = { workspace = true }
+rmcp           = { workspace = true }
+tokio          = { workspace = true, features = ["rt", "net", "macros", "time", "signal", "sync"] }

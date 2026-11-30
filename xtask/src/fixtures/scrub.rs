@@ -6,16 +6,17 @@
 //!
 //! | # | finds | replaced by |
 //! |---|---|---|
-//! | 1 | `Bearer <token>` | `dmcp_` + 43 `A` for a `dmcp_` token, else `REDACTED-TOKEN-<n>` |
+//! | 0 | the `authorization` value `REDACTED` of a probe-server log line for a request that authenticated (`"dir":"c2s"`, `"auth":"valid"`) | `Bearer ` and the MCP placeholder (spec 16 §13; the server never writes the token, spec 11 §3.2) |
+//! | 1 | `Bearer <token>` | `dmcp_` + 43 `A` for a `dmcp_` token, else `REDACTED-TOKEN-<n>` (also for the runner's own `Bearer REDACTED`) |
 //! | 2 | values of the secret keys of [`SECRET_KEYS`] (`authorization`, `x-api-key`, `token`, `password`, `secret`, `access_token`, `refresh_token`, `client_id`, `code_verifier`, `cookie`, …) in JSON (`"key": "v"`), in JSON embedded as an escaped string (`\"key\":\"v\"`, as stream-json output carries tool input) and in header lines (`key: v`) | `REDACTED-TOKEN-<n>`; a `dmcp_…` value becomes the MCP placeholder (a `Bearer …` value was already handled by rule 1) |
 //! | 3 | API keys `sk-…`, JWTs `eyJ…`, Google OAuth access tokens `ya29.…`, Google API keys `AIza…`, Google refresh tokens `1//0…`, GitHub tokens `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_…` and `github_pat_…`, bare `dmcp_…` tokens | `REDACTED-TOKEN-<n>`; the MCP placeholder |
 //! | 4 | values of account, organisation, user and plan id keys (plain and escaped JSON) | `ACCOUNT-<n>` |
 //! | 5 | values of session, conversation, thread and request id keys (plain and escaped JSON, and `Mcp-Session-Id` headers) | a placeholder UUID |
 //! | 6 | every other UUID | `00000000-0000-7000-8000-<12-digit counter>` |
-//! | 7 | home and temp paths (`/Users/<name>`, `/home/<name>`, `/var/folders/…/T`, `/tmp`) | `/HOME`, `/TMP` |
+//! | 7 | home and temp paths (`/Users/<name>`, `/home/<name>`, `/var/folders/…/T`, `/tmp`), also the home path as Claude writes it into the name of a project directory (`-Users-<name>…`, also after `-private` or `-System-Volumes-Data`): this machine's home whole, any other up to the first dash of the name | `/HOME`, `-HOME`, `/TMP` |
 //! | 8 | e-mail addresses outside `example.invalid` | `user@example.invalid` |
 //! | 9 | the dev machine's host names | `HOST-<n>` |
-//! | 10 | RFC 3339 timestamps with a zone, and 10/13-digit epoch values of timestamp keys | rebased so the earliest becomes `2026-01-01T00:00:00Z`, deltas kept |
+//! | 10 | RFC 3339 timestamps with a zone, and 10/13-digit epoch values of timestamp keys (JSON `"key": n`, and TOML `key = n` at the start of a line) | rebased so the earliest becomes `2026-01-01T00:00:00Z`, deltas kept |
 //!
 //! Model names, token counts, utilisation values, status strings and field names are kept: they are
 //! what the replay tests check. Every replacement is itself left alone by every rule, and the counters
@@ -74,7 +75,7 @@ const SESSION_KEYS: &str = "session_id|sessionid|conversation_id|conversationid|
 /// Keys whose 10-digit (seconds) or 13-digit (milliseconds) integer values are timestamps (rule 10).
 const TIME_KEYS: &str = "timestamp|ts|time|created|created_at|createdat|updated_at|updatedat|\
      started_at|startedat|ended_at|endedat|resetsat|resets_at|resetat|reset_at|expires_at|expiresat|\
-     captured_at|capturedat";
+     captured_at|capturedat|t_ms|at_ms|mtime_ms|spawned_at_ms";
 
 /// A JSON string value: `"…"` with backslash escapes.
 const JSON_STRING: &str = r#""((?:[^"\\]|\\.)*)""#;
@@ -130,6 +131,21 @@ static SESSION_HEADER: LazyLock<Regex> =
 static UUID: LazyLock<Regex> = LazyLock::new(|| re(UUID_PATTERN));
 static UUID_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| re(UUID_PLACEHOLDER_PATTERN));
 static HOME_PATH: LazyLock<Regex> = LazyLock::new(|| re(r#"/(?:Users|home)/[^/\s"'<>`]+"#));
+/// What may come before the home in such a name: macOS has several spellings of the same directory.
+const DIR_NAME_PREFIX: &str = "(?:-System-Volumes-Data|-private)?";
+
+/// What may come before such a name: not a letter, a digit or a dash (`x-Users-y`, `--home-dir`), except as the end of
+/// an escape.
+const DIR_NAME_START: &str = r"^|[^A-Za-z0-9-]|\\[nrt]|%2[Ff]|\\u002[Ff]";
+
+/// A home path as Claude writes it into the name of a project directory, up to the first dash of the login name.
+/// Group 1 is what comes before it. `-home-…` counts only where a path or a string begins: it can be a flag.
+pub static HOME_IN_DIR_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    let path_start = r#"[/"'`]|%2[Ff]|\\u002[Ff]"#;
+    re(&format!(
+        r"(?m)({DIR_NAME_START}){DIR_NAME_PREFIX}-Users--*[A-Za-z0-9]+|(?m)({path_start}){DIR_NAME_PREFIX}-home--*[A-Za-z0-9]+"
+    ))
+});
 static TEMP_PATH: LazyLock<Regex> = LazyLock::new(|| {
     re(r#"(?:/private)?/var/folders/[^/\s"'<>`]+/[^/\s"'<>`]+/T\b|(?:/private)?/tmp\b"#)
 });
@@ -142,7 +158,7 @@ static RFC3339: LazyLock<Regex> = LazyLock::new(|| {
 });
 static EPOCH_JSON: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r#"("(?i:{TIME_KEYS})"\s*:\s*)([0-9]{{13}}|[0-9]{{10}})\b"#
+        r#"(?m)("(?i:{TIME_KEYS})"\s*:\s*|^(?i:{TIME_KEYS}) = )([0-9]{{13}}|[0-9]{{10}})\b"#
     ))
 });
 static TOKEN_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| re(r"REDACTED-TOKEN-([0-9]+)"));
@@ -155,6 +171,8 @@ static UUID_COUNTER: LazyLock<Regex> = LazyLock::new(|| re(r"00000000-0000-7000-
 pub struct ScrubContext {
     /// Host names of the dev machine (for example the output of `hostname`), replaced by `HOST-<n>`.
     pub host_names: Vec<String>,
+    /// The home directory of the dev machine, as given and resolved, for its form in the names of project directories.
+    pub homes: Vec<String>,
 }
 
 /// One numbered placeholder family: a counter and the value → placeholder map.
@@ -270,7 +288,7 @@ fn is_numbered(value: &str, prefix: &str) -> bool {
 
 /// The scrubber's own placeholders, which rule 9 must never rewrite (case-insensitive like the host
 /// names; `REDACTED-TOKEN-<n>` before `REDACTED`).
-const PROTECTED_PLACEHOLDERS: &str = r"HOST-[0-9]+|REDACTED-TOKEN-[0-9]+|REDACTED|ACCOUNT-[0-9]+|00000000-0000-7000-8000-[0-9]{12}|dmcp_A{43}|user@example\.invalid|/HOME\b|/TMP\b";
+const PROTECTED_PLACEHOLDERS: &str = r"HOST-[0-9]+|REDACTED-TOKEN-[0-9]+|REDACTED|ACCOUNT-[0-9]+|00000000-0000-7000-8000-[0-9]{12}|dmcp_A{43}|user@example\.invalid|/HOME\b|(?-i:-HOME)\b|/TMP\b";
 
 /// The compiled-size limit of rule 9's regex, in bytes. Two host names of the longest form
 /// `hostname` prints (255 and 63 characters) compile to about 85 KB, so real names fit with room
@@ -282,6 +300,8 @@ pub const HOST_PATTERN_SIZE_LIMIT: usize = 256 * 1024;
 #[derive(Debug, Clone)]
 pub struct HostMatcher {
     re: Option<Regex>,
+    /// This machine's home in the name of a project directory.
+    homes: Vec<Regex>,
 }
 
 impl HostMatcher {
@@ -302,8 +322,26 @@ impl HostMatcher {
             .collect();
         names.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
         names.dedup();
+        let mut homes = Vec::new();
+        for home in &ctx.homes {
+            let home = home.trim_end_matches('/');
+            let home = home
+                .strip_prefix("/System/Volumes/Data")
+                .or_else(|| home.strip_prefix("/private"))
+                .unwrap_or(home);
+            // A home of one component (`/root`) has no login name in it, and its form is an ordinary word.
+            if home.matches('/').count() < 2 {
+                continue;
+            }
+            let name = crate::probes::canary::project_name(std::path::Path::new(home));
+            let pattern = format!(
+                r"(?m)(?P<start>{DIR_NAME_START}){DIR_NAME_PREFIX}{}(?P<end>[^A-Za-z0-9]|$)",
+                regex::escape(&name)
+            );
+            homes.push(Regex::new(&pattern).context("cannot build the home scrub rule (rule 7)")?);
+        }
         if names.is_empty() {
-            return Ok(Self { re: None });
+            return Ok(Self { re: None, homes });
         }
         let hosts: Vec<String> = names.iter().map(|n| regex::escape(n)).collect();
         let pattern = format!(
@@ -322,7 +360,18 @@ impl HostMatcher {
                     names.iter().map(|n| n.chars().count()).max().unwrap_or(0)
                 )
             })?;
-        Ok(Self { re: Some(re) })
+        Ok(Self {
+            re: Some(re),
+            homes,
+        })
+    }
+
+    /// Replaces this machine's home in the names of project directories (rule 7), whole: [`HOME_IN_DIR_NAME`] cannot
+    /// know where a login name with a dot or a dash ends.
+    fn replace_home_dir_name(&self, text: &str) -> String {
+        self.homes.iter().fold(text.to_string(), |text, re| {
+            re.replace_all(&text, "${start}-HOME${end}").into_owned()
+        })
     }
 
     /// Replaces every host name of `text` that is not part of a placeholder.
@@ -374,11 +423,17 @@ pub fn scrub_text(
 
 /// [`scrub_text`] with rule 9's matcher built once per fixture.
 fn scrub_with_hosts(text: &str, state: &mut ScrubState, hosts: &HostMatcher) -> String {
+    // 0. Requests of a probe-server log that authenticated.
+    let text = restore_mcp_bearers(text);
     // 1. Bearer tokens.
-    let text = BEARER.replace_all(text, |c: &Captures<'_>| {
+    let text = BEARER.replace_all(&text, |c: &Captures<'_>| {
         let token = &c[3];
         let new = if token.starts_with("dmcp_") {
             MCP_PLACEHOLDER.to_string()
+        } else if token == "REDACTED" {
+            // The runner's stand-in for its own token (`turn-files/mcp.json`). `fixtures check` takes
+            // only numbered placeholders after `Bearer `.
+            state.tokens.get(token, |n| format!("REDACTED-TOKEN-{n}"))
         } else {
             state.token(token)
         };
@@ -438,6 +493,8 @@ fn scrub_with_hosts(text: &str, state: &mut ScrubState, hosts: &HostMatcher) -> 
     let text = UUID.replace_all(&text, |c: &Captures<'_>| state.uuid(&c[0]));
     // 7. Home and temp paths.
     let text = HOME_PATH.replace_all(&text, "/HOME");
+    let text = hosts.replace_home_dir_name(&text);
+    let text = HOME_IN_DIR_NAME.replace_all(&text, "${1}${2}-HOME");
     let text = TEMP_PATH.replace_all(&text, "/TMP");
     // 8. E-mail addresses.
     let text = EMAIL.replace_all(&text, |c: &Captures<'_>| {
@@ -454,6 +511,36 @@ fn scrub_with_hosts(text: &str, state: &mut ScrubState, hosts: &HostMatcher) -> 
         Some(shift) => rebase_timestamps(&text, shift),
         None => text,
     }
+}
+
+/// Rule 0: the probe server logs `REDACTED` instead of every `Authorization` value (spec 11 §3.2),
+/// but a replayed MCP fixture must authenticate, so spec 16 §13 wants the placeholder bearer there.
+/// Only a request line the server classified `valid` gets it: a missing, malformed or wrong bearer
+/// stays `REDACTED` and is refused in the replay too.
+fn restore_mcp_bearers(text: &str) -> String {
+    const REDACTED_HEADER: &str = r#""authorization":"REDACTED""#;
+    if !text.contains(REDACTED_HEADER) {
+        return text.to_string();
+    }
+    text.split_inclusive('\n')
+        .map(|line| {
+            let valid_request = serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| {
+                v["dir"] == "c2s"
+                    && v["auth"] == "valid"
+                    && v["headers"]["authorization"] == "REDACTED"
+            });
+            // The server writes `headers` before `body`, so the first hit is the header.
+            if valid_request {
+                line.replacen(
+                    REDACTED_HEADER,
+                    &format!(r#""authorization":"Bearer {MCP_PLACEHOLDER}""#),
+                    1,
+                )
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
 }
 
 /// Whether an e-mail domain is `example.invalid` or one of its subdomains.
@@ -615,6 +702,7 @@ mod tests {
     fn oversized_host_context() -> ScrubContext {
         ScrubContext {
             host_names: vec!["devbox".to_string(), "a".repeat(4_096)],
+            ..ScrubContext::default()
         }
     }
 
@@ -638,6 +726,7 @@ mod tests {
         // The same names under the limit scrub normally.
         let ok = ScrubContext {
             host_names: vec!["devbox".to_string(), "a".repeat(255)],
+            ..ScrubContext::default()
         };
         let mut state = ScrubState::for_fixture(["on devbox\n"]);
         assert_eq!(
@@ -699,12 +788,98 @@ mod tests {
         }
     }
 
+    /// Claude names a project directory after its path, with every other character turned into `-`: the home path in
+    /// that form holds the owner's login name too, and a name with a dot or a dash in it has lost its end.
+    #[test]
+    fn home_paths_in_project_directory_names_are_redacted() {
+        let text = |dir: &str| format!("path = \"/x/projects/{dir}/memory/MEMORY.md\"\n");
+        let clean =
+            |line: &str| crate::fixtures::check::check_text("f.toml", line, None).is_empty();
+        // Any home, whatever comes before and after the name.
+        for dir in [
+            "-Users-someone-Library-run-1",
+            "-home-someone-run-2",
+            "-Users-someone",
+            "-Users--someone-x",
+            "-System-Volumes-Data-Users-someone-x",
+        ] {
+            let once = scrub_one(&text(dir));
+            assert!(!once.contains("someone"), "{once}");
+            assert!(once.contains("/projects/-HOME"), "{once}");
+            assert_eq!(scrub_one(&once), once);
+            assert!(!clean(&text(dir)), "{dir}");
+            assert!(clean(&once), "{once}");
+        }
+        for around in [
+            "(-Users-someone-x)",
+            "[-Users-someone]",
+            r#""a\n-Users-someone-x""#,
+            "projects%2F-Users-someone-x",
+            r#""projects\u002f-Users-someone-x""#,
+            "-Users-someone",
+        ] {
+            assert!(!scrub_one(around).contains("someone"), "{around}");
+            assert!(!clean(around), "{around}");
+        }
+        // This machine's home, exactly, however it is spelled: nothing of a name with a dot or a dash is left.
+        for home in [
+            "/Users/jo.van_der-x",
+            "/Users/jo.van_der-x/",
+            "/private/Users/jo.van_der-x",
+        ] {
+            let ctx = ScrubContext {
+                homes: vec![home.to_owned()],
+                ..ScrubContext::default()
+            };
+            for prefix in ["", "-System-Volumes-Data", "-private"] {
+                let line = text(&format!("{prefix}-Users-jo-van-der-x-Library-run"));
+                let once = scrub_with(&line, &ctx);
+                assert_eq!(once, text("-HOME-Library-run"), "{home}");
+                assert_eq!(scrub_with(&once, &ctx), once);
+            }
+        }
+        // Text that only looks similar stays, and is no finding; also where the home has only one component.
+        let root = ScrubContext {
+            homes: vec!["/root".to_owned(), "/Users/jo".to_owned()],
+            ..ScrubContext::default()
+        };
+        for same in [
+            "see -Users for the flag",
+            "a-home-run",
+            "--home-dir x",
+            "  -home-dir <path>",
+            "x-Users-y",
+            "non-root user",
+            "--root /x",
+            "  -root /x",
+            "x-Users-jo-y",
+        ] {
+            assert_eq!(scrub_with(same, &root), same);
+            assert!(clean(same), "{same}");
+        }
+    }
+
+    /// Only the placeholder itself is protected, not a host name that looks like it.
+    #[test]
+    fn a_host_name_that_begins_like_the_home_placeholder_is_replaced() {
+        for host in ["home-lab", "home"] {
+            let ctx = ScrubContext {
+                host_names: vec![host.to_owned()],
+                ..ScrubContext::default()
+            };
+            let once = scrub_with(&format!("ssh-{host} x /y/-Users-someone-z"), &ctx);
+            assert_eq!(once, "ssh-HOST-1 x /y/-HOME-z", "{host}");
+            assert_eq!(scrub_with(&once, &ctx), once);
+        }
+    }
+
     #[test]
     fn scrubbing_twice_equals_scrubbing_once() {
         let once = scrub_one(RAW);
         assert_eq!(scrub_one(&once), once);
         let ctx = ScrubContext {
             host_names: vec!["devbox".to_string()],
+            ..ScrubContext::default()
         };
         let raw =
             "host devbox.local and DEVBOX; 2026-11-29T10:00:00+09:00 and 2026-11-29T02:00:01Z\n";
@@ -787,6 +962,7 @@ mod tests {
     fn host_names_are_numbered_case_insensitively() {
         let ctx = ScrubContext {
             host_names: vec!["devbox".to_string(), "x".to_string(), "lab-mac".to_string()],
+            ..ScrubContext::default()
         };
         assert_eq!(
             scrub_with("devbox.local DEVBOX lab-mac x", &ctx),
@@ -794,6 +970,7 @@ mod tests {
         );
         let full = ScrubContext {
             host_names: vec!["devbox.local".to_string(), "devbox".to_string()],
+            ..ScrubContext::default()
         };
         assert_eq!(scrub_with("devbox.local DEVBOX", &full), "HOST-1 HOST-2");
     }
@@ -802,6 +979,7 @@ mod tests {
     fn host_rule_is_idempotent_for_overlapping_names() {
         let ctx = ScrubContext {
             host_names: vec!["host.local".to_string(), "host".to_string()],
+            ..ScrubContext::default()
         };
         let once = scrub_with("machine host.local and HOST", &ctx);
         assert_eq!(once, "machine HOST-1 and HOST-2");
@@ -816,11 +994,13 @@ mod tests {
     fn assert_host_rule_keeps_placeholders(name: &str) {
         let raw = concat!(
             r#"{"email":"someone@corp.example.com","x-api-key":"k-123","account_id":"acct_9","#,
-            r#""cwd":"/Users/someone/w","tmp":"/tmp/run-1","id":"0190c3a1-2b3c-7d4e-8f50-123456789abc"}"#,
+            r#""cwd":"/Users/someone/w","tmp":"/tmp/run-1","id":"0190c3a1-2b3c-7d4e-8f50-123456789abc","#,
+            r#""dir":"/x/-Users-someone-w"}"#,
             "\n",
         );
         let ctx = ScrubContext {
             host_names: vec![name.to_string()],
+            ..ScrubContext::default()
         };
         let once = scrub_with(raw, &ctx);
         for kept in [
@@ -828,6 +1008,7 @@ mod tests {
             "REDACTED-TOKEN-1",
             "ACCOUNT-1",
             "/HOME/",
+            "/x/-HOME-w",
             "/TMP/",
             "00000000-0000-7000-8000-000000000001",
         ] {
@@ -968,5 +1149,59 @@ mod tests {
     fn text_without_findings_is_unchanged() {
         let text = "{\"type\":\"result\",\"usage\":{\"output_tokens\":5}}\n";
         assert_eq!(scrub_one(text), text);
+    }
+
+    #[test]
+    fn a_probe_server_log_gets_the_placeholder_bearer_only_where_the_request_authenticated() {
+        let line = |auth: &str, dir: &str| {
+            format!(
+                "{{\"dir\":\"{dir}\",\"seq\":0,\"t_ms\":1,\"headers\":{{\"authorization\":\"REDACTED\"}},\"auth\":\"{auth}\",\"body\":{{\"authorization\":\"REDACTED\"}}}}\n"
+            )
+        };
+        let bearer = format!("{{\"authorization\":\"Bearer {MCP_PLACEHOLDER}\"}},\"auth\"");
+        let valid = scrub_one(&line("valid", "c2s"));
+        assert!(valid.contains(&bearer), "{valid}");
+        assert!(
+            valid.ends_with("\"body\":{\"authorization\":\"REDACTED\"}}\n"),
+            "only the header: {valid}"
+        );
+        assert_eq!(scrub_one(&valid), valid, "idempotent");
+        for (auth, dir) in [
+            ("wrong", "c2s"),
+            ("missing", "c2s"),
+            ("malformed", "c2s"),
+            ("valid", "s2c"),
+        ] {
+            let text = line(auth, dir);
+            assert_eq!(scrub_one(&text), text, "{auth} {dir}");
+        }
+        // Not a log line: rule 0 does nothing.
+        let other = "{\"authorization\":\"REDACTED\"}\n";
+        assert_eq!(scrub_one(other), other);
+    }
+
+    #[test]
+    fn the_runners_redacted_bearer_becomes_a_numbered_placeholder() {
+        let text = r#"{"headers":{"Authorization":"Bearer REDACTED"}}"#;
+        let out = scrub_one(text);
+        assert_eq!(
+            out,
+            r#"{"headers":{"Authorization":"Bearer REDACTED-TOKEN-1"}}"#
+        );
+        assert_eq!(scrub_one(&out), out);
+    }
+
+    #[test]
+    fn capture_timestamps_are_rebased_in_json_and_toml() {
+        let out = scrub_one(
+            "{\"t_ms\":1764460800000}\n{\"t_ms\":1764460802500,\"mtime_ms\":1764460801000}\n\
+             spawned_at_ms = 1764460800010\nat_ms = 2100\n",
+        );
+        assert_eq!(
+            out,
+            "{\"t_ms\":1767225600000}\n{\"t_ms\":1767225602500,\"mtime_ms\":1767225601000}\n\
+             spawned_at_ms = 1767225600010\nat_ms = 2100\n"
+        );
+        assert_eq!(scrub_one(&out), out);
     }
 }

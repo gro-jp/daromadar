@@ -45,6 +45,7 @@ use toml_edit::DocumentMut;
 use walkdir::WalkDir;
 
 use crate::output;
+use crate::verify::exec::EnvView;
 
 use self::check::{Finding, check_meta, check_text};
 use self::scrub::{SCRUB_VERSION, ScrubContext, scrub_fixture};
@@ -222,7 +223,8 @@ fn scrub_files(files: &[FixtureFile], ctx: &ScrubContext) -> anyhow::Result<Vec<
     let mut texts = Vec::new();
     let mut out = Vec::new();
     for file in files {
-        if file.rel == META_FILE {
+        // A capture may hold one per directory (`main/meta.toml`): every fixture directory needs one.
+        if file.rel_path.file_name().is_some_and(|n| n == META_FILE) {
             let text = std::str::from_utf8(&file.bytes).context("meta.toml is not UTF-8")?;
             out.push(FixtureFile {
                 rel: file.rel.clone(),
@@ -502,6 +504,17 @@ fn local_user() -> Option<String> {
     std::env::var("USER").ok().filter(|u| !u.is_empty())
 }
 
+/// What identifies this machine.
+fn local_context() -> ScrubContext {
+    let home = EnvView::process().get("HOME");
+    let resolved = home.as_ref().and_then(|h| fs::canonicalize(h).ok());
+    let resolved = resolved.map(|h| h.to_string_lossy().into_owned());
+    ScrubContext {
+        host_names: local_host_names(),
+        homes: home.into_iter().chain(resolved).collect(),
+    }
+}
+
 /// Runs a fixture action.
 ///
 /// # Errors
@@ -514,9 +527,7 @@ pub fn run(args: FixturesArgs) -> anyhow::Result<()> {
             raw_dir: Some(raw),
             out: Some(out),
         } => {
-            let ctx = ScrubContext {
-                host_names: local_host_names(),
-            };
+            let ctx = local_context();
             let written = scrub_into(&raw, &out, &ctx)?;
             output::notice(&format!(
                 "fixtures scrub: wrote {written} file(s) to {} (scrub_version {SCRUB_VERSION}); \
@@ -526,9 +537,7 @@ pub fn run(args: FixturesArgs) -> anyhow::Result<()> {
             Ok(())
         }
         FixturesAction::Scrub { .. } => {
-            let ctx = ScrubContext {
-                host_names: local_host_names(),
-            };
+            let ctx = local_context();
             let tree = discover(&root)?;
             let mut rewritten = 0;
             for dir in &tree.fixture_dirs {
@@ -648,6 +657,7 @@ mod tests {
         raw_capture(&raw);
         let ctx = ScrubContext {
             host_names: vec!["a".repeat(4_096)],
+            ..ScrubContext::default()
         };
         let err = format!("{:#}", scrub_into(&raw, &out, &ctx).unwrap_err());
         assert!(

@@ -1,0 +1,6 @@
+{"dir":"c2s","seq":0,"t_ms":1800000050000,"method":"POST","path":"/mcp","headers":{"authorization":"REDACTED","content-type":"application/json","host":"127.0.0.1:40001"},"auth":"wrong","body":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{}}}}
+{"dir":"s2c","seq":1,"request_seq":0,"t_ms":1800000050001,"status":401,"headers":{"cache-control":"no-store","www-authenticate":"Bearer error=\"invalid_token\""},"body":null}
+{"dir":"c2s","seq":2,"t_ms":1800000050010,"method":"GET","path":"/.well-known/oauth-protected-resource","headers":{"host":"127.0.0.1:40001"},"auth":"missing","body":null}
+{"dir":"s2c","seq":3,"request_seq":2,"t_ms":1800000050011,"status":404,"headers":{"cache-control":"no-store"},"body":null}
+{"dir":"c2s","seq":4,"t_ms":1800000050020,"method":"GET","path":"/.well-known/oauth-authorization-server","headers":{"host":"127.0.0.1:40001"},"auth":"missing","body":null}
+{"dir":"s2c","seq":5,"request_seq":4,"t_ms":1800000050021,"status":404,"headers":{"cache-control":"no-store"},"body":null}

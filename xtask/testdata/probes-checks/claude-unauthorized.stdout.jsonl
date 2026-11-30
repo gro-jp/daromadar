@@ -1,0 +1,1 @@
+{"type":"system","subtype":"init","session_id":"00000000-0000-7000-8000-000000000020","claude_code_version":"2.1.332","cwd":"/DATA/run/probe-synthetic/1-1-t1","tools":["EndConversation"],"mcp_servers":[{"name":"daromadar","status":"failed"}],"mcp_server_errors":["synthetic: server answered 401"]}

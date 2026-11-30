@@ -1,0 +1,6 @@
+{
+  "loggedIn": true,
+  "authMethod": "synthetic_method",
+  "email": "user@example.invalid",
+  "loginExpiresAt": 1800000000000
+}

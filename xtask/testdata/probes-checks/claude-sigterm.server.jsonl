@@ -1,0 +1,1 @@
+{"dir":"c2s","seq":0,"t_ms":1800000040000,"method":"POST","path":"/mcp","headers":{"authorization":"REDACTED","content-type":"application/json","host":"127.0.0.1:40001","mcp-protocol-version":"2025-11-25"},"auth":"valid","body":{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"probe_sleep","arguments":{"seconds":60}}}}

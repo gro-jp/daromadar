@@ -1,0 +1,4 @@
+{"record":"wrapper","pid":4242}
+{"record":"command","argv":["/usr/sbin/sysctl","-n","kern.boottime"],"exit":{"code":0,"signal":null},"stdout":"{ sec = 1800000000, usec = 123456 } Fri Jan 15 08:00:00 2027","stderr":""}
+{"record":"command","argv":["/bin/ps","-o","lstart=","-p","4242"],"exit":{"code":0,"signal":null},"stdout":"Fri Jan 15 09:00:00 2027","stderr":""}
+{"record":"command","argv":["/bin/ps","-o","comm=","-p","4242"],"exit":{"code":0,"signal":null},"stdout":"/bin/sh","stderr":""}

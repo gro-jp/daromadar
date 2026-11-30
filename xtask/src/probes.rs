@@ -1,5 +1,6 @@
-//! `cargo xtask probes {list [--check] | server | run [--milestone <id>] [--max-turns <n>]}`: the
-//! live-probe registry `xtask/probes.toml` (spec 11 §3.2).
+//! `cargo xtask probes {list [--check] | server [--log <file>] | run [<group>] [--only <id>]
+//! [--milestone <id>] [--max-turns <n>]}`: the live-probe registry `xtask/probes.toml` and the step P
+//! tooling (spec 11 §3.2).
 //!
 //! `probes list` prints every registry entry (id, group, status, turns, consumers, aliases) and the
 //! milestones that pending probes still block. `probes list --check` also reads `specs/*.md` and fails
@@ -14,11 +15,21 @@
 //! - a root `[workspace.dependencies]` entry has no spec 00 §12 row, a member uses a crate whose §12
 //!   line is still `**Probe**`, or the workspace lists a crate §12 says is not used ([`deps`]).
 //!
-//! `list` is milestone M0; `server` and `run` belong to step P and are stubs until then.
+//! `list` is milestone M0. `server` ([`server`]) and `run` ([`run`]) are step P's tooling (spec 11
+//! §3.2): the probe MCP server, and the runner that drives a vendor CLI under its spec 05 recipe
+//! ([`recipes`]) with canaries ([`canary`]), the turn ledger ([`quota`]) and the automatic checks
+//! ([`checks`]).
 
+pub mod canary;
+pub mod checks;
 pub mod deps;
+pub mod guard;
 pub mod markers;
+pub mod quota;
+pub mod recipes;
 pub mod registry;
+pub mod run;
+pub mod server;
 
 use crate::root::workspace_root;
 use std::fs;
@@ -27,7 +38,7 @@ use std::path::Path;
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
 
-use crate::{output, stub};
+use crate::output;
 
 use self::markers::{load_specs, scan};
 use self::registry::{Problem, Registry, Status};
@@ -58,17 +69,10 @@ pub enum ProbesAction {
         #[arg(long)]
         check: bool,
     },
-    /// Start the probe MCP server used by the vendor-CLI probes.
-    Server,
+    /// Start the probe MCP server used by the vendor-CLI probes (foreground, until Ctrl-C).
+    Server(server::ServerArgs),
     /// Run live probes (uses the owner's subscription quota; ask first, spec 11 G4).
-    Run {
-        /// Milestone label the turns are counted against.
-        #[arg(long, value_name = "ID")]
-        milestone: Option<String>,
-        /// Refuse to run past this many model turns for the milestone label.
-        #[arg(long, default_value_t = DEFAULT_MAX_TURNS, value_name = "N")]
-        max_turns: u32,
-    },
+    Run(run::RunArgs),
 }
 
 /// The outcome of checking a registry against the specs.
@@ -203,8 +207,8 @@ pub fn run(args: ProbesArgs) -> anyhow::Result<()> {
             ));
             Ok(())
         }
-        ProbesAction::Server => stub::not_yet_implemented("probes server", "P"),
-        ProbesAction::Run { .. } => stub::not_yet_implemented("probes run", "P"),
+        ProbesAction::Server(args) => server::run_cli(args),
+        ProbesAction::Run(args) => run::run_cli(args),
     }
 }
 
@@ -374,18 +378,18 @@ mod tests {
     }
 
     #[test]
-    fn server_and_run_are_still_stubs() {
-        assert!(
-            run(ProbesArgs {
-                action: ProbesAction::Server
-            })
-            .is_ok()
-        );
-        let action = ProbesAction::Run {
-            milestone: None,
+    fn run_without_a_group_or_id_is_refused_before_anything_starts() {
+        let action = ProbesAction::Run(run::RunArgs {
+            group: None,
+            only: Vec::new(),
+            milestone: run::DEFAULT_MILESTONE.to_owned(),
             max_turns: DEFAULT_MAX_TURNS,
-        };
-        assert!(run(ProbesArgs { action }).is_ok());
+            data_dir: None,
+            cli_bin: None,
+            dry_run: true,
+        });
+        let err = run(ProbesArgs { action }).unwrap_err();
+        assert!(err.to_string().contains("name a group"), "{err}");
     }
 
     #[test]

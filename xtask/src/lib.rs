@@ -7,8 +7,8 @@
 //!
 //! M0 implements `dag`, `coverage`, `coverage-merged-ci`, `test-budget`, `verify` (`--release`
 //! from M2), `fixtures`, `probes list`, `it-setup`/`it-clean` (roles), `next-version`, `tag-version`,
-//! `set-version`, `install-tools` and `ci-images`. The others (`probes server|run`, `invariants`,
-//! `schema-snapshot`, `images`, `lint-deploy`, `asset-licences`) print
+//! `set-version`, `install-tools` and `ci-images`; step P adds `probes server` and `probes run`.
+//! The others (`invariants`, `schema-snapshot`, `images`, `lint-deploy`, `asset-licences`) print
 //! `not yet implemented (milestone <Mn>)` and exit 0, as spec 11 §3.1 requires for stubs called
 //! from `verify` or a CI workflow, until their milestone replaces them.
 #![forbid(unsafe_code)]
@@ -130,15 +130,25 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
 }
 
 /// Entry point used by `src/main.rs`: parses the process arguments, runs the subcommand and maps
-/// the outcome to an exit status (0 success, 1 failure; clap itself exits 2 on a usage error).
+/// the outcome to an exit status (0 success, 1 failure, 130 for a `probes run` that a signal stopped;
+/// clap itself exits 2 on a usage error).
 pub fn main_entry() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             output::notice(&format!("error: {err:#}"));
-            ExitCode::FAILURE
+            ExitCode::from(exit_status(&err))
         }
+    }
+}
+
+/// The exit status of a failed subcommand: 130 for a run that a signal stopped, else 1.
+fn exit_status(err: &anyhow::Error) -> u8 {
+    if probes::run::interrupt::is_interrupted(err) {
+        probes::run::interrupt::EXIT_STATUS
+    } else {
+        1
     }
 }
 
@@ -147,6 +157,13 @@ mod tests {
     use clap::CommandFactory;
 
     use super::*;
+
+    #[test]
+    fn an_interrupted_run_exits_130_and_every_other_error_1() {
+        let interrupted = anyhow::Error::new(probes::run::interrupt::Interrupted);
+        assert_eq!(exit_status(&interrupted), 130);
+        assert_eq!(exit_status(&anyhow::anyhow!("other")), 1);
+    }
 
     /// One argument vector per subcommand form of spec 11 §3.1's table.
     const EVERY_FORM: &[&[&str]] = &[
@@ -188,8 +205,27 @@ mod tests {
         &["probes", "list"],
         &["probes", "list", "--check"],
         &["probes", "server"],
+        &[
+            "probes",
+            "server",
+            "--log",
+            "target/probes/server/x.jsonl",
+            "--port",
+            "0",
+        ],
         &["probes", "run"],
         &["probes", "run", "--milestone", "P", "--max-turns", "12"],
+        &["probes", "run", "C"],
+        &["probes", "run", "M", "--only", "PM-1", "--only", "PR-16-01"],
+        &[
+            "probes",
+            "run",
+            "--only",
+            "PC-1",
+            "--dry-run",
+            "--data-dir",
+            "/tmp/d",
+        ],
         &["it-setup"],
         &["it-clean"],
         &["next-version"],
@@ -230,9 +266,6 @@ mod tests {
     /// modules, so they are parsed above but never run from here. A milestone that implements one
     /// of these removes its form from this list.
     const STUB_FORMS: &[&[&str]] = &[
-        &["probes", "server"],
-        &["probes", "run"],
-        &["probes", "run", "--milestone", "P", "--max-turns", "12"],
         &["invariants"],
         &["invariants", "--milestone", "M2", "--listed"],
         &["schema-snapshot"],

@@ -1,0 +1,2 @@
+{"type":"system","subtype":"init","session_id":"00000000-0000-7000-8000-000000000010","claude_code_version":"2.1.332","cwd":"/DATA/run/probe-synthetic/1-1-t1","tools":["mcp__daromadar__probe_sleep"],"mcp_servers":[{"name":"daromadar","status":"connected"}]}
+{"type":"assistant","message":{"id":"msg_synthetic_102","content":[{"type":"tool_use","id":"toolu_synthetic_102","name":"mcp__daromadar__probe_sleep","input":{"seconds":60}}],"usage":{"output_tokens":1}}}

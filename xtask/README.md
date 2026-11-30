@@ -12,7 +12,8 @@ this crate with the committed `Cargo.lock`. xtask is tooling, not shipped code: 
 and `curl`, read environment variables and open sockets, it is outside the crate-graph closure rules, and it has no
 coverage gate (spec 00 §9.1, spec 11 §3.1).
 
-- **Status:** every M0 subcommand is implemented (the "status" column below). The others are stubs that print
+- **Status:** every M0 subcommand and step P's `probes server` and `probes run` are implemented (the "status"
+  column below). The others are stubs that print
   `xtask <name>: not yet implemented (milestone <Mn>)` and exit 0, so `verify` and the CI workflows can already call
   them; each one's milestone replaces its stub.
 - **Defined by:** [spec 00 §9](../specs/00-WORKSPACE-AND-CRATE-DAG.md) (what each subcommand does) and
@@ -30,7 +31,7 @@ coverage gate (spec 00 §9.1, spec 11 §3.1).
 | `test-budget [--max-ms <n>] [--total-s <n>]` | fast-tier time budget from nextest JUnit (defaults 100 ms per test, 5 s in total). A test over 100 ms in the parallel run is re-run alone in the nextest profile `budget-recheck`; if it is still over, it runs alone once more. It fails only when the faster of the two runs is over 100 ms. The total is not judged when the 1-minute load was already above half the physical cores, for example above 4 on 8 cores (`verify` samples it before it builds anything); it then prints `NOT MEASURABLE` as a warning. With `CI` set, the old rule applies: raw times, no re-run, no load check (CI passes `--max-ms 300 --total-s 0`) | M0 | implemented |
 | `verify [--ci] [--full] [--release]` | the verification loop; `--release` checks shipped binaries | M0 (`--release`: M2) | implemented (`--release` reports "skipped until M2") |
 | `fixtures {scrub [<raw-dir> --out <fixture-dir>]\|check}` | scrub captured fixtures; check them for leaked data | M0 | implemented |
-| `probes {list [--check]\|server\|run [--milestone <id>] [--max-turns <n>]}` | live-probe registry; `run` uses subscription quota and asks first | M0 (`list`), P | `list` implemented; `server`, `run` stubs until step P |
+| `probes {list [--check]\|server [--log <file>] [--token-file <file>] [--port <n>] [--allowed-origin <origin>]…\|run [<group>] [--only <id>]… [--milestone <id>] [--max-turns <n>] [--data-dir <dir>] [--cli-bin <file>] [--dry-run]}` | live-probe registry, probe MCP server and probe runner; `run` spends subscription quota (capped; only the owner starts it). See [Probes](#probes) | M0 (`list`), P (`server`, `run`) | implemented for groups C and M; groups X, A and API follow before M6 |
 | `it-setup`, `it-clean` | integration roles, databases and the model cache; cleanup | M0, M1, M3 | roles implemented; databases M1, models M3 |
 | `next-version` | prints the next release tag (`v0.0.1` first, each part 0–99 without a leading zero; other tags are ignored) | M0 | implemented |
 | `tag-version <tag>` | prints the version of a canonical release tag (`v0.1.9` → `0.1.9`); any other tag fails with exit 1 and prints nothing on standard output (release workflow) | M0 | implemented |
@@ -44,7 +45,95 @@ coverage gate (spec 00 §9.1, spec 11 §3.1).
 | `asset-licences` | vendored front-end licences against owner decision D9 | M7 | stub |
 
 Exit status: 0 on success (including stubs), 1 when a check fails, 2 for a usage error (unknown subcommand or bad
-flag, reported by clap).
+flag, reported by clap), 130 when a signal stopped `probes run`.
+
+## Probes
+
+A probe checks one fact the specs could not verify against the installed vendor CLI. How to run them, step by step, is
+in [Running the live probes (step P)](../docs/developer-guide/running-live-probes.md). In short:
+
+```sh
+cargo xtask probes list                      # the registry and what pending probes block
+cargo xtask probes list --check              # the registry against the specs
+cargo xtask probes run C --dry-run           # every argv, environment, file and the turn total; spawns nothing
+cargo xtask probes run C --milestone P       # spends quota: only the owner starts it
+cargo xtask probes server                    # the probe MCP server alone, in the foreground
+```
+
+`probes run` takes a group (`C` or `M`), `--only <id>` (repeatable, aliases work) or both. Other arguments:
+
+| argument | default | meaning |
+|---|---|---|
+| `--milestone <id>` | `P` | label the turns are counted under in `<data>/probes/turns.toml`: `P`, `M0` to `M8`, or a branch named in a registry entry's `consumers` |
+| `--max-turns <n>` | 40 | cap for that label; a selection that would pass it exits 1 and spawns nothing |
+| `--data-dir <dir>` | `DAROMADAR_DATA_DIR`, `DAROMADAR_HOME`, else the OS default (spec 00 §11.6) | profiles are read by the CLI from `<data>/providers/<cli>/`; turn directories are `<data>/run/probe-<id>-<timestamp>/`. Refused: `..`, a symlink at the profile, run or ledger directory, anything that leads into `~/.claude`, `~/.codex` or `~/.gemini` (the entries of the profile that the CLI writes too), and anything that cannot be resolved |
+| `--cli-bin <file>` | `claude` on `PATH` | the binary to drive; a missing or non-executable file is an error, never a reason to look on `PATH` |
+| `--dry-run` | off | print only: nothing is spawned, written or counted, and the profile directory is not read; the last line has the turns used so far, from the ledger |
+
+Files a run writes, all 0600 in 0700 directories. Those under `target/` are git-ignored; `<data>` is the data directory:
+
+| path | content |
+|---|---|
+| `target/probes/raw/<id>/<timestamp>/<variant>/` | argv, environment, stdin, stdout, stderr, exit and timings, server-log slice, generated files (token replaced), canaries, `meta.toml`; the full layout is in `src/probes/run/capture.rs`. `exit.toml` is written last; its key `incomplete`, if present, lists what is missing |
+| `target/probes/raw/<id>/<timestamp>/verdict.toml` | the automatic check: `pass`, `fail` or `needs-human`, a one-line summary and the evidence |
+| `target/probes/server/server-<timestamp>-<pid>.jsonl` | the probe server's request log (every credential-like value is `REDACTED`) |
+| `target/probes/server/server-<timestamp>-<pid>.effects` | one line per `probe_effect` call (credential-like values `REDACTED` too) |
+| `target/probes/run.lock` | one `probes run` of this worktree at a time, whatever its data directory |
+| `<data>/run/probe-<id>-<timestamp>/capture/<variant>/` | only if `target/` took no output any more: the capture that should be under `raw/` |
+| `<data>/probes/turns.toml` | the turn ledger: one for every worktree that uses this data directory, and `cargo clean` does not touch it |
+| `<data>/probes/turns.lock`, `<data>/probes/turns.toml.lock` | one `probes run` at a time; one ledger writer at a time |
+| `<data>/run/provider-claude.lock` | the profile lock (spec 05 §4.4), held exclusively during a run |
+
+A ledger at the old place, `target/probes/turns.toml`, is never ignored: `probes run` and its dry run refuse and say
+where to move it. A missing ledger is an empty one; an existing one without a count, or with a key that a ledger does
+not have, is an error.
+
+Nothing below `target/probes/raw/` is written to or read from through a symlink. What can keep a probe from running (a
+place for its captures, the canaries, a session to resume, a clock behind the newest run) is checked before its turns
+are counted.
+
+A run stopped by Ctrl-C, Ctrl-\, SIGTERM or SIGHUP stops the CLI's process group, removes the token file and the
+canaries, keeps the capture so far and exits 130. A process that the CLI put into a group of its own is not stopped. A
+file that took the place of a canary, or that was written to, is named and not deleted.
+
+Once a CLI was started, its capture is written even when something else fails: the token file cannot be removed, the
+server log cannot be read or lost a line, the probe server is gone, one of the raw files cannot be written, nobody reads
+the runner's output. The error is in the notes of `exit.toml` and fails the run afterwards. Nothing is written
+unscrubbed: a log entry that cannot be scrubbed is left out. A turn ends when the CLI exits, also when a process that it
+started keeps its stdout or stderr open. What is left of the CLI's process group is stopped, and what is still in the
+two pipes is read for up to 5 s each. Then the probe server is waited for (up to 30 s) until it has read and answered
+everything that the CLI sent, so that no request is missing from this capture or turns up in the next one.
+
+PC-7 and P-CL-10 resume PC-6's session: that of the newest run with a session id and a result, if possible one that
+ended well and is not `incomplete`. The other probes that read earlier captures read this command's run of a probe, or
+else the newest whole run on disk: one with every variant and nothing `incomplete`. Empty directories of failed runs are
+passed over, with a notice, and so are the runs of another CLI binary or another data directory. A missing session is
+refused before anything is spawned or counted. If PC-6 is in the same selection and fails, the probes that need it are
+left out without a turn, the others run, and the command exits 1.
+
+A verdict is `pass` or `fail` only on evidence of the probed fact. A login, plan-limit or API error, a CLI that did not
+start or was killed, an error of the probe server itself, a record with a gap (`incomplete`), another CLI version than
+the certified one, and the right fact with the wrong parameters (another size or duration than the prompt asked for,
+another number of calls, another session, a missing flag) give `needs-human`, with the reason in the summary. A `fail`
+survives only if `system/init`, a canary or the server log proves it by itself. `src/probes/checks/outside_tests.rs`
+holds the table of all checks and the exceptions.
+
+`probes server` in the foreground writes its bearer token to `--token-file` (0600, default
+`target/probes/server/token-<timestamp>-<pid>`) and never prints it. The file must not exist; it is removed when the
+server stops (Ctrl-C, Ctrl-\, SIGTERM, SIGHUP). `--log`, `--port` and `--allowed-origin` set the log file, the port on
+127.0.0.1 (0 = any free port) and accepted `Origin` values (none by default). The token file, the log and the effect
+file next to the log (`<name>.effects` for `<name>.jsonl`, else `<log>.effects`) are checked before anything is created:
+they must be three files, and `..`, a path that cannot be resolved, a path that leads into `~/.claude`, `~/.codex` or
+`~/.gemini`, a vendor profile (`<data>/providers`), a vendor state file (`.claude.json`, `.credentials.json`,
+`auth.json`) and any path while `HOME` is not set are refused. An existing log is appended to if it is a regular file
+that is called `*.jsonl` or begins like a log, and that no other server has open; a symlink is refused. When a call is
+answered over SSE, the log entry holds the messages the tool handler sent, not the bytes on the wire: xtask has no
+stream crate to copy them from. For a tool the variant wants streamed, the entry also says how the server tried to open
+the stream (`sse`) and when the response head went out (`head_ms`).
+
+The tests never start a vendor CLI. They use a fake spawner, or the script `testdata/probes-fake-cli/claude` with an
+explicit `--cli-bin`, a temporary data directory and a decoy `claude` on `PATH` that must not run
+(`src/probes/run/e2e.rs`). `testdata/probes-checks/` holds synthetic captures for the checks.
 
 ## Code layout
 
@@ -67,6 +156,11 @@ flag, reported by clap).
   `testdata/disallowed/`, a crate outside the workspace that calls seven disallowed methods. The slow-tier test
   `tests::slow::clippy_rejects_the_disallowed_methods_fixture` runs `cargo clippy` on it with the repository's
   `clippy.toml` and expects one `disallowed_methods` error per call.
+
+- `src/probes/`: `registry`, `markers` and `deps` (`probes list`); `server` (the probe MCP server; the only code that
+  uses rmcp and axum, spec 00 row 33); `recipes` (the vendor command lines of spec 05), `guard` (path checks, and how a
+  file is opened without following a symlink), `canary`, `quota` and `run` (the runner: process spawning, signals,
+  captures, self-test); `checks` (one evaluator and one run plan per probe).
 
 Unit tests run with the fast tier: `cargo nextest run -p xtask --lib`; the slow ones with
 `cargo nextest run -p xtask --lib --profile slow`.
