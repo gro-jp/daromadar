@@ -1059,6 +1059,9 @@ async fn startup_errors_are_returned_and_shutdown_release_errors_logged() {
             .unwrap_err()
             .is_transient()
     );
+    flaky.fail_next("requeue_version_missing", 1);
+    let r = h.worker.run(CancelSignal::never()).await;
+    assert!(r.unwrap_err().is_transient(), "the startup requeue");
     flaky.fail_next("claim", 1);
     assert!(h.worker.run_once().await.unwrap_err().is_transient());
 
@@ -1508,50 +1511,62 @@ async fn a_step_that_does_not_answer_does_not_stop_the_heartbeat() {
     }
 }
 
-/// A heartbeat that does not answer is given up after a period and sent again.
+/// One heartbeat that does not answer, or fails, is sent again within a period, whatever the poll interval: the worker
+/// stays alive for the others, who wait three periods.
 #[tokio::test]
-async fn a_heartbeat_that_does_not_answer_is_sent_again() {
-    let (h, flaky) = Harness::flaky(
-        |r| r.register(echo()).unwrap(),
-        |c| c.heartbeat_every_ms = 500,
-    );
-    let (_src, shutdown) = CancelSignal::pair();
-    let run = h.worker.run(shutdown);
-    let stall = async {
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        flaky.stall_next("heartbeat_worker", 1);
-    };
-    let (ended, ()) = tokio::join!(run_while(&h, 1_700, run), stall);
-    assert!(!ended);
-    assert!(last_seen(&h) >= T0 + 1_000, "{}", last_seen(&h) - T0);
+async fn one_lost_heartbeat_is_made_up_for_within_a_period() {
+    for stalls in [true, false] {
+        let (h, flaky) = Harness::flaky(
+            |r| r.register(echo()).unwrap(),
+            |c| {
+                c.poll_interval_ms = 60_000;
+                c.heartbeat_every_ms = 1_000;
+            },
+        );
+        let (_src, shutdown) = CancelSignal::pair();
+        let run = h.worker.run(shutdown);
+        let lose = async {
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            if stalls {
+                flaky.stall_next("heartbeat_worker", 1);
+            } else {
+                flaky.fail_next("heartbeat_worker", 1);
+            }
+        };
+        // Lost at 1,000 ms, and sent again half a period later.
+        let (ended, ()) = tokio::join!(run_while(&h, 1_600, run), lose);
+        assert!(!ended);
+        assert_eq!(last_seen(&h), T0 + 1_500, "stalls = {stalls}");
+    }
 }
 
-/// One failed heartbeat does not outlast the time that other workers wait for one, whatever the poll interval.
+/// A requeue that takes long or does not answer delays no heartbeat: not at startup, and not later. Nor does a wake
+/// signal that is slow to subscribe.
 #[tokio::test]
-async fn one_failed_heartbeat_is_made_up_for_within_a_period() {
-    let (h, flaky) = Harness::flaky(
-        |r| r.register(echo()).unwrap(),
-        |c| {
-            c.poll_interval_ms = 60_000;
-            c.heartbeat_every_ms = 500;
-        },
-    );
-    let (_src, shutdown) = CancelSignal::pair();
-    let run = h.worker.run(shutdown);
-    let fail = async {
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        flaky.fail_next("heartbeat_worker", 1);
-    };
-    let (ended, ()) = tokio::join!(run_while(&h, 1_100, run), fail);
-    assert!(!ended);
-    assert_eq!(last_seen(&h), T0 + 1_000);
+async fn a_requeue_that_does_not_answer_does_not_stop_the_heartbeat() {
+    for from_start in [true, false] {
+        let (h, flaky) = Harness::flaky(
+            |r| r.register(echo()).unwrap(),
+            |c| c.heartbeat_every_ms = 500,
+        );
+        let (_src, shutdown) = CancelSignal::pair();
+        let run = h.worker.run(shutdown);
+        let stall = async {
+            for _ in 0..if from_start { 0 } else { 10 } {
+                tokio::task::yield_now().await;
+            }
+            flaky.stall_next("requeue_version_missing", u32::MAX);
+        };
+        let (ended, ()) = tokio::join!(run_while(&h, 2_100, run), stall);
+        assert!(!ended);
+        assert_eq!(last_seen(&h), T0 + 2_000, "from_start = {from_start}");
+    }
 }
 
-/// The heartbeats of a long pass requeue this worker's parked runs too, and the pass reports it.
+/// A single pass requeues this worker's parked runs at its end when a period has passed since the last requeue,
+/// although its heartbeats went on meanwhile, and reports it.
 #[tokio::test]
 async fn a_long_pass_requeues_its_parked_runs() {
     let clock: Arc<Mutex<Option<Arc<crate::testkit::SimulatedClock>>>> = Arc::default();
@@ -1582,6 +1597,13 @@ async fn a_long_pass_requeues_its_parked_runs() {
     let first = h.pass().await;
     assert_eq!((first.claimed, first.requeued), (1, 1));
     assert!(first.loop_immediately());
+    assert_eq!(h.run(parked).await.status, RunStatus::Queued);
+    // The same in later passes: each takes 12 s and heartbeats at 10 s, so a heartbeat is never due at its end.
+    assert_eq!(h.pass().await.claimed, 1);
+    let parked = h.start::<Script>(&json!(2)).await;
+    assert_eq!(h.store.mark_version_missing(&[], 1, 10).await.unwrap(), 1);
+    h.start::<Script>(&json!(3)).await;
+    assert_eq!(h.pass().await.requeued, 1);
     assert_eq!(h.run(parked).await.status, RunStatus::Queued);
 }
 
@@ -1622,4 +1644,55 @@ async fn the_heartbeat_goes_on_during_the_shutdown_grace() {
     let (ended, ()) = tokio::join!(run_while(&h, 2_100, h.worker.run(shutdown)), stop);
     assert!(!ended, "the grace has not passed");
     assert_eq!(last_seen(&h), T0 + 2_000);
+}
+
+/// The loop's own requeue: a run that another worker parked while this one runs is requeued within a heartbeat period,
+/// and the loop is woken for it, with no hint and a poll interval of a minute. A requeue that failed is repeated after
+/// the poll interval at the latest, not a whole period later.
+#[tokio::test]
+async fn the_loop_requeues_and_runs_what_another_worker_parked() {
+    for (poll, every, fails, done_by) in [(60_000, 500, 0, 1_100), (200, 1_000, 1, 1_500)] {
+        let (h, flaky) = Harness::flaky(
+            |r| r.register(echo()).unwrap(),
+            |c| {
+                c.poll_interval_ms = poll;
+                c.heartbeat_every_ms = every;
+            },
+        );
+        h.wake.set_drop_hints(true);
+        let (_src, shutdown) = CancelSignal::pair();
+        let run = h.worker.run(shutdown);
+        let parked = Mutex::new(None);
+        let park = async {
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            // Not yet due for this worker, and parked by one that does not see its row any more.
+            let id = h.start::<Script>(&json!(1)).await;
+            h.clock.advance_ms(2);
+            assert_eq!(h.mem.mark_version_missing(&[], 1, 10).await.unwrap(), 1);
+            flaky.fail_next("requeue_version_missing", fails);
+            *parked.lock().unwrap() = Some(id);
+        };
+        let (ended, ()) = tokio::join!(run_while(&h, done_by, run), park);
+        assert!(!ended);
+        let id = parked.lock().unwrap().unwrap();
+        let r = h.run(id).await;
+        assert_eq!(r.status, RunStatus::Completed, "poll = {poll}");
+    }
+}
+
+/// `run_once` requeues once per heartbeat period, not in every pass.
+#[tokio::test]
+async fn run_once_requeues_once_per_period() {
+    let (h, flaky) = Harness::flaky(|r| r.register(echo()).unwrap(), |_| {});
+    for _ in 0..3 {
+        h.pass().await;
+        h.clock.advance_ms(1_000);
+    }
+    assert_eq!(flaky.log().count("requeue_version_missing"), 1);
+    assert_eq!(flaky.log().count("heartbeat_worker"), 1);
+    h.clock.advance_ms(7_000);
+    h.pass().await;
+    assert_eq!(flaky.log().count("requeue_version_missing"), 2);
 }

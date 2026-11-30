@@ -14,7 +14,7 @@ mod runs;
 mod schedules;
 mod steps;
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sqlx::PgPool;
@@ -38,9 +38,9 @@ pub struct PgJournal {
     ids: Arc<dyn IdGen>,
     publisher: Option<Arc<dyn WakeSignal>>,
     payload_max: u32,
-    /// Schedule rows found unreadable, with the `updated_at_ms` they had: they are logged and reported once and not
-    /// read again until they change, so they cost a pass nothing (spec 01 §12).
-    unreadable_schedules: Arc<Mutex<BTreeMap<uuid::Uuid, i64>>>,
+    /// Schedules whose row could not be read when it was last due. For the log only: one event per row, not one per
+    /// pass (spec 01 §12).
+    unreadable_schedules: Arc<Mutex<BTreeSet<ScheduleId>>>,
 }
 
 impl std::fmt::Debug for PgJournal {
@@ -90,7 +90,7 @@ impl PgJournal {
         &self.pool
     }
 
-    fn unreadable_schedules(&self) -> MutexGuard<'_, BTreeMap<uuid::Uuid, i64>> {
+    fn unreadable_schedules(&self) -> MutexGuard<'_, BTreeSet<ScheduleId>> {
         self.unreadable_schedules
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -525,13 +525,11 @@ impl JournalStore for PgJournal {
     async fn upsert_schedule(&self, spec: ScheduleSpec) -> Result<ScheduleId, ZaaminError> {
         let spec = spec.normalized();
         spec.validate_for(self.payload_max)?;
-        let id = with_tx!(self, "upsert_schedule", |tx| {
+        with_tx!(self, "upsert_schedule", |tx| {
             // Drawn per attempt, like a run id: a collision restarts the transaction with a new one.
             let new_id = ScheduleId(self.ids.new_uuid());
             schedules::upsert(&mut tx, &spec, new_id).await
-        })?;
-        self.unreadable_schedules().remove(&id.0);
-        Ok(id)
+        })
     }
 
     async fn set_schedule_enabled(
@@ -541,18 +539,14 @@ impl JournalStore for PgJournal {
     ) -> Result<(), ZaaminError> {
         with_tx!(self, "set_schedule_enabled", |tx| {
             schedules::set_enabled(&mut tx, *id, enabled).await
-        })?;
-        self.unreadable_schedules().remove(&id.0);
-        Ok(())
+        })
     }
 
     async fn delete_schedule(&self, id: &ScheduleId) -> Result<(), ZaaminError> {
         with_tx!(self, "delete_schedule", |tx| schedules::delete(
             &mut tx, *id
         )
-        .await)?;
-        self.unreadable_schedules().remove(&id.0);
-        Ok(())
+        .await)
     }
 
     async fn list_schedules(&self) -> Result<Vec<ScheduleRecord>, ZaaminError> {
@@ -570,33 +564,26 @@ impl JournalStore for PgJournal {
         // this call has not handled yet, so a locked row never uses up the batch (spec 01 §12).
         let mut out: Vec<TickReport> = Vec::new();
         let mut seen: Vec<uuid::Uuid> = Vec::new();
-        let mut unreadable: Vec<(uuid::Uuid, i64)> = self
-            .unreadable_schedules()
-            .iter()
-            .map(|(id, at)| (*id, *at))
-            .collect();
         let mut fires = 0;
-        let mut found_unreadable = 0;
-        while fires < limit && found_unreadable < limit {
+        while fires < limit {
             let ids: &dyn IdGen = &*self.ids;
             let mut taken: Option<(ScheduleId, Option<i64>)> = None;
-            let mut bad: Option<(uuid::Uuid, i64)> = None;
+            let mut unreadable = false;
             let result = with_tx!(self, "materialize_due_ticks", |tx| {
-                match schedules::take_due(&mut tx, &names, &seen, &unreadable).await {
+                match schedules::take_due(&mut tx, &names, &seen).await {
                     Ok(None) => Ok(None),
-                    Ok(Some(due)) => {
-                        taken = Some((due.id, due.next_tick_ms));
-                        match due.schedule {
-                            Ok((rec, expr)) => {
-                                schedules::materialize(&mut tx, &rec, &expr, current, ids)
-                                    .await
-                                    .map(Some)
-                            }
-                            Err(e) => {
-                                bad = Some((due.id.0, due.updated_at_ms));
-                                let e = e.into_zaamin("materialize_due_ticks");
-                                Ok(Some(TickReport::unreadable(due.id, due.next_tick_ms, &e)))
-                            }
+                    Ok(Some(rec)) => {
+                        taken = Some((rec.schedule_id, rec.next_tick_ms));
+                        unreadable = rec.unreadable;
+                        if unreadable {
+                            Ok(Some(TickReport::unreadable(
+                                rec.schedule_id,
+                                rec.next_tick_ms,
+                            )))
+                        } else {
+                            schedules::materialize(&mut tx, &rec, current, ids)
+                                .await
+                                .map(Some)
                         }
                     }
                     Err(e) => Err(e),
@@ -605,11 +592,13 @@ impl JournalStore for PgJournal {
             let report = match (result, taken) {
                 (Ok(None), _) => break,
                 (Ok(Some(report)), _) => {
-                    if let Some(row) = bad {
-                        self.unreadable_schedules().insert(row.0, row.1);
-                        unreadable.push(row);
-                        found_unreadable += 1;
+                    // An unreadable row is nobody's turn: the schedules behind it fire in this call.
+                    if unreadable {
+                        if self.unreadable_schedules().insert(report.schedule_id) {
+                            report.log_unreadable();
+                        }
                     } else {
+                        self.unreadable_schedules().remove(&report.schedule_id);
                         fires += 1;
                     }
                     report

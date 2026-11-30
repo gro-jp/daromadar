@@ -5,7 +5,7 @@
 
 use sqlx::Row;
 use sqlx::postgres::PgRow;
-use zaamin_core::cron::ScheduleRecord;
+use zaamin_core::cron::{CronExpr, ScheduleRecord};
 use zaamin_core::{
     EntryKind, EntryState, JournalEntry, MisfirePolicy, PromiseRecord, PromiseSettlement,
     PromiseState, RunFailure, RunId, RunRecord, RunStatus, ScheduleId, ScheduleSpec, StepFailure,
@@ -174,33 +174,51 @@ pub(crate) fn promise_record(r: &PgRow) -> Result<PromiseRecord, TxError> {
     })
 }
 
-/// Decodes a row selected with [`SCHEDULE_COLS`].
+/// `value`, or the default with `bad` set when it does not decode.
+fn or_default<T: Default, E>(value: Result<T, E>, bad: &mut bool) -> T {
+    value.unwrap_or_else(|_| {
+        *bad = true;
+        T::default()
+    })
+}
+
+/// Decodes a row selected with [`SCHEDULE_COLS`]. A field that does not decode, or an expression or zone that does not
+/// parse, makes the record [`ScheduleRecord::unreadable`] instead of an error, so that one bad row stops neither the
+/// listing nor the other schedules.
 pub(crate) fn schedule_record(r: &PgRow) -> Result<ScheduleRecord, TxError> {
+    let mut bad = false;
+    let version = r.try_get::<Option<i32>, _>("workflow_version")?;
+    let policy = MisfirePolicy::parse(&r.try_get::<String, _>("misfire_policy")?);
     let spec = ScheduleSpec {
         name: r.try_get("name")?,
         cron_expr: r.try_get("cron_expr")?,
         time_zone: r.try_get("time_zone")?,
         workflow_name: r.try_get("workflow_name")?,
-        workflow_version: r
-            .try_get::<Option<i32>, _>("workflow_version")?
-            .map(|v| from_i32("workflow_version", v))
-            .transpose()?,
-        input: r.try_get("input")?,
+        workflow_version: version.map(|v| or_default(from_i32("workflow_version", v), &mut bad)),
+        input: or_default(r.try_get("input"), &mut bad),
         priority: r.try_get("priority")?,
-        misfire_policy: MisfirePolicy::parse(&r.try_get::<String, _>("misfire_policy")?)?,
-        misfire_grace_ms: from_i64("misfire_grace_ms", r.try_get("misfire_grace_ms")?)?,
-        max_catchup: from_i32("max_catchup", r.try_get("max_catchup")?)?,
+        misfire_policy: or_default(policy, &mut bad),
+        misfire_grace_ms: or_default(
+            from_i64("misfire_grace_ms", r.try_get("misfire_grace_ms")?),
+            &mut bad,
+        ),
+        max_catchup: or_default(from_i32("max_catchup", r.try_get("max_catchup")?), &mut bad),
         enabled: r.try_get("enabled")?,
-        labels: r.try_get("labels")?,
+        labels: or_default(r.try_get("labels"), &mut bad),
     };
+    bad |= CronExpr::parse(&spec.cron_expr, &spec.time_zone).is_err();
     Ok(ScheduleRecord {
         schedule_id: ScheduleId(r.try_get("schedule_id")?),
         spec,
         next_tick_ms: r.try_get("next_tick_ms")?,
         last_tick_ms: r.try_get("last_tick_ms")?,
-        skipped_ticks: from_i64("skipped_ticks", r.try_get("skipped_ticks")?)?,
+        skipped_ticks: or_default(
+            from_i64("skipped_ticks", r.try_get("skipped_ticks")?),
+            &mut bad,
+        ),
         created_at_ms: r.try_get("created_at_ms")?,
         updated_at_ms: r.try_get("updated_at_ms")?,
+        unreadable: bad,
     })
 }
 

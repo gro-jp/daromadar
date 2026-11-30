@@ -454,8 +454,8 @@ task.await??;
 `version_missing` runs whose version is registered again, and then loops: claim up to the free slots, execute each
 claimed run on its own task, run maintenance (promise deadline sweep, version sweep, cron ticks, retention every
 `retention_every_ms`), and wait for a hint, a freed slot or the next due time of a run or schedule (at most
-`poll_interval_ms`). Beside the loop, every `heartbeat_every_ms`, it heartbeats and requeues its `version_missing` runs
-again; nothing a pass does can delay that, because other workers take a worker without a heartbeat for dead. Work that was due
+`poll_interval_ms`). Beside all of that, every `heartbeat_every_ms`, it heartbeats, and separately requeues its `version_missing` runs
+again. Nothing a pass does can delay the heartbeat, because other workers take a worker without one for dead. Work that was due
 before the pass and that the pass could not take (all slots full, a schedule left due) does not count as the next due
 time, so it cannot delay what comes after it. On shutdown it stops claiming, gives in-flight runs `shutdown_grace_ms` to park or finish, then
 fires their cancel signals, releases their leases (they become `queued` again) and marks the worker stopped.
@@ -528,8 +528,9 @@ store.set_schedule_enabled(&id, false).await?;
 - Creating, changing or enabling a schedule sends a wake hint, and the worker's wait ends at the next tick: a schedule
   that fires every second also works with a longer `poll_interval_ms`.
 - A schedule whose workflow is not registered stays due and fires by its misfire policy once it is.
-- A schedule whose stored row cannot be read (after an upgrade or a change by SQL) stays due and is logged once
-  (`cron_schedule_unreadable`); the other schedules fire. Switch it off, save it again under its name, or delete it.
+- A schedule whose stored row cannot be read (after an upgrade or a change by SQL) does not fire and is logged once
+  (`cron_schedule_unreadable`); the other schedules fire. `list_schedules` shows it as `unreadable`: switch it off, save
+  it again under its name, or delete it.
 - `plan_ticks` walks at most `TICK_WALK_CAP` (100 000) missed ticks; beyond that the skip count is a lower bound and
   `cron_skip_count_saturated` is logged.
 

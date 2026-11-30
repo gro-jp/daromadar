@@ -331,22 +331,25 @@ pg_test!(unreadable_schedules_do_not_block_the_others, |env| {
         ]
     );
     assert_eq!(reports[0].next_tick_ms, Some(START_MS + 60_000));
-    // They stay where they were, and are neither read nor reported again.
+    // They stay where they were; nothing else is due.
     let reports = s.materialize_due_ticks(&registered(), 4).await.unwrap();
-    assert!(reports.is_empty(), "{reports:?}");
-    // The owner can see the ones whose fields are there, and can switch them off, repair or delete every one.
-    let listed: Vec<String> = s
+    assert!(reports.iter().all(|r| r.left_due), "{reports:?}");
+    // The owner sees every one of them, and can switch them off, save them again or delete them.
+    let listed: Vec<(String, bool)> = s
         .list_schedules()
         .await
         .unwrap()
         .into_iter()
-        .map(|r| r.spec.name)
+        .map(|r| (r.spec.name, r.unreadable))
         .collect();
-    assert_eq!(
-        listed,
-        ["s1", "s2", "s4", "s5"],
-        "the input of s3 cannot be read"
-    );
+    let want = [
+        ("s1", true),
+        ("s2", true),
+        ("s3", true),
+        ("s4", false),
+        ("s5", false),
+    ];
+    assert_eq!(listed, want.map(|(n, bad)| (n.to_owned(), bad)));
     s.set_schedule_enabled(&ids[0], false).await.unwrap();
     assert!(s.set_schedule_enabled(&ids[0], true).await.is_err());
     assert_eq!(s.upsert_schedule(spec("s2")).await.unwrap(), ids[1]);
@@ -364,16 +367,19 @@ pg_test!(unreadable_schedules_do_not_block_the_others, |env| {
     assert_eq!(fired, want, "s2 was repaired");
 });
 
-// Many unreadable rows: a call looks at `limit` new ones at most, remembers them, and the readable ones behind them
-// fire all the same. A row that was changed is read again.
-pg_test!(many_unreadable_schedules_are_bounded_per_call, |env| {
+// However many unreadable rows have older ticks, the readable ones behind them fire in the same call, up to the limit;
+// and a row that is repaired behind the store's back, even without a new `updated_at_ms`, fires in the next one.
+pg_test!(unreadable_schedules_do_not_use_up_the_batch, |env| {
     let s = env.store.as_ref();
     let mut bad = Vec::new();
     for n in 0..5 {
         bad.push(s.upsert_schedule(spec(&format!("bad{n}"))).await.unwrap());
     }
     env.advance(1).await;
-    let good = s.upsert_schedule(spec("good")).await.unwrap();
+    let mut good = Vec::new();
+    for name in ["good0", "good1"] {
+        good.push(s.upsert_schedule(spec(name)).await.unwrap());
+    }
     sqlx::query(
         "UPDATE zaamin.schedules SET time_zone = 'Mars/Olympus', next_tick_ms = next_tick_ms - 1 \
          WHERE name LIKE 'bad%'",
@@ -382,28 +388,23 @@ pg_test!(many_unreadable_schedules_are_bounded_per_call, |env| {
     .await
     .unwrap();
     env.advance(60_000).await;
-    let mut calls = Vec::new();
-    for _ in 0..4 {
-        let reports = s.materialize_due_ticks(&registered(), 2).await.unwrap();
-        calls.push((
-            reports.iter().filter(|r| r.left_due).count(),
-            reports
-                .iter()
-                .any(|r| r.schedule_id == good && !r.fired.is_empty()),
-        ));
-    }
-    assert_eq!(calls, [(2, false), (2, false), (1, true), (0, false)]);
-    // Repaired behind the store's back, with a new `updated_at_ms` as every writer sets it.
-    sqlx::query(
-        "UPDATE zaamin.schedules SET time_zone = 'UTC', updated_at_ms = updated_at_ms + 1 WHERE name = 'bad0'",
-    )
-    .execute(&env.owner)
-    .await
-    .unwrap();
-    let reports = s.materialize_due_ticks(&registered(), 2).await.unwrap();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(
-        (reports[0].schedule_id, reports[0].fired.len()),
-        (bad[0], 1)
-    );
+    let fired = async |limit| -> Vec<ScheduleId> {
+        let reports = s.materialize_due_ticks(&registered(), limit).await.unwrap();
+        let fired = reports.iter().filter(|r| !r.fired.is_empty());
+        fired.map(|r| r.schedule_id).collect()
+    };
+    let first = fired(1).await;
+    assert_eq!(first.len(), 1);
+    let second = fired(1).await;
+    assert_eq!(second.len(), 1);
+    let mut both = [first, second].concat();
+    both.sort();
+    good.sort();
+    assert_eq!(both, good);
+    assert!(fired(1).await.is_empty());
+    sqlx::query("UPDATE zaamin.schedules SET time_zone = 'UTC' WHERE name = 'bad0'")
+        .execute(&env.owner)
+        .await
+        .unwrap();
+    assert_eq!(fired(1).await, vec![bad[0]]);
 });

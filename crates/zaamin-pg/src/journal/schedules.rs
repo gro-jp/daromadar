@@ -1,7 +1,6 @@
 //! Cron schedules (spec 01 §12): upsert by name, enable/disable, delete, and tick materialization.
 
 use sqlx::Row;
-use sqlx::postgres::PgRow;
 use zaamin_core::cron::{
     CronExpr, FiredTick, ScheduleRecord, TickReport, plan_ticks, tick_idempotency_key,
 };
@@ -150,73 +149,33 @@ pub(crate) async fn delete(tx: &mut Tx, id: ScheduleId) -> Result<(), TxError> {
     Ok(())
 }
 
-/// `list_schedules`, ordered by name. A row that cannot be read is left out and logged.
+/// `list_schedules`, ordered by name.
 pub(crate) async fn list(tx: &mut Tx) -> Result<Vec<ScheduleRecord>, TxError> {
     let sql = format!("SELECT {SCHEDULE_COLS} FROM zaamin.schedules ORDER BY name");
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .fetch_all(tx.conn())
         .await?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in &rows {
-        match rows::schedule_record(row) {
-            Ok(rec) => out.push(rec),
-            Err(e) => {
-                let id = ScheduleId(row.try_get("schedule_id")?);
-                zaamin_core::cron::log_unreadable(&id, &e.into_zaamin("list_schedules"));
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// A due schedule that [`take_due`] locked.
-pub(crate) struct Due {
-    pub(crate) id: ScheduleId,
-    pub(crate) next_tick_ms: Option<i64>,
-    pub(crate) updated_at_ms: i64,
-    /// The record with its parsed expression; an error when the row cannot be read. That is this schedule's problem
-    /// only: the others go on (spec 01 §12).
-    pub(crate) schedule: Result<(ScheduleRecord, CronExpr), TxError>,
-}
-
-fn readable(row: &PgRow) -> Result<(ScheduleRecord, CronExpr), TxError> {
-    let rec = rows::schedule_record(row)?;
-    let expr = CronExpr::parse(&rec.spec.cron_expr, &rec.spec.time_zone)?;
-    Ok((rec, expr))
+    rows.iter().map(rows::schedule_record).collect()
 }
 
 /// Locks and reads the oldest enabled schedule that is due by the store clock, whose workflow is in `names`, that no
-/// other transaction holds, that is not in `seen` and that is not a row of `unreadable` unchanged since (its id and
-/// `updated_at_ms`).
+/// other transaction holds and that is not in `seen`.
 pub(crate) async fn take_due(
     tx: &mut Tx,
     names: &[String],
     seen: &[uuid::Uuid],
-    unreadable: &[(uuid::Uuid, i64)],
-) -> Result<Option<Due>, TxError> {
-    let (ids, updated): (Vec<uuid::Uuid>, Vec<i64>) = unreadable.iter().copied().unzip();
+) -> Result<Option<ScheduleRecord>, TxError> {
     let sql = format!(
         "SELECT {SCHEDULE_COLS} FROM zaamin.schedules WHERE enabled AND next_tick_ms <= zaamin.now_ms() \
          AND workflow_name = ANY($1) AND schedule_id <> ALL($2) \
-         AND (schedule_id, updated_at_ms) NOT IN (SELECT * FROM unnest($3::uuid[], $4::bigint[])) \
          ORDER BY next_tick_ms, schedule_id LIMIT 1 FOR UPDATE SKIP LOCKED"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(names)
         .bind(seen)
-        .bind(&ids)
-        .bind(&updated)
         .fetch_optional(tx.conn())
         .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    Ok(Some(Due {
-        id: ScheduleId(row.try_get("schedule_id")?),
-        next_tick_ms: row.try_get("next_tick_ms")?,
-        updated_at_ms: row.try_get("updated_at_ms")?,
-        schedule: readable(&row),
-    }))
+    row.as_ref().map(rows::schedule_record).transpose()
 }
 
 /// Up to `limit` due schedules, oldest tick first, that are left due because their workflow is not in `names`.
@@ -266,7 +225,6 @@ async fn is_tick_run(
 pub(crate) async fn materialize(
     tx: &mut Tx,
     rec: &ScheduleRecord,
-    expr: &CronExpr,
     current: &[WorkflowKey],
     ids: &dyn IdGen,
 ) -> Result<TickReport, TxError> {
@@ -280,9 +238,10 @@ pub(crate) async fn materialize(
         .find(|k| k.name == spec.workflow_name)
         .ok_or(corrupt("schedule_workflow"))?;
     let version = spec.workflow_version.unwrap_or(cur.version);
+    let expr = CronExpr::parse(&spec.cron_expr, &spec.time_zone)?;
     let now = store_now(tx).await?;
     let plan = plan_ticks(
-        expr,
+        &expr,
         next_tick,
         now,
         spec.misfire_policy,

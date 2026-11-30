@@ -12,14 +12,13 @@ mod tests_engine;
 mod tests_scenarios;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures::future::Either;
 
 use crate::cancel::CancelSignal;
 use crate::context::{EngineDeps, RunSignals};
-use crate::error::{StoreError, ZaaminError};
+use crate::error::ZaaminError;
 use crate::ids::{LeaseToken, WorkerId};
 use crate::inject::{Clock, Entropy, IdGen, Sleeper};
 use crate::limits::DEFAULT_PAYLOAD_MAX_BYTES;
@@ -164,7 +163,7 @@ struct Inner {
     wake: Arc<dyn WakeSignal>,
     registry: Arc<Registry>,
     config: WorkerConfig,
-    /// Worker-clock times of the last heartbeat and retention pass.
+    /// Worker-clock times of the last heartbeat, requeue and retention pass.
     periodic: Mutex<Periodic>,
     /// Executions spawned by `run`, by a local counter.
     inflight: Mutex<InFlightSet>,
@@ -172,9 +171,10 @@ struct Inner {
     wake_loop: tokio::sync::Notify,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 struct Periodic {
     last_heartbeat_ms: Option<i64>,
+    last_requeue_ms: Option<i64>,
     last_retention_ms: Option<i64>,
 }
 
@@ -266,21 +266,10 @@ impl Worker {
     /// continues after the next wait. Executions are spawned on the current tokio runtime.
     pub async fn run(&self, shutdown: CancelSignal) -> Result<(), ZaaminError> {
         let inner = &self.inner;
-        inner
-            .deps
-            .store
-            .heartbeat_worker(&inner.worker_info())
-            .await?;
-        let mut sub = inner.wake.subscribe().await?;
-        let requeued = inner
-            .deps
-            .store
-            .requeue_version_missing(&inner.registry.keys())
-            .await?;
-        if requeued > 0 {
-            tracing::info!(requeued, "zaamin requeued version_missing runs");
-        }
+        inner.heartbeat().await?;
         let work = async {
+            let mut sub = inner.wake.subscribe().await?;
+            inner.requeue().await?;
             loop {
                 if shutdown.is_cancelled() {
                     break;
@@ -308,12 +297,15 @@ impl Worker {
                 }
             }
             inner.shutdown_inflight().await;
+            Ok::<(), ZaaminError>(())
         };
-        // Beside everything else until the last run has ended; a beat that requeued runs wakes the loop.
-        let beats = inner.keep_beating(inner.config.heartbeat_every_ms, |_| {
-            inner.wake_loop.notify_one()
-        });
-        futures::future::select(std::pin::pin!(work), std::pin::pin!(beats)).await;
+        // Beside everything else, from the startup until the last run has ended.
+        let every = inner.config.heartbeat_every_ms;
+        let beside = futures::future::join(inner.keep_beating(every), inner.keep_requeueing());
+        match futures::future::select(std::pin::pin!(work), std::pin::pin!(beside)).await {
+            Either::Left((started, _)) => started?,
+            Either::Right(_) => {} // they go on for ever
+        }
         inner.deps.store.stop_worker(&inner.config.worker_id).await
     }
 
@@ -358,77 +350,92 @@ impl Inner {
         }
     }
 
-    /// One beat: the heartbeat and the requeue of this worker's `version_missing` runs, so that a run which another
-    /// worker parked (this worker's heartbeat had lapsed, or it started after the sweep) goes on while this worker
-    /// is already running (spec 01 §9.2). Returns how many were requeued. A beat that fails or does not answer
-    /// within a heartbeat period stays due.
-    async fn beat(&self) -> Result<u64, ZaaminError> {
+    /// `heartbeat_worker`. It stays due unless it succeeds.
+    async fn heartbeat(&self) -> Result<(), ZaaminError> {
         let began = self.deps.clock.now_ms();
-        let calls = async {
-            let store = &self.deps.store;
-            store.heartbeat_worker(&self.worker_info()).await?;
-            store.requeue_version_missing(&self.registry.keys()).await
-        };
-        let patience = self.deps.sleeper.sleep_ms(self.config.heartbeat_every_ms);
-        let result = match futures::future::select(std::pin::pin!(calls), patience).await {
-            Either::Left((r, _)) => r,
-            Either::Right(((), _)) => Err(ZaaminError::Store(StoreError {
-                transient: true,
-                message: "the heartbeat did not answer".into(),
-            })),
-        };
-        let requeued = result?;
+        self.deps
+            .store
+            .heartbeat_worker(&self.worker_info())
+            .await?;
         guard(&self.periodic).last_heartbeat_ms = Some(began);
+        Ok(())
+    }
+
+    /// `requeue_version_missing` of this worker's keys: a run that another worker parked (this worker's heartbeat had
+    /// lapsed, or it started after the sweep) goes on while this worker is already running (spec 01 §9.2). It stays
+    /// due unless it succeeds.
+    async fn requeue(&self) -> Result<u64, ZaaminError> {
+        let began = self.deps.clock.now_ms();
+        let requeued = self
+            .deps
+            .store
+            .requeue_version_missing(&self.registry.keys())
+            .await?;
+        guard(&self.periodic).last_requeue_ms = Some(began);
         if requeued > 0 {
             tracing::info!(requeued, "zaamin requeued version_missing runs");
         }
         Ok(requeued)
     }
 
-    /// Beats for ever, first after `wait` ms, then every `heartbeat_every_ms`; a failed beat is repeated after at
-    /// most that time. It runs beside the worker's other work, so nothing that work does can delay it: other workers
-    /// park the runs of a worker whose heartbeat lapses (spec 01 §9.4). `requeued` is told of requeued runs.
-    async fn keep_beating(&self, mut wait: u64, requeued: impl Fn(u64)) {
+    /// Heartbeats for ever, first after `wait` ms, then every `heartbeat_every_ms`. It runs beside the worker's other
+    /// work, so nothing that work does can delay it: other workers park the runs of a worker that has not
+    /// heartbeated for [`WORKER_TTL_HEARTBEATS`] periods (spec 01 §9.4). A heartbeat that does not answer within half
+    /// a period is sent again at once, one that fails after at most half a period, so a lost one never costs the
+    /// worker its liveness, whatever the poll interval.
+    async fn keep_beating(&self, mut wait: u64) {
         let every = self.config.heartbeat_every_ms;
+        let half = (every / 2).max(1);
+        let sleeper = &self.deps.sleeper;
         loop {
-            self.deps.sleeper.sleep_ms(wait).await;
-            wait = match self.beat().await {
-                Ok(n) => {
-                    if n > 0 {
-                        requeued(n);
-                    }
-                    every
-                }
-                Err(e) => {
+            sleeper.sleep_ms(wait).await;
+            let call = self.heartbeat();
+            wait = match futures::future::select(std::pin::pin!(call), sleeper.sleep_ms(half)).await
+            {
+                Either::Left((Ok(()), _)) => every,
+                Either::Left((Err(e), _)) => {
                     tracing::warn!(error = %e, "zaamin heartbeat failed");
-                    every.min(self.config.poll_interval_ms)
+                    half.min(self.config.poll_interval_ms)
+                }
+                Either::Right(((), _)) => {
+                    tracing::warn!("zaamin heartbeat did not answer; sending it again");
+                    0
                 }
             };
         }
     }
 
-    /// Milliseconds until the next beat is due by the worker clock, counted from the last one that succeeded: 0 when
-    /// there is none, or when the clock was set back behind it.
-    fn until_beat_ms(&self) -> u64 {
-        let now = self.deps.clock.now_ms();
-        let last = guard(&self.periodic).last_heartbeat_ms;
-        last.map_or(0, |last| {
-            let age = u64::try_from(now.saturating_sub(last)).unwrap_or(u64::MAX);
-            self.config.heartbeat_every_ms.saturating_sub(age)
-        })
+    /// Requeues for ever, every `heartbeat_every_ms`, and wakes the loop when it found runs. Beside the heartbeat, so
+    /// that a long requeue does not delay it.
+    async fn keep_requeueing(&self) {
+        let mut wait = self.config.heartbeat_every_ms;
+        loop {
+            self.deps.sleeper.sleep_ms(wait).await;
+            wait = match self.requeue().await {
+                Ok(n) => {
+                    if n > 0 {
+                        self.wake_loop.notify_one();
+                    }
+                    self.config.heartbeat_every_ms
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "zaamin requeue of version_missing runs failed");
+                    self.config
+                        .heartbeat_every_ms
+                        .min(self.config.poll_interval_ms)
+                }
+            };
+        }
     }
 
-    /// True (and the period restarts) when the last retention pass is unknown, `retention_every_ms` has passed since
-    /// by the worker clock, or the clock was set back behind it.
-    fn retention_due(&self) -> bool {
+    /// Milliseconds until something last done at `last` is due again, by the worker clock: 0 when it was never done,
+    /// or when the clock was set back behind it.
+    fn due_in_ms(&self, last: Option<i64>, every_ms: u64) -> u64 {
         let now = self.deps.clock.now_ms();
-        let every = i64::try_from(self.config.retention_every_ms).unwrap_or(i64::MAX);
-        let last = &mut guard(&self.periodic).last_retention_ms;
-        let due = last.is_none_or(|at| now < at || now.saturating_sub(at) >= every);
-        if due {
-            *last = Some(now);
-        }
-        due
+        last.map_or(0, |last| {
+            let age = u64::try_from(now.saturating_sub(last)).unwrap_or(u64::MAX);
+            every_ms.saturating_sub(age)
+        })
     }
 
     /// Spawned executions still running.
@@ -436,34 +443,32 @@ impl Inner {
         guard(&self.inflight).runs.len()
     }
 
-    /// One pass of `run_once`: the work, beats beside it while it takes longer than a heartbeat period, and the beat
-    /// at its end if it is due, also when the work failed. The first failure is returned.
+    /// One pass of `run_once`: the work, with heartbeats beside it once it takes longer than a heartbeat period; at its
+    /// end the heartbeat and the requeue, if they are due, also when the work failed. The first failure is returned.
     async fn single_pass(self: &Arc<Self>) -> Result<PassReport, ZaaminError> {
+        let every = self.config.heartbeat_every_ms;
         let mut report = PassReport::default();
-        let meanwhile = AtomicU64::new(0);
         let work = {
-            let never = guard(&self.periodic).last_heartbeat_ms.is_none();
-            let first = if never {
-                self.config.heartbeat_every_ms
-            } else {
-                self.until_beat_ms()
-            };
-            let beats = self.keep_beating(first, |n| {
-                meanwhile.fetch_add(n, Ordering::Relaxed);
-            });
+            let last = guard(&self.periodic).last_heartbeat_ms;
+            let first = last.map_or(every, |at| self.due_in_ms(Some(at), every));
             let work = self.work(Mode::Inline, &mut report);
+            let beats = self.keep_beating(first);
             match futures::future::select(std::pin::pin!(work), std::pin::pin!(beats)).await {
                 Either::Left((r, _)) => r,
                 Either::Right(((), _)) => Ok(()), // it beats for ever
             }
         };
-        let beat = if self.until_beat_ms() == 0 {
-            self.beat().await
-        } else {
-            Ok(0)
-        };
-        work?;
-        report.requeued = beat?.saturating_add(meanwhile.into_inner());
+        let last = *guard(&self.periodic);
+        let mut beat = Ok(());
+        if self.due_in_ms(last.last_heartbeat_ms, every) == 0 {
+            beat = self.heartbeat().await;
+        }
+        let mut requeued = Ok(0);
+        if self.due_in_ms(last.last_requeue_ms, every) == 0 {
+            requeued = self.requeue().await;
+        }
+        work.and(beat)?;
+        report.requeued = requeued?;
         Ok(report)
     }
 
@@ -564,9 +569,11 @@ impl Inner {
                 .ticks_fired
                 .saturating_add(u64::try_from(t.fired.len()).unwrap_or(u64::MAX));
         }
+        let last = guard(&self.periodic).last_retention_ms;
         if let Some(retention_ms) = self.config.retention_ms
-            && self.retention_due()
+            && self.due_in_ms(last, self.config.retention_every_ms) == 0
         {
+            guard(&self.periodic).last_retention_ms = Some(self.deps.clock.now_ms());
             let now = store.store_now_ms().await?;
             let cutoff = now.saturating_sub(i64::try_from(retention_ms).unwrap_or(i64::MAX));
             report.deleted = store.delete_terminal_before(cutoff, batch).await?;

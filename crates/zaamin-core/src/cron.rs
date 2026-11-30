@@ -177,6 +177,10 @@ pub struct ScheduleRecord {
     pub created_at_ms: i64,
     /// Store time of the last update.
     pub updated_at_ms: i64,
+    /// The stored row cannot be read (after an upgrade, or a change behind the store's back): its expression or zone
+    /// does not parse, or a field of `spec` does not and holds its default here. It never fires. `list_schedules`
+    /// shows it, so that the owner can switch it off, save it again under its name, or delete it.
+    pub unreadable: bool,
 }
 
 /// One tick turned into a run.
@@ -212,16 +216,20 @@ pub struct TickReport {
 }
 
 impl TickReport {
-    /// The report of a schedule whose row cannot be read (its expression, zone, policy or input does not parse): it
-    /// is left due at `next_tick_ms` and the other schedules go on. Logs it, by schedule id and error only.
+    /// The report of a schedule whose row cannot be read ([`ScheduleRecord::unreadable`]): it is left due at
+    /// `next_tick_ms`.
     #[must_use]
-    pub fn unreadable(
-        schedule_id: ScheduleId,
-        next_tick_ms: Option<i64>,
-        error: &ZaaminError,
-    ) -> Self {
-        log_unreadable(&schedule_id, error);
+    pub fn unreadable(schedule_id: ScheduleId, next_tick_ms: Option<i64>) -> Self {
         Self::left(schedule_id, next_tick_ms, None)
+    }
+
+    /// Logs the report of an unreadable row (event `cron_schedule_unreadable`, by schedule id only).
+    pub fn log_unreadable(&self) {
+        tracing::error!(
+            event = "cron_schedule_unreadable",
+            schedule_id = %self.schedule_id,
+            "zaamin schedule left due: its row cannot be read; switch it off, save it again under its name, or delete it"
+        );
     }
 
     /// The report of a schedule that was left due at `next_tick_ms`, with the run in the way, if that is the reason.
@@ -258,16 +266,6 @@ impl TickReport {
             blocked_by,
         }
     }
-}
-
-/// Logs a schedule row that a store cannot read (event `cron_schedule_unreadable`), by id and error code only.
-pub fn log_unreadable(schedule_id: &ScheduleId, error: &ZaaminError) {
-    tracing::error!(
-        event = "cron_schedule_unreadable",
-        schedule_id = %schedule_id,
-        code = error.code(),
-        "zaamin schedule row cannot be read; it does not fire until it is repaired"
-    );
 }
 
 /// The idempotency key of the run materialized for one tick: `cron:{schedule_id}:{tick_ms}` (spec 01 §12, G9).

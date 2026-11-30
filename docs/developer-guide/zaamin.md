@@ -101,11 +101,11 @@ inserted the marker; `AlreadyStarted` means the closure may have run, and the en
    loop:
      pass:  claim ≤ min(free slots, claim_batch)  →  spawn execute(run) per claim
             maintenance: sweep expired promises, mark version_missing (keys no live worker serves),
-                         materialize cron ticks, retention (every retention_every_ms),
+                         materialize cron ticks, retention (every retention_every_ms)
      if full batch or maintenance woke runs: pass again
      else wait for: hint | slot freed | runs requeued | min(next due time − store now, poll_interval)
                     (next due time of a run or an enabled schedule, later than the start of the pass)
-   beside the loop and the shutdown, every heartbeat_every_ms: heartbeat + requeue version_missing
+   beside all of it, each in its own loop, every heartbeat_every_ms: heartbeat | requeue version_missing
    shutdown: stop claiming → grace → fire cancel signals → release leases → stop_worker
 
  execute(run):

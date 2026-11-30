@@ -1722,6 +1722,7 @@ impl Tx<'_> {
             skipped_ticks: 0,
             created_at_ms: now,
             updated_at_ms: now,
+            unreadable: false,
         };
         self.st.schedules.insert(id, ScheduleRow { rec, expr });
         Ok(id)
