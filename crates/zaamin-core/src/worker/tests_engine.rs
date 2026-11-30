@@ -1141,9 +1141,13 @@ async fn cron_ticks_are_materialized_by_the_pass() {
     assert_eq!(runs[0].output, Some(json!(["tick", true])));
 }
 
-/// How often the tests below let the loop go on between two steps of the clock. Four is enough. With 50 and 20 the
-/// tests took twice the CPU, and up to 147 ms alone at a load of 53.
+/// How often [`run_for`] and [`run_while`] let the loop go on between two steps of the clock. Four, the least that was
+/// tried, is enough for every test; this is three times that. 50 and 20 made three tests too slow on a busy machine.
 const TURNS: usize = 12;
+
+/// How often a test lets the loop go on before it changes something: less than [`TURNS`], so before the first step of
+/// the clock.
+const BEFORE_THE_CLOCK: usize = TURNS - 2;
 
 /// Runs the worker loop for `ms` of simulated time in steps of 100 ms, with every wake hint dropped.
 async fn run_for(h: &Harness, ms: u64) {
@@ -1353,7 +1357,7 @@ async fn a_heartbeat_that_keeps_failing_does_not_make_the_loop_spin() {
     );
     // The startup heartbeat must succeed, so the faults are armed while the loop runs.
     let ((), ()) = tokio::join!(run_for(&h, 3_500), async {
-        for _ in 0..20 {
+        for _ in 0..BEFORE_THE_CLOCK {
             tokio::task::yield_now().await;
         }
         flaky.fail_next("heartbeat_worker", u32::MAX);
@@ -1533,7 +1537,7 @@ async fn one_lost_heartbeat_is_made_up_for_within_a_period() {
         let (_src, shutdown) = CancelSignal::pair();
         let run = h.worker.run(shutdown);
         let lose = async {
-            for _ in 0..10 {
+            for _ in 0..BEFORE_THE_CLOCK {
                 tokio::task::yield_now().await;
             }
             if stalls {
@@ -1561,7 +1565,7 @@ async fn a_requeue_that_does_not_answer_does_not_stop_the_heartbeat() {
         let (_src, shutdown) = CancelSignal::pair();
         let run = h.worker.run(shutdown);
         let stall = async {
-            for _ in 0..if from_start { 0 } else { 10 } {
+            for _ in 0..if from_start { 0 } else { BEFORE_THE_CLOCK } {
                 tokio::task::yield_now().await;
             }
             flaky.stall_next("requeue_version_missing", u32::MAX);
@@ -1671,7 +1675,7 @@ async fn the_loop_requeues_and_runs_what_another_worker_parked() {
         let run = h.worker.run(shutdown);
         let parked = Mutex::new(None);
         let park = async {
-            for _ in 0..10 {
+            for _ in 0..BEFORE_THE_CLOCK {
                 tokio::task::yield_now().await;
             }
             // Not yet due for this worker, and parked by one that does not see its row any more.
