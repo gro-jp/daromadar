@@ -312,10 +312,9 @@ Things a verdict does not cover:
 - PC-8: a 25 s call shows that a call above the inline wait completes. It does not show that the per-server `timeout` is
   honoured, because the default timer is 60 s.
 - PC-13: only `--effort low` is run.
-- PM-2 also stands for PR-16-05, which asks about **every** client, and PR-16-07 asks for each client's view. The run
-  covers Claude only and puts Claude's answer in the summary. Do not set either entry to `confirmed` before the Codex and
-  Antigravity groups have run.
-- PM-1, PR-16-02, PR-16-03 and PR-16-09 stay `needs-human` until the Codex and Antigravity captures exist.
+- PM-1, PM-2 (which also stands for PR-16-05), PR-16-07, PR-16-08 and PR-16-12 ask about Claude only. The same questions
+  about Codex and Antigravity are the entries PX-10 and PA-10, which wait for those groups (before M6).
+- PR-16-02, PR-16-03 and PR-16-09 stay `needs-human` until the Codex and Antigravity captures exist.
 - PC-5, PC-11, P-CL-07, P-CL-12 and P-SYS-01 record formats or events. Read the evidence in `verdict.toml`.
 - P-CL-13 measures only captures whose turn succeeded. How many it left out is in the evidence.
 

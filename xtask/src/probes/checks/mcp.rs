@@ -396,12 +396,10 @@ fn record_protocol(r: &mut Report, prefix: &str, c: &Capture) {
     );
 }
 
-/// PM-1's per-client check: no `Origin`, a served revision, and a `tools/call` that succeeded
+/// PM-1's check of one Claude capture: no `Origin`, a served revision, and a `tools/call` that succeeded
 /// without any session id from the server (the server never mints one), in a turn that nothing cut short.
-/// (Only Claude's stream is known to end with a `result`; an outside reason, an error result and a wait that
-/// ran out count for every client.)
-fn pm1_client(r: &mut Report, client: &str, c: &Capture) -> Status {
-    let prefix = format!("{client} {}", c.variant);
+fn pm1_client(r: &mut Report, c: &Capture) -> Status {
+    let prefix = format!("claude {}", c.variant);
     let log = &c.server_log;
     if log.is_empty() {
         let source = r.src(c, crate::probes::run::capture::files::SERVER, None);
@@ -444,10 +442,7 @@ fn pm1_client(r: &mut Report, client: &str, c: &Capture) -> Status {
     let s = Stream::parse(&c.stdout);
     let cut_short = outside_reason(c, &s)
         .or_else(|| c.timed_out.then(|| "the runner's wait ran out".to_owned()))
-        .or_else(|| {
-            let ends_with_a_result = client == "claude" || s.first_result().is_some();
-            (ends_with_a_result && !turn_succeeded(&s)).then(|| "no successful result".to_owned())
-        });
+        .or_else(|| (!turn_succeeded(&s)).then(|| "no successful result".to_owned()));
     if let Some(why) = &cut_short {
         let source = r.exit_src(c);
         r.add(&format!("{prefix} cut short"), why, source);
@@ -469,51 +464,38 @@ fn pm1_client(r: &mut Report, client: &str, c: &Capture) -> Status {
     }
 }
 
-/// PM-1: protocol revision and headers each client sends: `initialize.protocolVersion`,
+/// PM-1: protocol revision and headers Claude sends (Codex and agy: PX-10, PA-10): `initialize.protocolVersion`,
 /// `MCP-Protocol-Version`, `Mcp-Session-Id`, `Origin` presence, DELETE at the end.
 ///
-/// Assumption (spec 16 §2.1, §3): no client sends `Origin` (so perimeter check 4 passes), no client needs a
+/// Assumption (spec 16 §2.1, §3): Claude sends no `Origin` (so perimeter check 4 passes), needs no
 /// session id (the server is stateless and mints none; a `tools/call` succeeds), and the revision the exchange
-/// runs under is one of [`PROTOCOL_VERSIONS`]. Per client: Fail when it sends `Origin` on a request with its
+/// runs under is one of [`PROTOCOL_VERSIONS`]. Fail when it sends `Origin` on a request with its
 /// bearer (however its turn ended), NeedsHuman when only a request without it has one (any program on the
 /// machine can have sent that), Pass when the other two hold and the turn was not cut short, NeedsHuman
-/// otherwise. The verdict is Pass only when the Claude (PC-1), Codex (PX-1) and agy (PA-3) logs all exist and
-/// pass, NeedsHuman while one is missing, Fail when one contradicts. Evidence per client: the five items and
-/// the request sequence.
+/// otherwise, also without a PC-1 capture. Evidence: the five items and the request sequence.
 pub fn pm_1(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     let mut r = Report::of(run, inputs);
-    let mut statuses = Vec::new();
-    let mut missing = Vec::new();
-    for (client, id) in [("claude", "PC-1"), ("codex", "PX-1"), ("agy", "PA-3")] {
-        let captures: Vec<&Capture> = inputs
-            .runs
-            .get(id)
-            .map(|run| run.captures.iter().collect())
-            .unwrap_or_default();
-        if captures.is_empty() {
-            missing.push(format!("no {client} capture ({id})"));
-            statuses.push(Status::NeedsHuman);
-            continue;
-        }
-        for c in &captures {
-            r.rests_on(c);
-        }
-        let client_status = combine(captures.iter().map(|c| pm1_client(&mut r, client, c)));
-        statuses.push(client_status);
+    let captures: Vec<&Capture> = inputs
+        .runs
+        .get("PC-1")
+        .map(|run| run.captures.iter().collect())
+        .unwrap_or_default();
+    if captures.is_empty() {
+        return r.finish(Status::NeedsHuman, "no PC-1 capture: run PC-1 first");
     }
-    let status = combine(statuses);
-    let summary = match status {
-        Status::Pass => "every client: no Origin, no session id needed, served revision".to_owned(),
-        Status::Fail => "a client contradicts spec 16 §2.1/§3 (see evidence)".to_owned(),
-        Status::NeedsHuman if !missing.is_empty() => {
-            format!("recorded what exists; {}", missing.join("; "))
-        }
-        Status::NeedsHuman => "recorded; a client's exchange is incomplete".to_owned(),
-    };
-    if status == Status::Fail {
-        r.refuted(summary)
-    } else {
-        r.finish(status, summary)
+    for c in &captures {
+        r.rests_on(c);
+    }
+    match combine(captures.iter().map(|c| pm1_client(&mut r, c))) {
+        Status::Pass => r.finish(
+            Status::Pass,
+            "Claude: no Origin, no session id needed, served revision",
+        ),
+        Status::Fail => r.refuted("Claude contradicts spec 16 §2.1/§3 (see evidence)"),
+        Status::NeedsHuman => r.finish(
+            Status::NeedsHuman,
+            "recorded; Claude's exchange is incomplete",
+        ),
     }
 }
 

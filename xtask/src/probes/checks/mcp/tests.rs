@@ -78,16 +78,10 @@ fn modern_revision_is_read_from_the_header() {
 }
 
 #[test]
-fn pm_1_needs_human_until_every_client_exists_and_fails_on_origin() {
+fn pm_1_passes_on_claudes_capture_and_fails_on_origin() {
     let i = Inputs::new().with(pc1_run());
     let v = pm_1(&run_of("PM-1", vec![]), &i.get());
-    assert_eq!(v.status, Status::NeedsHuman);
-    assert!(
-        v.summary.contains("no codex capture (PX-1)"),
-        "{}",
-        v.summary
-    );
-    assert!(v.summary.contains("no agy capture (PA-3)"), "{}", v.summary);
+    assert_eq!(v.status, Status::Pass, "{v:?}");
     let text = evidence_text(&v);
     assert!(text.contains("claude main Origin: none"), "{text}");
     assert!(
@@ -110,18 +104,13 @@ fn pm_1_needs_human_until_every_client_exists_and_fails_on_origin() {
     let i = Inputs::new().with(with_origin);
     assert_eq!(pm_1(&run_of("PM-1", vec![]), &i.get()).status, Status::Fail);
 
-    let codex = {
-        let mut r = pc1_run();
-        r.probe = "PX-1".into();
-        r
-    };
-    let agy = {
-        let mut r = pc1_run();
-        r.probe = "PA-3".into();
-        r
-    };
-    let i = Inputs::new().with(pc1_run()).with(codex).with(agy);
-    assert_eq!(pm_1(&run_of("PM-1", vec![]), &i.get()).status, Status::Pass);
+    // The other clients' halves are PX-10 and PA-10: their captures say nothing about Claude's.
+    let mut codex = pc1_run();
+    codex.probe = "PX-1".into();
+    let i = Inputs::new().with(codex);
+    let v = pm_1(&run_of("PM-1", vec![]), &i.get());
+    assert_eq!(v.status, Status::NeedsHuman);
+    assert!(v.summary.contains("no PC-1 capture"), "{}", v.summary);
 }
 
 fn pm2_capture(variant: &str, status: u16) -> Capture {

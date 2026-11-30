@@ -453,7 +453,7 @@ pub const PLANS: &[ProbePlan] = &[
         depends_on: &[],
     },
     // ---- group M ----
-    derived("PM-1", &["PC-1", "PX-1", "PA-3"]),
+    derived("PM-1", &["PC-1"]),
     ProbePlan {
         id: "PM-2",
         variants: &[

@@ -1104,7 +1104,7 @@ Wire form (`CallToolResult`):
 ```
 The modern era adds `"resultType":"complete"`. `structuredContent` is always a JSON object, because 2025-11-25
 requires an object [research: mcp Q1f]. The text block is always first and carries the same information, because a
-client may show only one of the two (**Probe PR-16-07:** which view each client gives the model). `isError` is always
+client may show only one of the two (**Probe PR-16-07:** which view each client gives the model; Codex: PX-10, agy: PA-10). `isError` is always
 written explicitly.
 
 ### 6.2 Text mirror (status `ok`)
@@ -2111,14 +2111,14 @@ compare structurally against the recorded expectations after normalising ids, no
 | PR-16-02 | Codex 0.172.0 `exec`: `initialize` version (expected 2025-06-18 [research: mcp Q1b]), headers, `_meta` keys, whether a 401 triggers OAuth discovery (`auth` defaults to `oauth` [research: mcp Q2a]), whether `tool_timeout_sec=600` holds a 90 s call | §3.2, §4.5 |
 | PR-16-03 | agy 1.5.18: revision negotiated (not documented), `eager` tool naming and `call_mcp_tool`, `timeoutSeconds=600` holding a 200 s call, image content handling, annotations, progress [research: mcp open questions; agy Q5] | §4.4, §4.5, §6.5 |
 | PR-16-04 | Claude: a 90 s SSE call with the generated `timeout` succeeds; does a keep-alive comment or SSE header count as the first byte or as idle activity [research: mcp Q3f skeptic] | §3.5 |
-| PR-16-05 | Each client's reaction to `401` and to `403` (clean failure, no OAuth loop) | §2.3 |
+| PR-16-05 | Claude's reaction to `401` and to `403` (clean failure, no OAuth loop; Codex: PX-10, agy: PA-10, spec 11 §3.2) | §2.3 |
 | PR-16-06 | rmcp pinned version: items (a)–(e) of §2.5 | §2.5, §3, §8 |
-| PR-16-07 | Which view (text vs structuredContent) each client gives the model | §6.1 |
-| PR-16-08 | Each client accepts every published schema, in particular `propertyNames`, `format`, `pattern`, `additionalProperties:false` | §5.3 |
+| PR-16-07 | Which view (text vs structuredContent) Claude gives the model (Codex: PX-10, agy: PA-10) | §6.1 |
+| PR-16-08 | Claude (Codex: PX-10, agy: PA-10) accepts every published schema, in particular `propertyNames`, `format`, `pattern`, `additionalProperties:false` | §5.3 |
 | PR-16-09 | Codex delivers a 45 000-char result untruncated [research: mcp Q4b] | §6.4 |
 | PR-16-10 | `@playwright/mcp` pinned version: parameter names and result text sections for every mapped tool (fixture shared with spec 06) [research: sandbox Q9a, Q9c] | §9.4 |
 | PR-16-11 | Does Claude repeat an `idempotentHint: true` call on reconnect, and with what id [research: mcp Q5a] | §5.2 |
-| PR-16-12 | Do clients send `notifications/cancelled` when the turn is interrupted (Claude SIGINT, Codex/agy process stop) | §8 |
+| PR-16-12 | Does Claude send `notifications/cancelled` when the turn is interrupted by SIGINT or SIGTERM (Codex: PX-10, agy: PA-10) | §8 |
 
 A client version change (spec 05's version pin check) re-runs step P for that client before the new version is
 accepted.
