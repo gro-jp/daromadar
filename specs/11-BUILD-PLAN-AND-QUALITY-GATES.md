@@ -2209,6 +2209,15 @@ Integration tier:
     - §9: the scrubber turns the probe log's `REDACTED` into the MCP placeholder bearer on requests that
       authenticated. §3.2 and spec 16 §13 already required both values; no rule connected them. It also rebases the
       epoch keys of the raw captures. `scrub_version` stays 1: no fixture had been produced with the earlier rules.
+      The home rule covers the home path as Claude writes it into the name of a project directory
+      (`-Users-<name>-…` → `-HOME-…`): `canaries.toml` and `system/init` hold such paths.
+    - From the review of the pull request: the server holds back the end of a connection until what was read from it
+      is logged (hyper drops a request whose client has gone before the handler first ran; 8 of 8 were lost in the
+      test), and the marker connection of a log slice is not taken for an older one with the same port; the data
+      directory is resolved before it is used, because `system/init` reports the resolved working directory; a CLI
+      whose size or modification time changed ends the run before the next spawn and marks the capture of a turn
+      during which it changed incomplete; PC-7 runs before P-CL-10 and refuses a PC-6 session to which another run
+      added a turn.
     - Every directory of a raw capture that holds files has its own `meta.toml`, and `env.json` holds `user` for `USER`
       and `LOGNAME`, so a scrubbed capture passes `fixtures check` without hand edits.
     - PC-2's registry `turns` is 2: the rerun follows a first child that ended without `system/init` and `result`, and

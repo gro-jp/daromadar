@@ -13,7 +13,7 @@
 //! | 4 | values of account, organisation, user and plan id keys (plain and escaped JSON) | `ACCOUNT-<n>` |
 //! | 5 | values of session, conversation, thread and request id keys (plain and escaped JSON, and `Mcp-Session-Id` headers) | a placeholder UUID |
 //! | 6 | every other UUID | `00000000-0000-7000-8000-<12-digit counter>` |
-//! | 7 | home and temp paths (`/Users/<name>`, `/home/<name>`, `/var/folders/…/T`, `/tmp`) | `/HOME`, `/TMP` |
+//! | 7 | home and temp paths (`/Users/<name>`, `/home/<name>`, `/var/folders/…/T`, `/tmp`), also the home path as Claude writes it into the name of a project directory (`-Users-<name>-…`) | `/HOME`, `-HOME-`, `/TMP` |
 //! | 8 | e-mail addresses outside `example.invalid` | `user@example.invalid` |
 //! | 9 | the dev machine's host names | `HOST-<n>` |
 //! | 10 | RFC 3339 timestamps with a zone, and 10/13-digit epoch values of timestamp keys (JSON `"key": n`, and TOML `key = n` at the start of a line) | rebased so the earliest becomes `2026-01-01T00:00:00Z`, deltas kept |
@@ -131,6 +131,8 @@ static SESSION_HEADER: LazyLock<Regex> =
 static UUID: LazyLock<Regex> = LazyLock::new(|| re(UUID_PATTERN));
 static UUID_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| re(UUID_PLACEHOLDER_PATTERN));
 static HOME_PATH: LazyLock<Regex> = LazyLock::new(|| re(r#"/(?:Users|home)/[^/\s"'<>`]+"#));
+static HOME_IN_DIR_NAME: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"([/"'=\s]|^)-(?:Users|home)-[^-/\s"'<>`]+-"#));
 static TEMP_PATH: LazyLock<Regex> = LazyLock::new(|| {
     re(r#"(?:/private)?/var/folders/[^/\s"'<>`]+/[^/\s"'<>`]+/T\b|(?:/private)?/tmp\b"#)
 });
@@ -445,6 +447,7 @@ fn scrub_with_hosts(text: &str, state: &mut ScrubState, hosts: &HostMatcher) -> 
     let text = UUID.replace_all(&text, |c: &Captures<'_>| state.uuid(&c[0]));
     // 7. Home and temp paths.
     let text = HOME_PATH.replace_all(&text, "/HOME");
+    let text = HOME_IN_DIR_NAME.replace_all(&text, "${1}-HOME-");
     let text = TEMP_PATH.replace_all(&text, "/TMP");
     // 8. E-mail addresses.
     let text = EMAIL.replace_all(&text, |c: &Captures<'_>| {
@@ -733,6 +736,28 @@ mod tests {
             "9F1C2D3E",
         ] {
             assert!(!out.contains(leaked), "{leaked} survived:\n{out}");
+        }
+    }
+
+    /// Claude names a project directory after its path, with every other character turned into `-`: the home path in
+    /// that form holds the owner's login name too.
+    #[test]
+    fn home_paths_in_project_directory_names_are_redacted() {
+        let text = "path = \"/Users/someone/Library/x/projects/-Users-someone-Library-Application-Support-daromadar-run-1/memory/MEMORY.md\"\n\
+                    {\"dir\":\"/home/else_where/.claude/projects/-home-else-where-run-2\"}\n";
+        let scrubbed = scrub_one(text);
+        assert!(!scrubbed.contains("someone"), "{scrubbed}");
+        assert!(
+            scrubbed.contains(
+                "/HOME/Library/x/projects/-HOME-Library-Application-Support-daromadar-run-1/memory"
+            ),
+            "{scrubbed}"
+        );
+        assert!(scrubbed.contains("projects/-HOME-"), "{scrubbed}");
+        assert_eq!(scrub_one(&scrubbed), scrubbed);
+        // Text that only looks similar stays.
+        for same in ["see -Users for the flag", "a-home-run", "--home-dir x"] {
+            assert_eq!(scrub_one(same), same);
         }
     }
 

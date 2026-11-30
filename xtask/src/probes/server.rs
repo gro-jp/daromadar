@@ -486,6 +486,7 @@ fn serve_thread(
             inner: listener,
             connections: Arc::clone(&shared.connections),
         };
+        let app = app.into_make_service_with_connect_info::<connections::Unlogged>();
         let server = axum::serve(listener, app).with_graceful_shutdown(signal);
         tokio::select! {
             result = std::future::IntoFuture::into_future(server) => {

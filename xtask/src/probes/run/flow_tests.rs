@@ -1555,6 +1555,33 @@ fn a_dry_run_reports_the_count_of_the_data_directory_and_creates_nothing() {
     assert!(dry_run_report(&env.ctx, &[pc10]).is_err());
 }
 
+/// The observation window is for what a client does after init: without one there is nothing to observe.
+#[test]
+fn an_init_only_variant_without_init_is_not_said_to_have_been_observed() {
+    let env = Env::new("init-only-none");
+    // A CLI that prints system/init only after its first line of stdin, which this method never writes.
+    let silent = || FakeChild {
+        stdout: vec![init_line("s", "/x", true)],
+        wait_for_stdin_before: Some(0),
+        ..FakeChild::default()
+    };
+    let mut spawner = FakeSpawner::new(vec![silent(), silent()]);
+    let run = run_one(
+        &env,
+        "PM-2",
+        &mut spawner,
+        &FakeServer::new(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    for capture in &run.captures {
+        let text =
+            fs::read_to_string(run.raw_dir.join(&capture.variant).join("exit.toml")).unwrap();
+        assert!(text.contains("no system/init"), "{text}");
+        assert!(!text.contains("observed for"), "{text}");
+    }
+}
+
 /// Tests that write many files: what they cost depends on how busy the disk is.
 mod slow {
     use super::*;

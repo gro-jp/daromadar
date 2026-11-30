@@ -1302,6 +1302,73 @@ mod slow {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The same on a connection that the server accepted long ago: the request and the client's end are both there
+    /// when the server's thread gets its turn, and the end must not take the request with it.
+    #[test]
+    fn a_request_on_an_open_connection_of_a_client_that_exits_is_logged() {
+        use std::io::Read as _;
+        let sleeper = Arc::new(BlockingSleeper::default());
+        let deps = Deps {
+            sleeper: sleeper.clone(),
+            clock: || 1_000,
+        };
+        let (handle, bearer, dir) = server("probe-server-kept-alive", deps);
+        let port = handle.endpoint.port;
+        let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": PROBE_SLEEP, "arguments": {"seconds": 60}}});
+        let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": 7}});
+        // Accepted, used and kept open.
+        let mut idle = Vec::new();
+        for _ in 0..8 {
+            let mut kept = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let list = list().to_string();
+            kept.write_all(&request(port, &bearer, &list)).unwrap();
+            assert!(kept.read(&mut [0; 4096]).unwrap() > 0);
+            idle.push(kept);
+        }
+        let mark = handle.log_mark().unwrap();
+        let mut busy = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        busy.write_all(&request(port, &bearer, &call.to_string()))
+            .unwrap();
+        sleeper.wait_until(|s| s.0);
+        for kept in &mut idle {
+            kept.write_all(&request(port, &bearer, &cancel.to_string()))
+                .unwrap();
+        }
+        drop((busy, idle));
+        let slice = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                sleeper.set(|s| s.1 = true);
+            });
+            handle.finish_log(mark).unwrap()
+        });
+        let cancelled = slice
+            .iter()
+            .filter(|e| e.dir == Direction::C2s)
+            .filter(|e| e.body["method"] == "notifications/cancelled");
+        assert_eq!(cancelled.count(), 8);
+        handle.shutdown().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A connection that ends in the middle of a request holds nothing up.
+    #[test]
+    fn half_a_request_does_not_keep_the_connection_open() {
+        let (handle, bearer, dir) = server("probe-server-half", Deps::production());
+        let port = handle.endpoint.port;
+        let mut half = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let bytes = request(port, &bearer, &list().to_string());
+        half.write_all(&bytes[..40]).unwrap();
+        drop(half);
+        let begun = std::time::Instant::now();
+        assert_eq!(handle.finish_log(0).unwrap(), []);
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        handle.shutdown().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_late_answer_is_not_booked_to_the_next_client() {
         let (handle, bearer, dir) = server("probe-server-answer", Deps::production());

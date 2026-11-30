@@ -944,4 +944,25 @@ mod slow {
             drop(RunLock::profile(&w.data.join("run"), "claude").unwrap());
         }
     }
+
+    /// The kernel tells the CLI its working directory resolved, so a data directory that is reached through a symlink
+    /// must not look like a wrong one.
+    #[test]
+    fn a_data_directory_behind_a_symlink_is_no_wrong_working_directory() {
+        let w = World::new("data-link");
+        let link = w.base.join("link");
+        std::os::unix::fs::symlink(&w.data, &link).unwrap();
+        let mut args = w.args(Some("C"), &["PC-1"], fake_claude());
+        args.data_dir = Some(link);
+        let (run, verdict) = run_in(&w.inv, args).unwrap().remove(0);
+        let capture = run.main().unwrap();
+        assert!(
+            capture.turn_dir.starts_with(&w.data),
+            "{:?}",
+            capture.turn_dir
+        );
+        let text = format!("{verdict:?}");
+        assert!(!text.contains("cwd_mismatch"), "{text}");
+        assert_eq!(w.used(), 1, "counted in the directory that the link names");
+    }
 }

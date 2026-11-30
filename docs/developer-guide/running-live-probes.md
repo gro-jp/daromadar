@@ -142,7 +142,10 @@ cargo xtask probes run --only PC-7 --milestone P                 # the session o
 
 PC-7 and P-CL-10 need a PC-6 run with a session id and a result. They take the newest one that ended well; a run that
 failed, was stopped or left an empty directory does not hide an earlier good one. If there is none, the command refuses
-before it starts or counts anything. If PC-6 is part of the same command and fails, PC-7 and P-CL-10 are left out, no
+before it starts or counts anything. PC-7 compares the totals of PC-6's turn with its own, so it runs before P-CL-10
+and refuses a PC-6 session to which an earlier PC-7 or P-CL-10 added a turn: run PC-6 again, in the same command or
+before. If the CLI updates itself during a run, the run ends before the next turn, and the capture of a turn during
+which it changed is marked incomplete. If PC-6 is part of the same command and fails, PC-7 and P-CL-10 are left out, no
 turn is counted for them, the other probes run, and the command ends with status 1. The probes without a turn of their
 own (PC-5, PM-1, PR-16-01 and others) read the run that this command made of each probe they depend on, or else the
 newest whole run. The command says so when that is not the newest run, or when there is none. Only runs of the same CLI

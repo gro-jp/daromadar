@@ -142,14 +142,28 @@ fn a_run_that_would_not_be_the_newest_one_is_refused_before_anything_is_reserved
     }
 }
 
+/// The CLI binary of `env` (created if it is missing), as observed now.
+fn binary(env: &Env) -> BinaryIdentity {
+    let path = env.ctx.cli_bin.clone();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    if !path.exists() {
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+    }
+    let (size, mtime_ms) = file_stamp(&path).unwrap();
+    BinaryIdentity {
+        path,
+        size,
+        mtime_ms,
+        sha256: "aa".to_owned(),
+        version: "2.1.332".to_owned(),
+    }
+}
+
 /// The context with another binary, and the one with another data directory.
 fn others(env: &Env) -> Vec<RunContext> {
     let identity = |sha: &str| BinaryIdentity {
-        path: env.ctx.cli_bin.clone(),
-        size: 1,
-        mtime_ms: 1,
         sha256: sha.to_owned(),
-        version: "2.1.332".to_owned(),
+        ..binary(env)
     };
     let mut binary = env.ctx.clone();
     binary.binary_start = Some(identity("aa"));
@@ -386,5 +400,61 @@ mod slow {
             "result {result_ms}, signal {:?}",
             driver.signals
         );
+    }
+
+    /// A CLI that updates itself during the run: a capture must not say that the old one made it.
+    #[test]
+    fn a_binary_that_changed_ends_the_run_before_the_next_turn() {
+        let env = Env::new("place-binary-changed");
+        let mut ctx = env.ctx.clone();
+        ctx.binary_start = Some(binary(&env));
+        fs::write(&ctx.cli_bin, "#!/bin/sh\n# another version\n").unwrap();
+        let (err, spawned, _) = refused(&ctx, &env, &["PC-13"]);
+        assert!(err.contains("changed during the run"), "{err}");
+        assert_eq!(spawned, 0);
+    }
+
+    /// PC-7 compares the totals of PC-6's turn with those of its own, so nothing may have been added to that session.
+    #[test]
+    fn a_session_that_was_resumed_before_is_not_pc_7s() {
+        let server = FakeServer::with_tool_call("probe_echo");
+        let resumed = |env: &Env, ids: &[&str], n: usize| {
+            let children = (0..n).map(|_| turn_child("sess-6")).collect();
+            let mut ctx = env.ctx.clone();
+            ctx.clock = || NOW_MS + 86_400_000;
+            let probes: Vec<&Probe> = ids.iter().map(|i| registry().resolve(i).unwrap()).collect();
+            let mut spawner = FakeSpawner::new(children);
+            let out = run_selection(&ctx, &probes, &mut spawner, &server, &env.ledger());
+            out.map(|_| spawner.snapshot().spawned.len())
+        };
+        for between in ["P-CL-10", "PC-7"] {
+            let env = Env::new(&format!("place-resumed-{between}"));
+            run_one(
+                &env,
+                "PC-6",
+                &mut FakeSpawner::new(vec![turn_child("sess-6")]),
+                &server,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert_eq!(resumed(&env, &[between], 1).unwrap(), 1, "{between}");
+            let used = QuotaLedger::load(&env.ledger()).unwrap().used("P");
+            let mut later = env.ctx.clone();
+            later.clock = || NOW_MS + 2 * 86_400_000;
+            let (err, spawned, after) = refused(&later, &env, &["PC-7"]);
+            assert!(err.contains("run PC-6 again"), "{between}: {err}");
+            assert_eq!((spawned, after), (0, used), "{between}");
+        }
+        // P-CL-10 does not compare totals, so an earlier resume does not matter to it.
+        let env = Env::new("place-resumed-cl10");
+        run_one(
+            &env,
+            "PC-6",
+            &mut FakeSpawner::new(vec![turn_child("sess-6")]),
+            &server,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(resumed(&env, &["PC-7", "P-CL-10"], 2).unwrap(), 2);
     }
 }

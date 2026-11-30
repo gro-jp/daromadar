@@ -9,11 +9,12 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 
 use axum::body::{Body, HttpBody as _};
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, HeaderValue, Request, Response, header};
 use rmcp::transport::StreamableHttpService;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 
-use super::connections::Connections;
+use super::connections::{Connections, Unlogged};
 use super::log::{
     Direction, LogEntry, Redactor, RequestLog, SseMechanism, body_value, redact_headers,
 };
@@ -133,6 +134,9 @@ pub(crate) async fn serve(shared: Arc<Shared>, request: Request<Body>) -> Respon
         head_ms: None,
         oversize: read == Err(ReadError::TooLarge),
     });
+    if let Some(ConnectInfo(unlogged)) = parts.extensions.get::<ConnectInfo<Unlogged>>() {
+        unlogged.logged();
+    }
 
     let started = tokio::time::Instant::now();
     let mut sse = None;

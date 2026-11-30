@@ -179,6 +179,13 @@ pub struct ProbePlan {
     pub depends_on: &'static [&'static str],
 }
 
+/// `(probe, the probe before it)`, when both are selected: an order that no capture asks for. PC-7 and P-CL-10 both
+/// add a turn to PC-6's session, and PC-7 compares its totals with those of PC-6's turn.
+pub const AFTER: &[(&str, &str)] = &[("P-CL-10", "PC-7")];
+
+/// The probes that compare the totals of the session they resume.
+pub const COMPARES_TOTALS: &[&str] = &["PC-7"];
+
 /// The schema PC-14 passes with `--json-schema`.
 pub const PC14_SCHEMA: &str = r#"{"type":"object","properties":{"answer":{"type":"string","enum":["yes","no"]}},"required":["answer"],"additionalProperties":false}"#;
 

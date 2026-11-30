@@ -620,9 +620,11 @@ pub fn order_by_dependencies<'r>(selection: &[&'r Probe]) -> Vec<&'r Probe> {
     let deps = |p: &Probe| -> Vec<&'static str> {
         plan::plan(&p.id)
             .map(|pl| {
+                let after = plan::AFTER.iter().filter(|(id, _)| *id == p.id);
                 pl.depends_on
                     .iter()
                     .copied()
+                    .chain(after.map(|(_, first)| *first))
                     .filter(|d| *d != p.id && selected.contains(d))
                     .collect()
             })
@@ -1288,7 +1290,7 @@ impl Driver {
             Waited::Eof | Waited::Exited => return self.finish(),
             Waited::Timeout => self.timed_out = true,
         }
-        if !observe.is_zero() && !self.eof {
+        if !observe.is_zero() && !self.eof && self.init.is_some() {
             let exited = self.read_to_exit(observe)?;
             self.notes.push(format!(
                 "observed for {} s after system/init without writing stdin{}",
@@ -1632,7 +1634,47 @@ fn check_sessions(
     runs: &BTreeMap<String, ProbeRun>,
 ) -> anyhow::Result<()> {
     for from_probe in resumed_probes(plan) {
-        find_session(ctx, runs, from_probe).with_context(|| format!("{} cannot run", plan.id))?;
+        find_session(ctx, runs, from_probe)
+            .and_then(|(_, capture)| check_untouched(ctx, plan.id, from_probe, &capture))
+            .with_context(|| format!("{} cannot run", plan.id))?;
+    }
+    Ok(())
+}
+
+/// PC-7 compares the totals of a session's first turn with those of its own: refuses a session to which another run
+/// has added a turn since.
+fn check_untouched(
+    ctx: &RunContext,
+    probe: &str,
+    from_probe: &str,
+    capture: &Capture,
+) -> anyhow::Result<()> {
+    if !plan::COMPARES_TOTALS.contains(&probe) {
+        return Ok(());
+    }
+    let Some(session) = session_id_of(capture) else {
+        return Ok(());
+    };
+    for resuming in plan::PLANS
+        .iter()
+        .filter(|p| resumed_probes(p).any(|from| from == from_probe))
+    {
+        for dir in capture::raw_dirs(&ctx.root, resuming.id)? {
+            let resumed = capture::read_run(&dir).is_ok_and(|run| {
+                run.captures.iter().any(|c| {
+                    c.argv
+                        .windows(2)
+                        .any(|w| w[0] == "--resume" && w[1] == session)
+                })
+            });
+            if resumed {
+                bail!(
+                    "probes run: {} of {} added a turn to {from_probe}'s session, so the totals cannot be compared; run {from_probe} again",
+                    dir.file_name().unwrap_or_default().to_string_lossy(),
+                    resuming.id
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -1643,7 +1685,9 @@ fn check_outside_sessions(ctx: &RunContext, selection: &[&Probe]) -> anyhow::Res
     for probe in selection {
         for from_probe in plan::plan(&probe.id).into_iter().flat_map(resumed_probes) {
             if !selection.iter().any(|p| p.id == from_probe) {
-                find_session(ctx, &BTreeMap::new(), from_probe).with_context(|| {
+                let session = find_session(ctx, &BTreeMap::new(), from_probe)
+                    .and_then(|(_, capture)| check_untouched(ctx, &probe.id, from_probe, &capture));
+                session.with_context(|| {
                     format!(
                         "{} cannot run; nothing was spawned and no turn was counted",
                         probe.id
@@ -2176,6 +2220,9 @@ fn cli_variant(
     })?;
     let mark = server.log_mark()?;
 
+    if let Some(changed) = binary_changed(ctx) {
+        bail!("probes run: {changed}; nothing was spawned");
+    }
     let driven = drive(ctx, variant, &spec, spawner, server, mark, secrets.clone());
 
     // Token-bearing files first (spec 05 §4.4 step 9), whatever happened. A turn may have been paid for:
@@ -2194,6 +2241,11 @@ fn cli_variant(
         Err(err) => return Err(err.context(problems.join("; "))),
     };
     let mut lost: Vec<String> = Vec::new();
+    if let Some(changed) = binary_changed(ctx) {
+        lost.push(format!(
+            "which version this capture is of is not known: {changed}"
+        ));
+    }
     if let Err(err) = reset {
         lost.push(format!(
             "the probe server did not take its switches back after the turn: {err:#}"
@@ -2398,6 +2450,31 @@ fn run_command(
     }
 }
 
+/// What says that the CLI is not the binary any more that was observed at the start of the invocation (it updated
+/// itself): every capture is labelled with that one's version and SHA-256.
+fn binary_changed(ctx: &RunContext) -> Option<String> {
+    let start = ctx.binary_start.as_ref()?;
+    match file_stamp(&ctx.cli_bin) {
+        Ok(stamp) if stamp == (start.size, start.mtime_ms) => None,
+        Ok(_) => Some(format!(
+            "{} changed during the run; run the probes again with one version",
+            ctx.cli_bin.display()
+        )),
+        Err(err) => Some(format!("{err:#}")),
+    }
+}
+
+/// Size and modification time (epoch milliseconds) of a file, through symlinks.
+fn file_stamp(path: &Path) -> anyhow::Result<(u64, i64)> {
+    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    Ok((meta.len(), mtime_ms))
+}
+
 /// Reads `(path, size, mtime, sha256, --version)` of the CLI binary (spec 05 §4.3). `--version` is
 /// the only CLI invocation here; it runs in the dedicated profile's environment.
 ///
@@ -2410,12 +2487,7 @@ pub fn observe_binary(
     cwd: &Path,
 ) -> anyhow::Result<BinaryIdentity> {
     let path = &ctx.cli_bin;
-    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let (size, mtime_ms) = file_stamp(path)?;
     let sha256 = binary_sha256(path)?;
     let env = command_env(ctx, cwd);
     let driver = run_command(ctx, spawner, path, &["--version".to_owned()], &env, cwd)?;
@@ -2435,7 +2507,7 @@ pub fn observe_binary(
         .to_owned();
     Ok(BinaryIdentity {
         path: path.clone(),
-        size: meta.len(),
+        size,
         mtime_ms,
         sha256,
         version,
@@ -3144,7 +3216,6 @@ pub fn run_in(inv: &Invocation, args: RunArgs) -> anyhow::Result<Vec<(ProbeRun, 
     guard::check_data_dir(&data_dir, &host.home).context("probes run")?;
     check_raw_dirs(&root, &ordered, &host.home).context("probes run")?;
     quota::refuse_old_ledger(&root, &data_dir)?;
-    let ledger_path = quota::ledger_path(&data_dir);
     let cli_bin = match args.cli_bin {
         Some(bin) => absolute(bin),
         None => resolve_cli("claude", inv.env.get("PATH").map(OsString::as_os_str))?,
@@ -3178,6 +3249,13 @@ pub fn run_in(inv: &Invocation, args: RunArgs) -> anyhow::Result<Vec<(ProbeRun, 
         );
     }
     guard::check_profile_entries(&config_dir, &ctx.host.home).context("probes run")?;
+    // The kernel tells the CLI its working directory resolved, and that is what `system/init` reports.
+    let data_dir = data_dir
+        .canonicalize()
+        .with_context(|| format!("resolving {}", data_dir.display()))?;
+    let ledger_path = quota::ledger_path(&data_dir);
+    let config_dir = claude_config_dir(&data_dir);
+    ctx.data_dir.clone_from(&data_dir);
     let _run_lock = RunLock::ledger(&data_dir)?;
     precheck_quota(
         &QuotaLedger::load(&ledger_path)?,
@@ -3367,6 +3445,20 @@ mod tests {
         assert!(select(&r, Some("C"), &["PM-1".to_owned()]).is_err());
         assert!(select(&r, None, &["PX-1".to_owned()]).is_err());
         assert!(select(&r, Some("Q"), &[]).is_err());
+    }
+
+    /// Both append a turn to PC-6's session, and PC-7 compares its totals with PC-6's.
+    #[test]
+    fn pc_7_runs_before_p_cl_10_whatever_the_order_of_the_selection() {
+        let registry = registry();
+        for ids in [["PC-6", "P-CL-10", "PC-7"], ["P-CL-10", "PC-7", "PC-6"]] {
+            let selection: Vec<&Probe> = ids.iter().map(|i| registry.resolve(i).unwrap()).collect();
+            let order: Vec<&str> = order_by_dependencies(&selection)
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect();
+            assert_eq!(order, ["PC-6", "PC-7", "P-CL-10"]);
+        }
     }
 
     #[test]
