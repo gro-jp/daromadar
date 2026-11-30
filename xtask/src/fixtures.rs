@@ -506,9 +506,12 @@ fn local_user() -> Option<String> {
 
 /// What identifies this machine.
 fn local_context() -> ScrubContext {
+    let home = EnvView::process().get("HOME");
+    let resolved = home.as_ref().and_then(|h| fs::canonicalize(h).ok());
+    let resolved = resolved.map(|h| h.to_string_lossy().into_owned());
     ScrubContext {
         host_names: local_host_names(),
-        home: EnvView::process().get("HOME"),
+        homes: home.into_iter().chain(resolved).collect(),
     }
 }
 

@@ -1665,8 +1665,10 @@ fn check_untouched(
     for resuming in resuming {
         let mut may_have_touched: Vec<PathBuf> = kept_elsewhere(ctx, resuming.id, &since)?;
         for dir in capture::raw_dirs(&ctx.root, resuming.id)? {
-            let older = label(&dir) <= since;
-            if !older && may_have_added_a_turn(&dir, session.as_deref()) {
+            // A clock that was set back hides a run behind its label, so a run that says what it did is asked. Only of
+            // one that says nothing the label decides.
+            let touched = added_a_turn(&dir, session.as_deref()).unwrap_or(label(&dir) > since);
+            if touched {
                 may_have_touched.push(dir);
             }
         }
@@ -1683,17 +1685,17 @@ fn check_untouched(
     Ok(())
 }
 
-/// Whether the run in `dir` wrote a prompt to `session`, or nobody knows.
-fn may_have_added_a_turn(dir: &Path, session: Option<&str>) -> bool {
-    let Ok(run) = capture::read_run(dir) else {
-        return true;
-    };
-    run.captures.is_empty()
-        || run.captures.iter().any(|c| {
-            let prompted = !c.stdin.is_empty() || c.timings.prompt_written_ms.is_some();
-            let resumes = |w: &[String]| w[0] == "--resume" && Some(w[1].as_str()) == session;
-            prompted && c.argv.windows(2).any(resumes)
-        })
+/// Whether the run in `dir` wrote a prompt to `session`; `None` when nobody knows.
+fn added_a_turn(dir: &Path, session: Option<&str>) -> Option<bool> {
+    let run = capture::read_run(dir).ok()?;
+    if run.captures.is_empty() {
+        return None;
+    }
+    Some(run.captures.iter().any(|c| {
+        let prompted = !c.stdin.is_empty() || c.timings.prompt_written_ms.is_some();
+        let resumes = |w: &[String]| w[0] == "--resume" && Some(w[1].as_str()) == session;
+        prompted && c.argv.windows(2).any(resumes)
+    }))
 }
 
 /// The captures of runs of `probe` after `since` that [`keep_elsewhere`] put into the data directory, because the raw
@@ -2877,16 +2879,20 @@ pub fn run_selection(
     let mut stopped: Option<anyhow::Error> = None;
     for (probe, plan) in ordered.iter().zip(plans) {
         ctx.interrupt.check()?;
-        if stopped.is_none()
-            && let Some(changed) = binary_changed(ctx)
-        {
-            stopped = Some(anyhow::anyhow!(
-                "probes run: {changed}; no turn was counted and nothing was started from {} on",
-                probe.id
-            ));
-        }
-        if stopped.is_some() && !observes_binary(probe) {
-            continue;
+        if !observes_binary(probe) {
+            if stopped.is_none()
+                && let Some(changed) = binary_changed(ctx)
+            {
+                let err = anyhow::anyhow!(
+                    "probes run: {changed}; no turn was counted and nothing was started from {} on",
+                    probe.id
+                );
+                output::notice(&format!("{err:#}"));
+                stopped = Some(err);
+            }
+            if stopped.is_some() {
+                continue;
+            }
         }
         let mut earlier = available_runs(ctx, plan, &runs);
         if let Err(err) = check_sessions(ctx, plan, &earlier) {
@@ -2895,18 +2901,28 @@ pub fn run_selection(
             continue;
         }
         let prepared = prepare(ctx, probe, plan)?;
-        QuotaLedger::reserve_on_disk(
+        let reserved = QuotaLedger::reserve_on_disk(
             ledger_path,
             &probe.id,
             &ctx.milestone,
             probe.turns,
             ctx.max_turns,
             (ctx.clock)(),
-        )?;
+        );
+        if let Err(err) = reserved {
+            // Nothing was started, so no directory must say that something may have been (only an empty one goes).
+            let _ = std::fs::remove_dir(&prepared.raw.path);
+            return Err(err);
+        }
         let run = match run_prepared(ctx, probe, plan, prepared, spawner, server, &earlier) {
             Ok(run) => run,
-            Err(err) if binary_changed(ctx).is_some() && stopped.is_none() => {
-                ctx.interrupt.check()?;
+            // Said at once: what P-CL-12 ends with, or an interruption, must not hide where the capture is.
+            Err(err)
+                if stopped.is_none()
+                    && binary_changed(ctx).is_some()
+                    && ctx.interrupt.check().is_ok() =>
+            {
+                output::notice(&format!("{err:#}"));
                 stopped = Some(err);
                 continue;
             }

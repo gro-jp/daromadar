@@ -128,6 +128,30 @@ fn a_path_that_a_capture_cannot_record_reserves_nothing() {
     assert_eq!((spawned, used), (0, 0));
 }
 
+/// A refused reservation leaves no directory behind that says something may have been started.
+#[test]
+fn a_probe_over_the_cap_leaves_no_raw_directory() {
+    let env = Env::new("place-cap");
+    QuotaLedger::reserve_on_disk(&env.ledger(), "PC-1", "P", 39, 40, 1).unwrap();
+    let mut ctx = env.ctx.clone();
+    ctx.max_turns = 40;
+    // The check before the first probe sees 39; another run takes the last turn after it.
+    thread_local! {
+        static LEDGER: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) };
+    }
+    LEDGER.set(env.ledger());
+    ctx.clock = || {
+        LEDGER.with_borrow(|path| {
+            let _ = QuotaLedger::reserve_on_disk(path, "PC-9", "P", 1, 40, 2);
+        });
+        NOW_MS
+    };
+    let (err, spawned, _) = refused(&ctx, &env, &["PC-13"]);
+    assert!(err.contains("40 of 40"), "{err}");
+    assert_eq!(spawned, 0);
+    assert!(capture::raw_dirs(&ctx.root, "PC-13").unwrap().is_empty());
+}
+
 #[test]
 fn a_run_that_would_not_be_the_newest_one_is_refused_before_anything_is_reserved() {
     let env = Env::new("place-clock");
@@ -463,6 +487,23 @@ mod slow {
         }
     }
 
+    /// P-CL-12 alone, after the CLI updated itself: it ran, so the run says what it found and nothing was left out.
+    #[test]
+    fn the_observation_of_the_binary_is_not_stopped_by_what_it_observes() {
+        let env = Env::new("place-binary-alone");
+        let mut ctx = env.ctx.clone();
+        ctx.binary_start = Some(binary(&env));
+        fs::write(&ctx.cli_bin, "#!/bin/sh\n# another version\n").unwrap();
+        let (outcome, ..) = select_and_run(&ctx, &env, &["P-CL-12"], vec![version_child()]);
+        let verdicts = outcome.unwrap();
+        assert_eq!(verdicts.len(), 1);
+        assert!(
+            verdicts[0]
+                .summary
+                .contains("the binary changed during the run")
+        );
+    }
+
     /// The same when the CLI updates itself during a turn: the turn's capture is kept and says that it is not whole.
     #[test]
     fn a_binary_that_changes_during_a_turn_marks_its_capture() {
@@ -571,6 +612,26 @@ mod slow {
             assert!(err.contains("run PC-6 again"), "{between}: {err}");
             assert_eq!((spawned, after), (0, used), "{between}");
         }
+        // The clock was set back between the runs: what a run says it did counts, whatever its label.
+        let env = Env::new("place-resumed-clock");
+        run_one(
+            &env,
+            "PC-6",
+            &mut FakeSpawner::new(vec![turn_child("sess-6")]),
+            &server,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let mut back = env.ctx.clone();
+        back.clock = || NOW_MS - 60_000;
+        let cl_10 = [registry().resolve("P-CL-10").unwrap()];
+        let mut spawner = FakeSpawner::new(vec![turn_child("sess-6")]);
+        run_selection(&back, &cl_10, &mut spawner, &server, &env.ledger()).unwrap();
+        let mut later = env.ctx.clone();
+        later.clock = || NOW_MS + 86_400_000;
+        let (err, spawned, _) = refused(&later, &env, &["PC-7"]);
+        assert!(err.contains("run PC-6 again"), "{err}");
+        assert_eq!(spawned, 0);
         // A resuming run of which nobody knows whether it added a turn is taken for one that did.
         for lost in ["empty", "unreadable", "kept elsewhere"] {
             let env = Env::new(&format!("place-resumed-{}", lost.replace(' ', "-")));

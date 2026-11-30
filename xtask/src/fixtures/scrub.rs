@@ -13,7 +13,7 @@
 //! | 4 | values of account, organisation, user and plan id keys (plain and escaped JSON) | `ACCOUNT-<n>` |
 //! | 5 | values of session, conversation, thread and request id keys (plain and escaped JSON, and `Mcp-Session-Id` headers) | a placeholder UUID |
 //! | 6 | every other UUID | `00000000-0000-7000-8000-<12-digit counter>` |
-//! | 7 | home and temp paths (`/Users/<name>`, `/home/<name>`, `/var/folders/…/T`, `/tmp`), also the home path as Claude writes it into the name of a project directory (`-Users-<name>-…`) | `/HOME`, `-HOME-`, `/TMP` |
+//! | 7 | home and temp paths (`/Users/<name>`, `/home/<name>`, `/var/folders/…/T`, `/tmp`), also the home path as Claude writes it into the name of a project directory (`-Users-<name>…`, also after `-private` or `-System-Volumes-Data`): this machine's home whole, any other up to the first dash of the name | `/HOME`, `-HOME`, `/TMP` |
 //! | 8 | e-mail addresses outside `example.invalid` | `user@example.invalid` |
 //! | 9 | the dev machine's host names | `HOST-<n>` |
 //! | 10 | RFC 3339 timestamps with a zone, and 10/13-digit epoch values of timestamp keys (JSON `"key": n`, and TOML `key = n` at the start of a line) | rebased so the earliest becomes `2026-01-01T00:00:00Z`, deltas kept |
@@ -131,14 +131,19 @@ static SESSION_HEADER: LazyLock<Regex> =
 static UUID: LazyLock<Regex> = LazyLock::new(|| re(UUID_PATTERN));
 static UUID_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| re(UUID_PLACEHOLDER_PATTERN));
 static HOME_PATH: LazyLock<Regex> = LazyLock::new(|| re(r#"/(?:Users|home)/[^/\s"'<>`]+"#));
-/// What may come before the home in such a name: macOS has two spellings of the same directory.
+/// What may come before the home in such a name: macOS has several spellings of the same directory.
 const DIR_NAME_PREFIX: &str = "(?:-System-Volumes-Data|-private)?";
 
+/// What may come before such a name: not a letter, a digit or a dash (`x-Users-y`, `--home-dir`), except as the end of
+/// an escape.
+const DIR_NAME_START: &str = r"^|[^A-Za-z0-9-]|\\[nrt]|%2[Ff]|\\u002[Ff]";
+
 /// A home path as Claude writes it into the name of a project directory, up to the first dash of the login name.
-/// Group 1 is what comes before it. A flag (`--home-dir`) and a word (`a-home-run`) are not one.
+/// Group 1 is what comes before it. `-home-…` counts only where a path or a string begins: it can be a flag.
 pub static HOME_IN_DIR_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    let path_start = r#"[/"'`]|%2[Ff]|\\u002[Ff]"#;
     re(&format!(
-        r"(?m)(^|[^A-Za-z0-9-]|\\[nrt]){DIR_NAME_PREFIX}-(?:Users|home)-[A-Za-z0-9]+"
+        r"(?m)({DIR_NAME_START}){DIR_NAME_PREFIX}-Users--*[A-Za-z0-9]+|(?m)({path_start}){DIR_NAME_PREFIX}-home--*[A-Za-z0-9]+"
     ))
 });
 static TEMP_PATH: LazyLock<Regex> = LazyLock::new(|| {
@@ -166,8 +171,8 @@ static UUID_COUNTER: LazyLock<Regex> = LazyLock::new(|| re(r"00000000-0000-7000-
 pub struct ScrubContext {
     /// Host names of the dev machine (for example the output of `hostname`), replaced by `HOST-<n>`.
     pub host_names: Vec<String>,
-    /// The home directory of the dev machine, for its form in the names of project directories.
-    pub home: Option<String>,
+    /// The home directory of the dev machine, as given and resolved, for its form in the names of project directories.
+    pub homes: Vec<String>,
 }
 
 /// One numbered placeholder family: a counter and the value → placeholder map.
@@ -283,7 +288,7 @@ fn is_numbered(value: &str, prefix: &str) -> bool {
 
 /// The scrubber's own placeholders, which rule 9 must never rewrite (case-insensitive like the host
 /// names; `REDACTED-TOKEN-<n>` before `REDACTED`).
-const PROTECTED_PLACEHOLDERS: &str = r"HOST-[0-9]+|REDACTED-TOKEN-[0-9]+|REDACTED|ACCOUNT-[0-9]+|00000000-0000-7000-8000-[0-9]{12}|dmcp_A{43}|user@example\.invalid|/HOME\b|-HOME\b|/TMP\b";
+const PROTECTED_PLACEHOLDERS: &str = r"HOST-[0-9]+|REDACTED-TOKEN-[0-9]+|REDACTED|ACCOUNT-[0-9]+|00000000-0000-7000-8000-[0-9]{12}|dmcp_A{43}|user@example\.invalid|/HOME\b|(?-i:-HOME)\b|/TMP\b";
 
 /// The compiled-size limit of rule 9's regex, in bytes. Two host names of the longest form
 /// `hostname` prints (255 and 63 characters) compile to about 85 KB, so real names fit with room
@@ -296,7 +301,7 @@ pub const HOST_PATTERN_SIZE_LIMIT: usize = 256 * 1024;
 pub struct HostMatcher {
     re: Option<Regex>,
     /// This machine's home in the name of a project directory.
-    home: Option<Regex>,
+    homes: Vec<Regex>,
 }
 
 impl HostMatcher {
@@ -317,19 +322,26 @@ impl HostMatcher {
             .collect();
         names.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
         names.dedup();
-        let home = match &ctx.home {
-            Some(home) if home.len() > 1 => {
-                let name = crate::probes::canary::project_name(std::path::Path::new(home));
-                let pattern = format!(
-                    r"{DIR_NAME_PREFIX}{}(?P<end>[^A-Za-z0-9]|$)",
-                    regex::escape(&name)
-                );
-                Some(Regex::new(&pattern).context("cannot build the home scrub rule (rule 7)")?)
+        let mut homes = Vec::new();
+        for home in &ctx.homes {
+            let home = home.trim_end_matches('/');
+            let home = home
+                .strip_prefix("/System/Volumes/Data")
+                .or_else(|| home.strip_prefix("/private"))
+                .unwrap_or(home);
+            // A home of one component (`/root`) has no login name in it, and its form is an ordinary word.
+            if home.matches('/').count() < 2 {
+                continue;
             }
-            _ => None,
-        };
+            let name = crate::probes::canary::project_name(std::path::Path::new(home));
+            let pattern = format!(
+                r"(?m)(?P<start>{DIR_NAME_START}){DIR_NAME_PREFIX}{}(?P<end>[^A-Za-z0-9]|$)",
+                regex::escape(&name)
+            );
+            homes.push(Regex::new(&pattern).context("cannot build the home scrub rule (rule 7)")?);
+        }
         if names.is_empty() {
-            return Ok(Self { re: None, home });
+            return Ok(Self { re: None, homes });
         }
         let hosts: Vec<String> = names.iter().map(|n| regex::escape(n)).collect();
         let pattern = format!(
@@ -348,16 +360,18 @@ impl HostMatcher {
                     names.iter().map(|n| n.chars().count()).max().unwrap_or(0)
                 )
             })?;
-        Ok(Self { re: Some(re), home })
+        Ok(Self {
+            re: Some(re),
+            homes,
+        })
     }
 
     /// Replaces this machine's home in the names of project directories (rule 7), whole: [`HOME_IN_DIR_NAME`] cannot
     /// know where a login name with a dot or a dash ends.
     fn replace_home_dir_name(&self, text: &str) -> String {
-        match &self.home {
-            None => text.to_string(),
-            Some(re) => re.replace_all(text, "-HOME${end}").into_owned(),
-        }
+        self.homes.iter().fold(text.to_string(), |text, re| {
+            re.replace_all(&text, "${start}-HOME${end}").into_owned()
+        })
     }
 
     /// Replaces every host name of `text` that is not part of a placeholder.
@@ -480,7 +494,7 @@ fn scrub_with_hosts(text: &str, state: &mut ScrubState, hosts: &HostMatcher) -> 
     // 7. Home and temp paths.
     let text = HOME_PATH.replace_all(&text, "/HOME");
     let text = hosts.replace_home_dir_name(&text);
-    let text = HOME_IN_DIR_NAME.replace_all(&text, "${1}-HOME");
+    let text = HOME_IN_DIR_NAME.replace_all(&text, "${1}${2}-HOME");
     let text = TEMP_PATH.replace_all(&text, "/TMP");
     // 8. E-mail addresses.
     let text = EMAIL.replace_all(&text, |c: &Captures<'_>| {
@@ -786,6 +800,7 @@ mod tests {
             "-Users-someone-Library-run-1",
             "-home-someone-run-2",
             "-Users-someone",
+            "-Users--someone-x",
             "-System-Volumes-Data-Users-someone-x",
         ] {
             let once = scrub_one(&text(dir));
@@ -799,31 +814,62 @@ mod tests {
             "(-Users-someone-x)",
             "[-Users-someone]",
             r#""a\n-Users-someone-x""#,
+            "projects%2F-Users-someone-x",
+            r#""projects\u002f-Users-someone-x""#,
             "-Users-someone",
         ] {
             assert!(!scrub_one(around).contains("someone"), "{around}");
             assert!(!clean(around), "{around}");
         }
-        // This machine's home, exactly: nothing of a name with a dot, a dash or an underscore is left.
-        let ctx = ScrubContext {
-            home: Some("/Users/jo.van_der-x".to_owned()),
+        // This machine's home, exactly, however it is spelled: nothing of a name with a dot or a dash is left.
+        for home in [
+            "/Users/jo.van_der-x",
+            "/Users/jo.van_der-x/",
+            "/private/Users/jo.van_der-x",
+        ] {
+            let ctx = ScrubContext {
+                homes: vec![home.to_owned()],
+                ..ScrubContext::default()
+            };
+            for prefix in ["", "-System-Volumes-Data", "-private"] {
+                let line = text(&format!("{prefix}-Users-jo-van-der-x-Library-run"));
+                let once = scrub_with(&line, &ctx);
+                assert_eq!(once, text("-HOME-Library-run"), "{home}");
+                assert_eq!(scrub_with(&once, &ctx), once);
+            }
+        }
+        // Text that only looks similar stays, and is no finding; also where the home has only one component.
+        let root = ScrubContext {
+            homes: vec!["/root".to_owned(), "/Users/jo".to_owned()],
             ..ScrubContext::default()
         };
-        for prefix in ["", "-System-Volumes-Data", "-private"] {
-            let line = text(&format!("{prefix}-Users-jo-van-der-x-Library-run"));
-            let once = scrub_with(&line, &ctx);
-            assert_eq!(once, text("-HOME-Library-run"));
-            assert_eq!(scrub_with(&once, &ctx), once);
-        }
-        // Text that only looks similar stays, and is no finding.
         for same in [
             "see -Users for the flag",
             "a-home-run",
             "--home-dir x",
+            "  -home-dir <path>",
             "x-Users-y",
+            "non-root user",
+            "--root /x",
+            "  -root /x",
+            "x-Users-jo-y",
         ] {
-            assert_eq!(scrub_with(same, &ctx), same);
+            assert_eq!(scrub_with(same, &root), same);
             assert!(clean(same), "{same}");
+        }
+    }
+
+    /// Only the placeholder itself is protected, not a host name that looks like it.
+    #[test]
+    fn a_host_name_that_begins_like_the_home_placeholder_is_replaced() {
+        for host in ["home-lab", "home"] {
+            let ctx = ScrubContext {
+                host_names: vec![host.to_owned()],
+                ..ScrubContext::default()
+            };
+            let once = scrub_with(&format!("ssh-{host} x /y/-Users-someone-z"), &ctx);
+            assert_eq!(once, "ssh-HOST-1 x /y/-HOME-z", "{host}");
+            assert_eq!(scrub_with(&once, &ctx), once);
         }
     }
 

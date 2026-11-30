@@ -144,7 +144,8 @@ PC-7 and P-CL-10 need a PC-6 run with a session id and a result. They take the n
 failed, was stopped or left an empty directory does not hide an earlier good one. If there is none, the command refuses
 before it starts or counts anything. PC-7 compares the totals of PC-6's turn with its own, so it runs before P-CL-10
 and refuses a PC-6 session to which an earlier PC-7 or P-CL-10 added a turn: run PC-6 again, in the same command or
-before. The same when it cannot tell, because the directory of such a run is empty or cannot be read. If the CLI
+before. The same when it cannot tell, because the directory of such a run is empty or cannot be read, or its capture
+had to be kept in the data directory. If the CLI
 updates itself during a run, the run ends before the next turn is counted, the capture of a turn during which it changed
 is marked incomplete, and P-CL-12, if it was selected, still runs and records the change. If PC-6 is part of the same command and fails, PC-7 and P-CL-10 are left out, no
 turn is counted for them, the other probes run, and the command ends with status 1. The probes without a turn of their
