@@ -1316,10 +1316,13 @@ async fn a_failed_heartbeat_is_tried_again_in_the_next_pass() {
 async fn an_idle_worker_heartbeats_between_its_polls() {
     let (h, flaky) = Harness::flaky(
         |r| r.register(echo()).unwrap(),
-        |c| c.poll_interval_ms = 600_000,
+        |c| {
+            c.poll_interval_ms = 60_000;
+            c.heartbeat_every_ms = 1_000;
+        },
     );
-    run_for(&h, 30_500).await;
-    assert_eq!(last_seen(&h), T0 + 30_000);
+    run_for(&h, 3_500).await;
+    assert_eq!(last_seen(&h), T0 + 3_000);
     assert_eq!(flaky.log().count("heartbeat_worker"), 4);
     assert!(
         flaky.log().count("claim") <= 6,
@@ -1331,18 +1334,22 @@ async fn an_idle_worker_heartbeats_between_its_polls() {
 /// A heartbeat that keeps failing does not make the loop spin: it is tried again after the poll interval.
 #[tokio::test]
 async fn a_heartbeat_that_keeps_failing_does_not_make_the_loop_spin() {
-    let (h, flaky) = Harness::flaky(|r| r.register(echo()).unwrap(), |_| {});
-    flaky.clear_faults();
-    let arm = async { flaky.fail_next("heartbeat_worker", u32::MAX) };
+    let (h, flaky) = Harness::flaky(
+        |r| r.register(echo()).unwrap(),
+        |c| {
+            c.poll_interval_ms = 500;
+            c.heartbeat_every_ms = 1_000;
+        },
+    );
     // The startup heartbeat must succeed, so the faults are armed while the loop runs.
-    let ((), ()) = tokio::join!(run_for(&h, 30_500), async {
+    let ((), ()) = tokio::join!(run_for(&h, 3_500), async {
         for _ in 0..20 {
             tokio::task::yield_now().await;
         }
-        arm.await;
+        flaky.fail_next("heartbeat_worker", u32::MAX);
     });
     let beats = flaky.log().count("heartbeat_worker");
-    assert!((20..=40).contains(&beats), "{beats}");
+    assert!((5..=9).contains(&beats), "{beats}");
 }
 
 /// `run_once` executes inside the pass; while a long step runs there, the heartbeat goes on.
