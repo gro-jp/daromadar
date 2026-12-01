@@ -174,12 +174,12 @@ fn pc_10_reads_a_result_that_arrives_with_the_exit() {
 #[test]
 fn an_init_only_variant_ends_with_the_cli() {
     let child = FakeChild {
-        stderr: "error: unknown option '--no-chrome'\n".into(),
+        stderr: "error: synthetic\n".into(),
         exit: exit(1),
         stdout_held: true,
         ..FakeChild::default()
     };
-    let (run, notes, record) = run("exit-init", "PC-12", &FakeServer::new(), vec![child]);
+    let (run, notes, record) = run("exit-init", "PR-16-01b", &FakeServer::new(), vec![child]);
     let c = &run.captures[0];
     assert!(!c.timed_out && record.signals.is_empty(), "{notes}");
     assert_eq!(c.exit, exit(1));
@@ -210,7 +210,7 @@ fn a_child_that_cannot_be_reaped_leaves_a_record_with_a_gap() {
         ignores_kill: true,
         ..FakeChild::default()
     };
-    let (run, notes, record) = run("exit-stuck", "PC-12", &FakeServer::new(), vec![child]);
+    let (run, notes, record) = run("exit-stuck", "PR-16-01b", &FakeServer::new(), vec![child]);
     let c = &run.captures[0];
     assert_eq!(c.exit, None);
     assert_eq!(record.signals, [(0, Signal::Term), (0, Signal::Kill)]);
@@ -363,7 +363,7 @@ mod slow {
         let _alive = watchdog(&interrupt);
         let child = SystemSpawner.spawn(&sh(&script)).unwrap();
         let mut driver = Driver::new(child, Vec::new(), 0, interrupt);
-        if let Err(err) = driver.turn("{\"type\":\"user\"}\n", None) {
+        if let Err(err) = driver.turn("{\"type\":\"user\"}\n", None, Duration::ZERO) {
             driver.abort(&err);
         }
         let pid = driver.stdout[1].clone();

@@ -7,6 +7,7 @@
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use axum::body::{Body, HttpBody as _};
 use axum::extract::ConnectInfo;
@@ -105,7 +106,44 @@ impl Shared {
             Err(poisoned) => (*poisoned.into_inner()).clone(),
         }
     }
+
+    /// When the connection of this request is to be dropped: the first `tools/call` that the variant's
+    /// [`ServerControls::drop_call`] names takes the switch with it.
+    fn take_drop(&self, body: &[u8]) -> Option<Duration> {
+        let mut controls = self
+            .controls
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let drop_call = controls.drop_call?;
+        if called_tool(body).as_deref() != Some(drop_call.tool) {
+            return None;
+        }
+        controls.drop_call = None;
+        Some(Duration::from_millis(drop_call.after_ms))
+    }
 }
+
+/// The tool of a `tools/call` body.
+fn called_tool(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let text = |pointer: &str| value.pointer(pointer).and_then(serde_json::Value::as_str);
+    (text("/method") == Some("tools/call"))
+        .then(|| text("/params/name").map(str::to_owned))
+        .flatten()
+}
+
+/// Closes the connection. Its reads and writes fail from now on, so hyper drops it, and this future with it. Should
+/// it not look at the connection for [`HANG_UP_WAIT`], the response below wakes it and cannot be written either.
+async fn hang_up(connection: Option<Unlogged>) -> Response<Body> {
+    if let Some(connection) = connection {
+        connection.close();
+        tokio::time::sleep(HANG_UP_WAIT).await;
+    }
+    Response::new(Body::empty())
+}
+
+/// How long [`hang_up`] waits for hyper to notice that the connection is closed.
+const HANG_UP_WAIT: Duration = Duration::from_secs(1);
 
 /// One exchange: log the request, answer it, log the response.
 pub(crate) async fn serve(shared: Arc<Shared>, request: Request<Body>) -> Response<Body> {
@@ -133,9 +171,14 @@ pub(crate) async fn serve(shared: Arc<Shared>, request: Request<Body>) -> Respon
         sse: None,
         head_ms: None,
         oversize: read == Err(ReadError::TooLarge),
+        dropped: false,
     });
-    if let Some(ConnectInfo(unlogged)) = parts.extensions.get::<ConnectInfo<Unlogged>>() {
-        unlogged.logged();
+    let connection = parts
+        .extensions
+        .get::<ConnectInfo<Unlogged>>()
+        .map(|ConnectInfo(unlogged)| unlogged.clone());
+    if let Some(connection) = &connection {
+        connection.logged();
     }
 
     let started = tokio::time::Instant::now();
@@ -144,6 +187,7 @@ pub(crate) async fn serve(shared: Arc<Shared>, request: Request<Body>) -> Respon
     let response = match answer(&shared, &mut parts, read) {
         Ok(bytes) => {
             sse = sse_mechanism(&shared.controls(), &parts.headers, &bytes);
+            let drop_after = shared.take_drop(&bytes);
             record = Arc::new(StreamRecord::for_mechanism(sse));
             parts.extensions.insert(Arc::clone(&record));
             let forwarded = Request::from_parts(parts, Body::from(bytes));
@@ -151,7 +195,34 @@ pub(crate) async fn serve(shared: Arc<Shared>, request: Request<Body>) -> Respon
                 Some(SseMechanism::ServiceMode) => &shared.mcp_sse,
                 _ => &shared.mcp,
             };
-            let (mut head, body) = service.handle(forwarded).await.into_parts();
+            let handled = service.handle(forwarded);
+            let handled = match drop_after {
+                None => handled.await,
+                Some(wait) => tokio::select! {
+                    response = handled => response,
+                    () = tokio::time::sleep(wait) => {
+                        shared.append(|seq| LogEntry {
+                            dir: Direction::S2c,
+                            seq,
+                            request_seq: Some(request_seq),
+                            t_ms: shared.log.now_ms(),
+                            method: None,
+                            path: None,
+                            status: None,
+                            headers: std::collections::BTreeMap::new(),
+                            auth: None,
+                            body: serde_json::Value::Null,
+                            stream: false,
+                            sse: None,
+                            head_ms: None,
+                            oversize: false,
+                            dropped: true,
+                        });
+                        return hang_up(connection).await;
+                    }
+                },
+            };
+            let (mut head, body) = handled.into_parts();
             head.headers
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             if is_event_stream(&head.headers) {
@@ -258,6 +329,7 @@ async fn log_response(
             sse,
             head_ms,
             oversize: false,
+            dropped: false,
         });
     };
     if is_event_stream(&head.headers) {

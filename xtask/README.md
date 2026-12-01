@@ -77,9 +77,10 @@ Files a run writes, all 0600 in 0700 directories. Those under `target/` are git-
 | `target/probes/raw/<id>/<timestamp>/<variant>/` | argv, environment, stdin, stdout, stderr, exit and timings, server-log slice, generated files (token replaced), canaries, `meta.toml`; the full layout is in `src/probes/run/capture.rs`. `exit.toml` is written last; its key `incomplete`, if present, lists what is missing |
 | `target/probes/raw/<id>/<timestamp>/verdict.toml` | the automatic check: `pass`, `fail` or `needs-human`, a one-line summary and the evidence |
 | `target/probes/server/server-<timestamp>-<pid>.jsonl` | the probe server's request log (every credential-like value is `REDACTED`) |
-| `target/probes/server/server-<timestamp>-<pid>.effects` | one line per `probe_effect` call (credential-like values `REDACTED` too) |
+| `target/probes/server/server-<timestamp>-<pid>.effects` | one line per `probe_effect` or `probe_slow_effect` call (credential-like values `REDACTED` too) |
 | `target/probes/run.lock` | one `probes run` of this worktree at a time, whatever its data directory |
 | `<data>/run/probe-<id>-<timestamp>/capture/<variant>/` | only if `target/` took no output any more: the capture that should be under `raw/` |
+| `<data>/run/probe-P-CL-19-<timestamp>/empty-profile-…/` | the `CLAUDE_CONFIG_DIR` of P-CL-19's `logged-out` turn: new and empty before it, removed after it |
 | `<data>/probes/turns.toml` | the turn ledger: one for every worktree that uses this data directory, and `cargo clean` does not touch it |
 | `<data>/probes/turns.lock`, `<data>/probes/turns.toml.lock` | one `probes run` at a time; one ledger writer at a time |
 | `<data>/run/provider-claude.lock` | the profile lock (spec 05 §4.4), held exclusively during a run |
@@ -128,7 +129,8 @@ they must be three files, and `..`, a path that cannot be resolved, a path that 
 `auth.json`) and any path while `HOME` is not set are refused. An existing log is appended to if it is a regular file
 that is called `*.jsonl` or begins like a log, and that no other server has open; a symlink is refused. When a call is
 answered over SSE, the log entry holds the messages the tool handler sent, not the bytes on the wire: xtask has no
-stream crate to copy them from. For a tool the variant wants streamed, the entry also says how the server tried to open
+stream crate to copy them from. An entry with `dropped` is no answer: the server closed the connection of a running call
+then (PR-16-11). For a tool the variant wants streamed, the entry also says how the server tried to open
 the stream (`sse`) and when the response head went out (`head_ms`).
 
 The tests never start a vendor CLI. They use a fake spawner, or the script `testdata/probes-fake-cli/claude` with an

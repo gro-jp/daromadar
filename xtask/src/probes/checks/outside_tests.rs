@@ -153,8 +153,8 @@ const SETTLED: &[(&str, &str, &str, Status, &str)] = &[
     ("PC-4", "leak", "abcueE", Status::Fail, HOOK),
     ("PC-14", "a tool", "abcueE", Status::Fail, INIT),
     ("PM-1", "Origin", "abcueE", Status::Fail, LOG),
-    ("PM-2", "connected", "abceE", Status::Fail, INIT),
-    ("PM-2", "loop", "abceE", Status::Fail, LOG),
+    ("PM-2", "connected", "abcueE", Status::Fail, INIT),
+    ("PM-2", "loop", "abcueE", Status::Fail, LOG),
     ("PC-10", "right", "E", Status::Fail, WAIT),
     ("PC-10", "no result after SIGINT", "E", Status::Fail, WAIT),
     ("PC-10", "SIGINT ignored", "E", Status::Fail, WAIT),
@@ -442,8 +442,8 @@ fn every_evaluator_is_in_the_table_and_answers_the_unharmed_runs() {
     }
     // The evaluators that only record: they have no way to fail, so they have no case that does.
     let recording: BTreeSet<&str> = [
-        "PC-5", "P-CL-07", "PR-16-02", "PR-16-03", "PR-16-07", "PR-16-08", "PR-16-09", "PR-16-11",
-        "PR-16-12",
+        "PC-5", "P-CL-07", "P-CL-19", "PR-16-02", "PR-16-03", "PR-16-07", "PR-16-08", "PR-16-09",
+        "PR-16-11", "PR-16-12",
     ]
     .into();
     let fail = cases.iter().filter(|c| c.expect == Status::Fail);

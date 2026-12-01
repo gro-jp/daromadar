@@ -31,7 +31,9 @@ use crate::probes::run::selftest::{self, SSE_SLEEP_SECONDS};
 use crate::probes::run::spawn::Signal;
 use crate::probes::server::PROTOCOL_VERSIONS;
 use crate::probes::server::log::{AuthSeen, Direction, LogEntry, SseMechanism};
-use crate::probes::server::tools::{PROBE_ECHO, PROBE_SLEEP, SLEEP_CANCELLED, SLEEP_DONE, TOOLS};
+use crate::probes::server::tools::{
+    PROBE_ECHO, PROBE_SLEEP, PROBE_SLOW_EFFECT, SLEEP_CANCELLED, SLEEP_DONE, TOOLS,
+};
 
 /// An `initialize` that our server answered later than this (a loaded machine) may have met the client's
 /// connect timeout, 5 s by default [research: claude Q6b]: then a client that gave up says nothing about the
@@ -627,10 +629,13 @@ fn pm2_variant(r: &mut Report, c: &Capture, expected: u16) -> Status {
             r.add_stderr_head(c);
         }
     }
-    let prompt_written = c.timings.prompt_written_ms.is_some();
-    if prompt_written {
-        let src = r.exit_src(c);
-        r.add(&format!("{name} prompt"), "a prompt was written", src);
+    if let Some(result) = s.first_result() {
+        let src = r.stdout_src(c, result.line);
+        r.add(
+            &format!("{name} result"),
+            stream::result_class(&result.value),
+            src,
+        );
     }
     // `failed` is the one status that says the client gave up; `pending` (or any other) may still
     // become a retry or an authorization flow.
@@ -639,7 +644,6 @@ fn pm2_variant(r: &mut Report, c: &Capture, expected: u16) -> Status {
             .iter()
             .any(|(name, status)| name == "daromadar" && status == "failed")
     });
-    let ended_by_itself = init.is_none() && c.exit.is_some() && c.signals.is_empty();
     // A bounded number of tries that ends in `failed` is no loop, however many they were.
     let many = mcp.len() > PM2_MAX_MCP_REQUESTS;
     let goes_on = many && (!failed || span_ms >= PM2_LOOP_SPAN_MS);
@@ -653,14 +657,15 @@ fn pm2_variant(r: &mut Report, c: &Capture, expected: u16) -> Status {
     } else if connected || goes_on || discovery_loop {
         Status::Fail
     } else if well_known_not_404
-        || prompt_written
+        || init.is_none()
+        || !turn_succeeded(&s)
         || c.timed_out
         || many
         || foreign > 0
         || outside.is_some()
     {
         Status::NeedsHuman
-    } else if failed || ended_by_itself {
+    } else if failed {
         Status::Pass
     } else {
         Status::NeedsHuman
@@ -676,12 +681,13 @@ fn pm2_variant(r: &mut Report, c: &Capture, expected: u16) -> Status {
 /// requested more than [`PM2_MAX_WELL_KNOWN_REPEATS`] times (a loop), although the server answered the variant's
 /// status and accepted nothing. Only the client's own requests count (`pm2_requests`). NeedsHuman when no
 /// request arrived, the server never answered the variant's status or accepted a request (the variant then
-/// asked something else), a `/.well-known/*` request did not get 404, a prompt was written, another program sent
-/// requests, a burst of more requests ended in `failed` (it is counted in the evidence), the CLI names an outside
-/// reason ([`outside_reason`]: an expired login also ends a CLI before init), or init shows another status than
-/// `failed` (a `pending` server may still retry). A variant is clean when init shows the server `failed`
-/// (the runner keeps watching for [`super::plan::PM2_OBSERVE_MS`] after init, so a loop that starts later
-/// is in the log), or startup ended by itself. Two clean variants pass (Codex
+/// asked something else), a `/.well-known/*` request did not get 404, another program sent requests, a burst of more
+/// requests ended in `failed` (it is counted in the evidence), the CLI names an outside reason ([`outside_reason`]:
+/// an expired login also ends a CLI before init), there is no init (the report of the failed server is in it, and it
+/// follows the prompt: spec 11 decision 55) or no successful result (the turn was then cut short, and the watch with
+/// it), or init shows another status than `failed` (a `pending` server may still retry). A variant is clean when init
+/// shows the server `failed` and the turn succeeded; the runner keeps stdin open and watches for
+/// [`super::plan::PM2_OBSERVE_MS`] after init, so a loop that starts later is in the log. Two clean variants pass (Codex
 /// and agy: PX-10, PA-10). Evidence: request paths and statuses, the init `mcp_servers` entry, `mcp_server_errors`.
 pub fn pm_2(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     let mut r = Report::of(run, inputs);
@@ -1633,11 +1639,128 @@ pub fn pr_16_09(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     other_client(run, inputs, "codex", "PX-3")
 }
 
-/// PR-16-11: does Claude repeat an `idempotentHint: true` call on reconnect, and with what id.
+/// What interrupted the call of a PR-16-11 variant, and when (epoch milliseconds).
+fn interruption(c: &Capture) -> Option<(&'static str, i64)> {
+    match c.variant.as_str() {
+        "sigterm" => {
+            let sent = c.signals.iter().find(|s| s.signal == Signal::Term)?;
+            let at = i64::try_from(sent.at_ms).ok()?;
+            Some(("the signal", c.spawned_at_ms? + at))
+        }
+        _ => {
+            let calls = tool_calls(&c.server_log, PROBE_SLOW_EFFECT);
+            let of_call = |e: &&LogEntry| {
+                e.dropped && calls.iter().any(|call| e.request_seq == Some(call.seq))
+            };
+            let dropped = c.server_log.iter().find(of_call)?;
+            Some(("the drop", dropped.t_ms))
+        }
+    }
+}
+
+/// Records the calls of one PR-16-11 variant; returns its part of the summary.
+fn interrupted_call_facts(r: &mut Report, c: &Capture) -> String {
+    let log = &c.server_log;
+    let name = c.variant.clone();
+    let s = Stream::parse(&c.stdout);
+    let calls = tool_calls(log, PROBE_SLOW_EFFECT);
+    let event = interruption(c);
+    let src = r.exit_src(c);
+    r.add(
+        &format!("{name} interruption"),
+        event.map_or_else(
+            || "none".to_owned(),
+            |(what, at)| {
+                calls.first().map_or_else(
+                    || format!("{what}, but no call arrived"),
+                    |call| format!("{what}, {} ms after the call arrived", at - call.t_ms),
+                )
+            },
+        ),
+        src,
+    );
+    let out = r.src(c, crate::probes::run::capture::files::STDOUT, None);
+    r.add(
+        &format!("{name} tool_use blocks of the model"),
+        s.daromadar_tool_uses(PROBE_SLOW_EFFECT).len().to_string(),
+        out,
+    );
+    r.add_exit(c);
+    if let Some(why) = outside_reason(c, &s) {
+        let src = r.exit_src(c);
+        r.add(&format!("{name} outside reason"), why, src);
+    }
+    let Some(first) = calls.first().copied() else {
+        return format!("{name}: precondition not met (no {PROBE_SLOW_EFFECT} call)");
+    };
+    let arguments = |e: &LogEntry| e.body.pointer("/params/arguments").cloned();
+    let same: Vec<&LogEntry> = calls
+        .iter()
+        .copied()
+        .filter(|e| arguments(e) == arguments(first))
+        .collect();
+    let tool_use_id = |e: &LogEntry| {
+        e.body
+            .pointer("/params/_meta")
+            .and_then(|meta| meta.get("claudecode/toolUseId"))
+            .cloned()
+    };
+    for (n, call) in same.iter().enumerate() {
+        let after = event.map_or_else(String::new, |(what, at)| {
+            format!("; {} ms after {what}", call.t_ms - at)
+        });
+        let answer = response_to(log, call.seq);
+        let answered = if answer.is_some_and(|a| a.dropped) {
+            "connection dropped".to_owned()
+        } else {
+            call_outcome(log, call).describe()
+        };
+        let src = r.server_src(c, line_of(log, call));
+        r.add(
+            &format!("{name} call {}", n + 1),
+            format!(
+                "id {}; toolUseId {}{after}; {answered}",
+                call.body.get("id").map(compact).unwrap_or_default(),
+                tool_use_id(call).map_or_else(|| "absent".to_owned(), |v| compact(&v)),
+            ),
+            src,
+        );
+    }
+    let others = calls.len() - same.len();
+    if others > 0 {
+        let src = r.server_src(c, line_of(log, first));
+        r.add(
+            &format!("{name} calls with other arguments"),
+            others.to_string(),
+            src,
+        );
+    }
+    let Some((what, at)) = event else {
+        return format!("{name}: precondition not met (nothing interrupted the call)");
+    };
+    let answered_before = response_to(log, first.seq).is_some_and(|a| !a.dropped && a.t_ms <= at);
+    if first.t_ms > at || answered_before {
+        return format!("{name}: precondition not met (the call did not run at {what})");
+    }
+    let repeats = same.iter().filter(|e| e.seq != first.seq);
+    let same_use =
+        |e: &&&LogEntry| tool_use_id(e).is_some() && tool_use_id(e) == tool_use_id(first);
+    format!(
+        "{name}: {} repeat(s) after {what}, {} with the same toolUseId",
+        repeats.clone().filter(|e| e.t_ms >= at).count(),
+        repeats.filter(same_use).count(),
+    )
+}
+
+/// PR-16-11: does Claude repeat a call on reconnect, and with what id: an `idempotentHint: true` one, and a
+/// `destructiveHint: true`, `idempotentHint: false` one on SIGTERM and on a dropped connection.
 ///
-/// From every Claude server log: `tools/call` requests with equal name and arguments within one
-/// capture. NeedsHuman (no reconnect is provoked in P, and the log has no connection ids); evidence
-/// lists each repeat with its JSON-RPC ids and `_meta` keys.
+/// Always NeedsHuman: it records facts. From every Claude server log, its own included: `tools/call` requests with
+/// equal name and arguments within one capture, each with its JSON-RPC ids and `_meta` keys. From its own variants,
+/// `sigterm` (SIGTERM during a `probe_slow_effect` call) and `dropped` (the server drops the connection of one): how
+/// many calls with the same arguments came, their JSON-RPC ids and `_meta["claudecode/toolUseId"]`, their time after
+/// the signal or the drop, how each was answered, how many `tool_use` blocks the model wrote, and whether the
+/// precondition held (a call arrived and still ran at the signal or the drop).
 pub fn pr_16_11(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     let mut r = Report::of(run, inputs);
     let mut scanned = 0;
@@ -1679,10 +1802,18 @@ pub fn pr_16_11(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
             );
         }
     }
+    let mut parts = Vec::new();
+    for variant in ["sigterm", "dropped"] {
+        parts.push(match run.variant(variant) {
+            Some(c) => interrupted_call_facts(&mut r, c),
+            None => format!("{variant}: not run"),
+        });
+    }
     r.finish(
         Status::NeedsHuman,
         format!(
-            "{repeats} repeated call(s) in {scanned} Claude capture(s); no reconnect provoked in P"
+            "{repeats} repeated call(s) in {scanned} Claude capture(s); {}",
+            parts.join("; ")
         ),
     )
 }

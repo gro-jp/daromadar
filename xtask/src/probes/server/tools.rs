@@ -13,6 +13,13 @@
 //! (`memory_recall`: T F T F). The echo result's text and structuredContent differ on purpose, so
 //! the model's reply shows which view the client handed it (PR-16-07).
 //!
+//! A fifth tool is offered only while [`super::ServerControls::slow_effect`] is set (PR-16-11), so that the
+//! catalog of every other variant stays as it is:
+//!
+//! | tool | input | result | RO D I OW |
+//! |---|---|---|---|
+//! | `probe_slow_effect` | `{line, seconds}` | appends `line` like `probe_effect`, then waits; text `appended, then slept <n> s`, or the `isError` of a cancelled `probe_sleep` | F T F F |
+//!
 //! Schemas use only spec 16 §5.3's keyword set.
 
 use std::borrow::Cow;
@@ -46,6 +53,9 @@ pub const PROBE_SLEEP: &str = "probe_sleep";
 pub const PROBE_BIG: &str = "probe_big";
 /// `probe_effect`.
 pub const PROBE_EFFECT: &str = "probe_effect";
+
+/// `probe_slow_effect` (PR-16-11 only).
+pub const PROBE_SLOW_EFFECT: &str = "probe_slow_effect";
 
 /// How the text of a `probe_sleep` result starts when the handler's cancellation token fired before
 /// the sleep ended (`cancelled after <n> s`, `isError: true`). PR-16-06 item (e) reads it.
@@ -105,6 +115,13 @@ const READ_ONLY: Annotations = Annotations {
     open_world: false,
 };
 
+const DESTRUCTIVE: Annotations = Annotations {
+    read_only: false,
+    destructive: true,
+    idempotent: false,
+    open_world: false,
+};
+
 /// The catalog, in `tools/list` order.
 pub const TOOLS: [ToolDef; 4] = [
     ToolDef {
@@ -133,14 +150,18 @@ pub const TOOLS: [ToolDef; 4] = [
         title: "Probe effect",
         description: "Appends one line to the probe effect log.",
         input_schema: r#"{"type":"object","properties":{"line":{"type":"string","maxLength":200,"pattern":"^[ -~]*$","description":"Printable ASCII line to append."}},"required":["line"],"additionalProperties":false}"#,
-        annotations: Annotations {
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: false,
-        },
+        annotations: DESTRUCTIVE,
     },
 ];
+
+/// The extra tool of PR-16-11: a destructive call that runs long enough to be interrupted.
+pub const SLOW_EFFECT: ToolDef = ToolDef {
+    name: PROBE_SLOW_EFFECT,
+    title: "Probe slow effect",
+    description: "Appends one line to the probe effect log, then waits the given number of seconds.",
+    input_schema: r#"{"type":"object","properties":{"line":{"type":"string","maxLength":200,"pattern":"^[ -~]*$","description":"Printable ASCII line to append."},"seconds":{"type":"integer","minimum":0,"maximum":600,"description":"Seconds to wait afterwards."}},"required":["line","seconds"],"additionalProperties":false}"#,
+    annotations: DESTRUCTIVE,
+};
 
 /// The tool names in catalog order: the `expected_tools` of the probe recipe (spec 16 §5.1).
 pub fn expected_tools() -> Vec<String> {
@@ -273,24 +294,28 @@ enum Call {
     Sleep(u64),
     Big(usize),
     Effect(String),
+    SlowEffect(String, u64),
 }
 
-/// Checks `arguments` against the tool's schema (the four schemas of [`TOOLS`], written out).
+/// Checks `arguments` against the tool's schema (those of [`TOOLS`] and [`SLOW_EFFECT`], written out).
 fn parse_call(name: &str, arguments: Option<&JsonObject>) -> Result<Call, String> {
     let empty = JsonObject::new();
     let args = arguments.unwrap_or(&empty);
-    let (key, allowed) = match name {
-        PROBE_ECHO => ("text", "text"),
-        PROBE_SLEEP => ("seconds", "seconds"),
-        PROBE_BIG => ("chars", "chars"),
-        _ => ("line", "line"),
+    let keys: &[&str] = match name {
+        PROBE_ECHO => &["text"],
+        PROBE_SLEEP => &["seconds"],
+        PROBE_BIG => &["chars"],
+        PROBE_SLOW_EFFECT => &["line", "seconds"],
+        _ => &["line"],
     };
-    if let Some(extra) = args.keys().find(|k| k.as_str() != allowed) {
+    if let Some(extra) = args.keys().find(|k| !keys.contains(&k.as_str())) {
         return Err(format!("unknown argument `{extra}`"));
     }
-    let value = args
-        .get(key)
-        .ok_or_else(|| format!("missing argument `{key}`"))?;
+    let argument = |key: &str| {
+        args.get(key)
+            .ok_or_else(|| format!("missing argument `{key}`"))
+    };
+    let value = argument(keys[0])?;
     match name {
         PROBE_ECHO => {
             let text = value.as_str().ok_or("`text` must be a string")?;
@@ -299,29 +324,41 @@ fn parse_call(name: &str, arguments: Option<&JsonObject>) -> Result<Call, String
             }
             Ok(Call::Echo(text.to_owned()))
         }
-        PROBE_SLEEP => match value.as_u64() {
-            Some(n) if n <= MAX_SLEEP_SECONDS => Ok(Call::Sleep(n)),
-            _ => Err(format!(
-                "`seconds` must be an integer from 0 to {MAX_SLEEP_SECONDS}"
-            )),
-        },
+        PROBE_SLEEP => parse_seconds(value).map(Call::Sleep),
         PROBE_BIG => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
             Some(n) if (1..=MAX_BIG_CHARS).contains(&n) => Ok(Call::Big(n)),
             _ => Err(format!(
                 "`chars` must be an integer from 1 to {MAX_BIG_CHARS}"
             )),
         },
-        _ => {
-            let line = value.as_str().ok_or("`line` must be a string")?;
-            if line.chars().count() > 200 {
-                return Err("`line` is longer than 200 characters".to_owned());
-            }
-            if !line.bytes().all(|b| (b' '..=b'~').contains(&b)) {
-                return Err("`line` must be printable ASCII".to_owned());
-            }
-            Ok(Call::Effect(line.to_owned()))
-        }
+        PROBE_SLOW_EFFECT => Ok(Call::SlowEffect(
+            parse_line(value)?,
+            parse_seconds(argument("seconds")?)?,
+        )),
+        _ => parse_line(value).map(Call::Effect),
     }
+}
+
+/// A `seconds` argument.
+fn parse_seconds(value: &Value) -> Result<u64, String> {
+    match value.as_u64() {
+        Some(n) if n <= MAX_SLEEP_SECONDS => Ok(n),
+        _ => Err(format!(
+            "`seconds` must be an integer from 0 to {MAX_SLEEP_SECONDS}"
+        )),
+    }
+}
+
+/// A `line` argument.
+fn parse_line(value: &Value) -> Result<String, String> {
+    let line = value.as_str().ok_or("`line` must be a string")?;
+    if line.chars().count() > 200 {
+        return Err("`line` is longer than 200 characters".to_owned());
+    }
+    if !line.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        return Err("`line` must be printable ASCII".to_owned());
+    }
+    Ok(line.to_owned())
 }
 
 /// The rmcp descriptor of one probe tool: name, title, description, schema and all four hints.
@@ -347,8 +384,8 @@ pub fn descriptor(def: &ToolDef) -> anyhow::Result<Tool> {
 /// The rmcp `ServerHandler` behind the perimeter: `get_info` (capabilities `{"tools":
 /// {"listChanged": false}}` only, serverInfo `daromadar`), `supported_protocol_versions` (spec 16
 /// §2.4's three), `discover` (`ttlMs` 3 600 000, `cacheScope` private), `list_tools` ([`TOOLS`]
-/// with explicit annotations), `call_tool` (the table in the module docs; unknown name → JSON-RPC
-/// `-32602`, bad arguments → a result with `isError: true`).
+/// with explicit annotations, and [`SLOW_EFFECT`] while [`super::ServerControls::slow_effect`] is
+/// set), `call_tool` (the tables in the module docs; unknown name → JSON-RPC `-32602`, bad arguments → a result with `isError: true`).
 ///
 /// A tool named in [`super::ServerControls::sse_tools`] whose request carries
 /// `_meta.progressToken` first sends `notifications/progress` (`0`, `"started"`), which makes rmcp
@@ -365,6 +402,8 @@ pub struct ProbeHandler {
     effect_lock: Arc<Mutex<()>>,
     redactor: Option<Redactor>,
     tools: Arc<Vec<Tool>>,
+    /// [`SLOW_EFFECT`], offered only when the variant asks for it.
+    slow_effect: Arc<Tool>,
 }
 
 /// The protocol revisions served (spec 16 §2.4), as rmcp values; same order as
@@ -407,6 +446,7 @@ impl ProbeHandler {
             effect_lock: Arc::new(Mutex::new(())),
             redactor: None,
             tools: Arc::new(tools),
+            slow_effect: Arc::new(descriptor(&SLOW_EFFECT)?),
         })
     }
 
@@ -415,6 +455,16 @@ impl ProbeHandler {
     pub fn with_redactor(mut self, redactor: Redactor) -> Self {
         self.redactor = Some(redactor);
         self
+    }
+
+    /// The tools of the current variant.
+    fn offered(&self) -> Vec<Tool> {
+        let slow_effect = match self.controls.read() {
+            Ok(c) => c.slow_effect,
+            Err(poisoned) => poisoned.get_ref().slow_effect,
+        };
+        let extra = slow_effect.then(|| self.slow_effect.as_ref().clone());
+        self.tools.iter().cloned().chain(extra).collect()
     }
 
     /// Whether `tool` answers over SSE in the current variant.
@@ -483,47 +533,67 @@ impl ProbeHandler {
                     Some(serde_json::json!({"view": "structured", "text": text}));
                 result
             }
-            Call::Sleep(seconds) => {
-                let step = if stream_token.is_some() {
-                    PROGRESS_INTERVAL_SECS
-                } else {
-                    seconds.max(1)
-                };
-                let mut elapsed = 0;
-                while elapsed < seconds {
-                    let wait = step.min(seconds - elapsed);
-                    let ran_out = sleep_or_cancel(
-                        self.sleeper.as_ref(),
-                        Duration::from_secs(wait),
-                        context.ct.cancelled(),
-                    )
-                    .await;
-                    if !ran_out {
-                        return CallToolResult::error(vec![ContentBlock::text(format!(
-                            "{SLEEP_CANCELLED} {elapsed} s"
-                        ))]);
-                    }
-                    elapsed += wait;
-                    if let Some(token) = stream_token.as_ref().filter(|_| elapsed < seconds) {
-                        Self::progress(context, record, token, elapsed, "running").await;
-                    }
-                }
-                let mut result = CallToolResult::success(vec![ContentBlock::text(format!(
-                    "{SLEEP_DONE} {seconds} s"
-                ))]);
-                result.structured_content = Some(serde_json::json!({"slept_seconds": seconds}));
-                result
-            }
+            Call::Sleep(seconds) => self.sleep(seconds, context, record, stream_token).await,
             Call::Big(chars) => {
                 CallToolResult::success(vec![ContentBlock::text(probe_big_text(chars))])
             }
             Call::Effect(line) => match self.append_effect(&line) {
                 Ok(()) => CallToolResult::success(vec![ContentBlock::text("appended")]),
-                Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
-                    "ERROR effect file: {e}"
-                ))]),
+                Err(e) => effect_error(&e),
             },
+            Call::SlowEffect(line, seconds) => {
+                // The effect first: a call that is interrupted has had it.
+                if let Err(e) = self.append_effect(&line) {
+                    return effect_error(&e);
+                }
+                let slept = self.sleep(seconds, context, record, stream_token).await;
+                if slept.is_error == Some(true) {
+                    return slept;
+                }
+                CallToolResult::success(vec![ContentBlock::text(format!(
+                    "appended, then {SLEEP_DONE} {seconds} s"
+                ))])
+            }
         }
+    }
+
+    /// Waits `seconds`, or until the call is cancelled.
+    async fn sleep(
+        &self,
+        seconds: u64,
+        context: &RequestContext<RoleServer>,
+        record: Option<&Arc<StreamRecord>>,
+        stream_token: Option<ProgressToken>,
+    ) -> CallToolResult {
+        let step = if stream_token.is_some() {
+            PROGRESS_INTERVAL_SECS
+        } else {
+            seconds.max(1)
+        };
+        let mut elapsed = 0;
+        while elapsed < seconds {
+            let wait = step.min(seconds - elapsed);
+            let ran_out = sleep_or_cancel(
+                self.sleeper.as_ref(),
+                Duration::from_secs(wait),
+                context.ct.cancelled(),
+            )
+            .await;
+            if !ran_out {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "{SLEEP_CANCELLED} {elapsed} s"
+                ))]);
+            }
+            elapsed += wait;
+            if let Some(token) = stream_token.as_ref().filter(|_| elapsed < seconds) {
+                Self::progress(context, record, token, elapsed, "running").await;
+            }
+        }
+        let mut result = CallToolResult::success(vec![ContentBlock::text(format!(
+            "{SLEEP_DONE} {seconds} s"
+        ))]);
+        result.structured_content = Some(serde_json::json!({"slept_seconds": seconds}));
+        result
     }
 
     /// Appends `line` + `\n` to the effect file (created 0600, never reached through a symlink), one
@@ -539,6 +609,13 @@ impl ProbeHandler {
         file.write_all(format!("{line}\n").as_bytes())?;
         file.flush()
     }
+}
+
+/// The result of an effect that could not be written.
+fn effect_error(error: &std::io::Error) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(format!(
+        "ERROR effect file: {error}"
+    ))])
 }
 
 /// The JSON-RPC response envelope of a tool result as rmcp writes it to the given peer (legacy
@@ -585,14 +662,14 @@ impl ServerHandler for ProbeHandler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let mut result = ListToolsResult::with_all_items(self.tools.as_ref().clone());
+        let mut result = ListToolsResult::with_all_items(self.offered());
         result.ttl_ms = Some(super::DISCOVER_TTL_MS);
         result.cache_scope = Some(CacheScope::Private);
         Ok(result)
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.tools.iter().find(|t| t.name == name).cloned()
+        self.offered().into_iter().find(|t| t.name == name)
     }
 
     async fn call_tool(
@@ -601,7 +678,7 @@ impl ServerHandler for ProbeHandler {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let name = request.name.as_ref();
-        if !TOOLS.iter().any(|t| t.name == name) {
+        if self.get_tool(name).is_none() {
             return Err(ErrorData::invalid_params(
                 format!("unknown tool: {name}"),
                 None,

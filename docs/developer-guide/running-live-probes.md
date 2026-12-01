@@ -23,7 +23,8 @@ cargo xtask probes list --check    # is every marker in the specs mapped to a pr
 A probe run does four things:
 
 1. It starts a small MCP server on 127.0.0.1 with a fresh token. The server offers four test tools (`probe_echo`,
-   `probe_sleep`, `probe_big`, `probe_effect`) and logs every request.
+   `probe_sleep`, `probe_big`, `probe_effect`) and logs every request. PR-16-11 alone gets a fifth one,
+   `probe_slow_effect`, and in one of its turns the server drops the connection of that call.
 2. It starts the CLI with the exact command line, environment and files that
    [spec 05 §4 and §5](../../specs/05-PROVIDERS-AND-ROUTING.md) prescribe, sends one short prompt and records
    everything.
@@ -47,21 +48,19 @@ turns count against your plan's limits.
 
 | selection | turns reserved |
 |---|---|
-| group C (19 probes) | 16 |
-| group M (13 probes) | 1 |
+| group C (20 probes) | 19 |
+| group M (13 probes) | 5 |
 
 `system/init` needs a prompt: in 14 of 14 sessions of the first run (2026-11-30) `claude` 2.1.332 printed nothing before
-it got its first message. The runner still starts PC-3, PC-12, PM-2 and PR-16-01b without one, so they end without
-`system/init`. Judge them by hand from what the recording holds, or leave them `pending`. Spec 11 §3.2 (decision 55)
-gives PC-3 and PC-12 one short turn each, PM-2 two, and PR-16-11 two of its own (SIGTERM during a destructive call, and
-a dropped connection). The runner and the turn counts above follow with the next change of the tool.
+it got its first message. So PC-3 and PC-12 are one short turn each and PM-2 is two (spec 11 decision 57). Only PR-16-01b
+still starts without a prompt and ends without `system/init`: the request log answers its question.
 
 Every turn is counted in `<data>/probes/turns.toml` under a milestone label (`--milestone`, default `P`). `<data>` is
 daromadar's data directory (step 1), so the count stays with the profile whose quota it counts: every worktree uses
 the same one, and `cargo clean` does not reset it. The count is written **before** the CLI starts, so a crash counts
 too much and never too little. If the count plus the selected probes would pass `--max-turns` (default 40 per label),
 the command exits with status 1 and starts nothing. Only you raise the cap, on the command line. Some probes reserve a
-turn they do not use (P-CL-07, P-CL-13, with today's tool PC-3, usually the second one of PC-2), so the real number of
+turn they do not use (P-CL-07, P-CL-13, usually the second one of PC-2), so the real number of
 turns is at most the reserved one. `--milestone` accepts only real labels (`P`, `M0` to `M8`, or a branch that the
 registry names), because every label has a count of its own. Two runs cannot go on at the same time, not even from two
 worktrees: the second one is refused. A run with another data directory (a rehearsal) is refused too while one of the
@@ -320,8 +319,12 @@ Things a verdict does not cover:
 - PC-13: only `--effort low` is run.
 - PC-14: with `--json-schema` a tool-less turn lists the tool `StructuredOutput`, so a `fail` is expected. Claude never
   gets the flag (spec 05 §13).
-- PR-16-11: the recordings show repeats of read-only calls only. A destructive call and a dropped connection are not
-  tested until the tool changes.
+- PR-16-11: read the two variants in the evidence. `sigterm` is a SIGTERM during a destructive call, `dropped` a
+  connection that the server closed during one. A variant whose precondition was not met (no call, or nothing interrupted
+  it) says nothing. A second call with another `toolUseId` is the model's own, not a repeat of the client.
+- P-CL-19: `missing-session` resumes a session id that was made up; `logged-out` runs with a new, empty profile directory
+  that the run makes under `<data>/run/` and removes. Your login is not touched. If a turn succeeded, the summary says so,
+  and the variant did not ask its question.
 - PM-1, PM-2 (which also stands for PR-16-05), PR-16-07, PR-16-08 and PR-16-12 ask about Claude only. The same questions
   about Codex and Antigravity are the entries PX-10 and PA-10, which wait for those groups (before M6).
 - PR-16-02, PR-16-03 and PR-16-09 stay `needs-human` until the Codex and Antigravity captures exist.

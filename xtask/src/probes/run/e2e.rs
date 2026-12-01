@@ -577,12 +577,12 @@ mod slow {
     fn groups_c_and_m_run_end_to_end_against_the_fake_cli() {
         let w = World::new("groups");
         let c = run_in(&w.inv, w.args(Some("C"), &[], fake_claude())).unwrap();
-        assert_eq!(c.len(), 19);
-        assert_eq!(w.used(), 16, "group C reserves 16 turns");
+        assert_eq!(c.len(), 20);
+        assert_eq!(w.used(), 19, "group C reserves 19 turns");
         assert_eq!(c.last().unwrap().0.probe, "P-CL-12");
         let m = run_in(&w.inv, w.args(Some("M"), &[], fake_claude())).unwrap();
         assert_eq!(m.len(), 13);
-        assert_eq!(w.used(), 17, "group M reserves one more");
+        assert_eq!(w.used(), 24, "group M reserves five more");
         assert!(!w.decoy_ran());
         for (run, verdict) in c.iter().chain(&m) {
             assert_eq!(run.probe, verdict.probe);
@@ -671,16 +671,16 @@ mod slow {
         let joined = read(&pc7.raw_dir.join("claude_resume_cumulative_usage.jsonl"));
         assert_eq!(joined.matches("\"type\":\"result\"").count(), 2, "{joined}");
 
-        // The cap holds across invocations: 17 used, 16 more do not fit under 30.
+        // The cap holds across invocations: 24 used, 19 more do not fit under 40.
         let mut args = w.args(Some("C"), &[], fake_claude());
-        args.max_turns = 30;
+        args.max_turns = 40;
         let err = run_in(&w.inv, args).unwrap_err();
         assert!(
             err.downcast_ref::<crate::probes::quota::QuotaRefusal>()
                 .is_some(),
             "{err:#}"
         );
-        assert_eq!(w.used(), 17);
+        assert_eq!(w.used(), 24);
         for file in files_under(&w.base) {
             assert!(
                 !read(&file).contains(ProbeToken::PREFIX),
