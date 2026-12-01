@@ -146,7 +146,12 @@ pub struct TurnLimits {
 }
 pub struct TurnAttemptRef { pub run_id: RunId, pub turn_no: u32, pub attempt: u32 }
 
-pub struct ProviderError { pub class: ProviderErrorClass, pub detail: String /* scrubbed, never prompt text */ }
+pub struct ProviderError { pub class: ProviderErrorClass, pub detail: String /* scrubbed, never prompt text */,
+                           pub lockdown: Option<LockdownReport> /* Some iff class is LockdownViolation */ }
+/// What the caller needs for the audit event (§4.6 step 3). One per execute_turn: the phase is the first violation's,
+/// the codes are all that were seen. Codes hold names and types only, never arguments.
+pub struct LockdownReport { pub phase: LockdownPhase, pub prompt_sent: bool, pub violations: Vec<String> }
+pub enum LockdownPhase { InitGate, MidStream }
 
 pub struct TurnReceipt {
     pub provider: ProviderId,
@@ -159,6 +164,7 @@ pub struct TurnReceipt {
     pub prompt_sent: bool,                 // CLI: the prompt was written; API: a request was sent. false → the runtime
                                            // releases the budget reservation instead of reconciling it (§4.4)
     pub refusal_seen: bool,                // a refusal marker was read (§5.6), whatever `end` says
+    pub lockdown: Option<LockdownReport>,  // Some iff `end` is ProviderError{LockdownViolation}
     pub init_gate: InitGateOutcome,        // spec 08 `turn.finished.gate` (§4.6a)
     pub final_text: Option<String>,
     pub structured_output: Option<serde_json::Value>, // always None for claude (§13)
@@ -255,7 +261,7 @@ pub enum ProviderEvent {
     AssistantMessage { text: String },          // content-bearing
     ReasoningSummary { text: String },          // content-bearing, only what the vendor exposes
     ToolCallObserved { vendor_call_id: Option<String>, server: Option<String>, tool: String },
-    ToolResultObserved { vendor_call_id: Option<String>, is_error: bool },
+    ToolResultObserved { vendor_call_id: Option<String>, is_error: bool },   // delivery proof, spec 12 §11.5
     NativeToolDenied { tool: String, source: DenySource /* Stderr | PermissionDenials | Hook */ },
     UsageProgress { usage: Usage },         // live display only, never accounting
     RateLimit(RateLimitObservation),
@@ -341,7 +347,7 @@ pub struct ProviderCapabilities {
     pub max_concurrent_turns: u32,           // from routing.toml (§11)
 }
 pub enum InterruptKind { Graceful, Kill }
-pub enum SelfTestMode { Static /* no model call */, Canary /* one minimal turn */ }
+pub enum SelfTestMode { Static /* no model call */, Canary /* one minimal turn */ { accept_changes: bool /* §4.10 */ } }
 ```
 
 ### 3.2 Process and filesystem injection (determinism, CLAUDE.md 1.3)
@@ -528,7 +534,7 @@ pub struct DispatchRequest {
     pub binding: TurnBinding,          // API providers: the binding passed in ToolExposure::InProcess
     pub tool: String,                  // catalog name; unknown names are answered by the dispatcher
     pub arguments: serde_json::Map<String, serde_json::Value>,
-    pub vendor_call_id: Option<String>, // API providers always send the vendor's call id (dedupe, sheet B14)
+    pub vendor_call_id: Option<String>, // API providers always send one, scoped to the model request (§8.1; sheet B14)
     pub origin: CallOrigin,            // this crate always sends CallOrigin::Api
     pub progress: Option<Arc<dyn ProgressHook>>, // this crate sends None
     pub cancel: CancelSignal,
@@ -718,20 +724,23 @@ same for all; every path closes the attempt's gate (§4.6a) before it signals:
    §4.2 step 10).
 3. `provider_status` → `uncertified` with `last_error_class = lockdown_violation` (audited separately as
    `provider.status_changed`), at once; one audit event `provider.lockdown_violation` (string and payload owned by spec
-   08 §4.2: `turn_id`, `provider_id`, `provider_version`, `phase`, `prompt_sent:bool`, `violations[]`) with `phase =
-   init_gate` when the init evidence failed (violation codes of §5.5 / §7.5: `unexpected_tool:<name>`,
-   `mcp_server_missing` (only beside another code), `mcp_server_error` (likewise, unless it names a foreign server),
-   `extra_skill`, `extra_plugin`, `api_key_source_mismatch`,
+   08 §4.2: `turn_id`, `provider_id`, `provider_version`, `phase`, `prompt_sent:bool`, `violations[]`). This crate has no
+   audit port: it returns a `LockdownReport` in the receipt or the error, and the caller writes the event (last sentences
+   of this rule). The report has `phase = init_gate` when the init evidence failed (violation codes of §5.5 / §7.5:
+   `unexpected_tool:<name>`, `mcp_server_missing` (only beside another code), `mcp_server_error` (likewise, unless it
+   names a foreign server), `extra_skill`, `extra_plugin`, `api_key_source_mismatch`,
    `baseline_mismatch`; model output before init (§5.5 rule 1), a second differing init (rule 3), version, cwd,
    permission-mode, skills/plugins/agents/slash-command and agy `init.tools` mismatches with the baseline are
    `baseline_mismatch` unless a more specific code applies), or `phase = mid_stream` when a native or foreign tool,
    any tool in a tool-less Claude turn, or a non-allowlisted codex item or agy step type, was observed in the stream
    (`unexpected_tool:<name>` for a tool, `native_item:<type>` for a codex item or agy step type; names and types only,
    never arguments); owner notification. The event and the notification are written once, in the transaction that ends
-   the attempt: `end_turn`, with phase and codes from the `detail` of the `ProviderError`; or, when the daemon died or
-   the attempt was abandoned after `turns.stop_violation` was committed, `abandon_turn`, with `phase = unknown` and the
-   code `unknown`, because neither is stored. That transaction also applies the status change above, which the dead
-   process may not have written (spec 12 §10.1 step 1).
+   the attempt: `end_turn`, from the attempt's `LockdownReport`; or, when the daemon died or the attempt was abandoned
+   after `turns.stop_violation` was committed, `abandon_turn`, with `phase = unknown` and the code `unknown`, because
+   neither is stored. That transaction also applies the status change above, which the dead
+   process may not have written (spec 12 §10.1 step 1). A call without a `turns` row (reviewer, summarizer, canary) has
+   no such transaction: when it returned, its caller writes `provider.aux_lockdown_violation` from the report, and the
+   notification; the status change is the same.
 4. The router fails over (§12.3). The provider stays out of routing until a self-test passes (§4.10).
 
 A `LockdownViolation` outranks every other end of the attempt (§4.7). Spec 12 §4.4 ranks it first too, above pending
@@ -907,7 +916,7 @@ vendor's terminal event; if the model keeps going, the harness interrupts with `
 §3.3) carries exactly these columns, with these semantics. `ProviderProfileRow` maps them one to one (same names,
 `Option` for NULL columns). The list is the union of this spec's columns and those spec 13 adds (`profile_dir`,
 `credential_handle`, `config_snapshot`, `config_digest`, `cli_version`, `binary_sha256`, `login_status`,
-`login_detail`, `context_window_tokens`, `last_selftest_*`), so both specs show one column set. There is no
+`login_detail`, `context_window_tokens`, `last_selftest_*`, `last_failed_canary_report`), so both specs show one column set. There is no
 `transport` column: CLI versus API is derived from `kind`.
 
 | column | type | meaning |
@@ -925,7 +934,7 @@ vendor's terminal event; if the model keeps going, the harness interrupts with `
 | `certified_version` | text NULL | last version whose self-test passed (`daromadar doctor` reads this, spec 10) |
 | `certified_binary_sha256` | bytea NULL, 32 bytes | SHA-256 of that binary |
 | `certified_at_ms` | bigint NULL | NULL ⇔ `certified_version` NULL |
-| `init_baseline` | jsonb NULL | certified init snapshot (claude/agy; agy also the `call_mcp_tool` server-name argument key, §7.3) or certified feature list plus per-model catalog record `models[]` and `codex_home_entries` (codex, §6.1, §6.5), plus `confirmed_flags` (§5.1) |
+| `init_baseline` | jsonb NULL | certified init snapshot (claude/agy; claude's `apiKeySource` per auth mode, §4.10; agy also the `call_mcp_tool` server-name argument key, §7.3) or certified feature list plus per-model catalog record `models[]` and `codex_home_entries` (codex, §6.1, §6.5), plus `confirmed_flags` (§5.1) |
 | `login_status` | text NOT NULL CHECK in (`logged_in`, `logged_out`, `keyring_locked`, `api_key`, `unknown`) | `LoginStatus` variant (§14.4), snake_case |
 | `login_detail` | jsonb NOT NULL DEFAULT `{}` | `method`, `expires_at_ms` from `LoginStatus`; never credentials |
 | `terms_ack_at_ms` | bigint NULL | §14.4 |
@@ -934,32 +943,93 @@ vendor's terminal event; if the model keeps going, the harness interrupts with `
 | `context_window_tokens` | bigint NULL, > 0 | owner override of the context window used by spec 12 §11.4 |
 | `last_selftest_at_ms` | bigint NULL | last `self_test` of either kind |
 | `last_selftest_ok` | boolean NULL | NULL ⇔ `last_selftest_at_ms` NULL |
-| `last_selftest_report` | jsonb NULL | `SelfTestReport` (codes only, no stream content), including `self_test_id` (string, the id returned by `ProviderService::self_test`; spec 09 `ProviderView.last_self_test.self_test_id` reads it and the CLI matches on it) |
+| `last_selftest_report` | jsonb NULL | `SelfTestReport` (codes, and the names in `differences[]`; no other stream content), including `self_test_id` (string, the id returned by `ProviderService::self_test`; spec 09 `ProviderView.last_self_test.self_test_id` reads it and the CLI matches on it) |
+| `last_failed_canary_report` | jsonb NULL | `SelfTestReport` of the last failed canary; set only by a failed canary, cleared only by a passed one (with the certification). A `Static` run leaves it alone |
 | `updated_at_ms` | bigint NOT NULL | |
 
 `self_test(Static)`: version + SHA-256; profile directory layout; login status (§14); provider-specific static checks
 (codex: `CODEX_HOME` entry check §6.1, `features list`, unknown-key check and per-model catalog record, §6.5).
 `SelfTestReport` carries `self_test_id` (above), `mode`, `passed` and `failures[]` codes (e.g. `config_drift`,
-`code_mode_active`); the column set of the table is unchanged. `self_test(Canary)`: one turn with the full lockdown recipe, the daromadar MCP endpoint
-bound to a canary token whose tool calls are refused with a fixed text, prompt `"Reply with the single word OK. Do
-not call any tool."`; passes if the gate passes, the turn ends successfully, no native tool event occurs and usage
-parses. The canary turn also has its own `AttemptGate` (§4.6a). Its tool calls are refused with the fixed text in
-every state. After a Claude update that §4.3 noticed it is the first turn of the new version, so a built-in tool that
-the update brought back shows up with the canary prompt and not with the owner's. A canary turn costs a small
-amount of subscription quota and is skipped for providers whose status is `exhausted`.
+`code_mode_active`), `lockdown: Option<LockdownReport>`, `at_ms`, `auth_mode`, `version` and `binary_sha256` (the
+resolved pair that was tested, absent for `api:*`; the SHA-256 as lowercase hex) and `differences[]`: `{ field, change,
+name }` with `field` = `skills | agents | slash_commands | api_key_source` and `change` = `added | removed`, each
+difference of the candidate from `previous` (for `api_key_source`, `name` = `<auth_mode>:<value>`), sorted, without
+duplicates; empty for `Static`.
+A run writes one report, at its end. In a run with both phases (spec 09 `canary: true`) the `Static` phase writes none of
+its own: if it fails, the run ends without a canary and its report has `mode = static`; otherwise the canary's report is
+the run's. So a run never replaces the report that its own `--accept-changes` needs.
+When a requested run's canary is skipped after a passed `Static` phase, the run still writes `last_selftest_report` with
+its `self_test_id`, `mode = static`, `passed = false` and the code `canary_skipped:<reason>` (`exhausted` or
+`mcp_unavailable`), so a caller that waits for the id gets its answer. This is not a failed canary: it leaves
+`last_failed_canary_report` and the provider status alone, sends no notification, and a due canary stays due.
+`self_test(Canary)`: one turn with the full lockdown recipe, the daromadar MCP endpoint with a canary bearer, prompt
+`"Reply with the single word OK. Do not call any tool."`; passes if the gate passes with the certification expectation
+below, the turn ends successfully, no native tool event occurs and usage parses. The canary turn also has its own
+`AttemptGate` (§4.6a). Its endpoint comes from the harness's injected `Arc<dyn CanaryTokens>`
+(`daromadar_types::dispatch`, spec 16 §4.2a): `open(provider, deadline + token grace)` gives the fields of
+`ToolExposure::Mcp` (`catalog_digest` all zero: the session is never resumed), the MCP server answers every tool call
+with spec 16 §6.6's fixed self-test text in every gate state, and the guard is dropped after the process is reaped.
+`CanaryUnavailable` skips the test with `mcp_unavailable`: nothing is spawned and no canary report is written, so a
+canary that is due stays due (below). A `tools/call` of a daromadar tool is
+refused and does not fail the test. After a Claude update that §4.3 noticed it is the first turn of the new version, so
+a built-in tool that the update brought back shows up with the canary prompt and not with the owner's. A canary turn
+costs a small amount of subscription quota and is skipped for providers whose status is `exhausted`.
 
-Triggers: first enrollment (`providers login`), version or SHA-256 change, a lockdown violation, and
-`daromadar providers self-test <name>`. The status row is the durable schedule after a violation: a canary is due
-while the `provider` row is `uncertified` with `last_error_class = lockdown_violation`, unless `last_selftest_report`
-has `mode = canary` and `last_selftest_at_ms` is not earlier than the row's `observed_at_ms` (a canary writes both with
-the same time when it fails). A `Static` run does not end it, and a canary that was skipped or cut off writes nothing.
-A `Static` run after a failed canary replaces its report and so makes one more canary due. Other events keep the two
-status columns (§10.3). This is checked after each violation, at boot after the startup reconciler (spec 12 §10.3) and
-every `providers.version_check_interval`, so a crash loses no canary. Policy `on_version_change = "self_test" | "disable"`
+**Certification expectation.** A canary checks init against the candidate and not against what is certified, because a
+new version can never equal `certified_version`. The gate takes a `GateExpectation`: `Certified(&InitBaseline)` in every
+turn and reviewer call (§5.5, §7.5 as written), `Candidate { version, binary_sha256, previous: Option<&InitBaseline>,
+strict: bool }` in a canary, where `strict` says that (version, SHA-256) equals the certified pair or that the provider
+is `uncertified` with `last_error_class = lockdown_violation`, whatever the binary, and
+
+| check | rule for a candidate |
+|---|---|
+| version, binary | the reported version equals the one that §4.3 resolved from the binary just before the spawn; its SHA-256 is resolved again after the turn and must be equal, else `binary_changed` |
+| tools, mcp_servers, cwd (claude) | as in §5.5: the permitted inventory is fixed and needs no baseline |
+| plugins (claude), `permissionMode` / `permission_mode` | equal to `previous`; without one (first enrollment) recorded (agy: `request-review`) |
+| `apiKeySource` (claude) | equal to the value of `previous` for the configured auth mode (`none` instead: `AuthRequired`, §5.5). A mode without a value (first enrollment, or the owner changed `auth_mode`) has it recorded, the other modes keep theirs, and it is listed in the report and the notification |
+| skills, agents, slash_commands (claude) | with `strict`: equal to `previous` when there is one, so neither a canary nor a vendor update accepts what a turn just refused; a difference is listed in the failed report and its notification. Otherwise recorded, and every difference from `previous` is listed in the report and in the notification of `provider.version_certified`. In both cases a field with a wrong type, or absent although `previous` has it, fails |
+| `init.tools` (agy) | ⊆ `previous.tools`, or without one ⊆ the names of the P-AG-03 fixture, plus `mcp_daromadar_*`; a new name fails as `unexpected_tool:<name>` |
+
+**Owner certification.** After a violation the owner may accept what a changed binary brings:
+`providers self-test <name> --accept-changes` runs a canary in which the skills, agents and slash commands row is
+recorded instead of compared, if
+(version, SHA-256) differs from the certified pair and `last_failed_canary_report` is of this same pair and its
+`differences[]` hold every difference in these three fields now seen. Otherwise the flag changes nothing. Every other row
+stays as it is, and `provider.version_certified` says `owner_accepted` and names the differences and the owner.
+
+`none` can be recorded as a mode's `apiKeySource`, because it may be what a subscription login reports (P-CL-03
+settles that); a logged-out profile cannot pass, because the canary turn must end successfully. A claude provider whose
+baseline has no value for the configured auth mode is not certified for it: §12.2 skips it as `Uncertified`, and no turn
+runs, until a canary passed.
+
+A failed row that §5.5 rule 2 calls affirmative is a `LockdownViolation` as ever; the other rows of that rule fail the
+test with their class. Only after the whole canary passed does one transaction store `certified_version`,
+`certified_binary_sha256`, `init_baseline` and the state change out of `uncertified`; until then every turn still meets
+the old certification, so nothing routes to the new version.
+
+Triggers: first enrollment (`providers login`), an `auth_mode` change, version or SHA-256 change, a lockdown violation,
+and `daromadar providers self-test <name>`. All but the last are read from stored state, so a crash loses none. A canary
+is **due** for an enabled CLI provider while one of these holds:
+(a) the certified pair is absent or differs from the resolved (version, SHA-256) (§4.3);
+(b) `claude`: the baseline has no `apiKeySource` for the configured auth mode;
+(c) its `provider` row is `uncertified` with `last_error_class = lockdown_violation`;
+unless it was answered: `last_failed_canary_report` has the resolved pair and the configured `auth_mode`, and, for (c),
+its `at_ms` is not earlier than the row's `observed_at_ms` (a canary writes both with the same time when it fails). A report whose
+failure is `auth_required` or `keyring_locked` answers nothing: the login ended the test, so the canary is due again and
+waits for a login like any due canary. With `on_version_change = "disable"` nothing is due while the certified pair is
+present and differs from the resolved pair, whichever of (a) to (c) holds: only the owner's self-test certifies the new
+pair. An absent pair (first enrollment) stays due. A `Static` run answers nothing, and an automatic canary that was
+skipped, or any that was cut off, writes nothing. A due canary starts only when §12.2 would not skip the provider for its terms, its
+login or a sealed vault; until then it stays due. Other events keep the two status columns (§10.3). Due-ness is checked,
+after the binary was resolved (at boot also after the login status was read, §14), at boot after the startup reconciler (spec 12 §10.3), once the MCP listener serves (spec
+16 §2.4), every `providers.version_check_interval`, and at once after a violation, a login or an `auth_mode` change.
+Policy `on_version_change = "self_test" | "disable"`
 (routing.toml, default `self_test`): every self-test is audited as `provider.self_test` (`kind` = `static|canary`,
 `passed:bool`, `version`, `binary_sha256`, `failures[]` codes; spec 08 §4.6); on pass the new version becomes certified,
 which is audited as `provider.version_certified` in the same transaction as the `certified_*` / `init_baseline` update
-(notification); on fail the provider stays `uncertified`. A detected version or SHA-256 change is audited as
+(notification `provider_certified`, severity `warning` when `differences[]` is not empty, else `info`); on fail the
+provider stays `uncertified` (notification `provider_lockdown_failed` for a violation, else `provider_degraded`; the text
+lists `differences[]`). A detected version or SHA-256 change is audited as
 spec 08's `provider.version_changed` (`old_version?`, `new_version`, `binary_sha256`). For claude and agy the gate in
 every turn compares `init` against `init_baseline`, so a passed canary is required before the new baseline is
 stored.
@@ -1666,20 +1736,21 @@ for i in 1..=max_model_requests:
     if HTTP 3xx (never followed, spec 06 §7.4) → end = ProviderError{ProtocolError}, detail "unexpected redirect"
     if no tool calls → end = Completed, final_text = text; break
     append assistant turn to messages: one assistant message holding, in received order, the response's text and
-        every tool call with its vendor id, name and raw arguments (Anthropic: content blocks `text` +
-        `tool_use{id,name,input}` exactly as streamed; OpenAI-compatible: `{role:"assistant", content: text|null,
-        tool_calls:[{id, type:"function", function:{name, arguments:<raw string>}}]}`)
-    record InputItem::AssistantText, then one InputItem::ToolCall per call, into receipt.transcript_items
+        every tool call with msg_id(i, k, call) (below), name and raw arguments (Anthropic: content blocks `text` +
+        `tool_use{id,name,input}` exactly as streamed but for an unusable id; OpenAI-compatible: `{role:"assistant",
+        content: text|null, tool_calls:[{id, type:"function", function:{name, arguments:<raw string>}}]}`)
+    record InputItem::AssistantText, then one InputItem::ToolCall{call_id: msg_id(i, k, call), ..} per call, into
+        receipt.transcript_items
     results = []
     // ToolExposure::InProcess { dispatcher, binding, .. }
-    for call in tool_calls (in model order, sequentially):
+    for (k, call) in tool_calls (in model order, sequentially; k from 1):
         if call.args is not valid JSON → r = is_error result "arguments were not valid JSON"; no dispatch
         elif call.args is not a JSON object → r = is_error result "arguments must be a JSON object"; no dispatch
         else r = dispatcher.dispatch(DispatchRequest{binding: binding.clone(), tool: call.name,
-                                arguments: call.args, vendor_call_id: Some(call.id),
+                                arguments: call.args, vendor_call_id: Some(scoped_id(i, k, call)),  // below
                                 origin: CallOrigin::Api, progress: None, cancel: turn_cancel.child()})
-        results.push((call.id, r))                        // r.text, r.images, r.is_error
-        record InputItem::ToolResult{call_id: call.id, ..} into receipt.transcript_items
+        results.push((msg_id(i, k, call), r))             // r.text, r.images, r.is_error
+        record InputItem::ToolResult{call_id: msg_id(i, k, call), ..} into receipt.transcript_items
         match (r.turn_effect, r.status):
             (Some(PausedForApproval{..}), _) | (_, PendingApproval) → end = StoppedByTool{PendingApproval}
             (Some(AskedUser{..}), _) | (_, QuestionSent)            → end = StoppedByTool{AskedUser}
@@ -1694,10 +1765,27 @@ for i in 1..=max_model_requests:
 if loop exhausted → end = ProviderError{InvalidRequest} with detail "max_model_requests reached"
 ```
 
-Every call id in an assistant turn gets exactly one result, and no message may come between an assistant turn and
+Every call in an assistant turn gets exactly one result, and no message may come between an assistant turn and
 its results. A call whose arguments were not valid JSON or not an object still appears in the assistant turn, with
-its id, and still gets an `is_error` result. The loop records `InputItem::AssistantText` / `ToolCall` / `ToolResult`
+its `msg_id`, and still gets an `is_error` result. Two calls of one response with one id keep both results, in order.
+The loop records `InputItem::AssistantText` / `ToolCall` / `ToolResult`
 in the same order in `TurnReceipt.transcript_items`, so a later Replay renders the same messages (§8.1a).
+
+Call ids. An id names a call only within the response that holds it: an OpenAI-compatible backend may use the same ids
+(`call_0`) again in its next response. So the id that the dispatcher dedupes by carries the model request. `i` and `k`
+are the loop's counters, both from 1:
+
+| `call.id` in the response | `vendor_call_id` (`scoped_id`) | id in the messages and `transcript_items` (`msg_id`) |
+|---|---|---|
+| 1..=128 bytes of printable ASCII (`0x21..=0x7E`) | `r{i}:{id}` | `id`, unchanged |
+| absent, empty, longer, or with another byte | `r{i}#{k}` | `r{i}-{k}`, or the first unused of `r{i}-{k}-2`, `r{i}-{k}-3`, … |
+
+A replacement `msg_id` is chosen when the whole response was read, and it is never an id that a call of that response
+carries. The separators of `scoped_id` differ, so its two forms never collide, and both fit spec 13's column. A repeated HTTP request (5xx or
+`StreamAborted` above) keeps its `i`: no call of the failed response was dispatched. The same id twice in one response
+is a duplicate delivery (spec 12 §6.2): one execution for equal tool and arguments, else `ERROR conflict`. In two
+responses it is two calls, each with its own row and policy evaluation. The loop reads each response once and never
+delivers a call again by itself, so nothing is lost by the narrower scope (spec 14 INV-09).
 
 Cancellation: each `http.send` and each read from its body stream is raced against `turn_cancel` and the turn
 deadline. The attempt's gate starts `Open` for API providers (§4.6a); closed before the first request → no request
@@ -1729,7 +1817,8 @@ on the first request → `Err(ProviderError{VaultSealed})` (the run waits `waiti
 - The `ToolResult` items that follow are grouped per §8.1: Anthropic → one user message with one `tool_result` block
   per call, in the order of the preceding `tool_use` blocks; OpenAI-compatible → one `{role:"tool", tool_call_id,
   content}` message per call, in the order of the preceding `tool_calls`.
-- A `ToolResult` without a matching earlier `ToolCall`, or a `ToolCall` without a result, makes `render()` fail →
+- Calls and results are matched within one assistant message and its results only, by id, equal ids by their order.
+  A `ToolResult` without a matching `ToolCall` there, or a `ToolCall` without a result, makes `render()` fail →
   `end = ProviderError{ProtocolError}` before any request is sent.
 
 Rendering is a pure function; the same items always give byte-identical request bodies.
@@ -1949,8 +2038,9 @@ moment when none of those rows still blocks it.
 Only a passed self-test ends `Uncertified`, for a CLI provider a passed canary; no login or auth event does. While the
 `provider` row is `uncertified` with `last_error_class = lockdown_violation`, every event except another lockdown
 violation or a finished canary leaves its `last_error_class` and `observed_at_ms` unchanged (auth failures, `ConfigDrift`,
-`VersionUncertified`, a `Static` run and config off/on included), so the canary stays due (§4.10). `apply` and
-`MemProviderStateStore` both do this. The login state of a provider is
+`VersionUncertified`, a `Static` run and config off/on included), so the canary stays due (§4.10). A canary that
+fails without a violation leaves `last_error_class`, so the next one is still strict; one that fails with `AuthRequired`
+or `KeyringLocked` leaves both. `apply` and `MemProviderStateStore` both do this. The login state of a provider is
 `provider_profiles.login_status` (§4.10), whatever its row says: an auth failure of a CLI provider also sets it to
 `logged_out` (`keyring_locked` for `KeyringLocked`), and a login or a status refresh (§14.4; one also follows a turn
 that ends well while the field says otherwise) sets what the vendor reports. §12.2
@@ -2182,6 +2272,7 @@ for p in chain:
     model = role.models[p] or cfg[p].models.default
     st = effective_state(p, req.now_ms)                       // §10.1, lazy expiry of Exhausted and Backoff
     skip Uncertified         if st == Uncertified
+                                or (cfg[p].kind is claude_cli and no baseline apiKeySource for its auth_mode)   (§4.10)
                                 or (cfg[p].kind is CLI and (profile.certified_version is None
                                     or profile.certified_version != profile.cli_version
                                     or profile.certified_binary_sha256 != profile.binary_sha256))
@@ -2223,7 +2314,7 @@ Ties do not exist (chain order). A busy provider (all slots taken, or its profil
 | `ProviderError{AuthRequired, KeyringLocked}` | auth failure | re-route; notify owner to log in |
 | `ProviderError{LockdownViolation, ConfigDrift, VersionUncertified}` | gate/self-test fail | re-route; self-test scheduled (a `LockdownViolation` outranks pending approvals of the attempt, spec 12 §4.4) |
 | `ProviderError{SessionUnavailable}` | none | retry same provider once with `Replay`, also with `init_gate = NotReached` (the only retry allowed then), then as transient |
-| `ProviderError{ContextOverflow}` | none | runtime compacts its transcript (spec 12), retry same provider with `Replay` once (with `prompt_sent` and `init_gate = NotReached`: not the same provider, re-route at once), then re-route |
+| `ProviderError{ContextOverflow}` | none | runtime compacts its transcript (spec 12 §11.6) and retries the same provider with `Replay` once per row of failed turns, if there is a turn to summarise (with `prompt_sent` and `init_gate = NotReached`: not the same provider, re-route at once); else re-route |
 | `ProviderError{Refusal}`, or `refusal_seen` with any end (§5.6) | none (a violation: its own row) | no failover; no further turn, the run fails as `Refused` (spec 12 §4.4, §13), also with pending approvals or a question. Includes a turn in which the vendor switched to a fallback model after a refusal |
 | `ProviderError{InvalidRequest}` | none | no failover; the run fails, unless the attempt has pending approvals or a question, which still pause it (spec 12 §4.4) |
 | `ProviderError{Busy}` | none | re-route with the provider excluded |
@@ -2261,7 +2352,8 @@ pub struct ReviewRequest { pub subject: ReviewSubject /* Plan | ApprovalIntent *
 pub struct ReviewerSlot { pub provider: ProviderId, pub turn_id: TurnId }
 pub struct ReviewVerdict { pub reviewer: ProviderId, pub verdict: ReviewDecision /* Approve | Reject | Abstain */,
                            pub confidence: Option<f64>, pub concerns: Vec<String>, pub summary: String,
-                           pub usage: Usage, pub error: Option<ProviderErrorClass> }
+                           pub usage: Usage, pub error: Option<ProviderErrorClass>,
+                           pub lockdown: Option<LockdownReport> }
 pub async fn review(router: &Router, harnesses: &Harnesses, req: ReviewRequest, sink: &dyn ProviderEventSink)
     -> Vec<ReviewVerdict>;
 ```
@@ -2295,7 +2387,8 @@ pub async fn review(router: &Router, harnesses: &Harnesses, req: ReviewRequest, 
   `structured_output` capability.
 - Output that does not validate on any path → `Abstain` with `error = ProtocolError`.
 - A reviewer turn that ends `ProviderError{Refusal}`, also by a vendor refusal fallback (§5.6), → `Abstain` with
-  `error = Refusal`; a fallback model's verdict is never counted. A `LockdownViolation` → `Abstain` with that class.
+  `error = Refusal`; a fallback model's verdict is never counted. A `LockdownViolation` → `Abstain` with that class
+  and its `LockdownReport`, which the runtime audits by `slot.turn_id` (spec 12 §9.5).
 - `timeout` (routing.toml `[tribunal]`, default `"120s"`) is the deadline of each reviewer turn; a reviewer that
   misses it is interrupted (`Graceful`) and returns `Abstain` with `error = Timeout`. `reviewers` and `quorum` live
   in the same table (the runtime reads them and passes the slots, above); spec 12's daromadar.toml keeps only
@@ -2538,13 +2631,14 @@ only these:
 |---|---|---|
 | `turn.started`, `turn.finished` | written by the runtime from the request and the receipt (spec 12) | §4.2 |
 | `provider.lockdown_violation` | init evidence fails, comes twice with different content, or model output comes before it (§5.5 rule 1) (`phase = init_gate`, §5.5, §7.5) or a native, foreign or non-allowlisted tool/item/step is observed in the stream (`phase = mid_stream`, §4.6, §6.5, §7.5), or recovery finds `turns.stop_violation` on an attempt it abandons (`phase = unknown`, §4.6) | §4.2 |
+| `provider.aux_lockdown_violation` | the same (`init_gate` or `mid_stream`) for a call without a `turns` row (reviewer, summarizer, canary), from its `LockdownReport` (§4.6) | §4.2 |
 | `provider.failover` | the router picks a different provider for the same turn (§12.3): `run_id`, `turn_no`, `from_provider`, `to_provider`, `reason` | §4.2 |
 | `session.resume_failed` | written by the runtime when a `Resume` turn ends `ProviderError{SessionUnavailable}` (§4.11, spec 12 §13) | §4.2 |
 | `provider.status_changed` | every §10.3 transition; `from`/`to` are §10.1 state strings | §4.6; `to` values follow §10.1 |
 | `provider.login_changed` | login state or `auth_mode` changes (§14); `auth_mode` values per §4.10 | §4.6 |
 | `provider.version_changed` | version or SHA-256 change detected (§4.3) | §4.6 |
 | `provider.self_test` | every self-test (§4.10): `kind` (`static\|canary`), `passed:bool`, `version`, `binary_sha256`, `failures[]` | §4.6 |
-| `provider.version_certified` | a passed self-test certifies a version and stores `init_baseline` (§4.10) | §4.6 |
+| `provider.version_certified` | a passed self-test certifies a version and stores `init_baseline` (§4.10): `differences[]`, `owner_accepted`, `actor_id?`, `via` | §4.6 |
 | `provider.terms_acknowledged` | §14.4 step 3 | §4.6 |
 
 Payloads are spec 08's; the parentheses above only name what this crate supplies. Names not used (spec 08 §4.12
@@ -2787,7 +2881,7 @@ tool-less init with a tool or an MCP server.
   process is started (`ScriptedSpawner` records zero spawns), `execute_turn` returns `Err` with detail
   `vault_use_denied:audit_unavailable`, and no spawn without the variable or with another auth mode follows.
 - Quota state machine: every cell of §10.3; `uncertified_survives_auth_failure_and_login` (violation, then an auth
-  failure of another turn, a `ConfigDrift`, a failed and a passed `Static` run, config off and on, then a login: not
+  failure of another turn, a `ConfigDrift`, a failed and a passed `Static` run, a canary that failed with `AuthRequired`, config off and on, then a login: not
   routed until a canary passed, and after each event the canary is still due (while disabled: after config on),
   also with a new store reader; `login_status` follows the auth events);
   lazy expiry of Exhausted and Backoff; a Backoff row read as Available keeps `consecutive_failures`; unknown-reset
@@ -2818,6 +2912,12 @@ tool-less init with a tool or an MCP server.
 - Interrupt ladder: `Graceful` and `Kill` sequences (gate close first) with exact timings on the simulated clock;
   `interrupt` on an unknown turn returns `Ok(false)` and on a queued one `Ok(true)`; idle timeout counts in-flight
   dispatches; pause grace interrupts a model that keeps going.
+- API call ids: `api_call_ids_scoped_to_model_request` (two responses with `call_0`, with other and with equal
+  arguments: `r1:call_0` and `r2:call_0`, two dispatches, each result after its own assistant message; one response with
+  `call_0` twice: one id), `api_call_ids_mapped_when_unusable` (absent, empty, 129 bytes, a NUL and a non-ASCII byte:
+  `r{i}#{k}`, distinct for parallel calls, the same `r{i}-{k}` in the call and its result; an id `#1` from the backend
+  does not collide, and beside an id `r1-1` the replacement is `r1-1-2`), `api_call_ids_stable_over_http_retry`, `replay_renders_reused_ids` (recorded items of both
+  cases render byte-identically to the live messages).
 - API loop (scripted `ToolDispatcher` double): text-only; tool loop with two rounds; every `DispatchRequest` carries
   the `ToolExposure::InProcess` binding, `CallOrigin::Api`, the vendor call id and `progress: None`;
   `turn_effect = PausedForApproval` stops further model requests and remaining calls get PAUSED results;
@@ -2846,6 +2946,28 @@ tool-less init with a tool or an MCP server.
   in the error; `"30m"`/`"1800s"` parse equal, `"30"` and `"30 min"` are errors; codex `max_concurrent_turns = 2`
   and `quota_probe = "app_server"` with `auth = "api_key"` are errors; a `codex_cli` with an empty
   `models.default` is an error; a `ProviderId` outside the spec 13 pattern (`api:Foo`, `api:`) is rejected.
+- Certification: `canary_certifies_new_version` (V1 certified, V2 resolved, clean V2 init: passes, V2 stored; the same
+  init in a turn is `baseline_mismatch` before and passes after), `canary_candidate_expectation` (each row of §4.10's
+  table, with and without a previous baseline; nothing is stored on a failure),
+  `canary_same_version_extra_skill_stays_uncertified` (a skill, agent or slash command appears in the profile: the turn
+  is a violation, and so is the automatic canary; also an absent field and a wrong type, these with a new version too),
+  `canary_after_violation_strict_for_new_binary` (violation on V1, then V2 with the same extra skill, or another: the
+  automatic canary fails and lists it; `--accept-changes` certifies V2 with exactly the listed differences, and not
+  with a further one, without a failed canary of V2, with V1's binary, or for a plugin; the `Static` phase of that run and
+  a static-only run in between change nothing; a combined run whose `Static` phase fails runs no canary),
+  `canary_due_from_stored_state` (each of (a), (b), (c) after a crash, at boot and at the interval; answered only for the
+  same pair and `auth_mode`; logged out or terms not current: stays due and spawns nothing; failed with `AuthRequired` or
+  `KeyringLocked`, then a login with the daemon down: due and started at boot, after a violation still strict;
+  `disable`: nothing due for a changed pair, also with (b) or (c) and after a skill was added; an absent pair is due),
+  `requested_canary_skipped_is_reported` (exhausted, MCP not serving: the returned id, `static`, not passed,
+  `canary_skipped:<reason>`; `last_failed_canary_report` and the status unchanged, a due canary still due),
+  `canary_auth_mode_change` (subscription to `api_key` and `oauth_token` and back: skipped as `Uncertified` until the
+  canary, which records the new value and lists it; the earlier mode keeps its value; within a mode with a value another
+  one fails and `none` is `AuthRequired`; a logged-out profile records nothing),
+  `canary_binary_changed_during_turn`,
+  `canary_endpoint_from_port` (fake `CanaryTokens`: guard dropped after the reap, also on a panic; `CanaryUnavailable`
+  spawns nothing, writes no canary report and leaves the canary due), `lockdown_report_in_receipt_error_verdict_and_self_test` (one report with the first phase and all
+  codes; `None` for every other end; no audit or store call in this crate).
 - Version/certification: version change → `provider.version_changed` + `uncertified` → canary pass →
   `provider.self_test{passed: true}` + `provider.version_certified` → certified; failing canary →
   `provider.self_test{passed: false}` and no `version_certified`; `on_version_change = "disable"`; a login change →
@@ -3125,6 +3247,27 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     closed gate and, but for the last, the same kill, without decertifying a binary that showed nothing wrong. Token
     expiry and shutdown close the gate before the MCP server stops answering (§4.6a).
 61. `Uncertified` survives auth events; only a passed self-test ends it (§10.3).
+62. A canary checks init against the resolved candidate and the permitted inventory (§4.10); compared with the certified
+    version no upgrade could ever be certified. Skills, agents and slash commands of a changed binary become the new
+    baseline and are shown to the owner; with the certified binary, or after a violation, a difference stays a
+    violation.
+    After a violation only the owner accepts it, for another binary (`--accept-changes`). A changed tool list, server,
+    plugin or permission mode is never accepted, nor another key source for an auth mode that has one; a mode without
+    one has it recorded, or a changed `auth_mode` could never be certified.
+63. `LockdownReport` in the receipt, the error, the review verdict and the self-test report: this crate sees only
+    `daromadar-types`, so the caller audits (§4.6; spec 12 D-90).
+64. The canary bearer comes from the `CanaryTokens` port (§4.10, spec 16 §4.2a); a self-test has no run for a turn
+    token. While the MCP listener does not serve, a canary is skipped, not failed, so that a boot check does not use up
+    a due canary.
+65. The `vendor_call_id` of an API call is scoped to its model request, and an unusable id is replaced by its position
+    (§8.1), because OpenAI-compatible backends may reuse ids across responses or send none: an unscoped id would answer
+    a new call from an old row (spec 14 decision 61).
+66. Owner decision (2026-12-01), accepting vendor changes. Question: may the owner command `daromadar providers self-test
+    <id> --accept-changes` (with its API and audit entry) be added, because after a lockdown violation a vendor update
+    with new skills, agents or slash commands would keep the provider switched off for good? Owner's choice: "Add it
+    (Recommended)". Limits as in §4.10: a changed binary only, skills, agents and slash commands only, and only the
+    differences that the last failed canary of that binary listed; tools, servers and plugins are never accepted.
+    Accepted cost: an owner who does not read the list could accept something harmful.
 
 ## Changes from the Gemini draft
 

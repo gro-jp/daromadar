@@ -508,7 +508,8 @@ CREATE TABLE daromadar.provider_profiles (              -- one row per vendor pe
     context_window_tokens   bigint  CHECK (context_window_tokens > 0),          -- spec 12 §11.4
     last_selftest_at_ms     bigint,
     last_selftest_ok        boolean,
-    last_selftest_report    jsonb,
+    last_selftest_report    jsonb,                    -- spec 05 SelfTestReport (version, binary_sha256, differences[], …)
+    last_failed_canary_report jsonb,                  -- SelfTestReport of the last failed canary (spec 05 §4.10)
     updated_at_ms           bigint  NOT NULL,
     CHECK ((provider_id LIKE 'api:%') = (kind IN ('anthropic_messages','openai_chat'))),
     CHECK (provider_id LIKE 'api:%' OR kind = provider_id || '_cli'),
@@ -524,7 +525,8 @@ CREATE TABLE daromadar.provider_profiles (              -- one row per vendor pe
     CHECK ((certified_version IS NULL) = (certified_at_ms IS NULL)),
     CHECK ((terms_ack_at_ms IS NULL) = (terms_digest IS NULL)),
     CHECK ((terms_ack_at_ms IS NULL) = (terms_quote_set_version IS NULL)),
-    CHECK ((last_selftest_at_ms IS NULL) = (last_selftest_ok IS NULL))
+    CHECK ((last_selftest_at_ms IS NULL) = (last_selftest_ok IS NULL)),
+    CHECK (last_failed_canary_report IS NULL OR last_selftest_at_ms IS NOT NULL)
 );
 
 CREATE TABLE daromadar.provider_status (                -- one row per (provider, quota window) (spec 05 §10.1)
@@ -591,7 +593,8 @@ columns are this spec's: `profile_dir` (the dedicated profile directory, brief �
 handle for `oauth_token` and for `api_key` on `agy_cli` and the API kinds; NULL for `api_key` on `claude_cli` /
 `codex_cli`, whose vendor login stores the key, spec 05 §4.10), `config_snapshot` / `config_digest`, the observed `cli_version` /
 `binary_sha256` of `binary_path` (compared with the certified pair to detect a version change, spec 05 §4.10),
-`login_status` / `login_detail`, `context_window_tokens` (spec 12 §11.4) and the `last_selftest_*` columns. The
+`login_status` / `login_detail`, `context_window_tokens` (spec 12 §11.4), the `last_selftest_*` columns and `last_failed_canary_report`, which only a failed canary sets and only
+a passed one clears. The
 transport is derived from `kind` (`*_cli` = CLI subprocess, `anthropic_messages` / `openai_chat` = in-process API);
 there is no separate `transport` column. The terms acknowledgement (spec 05 §14.4 step 3) writes `terms_ack_at_ms`,
 `terms_digest` and `terms_quote_set_version` together in `save_profile`'s transaction, with its audit event.
@@ -939,7 +942,8 @@ CREATE TRIGGER messages_guard BEFORE UPDATE ON daromadar.messages FOR EACH ROW E
 
 The `messages.kind` list is spec 12 §12's, which owns its meaning; a new kind is a new migration. Tool calls and
 results are not copied into `messages`; renderers join `tool_calls` and `artifacts` by id (spec 12 §12). A `turn_input`
-row is built once per `(run, turn_no)` and reused by every attempt of that turn; a `summary` row is unique per covered
+row is built once per `(run, turn_no)`, holds receipts as call ids (spec 12 §11.5) and is reused by every attempt of
+that turn; a `summary` row is unique per covered
 turn range, so a re-run compaction step stores it once. `artifact_id` is cleared by the column-list `SET NULL`.
 Redaction (`redact_message`, `redact_matches`) replaces `content`, sets `redacted_at_ms` / `redaction_reason` to the
 latest redaction and increments `redaction_no`; it can be repeated, and `content_digest` (of the original content)
@@ -959,7 +963,7 @@ CREATE TABLE daromadar.tool_calls (
     attempt                integer NOT NULL CHECK (attempt >= 1),
     call_seq               integer NOT NULL CHECK (call_seq >= 1),
     change_seq             bigint  NOT NULL CHECK (change_seq >= 1),   -- row version from runs.last_change_seq (§9.5)
-    vendor_call_id         text    CHECK (length(vendor_call_id) BETWEEN 1 AND 200),   -- api:* and claude (spec 16 §7.4 step 5); NULL when the client sends none (B14)
+    vendor_call_id         text    CHECK (length(vendor_call_id) BETWEEN 1 AND 200),   -- api:* (scoped to the model request, spec 05 §8.1) and claude (spec 16 §7.4 step 5); NULL when the client sends none (B14)
     origin                 text    NOT NULL CHECK (origin IN ('mcp','api_provider')),
     tool_name              text    NOT NULL CHECK (tool_name ~ '^[a-z][a-z0-9_]{0,63}$'),
     tool_class             text    NOT NULL CHECK (tool_class IN ('read','idempotent_write','effect')),
@@ -1086,8 +1090,16 @@ BEGIN
         RAISE EXCEPTION 'tool_calls: redacted_at_ms changes only with redaction_no + 1' USING ERRCODE = 'check_violation';
     END IF;
     IF OLD.receipt_turn_no IS NOT NULL AND NEW.receipt_turn_no IS DISTINCT FROM OLD.receipt_turn_no
-       AND NOT (NEW.receipt_turn_no IS NULL AND NEW.owner_annotated_at_ms IS DISTINCT FROM OLD.owner_annotated_at_ms) THEN
-        RAISE EXCEPTION 'tool_calls: a delivered receipt is owed again only by a new owner annotation' USING ERRCODE = 'check_violation';
+       AND NOT (NEW.receipt_turn_no IS NULL AND (
+            NEW.owner_annotated_at_ms IS DISTINCT FROM OLD.owner_annotated_at_ms
+            OR EXISTS (SELECT 1 FROM daromadar.turns t       -- end_turn / abandon_turn update the turn first
+                       WHERE t.run_id = OLD.run_id AND t.turn_no = OLD.receipt_turn_no
+                         AND NOT EXISTS (SELECT 1 FROM daromadar.turns l   -- the last attempt decides
+                                         WHERE l.run_id = t.run_id AND l.turn_no = t.turn_no AND l.attempt > t.attempt)
+                         AND ((t.state = 'finished'
+                               AND t.outcome IN ('quota_exhausted','provider_error','interrupted','not_started'))
+                              OR (t.state = 'abandoned' AND (t.stop_violation OR t.stop_refusal)))))) THEN
+        RAISE EXCEPTION 'tool_calls: a reported receipt is owed again only by a new owner annotation or the failed end of the reporting turn' USING ERRCODE = 'check_violation';
     END IF;
     IF NEW.change_seq <= OLD.change_seq          -- referential SET NULL of approval_id / result_artifact_id is exempt
        AND (to_jsonb(NEW) - 'approval_id' - 'result_artifact_id') IS DISTINCT FROM
@@ -1500,7 +1512,7 @@ CREATE TABLE daromadar.notifications (
                                      'run_failed','run_cancelled','run_waiting_quota','run_waiting_unseal',
                                      'call_indeterminate','schedule_tick_skipped','breaker_open',
                                      'provider_lockdown_failed','provider_auth_required',
-                                     'provider_degraded','memory_review','audit_alert')),
+                                     'provider_degraded','provider_certified','memory_review','audit_alert')),
     severity               text    NOT NULL CHECK (severity IN ('info','warning','action_required')),
     trust                  text    NOT NULL CHECK (trust IN ('owner','daemon','untrusted')),   -- INV-12 label
     source_taint           integer NOT NULL DEFAULT 0 CHECK (source_taint BETWEEN 0 AND 65535),  -- run taint at creation
@@ -1585,10 +1597,11 @@ CREATE TRIGGER notifications_guard BEFORE UPDATE ON daromadar.notifications
 
 Questions. An `ask_user` question is one `notifications` row (`kind = 'question'`, `source_call_id` = the `ask_user`
 call) plus one transcript row (`messages.kind = 'question'`, `call_id` = the same call), written together by
-`record_question` (§12), which ends the call as `done` in the same transaction. The question id is the `notification_id`
-(`TurnOutcome::AskedUser { question_id: NotificationId }`); the answer resolves the zaamin promise
-`answer:<notification_id>`. The answer text is a `messages` row (`kind = 'answer'`, `call_id` = the `ask_user` call)
-whose `seq` is stored in `response_message_seq`.
+`record_question` (§12), which ends the call as `done` in the same transaction. A turn has at most one question, decided
+under the run lock (spec 12 §8.1); a call that `exec:{id}` admitted records it without a write to its ended `turns` row.
+The question id is the `notification_id` (`TurnOutcome::AskedUser { question_id: NotificationId }`); the answer resolves
+the zaamin promise `answer:<notification_id>`. The answer text is a `messages` row (`kind = 'answer'`, `call_id` = the
+`ask_user` call) whose `seq` is stored in `response_message_seq`.
 
 Trust label (spec 14 INV-12). `notify_user` and `ask_user` notifications from a run with non-zero taint are stored
 with `trust = 'untrusted'` and `source_taint = runs.taint` at creation, read inside the creating transaction under the
@@ -2237,7 +2250,7 @@ policy evaluation (spec 12 §7.4 step 2).
 | approved | pending_approval | any | `exec:{id}`: re-check `NeedsNewApproval` → `reapprove_call` (new approval row, new `approval_id`, one transaction) | new `approval_id`; the earlier approval row stays `approved` |
 | approved | cancelled | any | `request_cancel` before `exec:{id}`; `set_run_status` to failed | |
 | executing | done | any | dispatcher or `exec:{id}`; for `ask_user` `record_question` | result, taint, `receipt` |
-| executing | failed | any | handler error; dispatcher, in-turn call whose handler was never started because the attempt's gate was closed at the last check (`interrupted` for every class: a proven non-start, spec 12 §6.2); recovery (`abandon_turn`, or `repair_orphan_executing` for a terminal run or an ended attempt) for idempotent_write (`interrupted_idempotent`) and read (`interrupted`) | `fail_kind`; `receipt` |
+| executing | failed | any | handler error; dispatcher, in-turn call whose handler was never started because the attempt's gate was closed at the last check (`interrupted` for every class: a proven non-start, spec 12 §6.2); dispatcher or `exec:{id}`, `ask_user` whose `record_question` returned `TurnHasQuestion` (`interrupted`, result PAUSED, receipt owed, spec 12 §8.1); recovery (`abandon_turn`, or `repair_orphan_executing` for a terminal run or an ended attempt) for idempotent_write (`interrupted_idempotent`) and read (`interrupted`) | `fail_kind`; `receipt` |
 | executing | indeterminate | effect only | recovery found the marker without a result (`abandon_turn`; `exec_unknown` on replay; `repair_orphan_executing` when the run became terminal, or the attempt of an in-turn call ended, and the call has no `InflightCalls` entry in this process, spec 12 §10.3, e.g. a crash or dropped handler future after cancel, before the handler's result was stored; a handler still running after cancel keeps its row and ends `done` / `failed`); never retried | `call_indeterminate` notification |
 
 Not allowed: `requested → cancelled` (run cancel denies instead), `allowed → cancelled` (an abandoned or
@@ -2576,8 +2589,9 @@ reconciler" pattern.
 - `schedule_id` set: `taint |= schedule.taint_at_create`, `trusted_origins ∪= schedule.trusted_origins_at_create`;
 - `tainted_at_ms = created_at_ms` when the resulting taint is non-zero.
 `create_schedule` stores `taint_at_create = runs.taint` and `trusted_origins_at_create = runs.trusted_origins` of the
-creating run, read under its run lock. A console-created schedule stores 0 and `{}`. `workspace_origins` is not
-inherited by derived runs.
+creating run, read under its run lock. A result that the parent commits after this transaction is covered by
+`add_run_taint` before the child's prompt (spec 12 §3.3). A console-created schedule stores 0 and `{}`.
+`workspace_origins` is not inherited by derived runs.
 
 ### 10.4 Status
 
@@ -2796,8 +2810,12 @@ pub trait TurnStore: Send + Sync {
     /// `prompt_sent = false`, and no other attempt of the same (run_id,
     /// turn_no) is already counted, i.e. no other `finished` attempt with outcome <> 'not_started', checked under the
     /// run lock; abandoned attempts never count, so each turn_no counts exactly once, when its final attempt ends, spec
-    /// 12 §4.1 `turn_count`); calls of the attempt owe receipts per spec 12 §11.5 (d), i.e. when `outcome` or
-    /// `end_kind` is `quota_exhausted`, `provider_error` or `interrupted`; outbox `llm_turns` snapshot. An attempt
+    /// 12 §4.1 `turn_count`); calls of the turn (every attempt) owe receipts per spec 12 §11.5 (d), i.e. when `outcome`
+    /// or `end_kind` is `quota_exhausted`, `provider_error` or `interrupted`; otherwise `receipt_required = false` on
+    /// the calls in `end.delivered` (each must be a `done` row of this attempt with `is_error = false` and no
+    /// `receipt_turn_no`, else it is skipped). `outcome` `quota_exhausted`, `provider_error`, `interrupted` or
+    /// `not_started`: `receipt_turn_no = NULL` on every call of the run whose `receipt_turn_no` is this `turn_no` (spec
+    /// 12 §11.5), after the `turns` update; outbox `llm_turns` snapshot. An attempt
     /// already `finished` (replay) returns the stored record unchanged, including its `step_result`, and writes nothing
     /// (a different `step_result` in the replay is ignored). `AttemptOutcome::NotStarted` (spec 12 §4.2 step 7,
     /// reservation `Rejected`): accepted only from `starting` (else `StaleState { entity: "turn" }`); writes
@@ -2808,13 +2826,17 @@ pub trait TurnStore: Send + Sync {
     /// Recovery (spec 12 §10.1 steps 1 + 3): state abandoned, token revoked, ledger repair in one transaction:
     /// executing+effect → indeterminate; executing+idempotent_write → failed(interrupted_idempotent);
     /// allowed → failed(interrupted); requested → denied(attempt_abandoned) and its pending approval → cancelled;
-    /// executing+read → failed(interrupted); pending_approval unchanged; repaired rows owe receipts. When the row's
+    /// executing+read → failed(interrupted); pending_approval unchanged; then every terminal call of the attempt, not
+    /// only the repaired ones, gets `receipt_required = true` (spec 12 §11.5 (a); not the `done` of an `ask_user` with
+    /// `executing_from = 'allowed'`). An attempt with a stop fact also clears `receipt_turn_no` as a failed `end_turn`
+    /// does. When the row's
     /// `stop_violation` is set (read under the run lock), the same transaction applies spec 05 §10.3's gate failure to
     /// the provider's `provider` row (`uncertified`, `last_error_class = lockdown_violation`; a row that already is so
     /// is unchanged, `disabled` stays), which also makes the self-test due (spec 05 §4.10), and appends
     /// `provider.lockdown_violation` (phase and codes `unknown`) and the owner notification
     /// `provider_lockdown_failed`. If the state changed, also `provider.status_changed`, the outbox row of spec 05
-    /// §10.3 and NOTIFY provider, with the locked-row code of `ProviderStateStore::apply`. An attempt already abandoned or finished: nothing written.
+    /// §10.3 and NOTIFY provider, with the locked-row code of `ProviderStateStore::apply`.
+    /// An attempt already abandoned or finished: nothing written.
     async fn abandon_turn(&self, turn: TurnId, now: EpochMs, emit: Emit) -> StoreResult<AbandonReport>;
 }
 
@@ -2828,6 +2850,7 @@ pub struct AttemptEnd {
     pub run_vendor_session: Option<daromadar_providers::VendorSessionRef>, // runs.vendor_session (spec 12 §13), written by
                                                      // end_turn under the run lock; NotStarted must pass None and leaves
                                                      // the column unchanged
+    pub delivered: Vec<CallId>,                      // proven deliveries (spec 12 §11.5); empty for NotStarted
     pub step_result: Option<serde_json::Value>,      // object; required unless outcome is NotStarted (else Constraint)
     pub end_kind: Option<String>,                    // harness end class (spec 05)
     pub prompt_sent: bool,                           // spec 05 TurnReceipt; not stored
@@ -2867,7 +2890,10 @@ impl TurnAuth { pub fn binding(&self) -> daromadar_types::dispatch::TurnBinding;
 #[async_trait::async_trait]
 pub trait TranscriptStore: Send + Sync {
     async fn append_messages(&self, run: RunId, m: Vec<NewMessage>, emit: Emit) -> StoreResult<Vec<MessageRef>>;
-    /// Idempotent per (run, turn_no); in the same transaction sets receipt_turn_no = turn_no on `receipts`.
+    /// Idempotent per (run, turn_no); in the same transaction sets receipt_turn_no = turn_no on `receipts`, the call
+    /// ids of this run that the content lists as reported. The content holds references, no result text (spec 12 §11.5).
+    /// Replay: the first row; when the newest attempt of `turn_no` is `not_started`, `receipt_turn_no = turn_no` again
+    /// on that row's reported calls that are still owed and have no owner annotation later than the row.
     async fn put_turn_input(&self, run: RunId, turn_no: u32, m: NewMessage, receipts: Vec<CallId>, emit: Emit)
         -> StoreResult<Created<MessageRecord>>;
     async fn turn_input(&self, run: RunId, turn_no: u32) -> StoreResult<Option<MessageRecord>>;
@@ -2903,7 +2929,8 @@ pub trait LedgerStore: Send + Sync {
     /// Indeterminate calls only; makes the receipt owed again.
     async fn annotate_call(&self, ws: WorkspaceId, call: CallId, a: OwnerAnnotation, by: ActorId, now: EpochMs, emit: Emit)
         -> StoreResult<CallRecord>;
-    /// Replaces `args` / `result`, sets `redacted_at_ms`, `redaction_no + 1`; repeatable (§6.4).
+    /// Replaces `args` / `result`, sets `redacted_at_ms`, `redaction_no + 1`; repeatable (§6.4). Same transaction:
+    /// `expires_at_ms = now` on the call's `<tool>.receipt` artifacts (spec 12 §11.5); the §11 GC removes the files.
     async fn redact_call(&self, call: CallId, reason: String, now: EpochMs, emit: Emit) -> StoreResult<()>;
     /// Reconciler listing (spec 12 §10.3, startup and periodic): `executing` rows whose run is terminal (completed /
     /// failed / cancelled), and those with `executing_from = 'allowed'` whose attempt is finished or abandoned, ordered
@@ -2933,7 +2960,7 @@ pub enum CallInsert { Inserted { call: CallRecord, attempt_state: AttemptState }
 
 pub enum CallTransition {
     Denied { source: DenySource, reason: Option<String>, text: String, stamp: Option<PolicyStamp>,
-             receipt: bool },                          // gate rule or `attempt_ended` fence (spec 12 §11.5 (f))
+             receipt: bool },                          // in-turn MCP call, or a gate rule / fence (spec 12 §11.5 (f))
     Allowed { stamp: Option<PolicyStamp> },   // inline path: Some(re-check stamp); None keeps the current stamp
     Executing { consume_once: Vec<GrantId>, volume_taint: Option<VolumeTaint>,     // spec 07 §13.4, spec 06
                 recheck: Option<PolicyStamp>,          // from approved: the exec:{id} re-check stamp (Proceed)
@@ -3103,6 +3130,9 @@ pub trait ArtifactRecordStore: Send + Sync {
     async fn insert_artifact(&self, a: NewArtifact, emit: Emit) -> StoreResult<ArtifactRecord>;
     async fn artifact(&self, ws: WorkspaceId, id: ArtifactId) -> StoreResult<ArtifactRecord>;
     async fn artifacts_for_run(&self, run: RunId) -> StoreResult<Vec<ArtifactRecord>>;
+    /// Newest row of `source_call_id` (index `artifacts_call`) and `label` with `deleted_at_ms` NULL and `expires_at_ms`
+    /// NULL or > `now`; the latest `created_at_ms`, then `artifact_id`, wins. Serves spec 16's `find_by_call`.
+    async fn artifact_for_call(&self, ws: WorkspaceId, call: CallId, label: &str, now: EpochMs) -> StoreResult<Option<ArtifactRecord>>;
     async fn expired_artifacts(&self, now: EpochMs, limit: u32) -> StoreResult<Vec<ArtifactRecord>>;
     async fn mark_artifact_deleted(&self, id: ArtifactId, now: EpochMs) -> StoreResult<()>;
     async fn sha256_referenced(&self, sha: &Sha256) -> StoreResult<bool>;   // any live row besides deleted ones
@@ -3116,8 +3146,13 @@ pub trait NotificationStore: Send + Sync {
     /// ask_user (spec 12 §8): notification kind 'question' (trust from runs.taint, deadline = db_now + ttl),
     /// messages kind 'question', set_turn_paused(UserQuestion) (attempt `starting` or `running` → `paused`, §7.2) and
     /// the source call `executing → done` with `q.result` (a StoredResult; no taint, no receipt), one transaction;
-    /// `q.id` is the notification_id; dedupe source_call_id. So a question is stored iff its call is `done`.
-    async fn record_question(&self, q: NewQuestion, emit: Emit) -> StoreResult<Created<NotificationRecord>>;
+    /// `q.id` is the notification_id. Under the run lock: a question with this source_call_id → `Existing`; else any
+    /// question of the call's `(run_id, turn_no)` → `TurnHasQuestion`, nothing written. A source call with
+    /// `executing_from = 'approved'`: no `turns` write, and the receipt is owed. So a question is stored iff its call
+    /// is `done`.
+    async fn record_question(&self, q: NewQuestion, emit: Emit) -> StoreResult<QuestionInsert>;
+    /// The question whose source call has this `(run_id, turn_no)`, whatever its state (spec 12 §9.1 `question:{n}`).
+    async fn question_of_turn(&self, run: RunId, turn_no: u32) -> StoreResult<Option<NotificationRecord>>;
     async fn list_notifications(&self, ws: WorkspaceId, actor: ActorId, f: NotificationFilter, page: PageReq) -> StoreResult<Page<NotificationRecord>>;
     async fn mark_notifications(&self, ws: WorkspaceId, actor: ActorId, ids: Vec<NotificationId>, state: ReadState, now: EpochMs) -> StoreResult<u32>;
     /// Owner actor only; open and db_now < deadline and the run not terminal; inserts messages kind 'answer'.
@@ -3131,6 +3166,7 @@ pub trait NotificationStore: Send + Sync {
     async fn questions_unresolved_promises(&self, limit: u32) -> StoreResult<Vec<NotificationRecord>>;
     async fn mark_question_promise_resolved(&self, id: NotificationId, now: EpochMs) -> StoreResult<()>;
 }
+pub enum QuestionInsert { Created(NotificationRecord), Existing(NotificationRecord), TurnHasQuestion(NotificationId) }
 /// `Closed.state`: the question's `response_state` when it is no longer open, else the run's terminal status.
 pub enum AnswerOutcome { Answered { message: MessageRef }, AlreadyAnswered { message: MessageRef }, Closed { state: String } }
 pub enum QuestionSettlement { Expired, Cancelled }
@@ -3253,10 +3289,10 @@ skill approval / enablement from the caller's input).
 | `mark_turn_running` | turns | turns (`starting` → `running`, `provider_pid`, `running_at_ms`); on a `paused` attempt only `provider_pid` and `running_at_ms` (state stays `paused`) | run lock; `finished` / `abandoned` → no-op returning the record |
 | `set_turn_paused` | turns | turns (`starting` or `running` → `paused`, `pause_reason` if unset, `paused_at_ms`) | run lock; first reason wins; idempotent |
 | `revoke_turn_token` | turns | turns.mcp_token_revoked_at_ms (also without a token hash), `stop_violation`, `stop_refusal` | run lock; idempotent; the flags are ORed, so a second call may add one; `finished` / `abandoned` → nothing written |
-| `end_turn` | turns, runs, tool_calls | turns (`finished`, outcome, usage, timings, vendor_session_id, end_kind, `step_result`, token revoked; `step_result` absent for an outcome other than `not_started` → `Constraint`), runs (`vendor_session` = canonical JSON of `run_vendor_session`, NULL when None, for every outcome except `not_started`; `turns_used` + 1 when the outcome is not `not_started`, nor `interrupted` with `prompt_sent = false`, and `NOT EXISTS (SELECT 1 FROM daromadar.turns WHERE run_id = $run AND turn_no = $n AND turn_id <> $turn AND state = 'finished' AND outcome <> 'not_started')`, so each turn_no counts once however many attempts crashed; `usage_incomplete`), tool_calls (receipts owed, rule (d) by `outcome` or `end_kind`), outbox `llm_turns` | run lock (the `NOT EXISTS` runs under it; `MemControlStore` applies the same rule); attempt already `finished` → returns the stored record unchanged, including its `step_result`, writes nothing; input `AttemptEnd` (§12); `NotStarted` only from `starting`: `usage_source = 'unavailable'`, runs counters and `runs.vendor_session` unchanged, no `llm_turns` row |
-| `abandon_turn` | turns, tool_calls, approvals | turns (`abandoned`, token revoked), tool_calls (§7.1 recovery edges, receipts owed), approvals (pending of `requested` calls → cancelled), notifications (`call_indeterminate`), outbox `tool_calls`; with `stop_violation` set also provider_status (the `provider` row → `uncertified`), notifications (`provider_lockdown_failed`), audit `provider.lockdown_violation` and, on a state change, `provider.status_changed`, the spec 05 §10.3 outbox row and NOTIFY provider (the locked-row code of `ProviderStateStore::apply`) | run lock, then §9.1 order (`provider_status` last, all chains in ascending order); an attempt that is already `abandoned` or `finished` → nothing written |
+| `end_turn` | turns, runs, tool_calls | turns (`finished`, outcome, usage, timings, vendor_session_id, end_kind, `step_result`, token revoked; `step_result` absent for an outcome other than `not_started` → `Constraint`), runs (`vendor_session` = canonical JSON of `run_vendor_session`, NULL when None, for every outcome except `not_started`; `turns_used` + 1 when the outcome is not `not_started`, nor `interrupted` with `prompt_sent = false`, and `NOT EXISTS (SELECT 1 FROM daromadar.turns WHERE run_id = $run AND turn_no = $n AND turn_id <> $turn AND state = 'finished' AND outcome <> 'not_started')`, so each turn_no counts once however many attempts crashed; `usage_incomplete`), tool_calls (receipts of the turn's calls owed, rule (d) by `outcome` or `end_kind`, else cleared for `delivered`; `receipt_turn_no = NULL` where it is this turn_no and the outcome is a failed one), outbox `llm_turns` | run lock (the `NOT EXISTS` runs under it; `MemControlStore` applies the same rule); attempt already `finished` → returns the stored record unchanged, including its `step_result`, writes nothing; input `AttemptEnd` (§12); `NotStarted` only from `starting`: `usage_source = 'unavailable'`, runs counters and `runs.vendor_session` unchanged, no `llm_turns` row |
+| `abandon_turn` | turns, tool_calls, approvals | turns (`abandoned`, token revoked), tool_calls (§7.1 recovery edges; receipts owed for every terminal call of the attempt, a `done` in-turn `ask_user` excepted; with a stop fact `receipt_turn_no = NULL` as in `end_turn`), approvals (pending of `requested` calls → cancelled), notifications (`call_indeterminate`), outbox `tool_calls`; with `stop_violation` set also provider_status (the `provider` row → `uncertified`), notifications (`provider_lockdown_failed`), audit `provider.lockdown_violation` and, on a state change, `provider.status_changed`, the spec 05 §10.3 outbox row and NOTIFY provider (the locked-row code of `ProviderStateStore::apply`) | run lock, then §9.1 order (`provider_status` last, all chains in ascending order); an attempt that is already `abandoned` or `finished` → nothing written |
 | `append_messages` | runs | runs.last_message_seq, messages | run lock gives gapless seq; NOTIFY message |
-| `put_turn_input` | messages (unique turn_input) | messages (`turn_input`), tool_calls.receipt_turn_no | run lock; conflict → `Existing`, receipts untouched |
+| `put_turn_input` | messages (unique turn_input) | messages (`turn_input`), tool_calls.receipt_turn_no | run lock; conflict → `Existing`, receipts untouched, but after a `not_started` newest attempt the row's own receipts are marked again (§12) |
 | `put_summary` | messages (unique summary) | messages (`summary`) | run lock; conflict → `Existing` |
 | `insert_call` | runs, turns, tool_calls (dedupe) | turns.last_call_seq, tool_calls (`requested`, `taint_at_request = runs.taint`) | run lock; run fence (§7.1); attempt finished, abandoned or revoked → `StaleState { entity: "attempt_ended" }`, checked before the dedupe; returns the attempt state; duplicate → the existing row, nothing written |
 | `call_by_vendor_id` | tool_calls (`tool_calls_vendor_dedupe`) | — | no lock |
@@ -3286,7 +3322,8 @@ skill approval / enablement from the caller's input).
 | `set_skill_enabled` | skills | skills (`enabled`, `control_mac` = the given MAC); its `emit` is `skill.enabled_changed { name, version, digest, enabled, via }` (spec 08 §4.9; disable from `daromadar skills remove`, spec 09, or re-enable), header `actor_id` = the owner | unchanged `enabled` → idempotent replay, no `emit`; CHECK: enabled requires approval |
 | `insert_artifact` | — | artifacts | file written and fsynced BEFORE the row is inserted |
 | `insert_notification` | notifications (dedupe `source_call_id`; `memory_review`: `notifications_one_memory_review`) | notifications (`memory_review`: `INSERT … ON CONFLICT DO NOTHING` with a fixed title and body; on conflict `read_state = 'unread', read_at_ms = NULL` on the existing row) | NOTIFY notification |
-| `record_question` | runs (taint), turns, tool_calls | notifications (`question`, trust, deadline), messages (`question`), turns (`starting` / `running` → `paused`, `user_question` if first), tool_calls (`executing` → `done`, `result` from the input), outbox `tool_calls` | run lock; dedupe `source_call_id`; source call not `executing` → `StaleState { entity: "call" }`, nothing written; terminal run → `Closed`, nothing written; accepted after `revoke_turn_token` |
+| `record_question` | runs (taint), turns, tool_calls, notifications (questions of the turn) | notifications (`question`, trust, deadline), messages (`question`), turns (`starting` / `running` → `paused`, `user_question` if first; not for `executing_from = 'approved'`), tool_calls (`executing` → `done`, `result` from the input; receipt owed for `executing_from = 'approved'`), outbox `tool_calls` | run lock; dedupe `source_call_id`; then a question of the same `(run_id, turn_no)` → `TurnHasQuestion`, nothing written; source call not `executing` → `StaleState { entity: "call" }`, nothing written; terminal run → `Closed`, nothing written; accepted after `revoke_turn_token` |
+| `question_of_turn` | notifications ⋈ tool_calls by `(run_id, turn_no)` | — | no lock |
 | `answer_question` | runs (status), notifications `FOR UPDATE` | messages (`answer`), runs.last_message_seq, notifications (`answered`), audit `question.answered` | run lock; owner check; deadline vs `db_now_ms()`; terminal run → `Closed`, nothing written; runtime resolves `answer:<notification_id>` after commit |
 | `settle_question` | notifications `FOR UPDATE` | notifications (`expired` / `cancelled`, `responded_at_ms`), audit `question.expired` / `question.cancelled` (spec 08 §4.3) | run lock; idempotent (replay applies no `emit`) |
 | `mark_volume_trusted` | sandbox_volumes `FOR UPDATE` | sandbox_volumes (`taint = 0`, `tainted_at_ms = NULL`, `marked_trusted_*`) | owner check in Rust (`Forbidden`) and trigger; audit `sandbox.volume_marked_trusted` |
@@ -3391,6 +3428,8 @@ Fast tier (`cargo nextest run --workspace --lib`, no database):
   `cancel_undelivered_listed_until_marked` (`runs_cancel_undelivered` lists a cancelled run until
   `mark_engine_cancelled`; a second mark is a no-op; `runs_missing_engine_start` omits cancelled runs),
   `insert_call_allocates_gapless_call_seq`, `insert_call_dedupes_vendor_call_id_within_attempt_only`,
+  `insert_call_request_scoped_ids_are_distinct` (`r1:call_0`, `r2:call_0`, `r1#1` of one attempt: three rows; `r1:call_0`
+  again: `Duplicate`),
   `insert_call_duplicate_writes_nothing` (same id with another tool or other arguments, in every row state, and two
   concurrent inserts: one `Inserted`, one `Duplicate` with the stored row; no `call_seq` or `change_seq` gap, no audit
   event), `run_fence` (after `request_cancel` while the attempt is
@@ -3410,9 +3449,19 @@ Fast tier (`cargo nextest run --workspace --lib`, no database):
   `stop_refusal`, or neither, none of it),
   `record_question_ends_call` (question, message, pause and `executing → done` in one transaction, or none of them; a
   replay returns `Existing` and writes nothing; a row that is not `executing` → `StaleState { entity: "call" }`),
-  `record_question_closed_on_terminal_run`,
+  `record_question_closed_on_terminal_run`, `one_question_per_turn` (two calls of one turn, sequential and concurrent:
+  one `Created`, the other `TurnHasQuestion` with nothing written; another turn is free),
+  `post_turn_question_leaves_turn_unchanged` (`executing_from = 'approved'`, attempt finished: question, message and
+  `done`, receipt owed, `turns` row unchanged; `question_of_turn` finds it),
+  `end_turn_clears_only_delivered` (a row that is not `done`, has `is_error`, is of another attempt or is not listed
+  keeps its receipt; nothing is cleared when rule (d) applies),
+  `failed_turn_reowes_reported_receipts` (each failed outcome, and an abandoned attempt with a stop fact; a completed or
+  paused end, and an abandoned attempt without one, leave `receipt_turn_no`; a direct update → `Constraint`, also after
+  `not_started` then `completed` attempts of one turn),
+  `turn_input_replay_after_not_started` (`not_started` clears the receipts, `put_turn_input` replays, attempt 2 ends
+  `completed`: nothing is owed; a call annotated after the row stays owed),
   `end_turn_receipts_by_end_kind` (outcome
-  `paused_for_approval` with end kind `interrupted` owes receipts; with `completed` it does not),
+  `paused_for_approval` with end kind `interrupted` owes receipts by rule (d); with `completed` rule (d) adds none),
   `insert_call_reports_paused_attempt`, `call_transitions_match_table_exhaustively` (all 12×12×3 pairs, same table as
   spec 12's `ledger::table_exhaustive`), `idempotent_write_cannot_skip_executing`, `effect_call_cannot_finish_without_executing`,
   `approved_never_goes_to_done` (every class), `reject_source_is_owner_only`,
@@ -3428,7 +3477,8 @@ Fast tier (`cargo nextest run --workspace --lib`, no database):
   token was revoked, that ended, or that is no longer the newest → `StaleState { entity: "attempt_ended" }`;
   `Executing` from `approved` in `exec:{id}` is not subject to the attempt check),
   `executing_records_volume_taint`, `calls_for_turn_no_spans_attempts_in_order`, `abandon_repairs` (spec 12 §10.1
-  step 3 per class; repaired rows owe receipts; pending approval of a requested call cancelled),
+  step 3 per class; repaired rows and calls that were already terminal owe receipts, for an API attempt too, also after
+  a second attempt that pauses; pending approval of a requested call cancelled),
   `turn_input_idempotent` (second `put_turn_input` returns the first row; receipts marked once),
   `summary_idempotent` (same covers → same row), `owed_receipts_until_delivered`, `annotation_reowes_receipt`,
   `one_pending_approval_per_call`, `one_pending_egress_card_per_origin_counts_attempts`, `egress_card_has_no_promise`,
@@ -3772,10 +3822,10 @@ Integration tier (`tests/pg_*.rs` in `daromadar-store-pg`, gated by `DAROMADAR_I
   `approved`, by the new method `reapprove_call`.
 - `runs.fail_kind` (not `error_class`) holds spec 12's ten `FailKind` values exactly (incl. `integrity_check_failed`);
   `tool_calls.deny_source` includes `audit_integrity` (resolution B6); `notifications.kind` includes `run_cancelled`
-  and `breaker_open` (spec 12 §17.2).
+  and `breaker_open` (spec 12 §17.2), and `provider_certified` (spec 05 §4.10).
 - `provider_profiles` has spec 05 §4.10's columns (`kind`, `binary_path`, `terms_quote_set_version` included) plus
   this spec's `profile_dir`, `credential_handle`, `config_snapshot`, `config_digest`, observed `cli_version` /
-  `binary_sha256`, login, context-window and self-test columns; `transport` is derived from `kind` and not stored.
+  `binary_sha256`, login, context-window and self-test columns (`last_failed_canary_report` included); `transport` is derived from `kind` and not stored.
   `credential_handle` is required for `oauth_token` and for `api_key` on `agy_cli` and the API kinds, and must be NULL
   for `api_key` on `claude_cli` / `codex_cli`, where the vendor's own login stores the key (spec 05 §4.10, decision 4).
 - Approval kinds `tool`, `egress`, `budget` in one table; egress cards have no promise and are unique per pending
@@ -3902,6 +3952,16 @@ Integration tier (`tests/pg_*.rs` in `daromadar-store-pg`, gated by `DAROMADAR_I
   question of the run, not only egress cards: a refusal ends a run that may have them (spec 12 §3.2, §4.4 rule 2).
 - Run fence (spec 12 D-82): §7.1. `record_question` ends its call itself (spec 12 D-79), so neither `abandon_turn` nor
   the orphan repair needs a result built by this crate (R12a).
+- Receipts (spec 12 D-86, D-87): a result beyond the receipt share is an artifact found by `source_call_id` and label
+  (`artifact_for_call`), so
+  `tool_calls` is not touched. `AttemptEnd.delivered` is the only way that a required receipt is cleared, and the
+  guard lets `receipt_turn_no` go back to NULL when the turn that reported it failed. No column is added.
+- Questions (spec 12 D-89): one per `(run_id, turn_no)`, decided in `record_question` under the run lock; a post-turn
+  `ask_user` writes no `turns` row.
+- A late parent result (spec 12 D-85): `create_run` still copies the parent's taint; `add_run_taint` before the first
+  prompt covers what the parent committed after that.
+- `vendor_call_id` of an API call is `r{i}:{id}` or `r{i}#{k}` (spec 05 §8.1), at most 140 characters of ASCII; the
+  column, its CHECK and `tool_calls_vendor_dedupe` do not change.
 - F1 to F7 above are listed in spec 11 decision 55. No column stores `turn.finished.gate` (spec 08 §4.2); it is audit
   only, so its new values need no CHECK here.
 

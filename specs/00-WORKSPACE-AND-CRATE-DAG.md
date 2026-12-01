@@ -148,7 +148,7 @@ use; general-purpose crates (`serde`, `serde_json`, `thiserror`, `tracing`, `asy
 Where shared vocabulary lives (decision, so that specs 05/07/08/12/13/16 import from one place):
 - `daromadar-types`: ids, `TrustLevel`, `TaintSet`, `ToolClass`, `TriggerOrigin`, `ProviderId`; the dispatch-facing
   vocabulary `daromadar_types::dispatch` (`ToolDispatcher`, `DispatchRequest`, `TurnBinding`, `McpToken`,
-  `TokenHash`, `AuthenticatedTurn`, `TurnCredentials`, `AttemptRevocations`, `ToolResult`, `ImagePart`,
+  `TokenHash`, `AuthenticatedTurn`, `TurnCredentials`, `AttemptRevocations`, `CanaryTokens`, `ToolResult`, `ImagePart`,
   `TurnEffect`, `ToolDescriptor`, `CallOrigin`, `CancelSignal`, `AttemptGate`, `GateState`, `GateClosed`, §15.2;
   spec 16 §4.2 owns it); the normalised usage type `daromadar_types::usage` (§15.3); the blocked-address table
   `daromadar_types::netblocks` (§15.4); the control-row MAC port `daromadar_types::control_mac` (§15.5; `ControlMacKey`,
@@ -165,7 +165,8 @@ Where shared vocabulary lives (decision, so that specs 05/07/08/12/13/16 import 
   `SandboxTrustStore` (spec 06 §12.2; implemented by `daromadar-daemon`, called only by `SandboxManager`).
 - `daromadar-egress`: `ConnectAuthorizer`, `SecretHeaderProvider`, `EgressSink`, `HttpClient` (spec 06 §6.6–§7.3).
 - `daromadar-tools`: `ToolSpec`/`ToolCatalog`, `ToolHandler`, `ToolRegistry`, `PermitMint`, `DispatchPermit`.
-- `daromadar-mcp`: `AuthCache`, `McpAttemptWatch` (the one `AttemptRevocations` implementation, spec 16 §4).
+- `daromadar-mcp`: `AuthCache`, `McpAttemptWatch` (the one `AttemptRevocations` implementation, spec 16 §4),
+  `McpCanaryTokens` (implements `CanaryTokens`, spec 16 §4.2a).
 - `daromadar-runtime`: the one `ToolDispatcher` implementation (brief §6.1, spec 12 §6), the one `TurnCredentials`
   implementation (spec 16 §4.2), `ControlStore`, `RunLifecycle`, `CrashPoints`.
 
@@ -188,8 +189,11 @@ Cycles are broken with ports (traits owned by the lower crate, implemented highe
   dispatcher, binding }` (spec 05 §2), by the raw-API providers), `TurnCredentials` (implemented in runtime over `ControlStore::turn_by_mcp_token`, called by the `daromadar-mcp` perimeter) and
   `AttemptRevocations` (implemented by `daromadar_mcp::McpAttemptWatch`, which the daemon hands to the runtime as
   `Arc<dyn AttemptRevocations>`; called by the runtime when an attempt's gate closes and after each attempt-ending or
-  run-cancelling commit). The module also holds the plain type `AttemptGate` (§15.2), which the runtime makes and
-  `daromadar-providers` opens and closes: the only way a harness's stop reaches the dispatcher without a crate edge.
+  run-cancelling commit) and `CanaryTokens` (implemented by `daromadar_mcp::McpCanaryTokens`, handed by the daemon,
+  behind a wrapper that registers the scrub pattern, to the CLI harnesses of `daromadar-providers`, which call it for
+  `self_test(Canary)`; spec 16 §4.2a). The module also holds the plain type `AttemptGate` (§15.2), which the runtime
+  makes and `daromadar-providers` opens and closes: the only way a harness's stop reaches the dispatcher without a crate
+  edge.
 - `daromadar-types::control_mac` defines `ControlMacKey` (implemented by `daromadar-daemon` over tijori
   `derive_subkey`, §15.5), so `daromadar-policy`, `daromadar-runtime` and `daromadar-store-pg` share one MAC port
   without depending on `tijori-core` (R6 keeps it out of the runtime).
@@ -1520,7 +1524,9 @@ module path and who implements what. `ToolDispatcher` is implemented once by `da
 `daromadar-mcp` (spec 16 §7) and by the raw-API providers through the `dispatcher` field of
 `ToolExposure::InProcess { tools, catalog_digest, dispatcher: Arc<dyn ToolDispatcher>, binding }` (spec 05 §2,
 §3.4). `TurnCredentials` is implemented once by `daromadar-runtime` and called by the `daromadar-mcp` perimeter;
-`AttemptRevocations` is implemented once by `daromadar-mcp` and called by `daromadar-runtime`. `daromadar-tools`
+`AttemptRevocations` is implemented once by `daromadar-mcp` and called by `daromadar-runtime`. `CanaryTokens`
+(`CanaryEndpoint`, `CanaryGuard`, `CanaryUnavailable`; spec 16 §4.2a) is implemented by `daromadar-mcp` and called by
+`daromadar-providers`. `daromadar-tools`
 re-exports the module so handler code imports one path.
 
 ```rust
@@ -1535,7 +1541,8 @@ pub struct DispatchRequest {
     pub tool: String,                                 // catalog name; the dispatcher resolves its ToolSpec
     pub arguments: serde_json::Map<String, serde_json::Value>,
     /// Dedupe key with the turn attempt (brief §6.1 step 3), set by the caller from the attempt's provider, never
-    /// from a client header: api:* the vendor's tool-use id; claude `_meta["claudecode/toolUseId"]`, required
+    /// from a client header: api:* the tool-use id scoped to its model request, `r{i}:{id}`, or `r{i}#{k}` for an
+    /// unusable id (spec 05 §8.1); claude `_meta["claudecode/toolUseId"]`, required
     /// (spec 16 §7.4 step 5); codex and agy None until a probe shows a key. A JSON-RPC id is never used.
     pub vendor_call_id: Option<String>,
     pub origin: CallOrigin,
@@ -2143,6 +2150,9 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   `daromadar-types` is the only crate both `daromadar-providers` and `daromadar-runtime` see. A queued event
   (`ProviderEventSink`) could not close admission before a signal. It uses `tokio-util`'s `CancellationToken`, which
   row 17 already allows, so no dependency is added. It carries no timer; `wait_open` is bounded by its caller.
+- `CanaryTokens` (spec 16 decision 59, spec 05 decision 64) is a port in `daromadar_types::dispatch`:
+  `daromadar-providers` needs a self-test bearer from `daromadar-mcp`, and neither may depend on the other. No new crate
+  edge or dependency.
 
 ## Changes from the Gemini draft
 

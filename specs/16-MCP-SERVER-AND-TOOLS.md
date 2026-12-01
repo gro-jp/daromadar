@@ -13,9 +13,9 @@ everything on either side of the pipeline.
 
 | crate / module | contains | depends on (daromadar/engine crates) |
 |---|---|---|
-| `daromadar-types::dispatch` (module of `daromadar-types`; owned by this spec) | `ToolDispatcher` trait, `DispatchRequest`, `TurnBinding`, `CallOrigin`, `CancelSignal`/`CancelReason`, `ProgressHook`, `ToolResult`/`ToolContent`/`ImagePart`/`ResultStatus`/`TurnEffect`, `ToolDescriptor` (tool list as data), the per-turn token type `McpToken` + `TokenHash`, the lookup trait `TurnCredentials`, the revocation callback `AttemptRevocations` (§4, §7.1) and the per-attempt admission gate `AttemptGate` (§7.1) | (`daromadar-types` itself; external: `sha2`, `base64`, `zeroize`, `tokio-util`) |
+| `daromadar-types::dispatch` (module of `daromadar-types`; owned by this spec) | `ToolDispatcher` trait, `DispatchRequest`, `TurnBinding`, `CallOrigin`, `CancelSignal`/`CancelReason`, `ProgressHook`, `ToolResult`/`ToolContent`/`ImagePart`/`ResultStatus`/`TurnEffect`, `ToolDescriptor` (tool list as data), the per-turn token type `McpToken` + `TokenHash`, the lookup trait `TurnCredentials`, the revocation callback `AttemptRevocations` (§4, §7.1), the self-test port `CanaryTokens` (§4.2a) and the per-attempt admission gate `AttemptGate` (§7.1) | (`daromadar-types` itself; external: `sha2`, `base64`, `zeroize`, `tokio-util`) |
 | `daromadar-tools` | `ToolSpec` catalog (§5), args types and validation, crate-private `ToolHandler` impls (§9), `ToolRegistry` + `PermitMint` + `DispatchPermit` (§7.2), call digest (§7.5), result model `ToolOutput`/`StoredResult`, result shaper (untrusted wrapping, spill to artifacts, text mirror, final scrub, §6), fixed status texts and server instructions (§3.2, §6.6), service traits implemented elsewhere (`ScheduleService`, `InteractionService`, `ArtifactStore`) | `daromadar-types`, `daromadar-memory`, `daromadar-egress`, `daromadar-sandbox`, `tijori-core` |
-| `daromadar-mcp` | HTTP perimeter (§2.3), `McpServer` SDK seam with its one production implementation `RmcpServer` (§2.4), era handling (§3), `AuthCache` and `McpAttemptWatch` (§4), in-flight call registry and cancellation (§8), boot self-test | `daromadar-types` only; external: `rmcp` (pinned), `axum`, `tower`, `tokio`, `tokio-util`, `subtle`, `sha2`, `base64` |
+| `daromadar-mcp` | HTTP perimeter (§2.3), `McpServer` SDK seam with its one production implementation `RmcpServer` (§2.4), era handling (§3), `AuthCache`, `McpAttemptWatch` and `McpCanaryTokens` (§4), in-flight call registry and cancellation (§8), boot self-test | `daromadar-types` only; external: `rmcp` (pinned), `axum`, `tower`, `tokio`, `tokio-util`, `subtle`, `sha2`, `base64` |
 
 Rules:
 - The dispatch-facing vocabulary lives in `daromadar-types::dispatch`, the only daromadar crate below
@@ -80,7 +80,7 @@ answers.
 | 2 | Method is `POST` | `405`, header `Allow: POST`, empty body (GET and DELETE are explicitly allowed to return 405 [research: mcp Q1h]) |
 | 3 | `Host` header equals `127.0.0.1:<port>` or `localhost:<port>` (ASCII case-insensitive, exact port) | `403`, body = JSON-RPC error without `id`, code `-32600`, message `"forbidden host"` |
 | 4 | `Origin` header absent, **or** present and byte-equal to an entry of `mcp.allowed_origins` (default empty) | `403`, JSON-RPC error without `id`, message `"forbidden origin"` [research: mcp Q1i] |
-| 5 | `Authorization: Bearer <token>` (scheme case-insensitive, exactly one space) verifies through `AuthCache` / `TurnCredentials` (§4.2) | `401`, header `WWW-Authenticate: Bearer error="invalid_token"` (no `resource_metadata` parameter), empty body. Missing, malformed, unknown, expired, ended-attempt and closed-gate (§4.3) tokens all get the same response [research: mcp Q2a]. A `CredentialLookupError` (store unreachable) → `503`, empty body, counted as `rejected{reason=auth_store}` |
+| 5 | `Authorization: Bearer <token>` (scheme case-insensitive, exactly one space) verifies through the canary registry (§4.2a), then `AuthCache` / `TurnCredentials` (§4.2) | `401`, header `WWW-Authenticate: Bearer error="invalid_token"` (no `resource_metadata` parameter), empty body. Missing, malformed, unknown, expired, ended-attempt and closed-gate (§4.3) tokens all get the same response [research: mcp Q2a]. A `CredentialLookupError` (store unreachable) → `503`, empty body, counted as `rejected{reason=auth_store}` |
 | 6 | `Content-Type` media type is `application/json` | `415`, empty body |
 | 7 | Body length ≤ `mcp.max_request_size` (default `"4MiB"`), read with a hard limit | `413`, empty body |
 | 8 | Body is one JSON value. A JSON array (batch) is rejected | `400`, JSON-RPC error without `id`, code `-32600`, message `"batching is not supported"` [research: mcp Q1j] |
@@ -158,10 +158,10 @@ pub trait McpServer: Send + Sync + 'static {
 credentials: Arc<dyn TurnCredentials>, auth: Arc<AuthCache>, inflight: Arc<InflightRegistry>, clock: Arc<dyn Clock>)
 -> Result<McpHandle, McpError>` binds the listener, builds `axum::Router::new().route_service("/mcp",
 perimeter(service))` plus the 404 fallback, and spawns the accept loop. `McpHandle { endpoint: McpEndpoint,
-watch: Arc<McpAttemptWatch>, shutdown: fn(grace_ms) }`; the daemon hands `watch` to the runtime as its
-`Arc<dyn AttemptRevocations>` (§4.3). `DaromadarBackend` holds `Arc<dyn ToolDispatcher>` and the descriptor list.
-The daemon calls `start` only after the startup reconciler has ended every attempt left open by a previous process
-(§4.3).
+watch: Arc<McpAttemptWatch>, canary: Arc<McpCanaryTokens>, shutdown: fn(grace_ms) }`; the daemon hands `watch` to the
+runtime as its `Arc<dyn AttemptRevocations>` (§4.3) and `canary` to the harnesses (§4.2a). `DaromadarBackend` holds
+`Arc<dyn ToolDispatcher>` and the descriptor list. The daemon calls `start` only after the startup reconciler has ended
+every attempt left open by a previous process (§4.3).
 
 ### 2.5 rmcp configuration (`RmcpServer`)
 
@@ -361,7 +361,8 @@ pub trait AttemptRevocations: Send + Sync + 'static {
 }
 
 // daromadar-mcp/src/auth.rs
-pub struct AuthContext { pub binding: TurnBinding, pub token_key: TokenKey /* first 8 bytes of the hash, for logs */ }
+pub struct AuthContext { pub principal: Principal, pub token_key: TokenKey /* first 8 bytes of the hash, for logs */ }
+pub enum Principal { Turn(TurnBinding), Canary(ProviderId) }   // Canary has no binding, so it can never be dispatched (§4.2a)
 
 impl AuthCache {
     pub fn new(clock: Arc<dyn Clock>, max_entries: usize /* mcp.auth_cache_entries, 256 */, max_age_ms: u64 /* mcp.auth_cache_ttl, "5s" */) -> Self;
@@ -385,6 +386,40 @@ Entries are removed by `McpAttemptWatch` when the runtime reports the attempt or
 `mcp.auth_cache_ttl` even without that callback. The dispatcher re-checks that the binding's attempt is still the
 run's live attempt, and that its gate is not closed, on every call (§7.1), so a stale cache entry can never execute a
 call for an ended attempt.
+
+### 4.2a Canary bearers (spec 05 §4.10)
+
+A self-test turn needs a bearer that can connect and list tools, but there is no run, no attempt and no `turns` row for
+`TurnCredentials` to find. It gets one from a port:
+
+```rust
+// daromadar-types/src/dispatch.rs
+pub trait CanaryTokens: Send + Sync + 'static {          // impl daromadar_mcp::McpCanaryTokens
+    /// Mints an ephemeral bearer, in memory only. Err: the MCP listener does not serve (yet, or any more).
+    fn open(&self, provider: &ProviderId, expires_at_ms: i64) -> Result<CanaryEndpoint, CanaryUnavailable>;
+}
+pub struct CanaryEndpoint {
+    pub url: String, pub bearer: McpToken,
+    pub expected_tools: Vec<String>,                     // the descriptor names, as in a turn
+    pub client_timeout_ms: u64,
+    pub guard: CanaryGuard,                              // dropping it ends the bearer at once
+}
+pub struct CanaryGuard(pub tokio_util::sync::DropGuard);
+pub struct CanaryUnavailable;
+```
+
+Rules:
+- The bearer is made by `McpToken::generate`. The registry holds its `TokenHash` in memory, at most one per provider (a
+  second `open` ends the first), until the guard is dropped or `now ≥ expires_at_ms`; then it answers 401 like any
+  unknown token. It is never written to a store and does not survive a restart.
+- The perimeter looks in the registry first, with the same constant-time compare, and makes `Principal::Canary`. A
+  canary hash is never put into `AuthCache` and never asked of `TurnCredentials`; a turn token never matches the
+  registry.
+- `initialize`, `server/discover`, `ping` and `tools/list` are served as for a turn. Every `tools/call` is answered by
+  `DaromadarBackend` with the fixed ERROR of §6.6 for a self-test, whatever the tool or arguments, also without a call
+  id. No `DispatchRequest` exists for it: nothing is parsed, dispatched, recorded or counted.
+- The daemon hands `McpHandle.canary` to the provider harnesses inside a thin wrapper that first registers the bearer as
+  an ephemeral scrub pattern until it expires (§4.1), because `daromadar-mcp` does not depend on the scrubber.
 
 ### 4.3 Token lifecycle
 
@@ -600,7 +635,7 @@ so it takes the `executing` marker (spec 12 §8.1). Taint is what the result add
 | 18 | `workspace_exec` | Effect | `workspace_exec` | `WorkspaceExec{cwd, command digest}` | F T F T | Slow | `FILE_FROM_NETWORK` if the workspace is untrusted (§9.5) | `stdout`, `stderr` if workspace untrusted | `stdout`, `stderr` |
 | 19 | `workspace_read_file` | Read | `workspace_read` | `WorkspacePath{path}` | T F T F | Fast | as 18 | `content` if untrusted | `content` |
 | 20 | `workspace_write_file` | IdempotentWrite | `workspace_write` | `WorkspacePath{path}` | F T T F | Fast | — | — | — |
-| 21 | `workspace_edit_file` | IdempotentWrite | `workspace_write` | `WorkspacePath{path}` | F T F F | Fast | — | — | — |
+| 21 | `workspace_edit_file` | Effect | `workspace_write` | `WorkspacePath{path}` | F T F F | Fast | — | — | — |
 | 22 | `workspace_list_dir` | Read | `workspace_read` | `WorkspacePath{base}` | T F T F | Fast | as 18 | `entries[].path` if untrusted | — |
 | 23 | `workspace_glob` | Read | `workspace_read` | `WorkspacePath{base}` | T F T F | Fast | as 18 | `paths[]` if untrusted | — |
 | 24 | `workspace_grep` | Read | `workspace_read` | `WorkspacePath{base}` | T F T F | Fast | as 18 | `matches[].text`, `before[]`, `after[]` if untrusted | — |
@@ -1347,8 +1382,8 @@ returned when a handler's own re-verification at the start of `execute` finds a 
 re-inspection, §9.4); the ledger state is then `failed` (`fail_kind = handler`). `internal` messages are fixed (`an
 internal error occurred; it has been logged`) and never carry Rust error text.
 
-An ERROR for a call that has no ledger row of its own (gate, live-attempt, bind and rate-limit errors, and a duplicate
-mismatch) has no `call_id`: the field and the text ` (call_id {call_id})` are left out. Fixed messages:
+An ERROR for a call that has no ledger row of its own (gate, live-attempt, bind, rate-limit and self-test errors, and a
+duplicate mismatch) has no `call_id`: the field and the text ` (call_id {call_id})` are left out. Fixed messages:
 
 | condition | `kind` | `{message}` | retryable |
 |---|---|---|---|
@@ -1357,6 +1392,7 @@ mismatch) has no `call_id`: the field and the text ` (call_id {call_id})` are le
 | concurrency cap (§7.4 dispatcher step 2c), for a call without a row and without an earlier delivery, and for every later delivery of that id | `rate_limited` | `too many calls are running; this call was not run` | true |
 | the same with 256 remembered rejections; from then on every delivery of the attempt without a row or an active owner | `unavailable` | `too many calls are running; this call was not run` | false |
 | more than 8 duplicate deliveries at once (§6.8) | `unavailable` | `this call was already received; do not repeat it` | false |
+| any `tools/call` with a canary bearer (§4.2a) | `unavailable` | `this is a self-test; no tool runs. Do not call any tool` | false |
 | known vendor call id with another tool or other arguments (§6.8) | `conflict` | `this call id was already used for a different call` | false |
 
 ### 6.7 `isError` and the consecutive-error budget
@@ -1628,7 +1664,8 @@ impl ToolCtx {
 pub struct ToolError { pub kind: ToolErrorKind, pub message: String, pub retryable: bool }
 pub enum ToolErrorKind { NotFound, Conflict, Ambiguous, Unavailable, Upstream, Unsupported, TooLarge, RateLimited,
                          VaultSealed, PinRejected, SecretInText, EgressRefused, BindingChanged, AuditUnavailable,
-                         PermitMismatch, Indeterminate { cause: &'static str }, Internal }
+                         PermitMismatch, TurnHasQuestion { question_id: NotificationId } /* §9.7 */,
+                         Indeterminate { cause: &'static str }, Internal }
 ```
 
 `Origin` is `scheme://host[:port]` with lowercase ASCII host (IDNA), an IPv6 host in brackets
@@ -1636,9 +1673,9 @@ pub enum ToolErrorKind { NotFound, Conflict, Ambiguous, Unavailable, Upstream, U
 `WorkspacePath` is a lexically normalised absolute path under `/workspace` (§9.5). The Cedar resource entity types
 that these bindings map to are spec 07's. `ToolErrorKind` maps to statuses: `VaultSealed` → VAULT_SEALED,
 `PinRejected`, `SecretInText` and `EgressRefused` → DENIED (`guardrail`; guardrail names `vault_pin`,
-`secret_in_text`, `egress`), `Indeterminate` → INDETERMINATE, `BindingChanged` → `ERROR binding_changed`,
-`AuditUnavailable` → `ERROR audit_unavailable`, `PermitMismatch` and `Internal` → `ERROR internal`, the rest →
-`ERROR <kind>`. A DENIED or VAULT_SEALED rendered from
+`secret_in_text`, `egress`), `Indeterminate` → INDETERMINATE, `TurnHasQuestion` → PAUSED (§9.7), `BindingChanged` →
+`ERROR binding_changed`, `AuditUnavailable` → `ERROR audit_unavailable`, `PermitMismatch` and `Internal` → `ERROR
+internal`, the rest → `ERROR <kind>`. A DENIED or VAULT_SEALED rendered from
 a handler error is recorded by the dispatcher as `failed` (`fail_kind` `handler` with `tool_error` = the kind, or
 `vault_sealed`; spec 12 `CallFailKind`), not `denied`: the policy step had already allowed the call.
 
@@ -1652,7 +1689,7 @@ pub enum OutNode { Null, Bool(bool), Int(i64), Float(f64), Str(String), Untruste
 
 ### 7.4 `tools/call` flow
 
-`DaromadarBackend` (daromadar-mcp):
+`DaromadarBackend` (daromadar-mcp), for `Principal::Turn` (a canary call is answered before step 1, §4.2a):
 1. Look up `name` in the descriptor list. If absent → `McpCallOutcome::UnknownTool` (−32602). There is no ledger row,
    and the warning is logged with the name cut to 64 chars.
 2. Register the call in the `InflightRegistry` under the key `(token_key, request_id)`, indexed by `turn_id` and
@@ -1663,7 +1700,7 @@ pub enum OutNode { Null, Bool(bool), Int(i64), Float(f64), Str(String), Untruste
    redelivery from a new call.
 5. `vendor_call_id` (resolution B14, as settled by step P): v1 sets it only from a `_meta`
    key that a probe fixture shows the client sends per tool call (**Probe:** PR-16-01..03); otherwise `None`, and the
-   brief §6.1 dedupe does not apply to that client. The key is chosen by `auth.binding.provider`, never by anything
+   brief §6.1 dedupe does not apply to that client. The key is chosen by the turn binding's provider, never by anything
    the client declares (headers, `clientInfo`, era), so a client cannot opt out:
 
    | `binding.provider` | key | rule |
@@ -1673,7 +1710,7 @@ pub enum OutNode { Null, Bool(bool), Int(i64), Float(f64), Str(String), Untruste
 
    This step runs right after step 1, so a rejected call registers nothing and starts no stream. JSON-RPC ids are
    never used as vendor call ids, because they are not stable across redeliveries (F3: the repeat had a new one). API
-   providers (spec 05) always pass the vendor's tool-use id, so the dedupe by `(turn_attempt, vendor_call_id)` applies
+   providers (spec 05 §8.1) always pass the vendor's tool-use id, scoped to the model request, so the dedupe by `(turn_attempt, vendor_call_id)` applies
    to them too.
 6. `dispatcher.dispatch(DispatchRequest{…})` under `tokio::time::timeout(max_call)` (§4.5).
 7. Deregister the in-flight entry, encode per era (§6.1), and return.
@@ -2120,9 +2157,11 @@ by spec 06's pinned fixtures; **Probe** PR-16-10):
   record. The dispatcher (spec 12) writes that mark (spec 06 §12.2 volume trust record, spec 13 table, only-grows) in
   the same transaction that commits the call's `executing` marker, before the handler runs, so a crash can never
   leave a tainted write unmarked.
-- IdempotentWrite re-execution: `workspace_write_file` is idempotent. `workspace_edit_file` re-executed after
-  success fails with `not_found`, or applies again only if `old_string` occurs again. That is acceptable because the
-  ledger never re-runs a `done` call (brief §6.2), and is why its `idempotentHint` is false.
+- `workspace_write_file` is an IdempotentWrite: the same call writes the same bytes. `workspace_edit_file` is an Effect,
+  because a repeat can apply again: `A` → `AB` gives `ABB`. Its arguments carry no digest of the file before the edit,
+  so after a crash between the write and the `done` commit nobody can tell whether it happened; the call ends
+  `indeterminate` and the receipt says OUTCOME UNKNOWN instead of "safe to repeat". An edit tool with an enforced
+  preimage digest may be an IdempotentWrite; v1 has none.
 
 ### 9.6 Schedules (`schedule_*`)
 ```rust
@@ -2152,18 +2191,23 @@ definition compared for the same-name `Conflict`.
 #[async_trait::async_trait]
 pub trait InteractionService: Send + Sync {
     /// Inserts the `daromadar.notifications` row (kind 'question', deduplicated by source_call_id, spec 13), pauses
-    /// the attempt (spec 12) and returns its NotificationId; the run then waits on `answer:<notification_id>`.
+    /// the attempt of an in-turn call (spec 12) and returns its NotificationId; the run then waits on
+    /// `answer:<notification_id>`. A turn has one question: a different call of a turn that has one gets
+    /// `TurnHasQuestion`, and nothing is stored for it.
     /// The same transaction ends the call `executing → done` with the pure `result::question_sent(id)`,
     /// so the dispatcher makes no `Done` transition for it.
     /// Repeats the store call on an unclear answer: an `Err` means that no question is stored (spec 12 §8.1).
-    async fn ask(&self, b: &TurnBinding, call_id: CallId, q: Question) -> Result<NotificationId, InteractionError>;
+    async fn ask(&self, b: &TurnBinding, call_id: CallId, q: Question) -> Result<AskOutcome, InteractionError>;
     async fn notify(&self, b: &TurnBinding, call_id: CallId, n: Notice) -> Result<(NotificationId, bool /* created */), InteractionError>;
 }
 ```
-`ask_user` returns QUESTION_SENT with `question_id` = the `NotificationId` and `turn_effect = AskedUser{question_id}`.
-The dispatcher (spec 12) then answers further calls in this attempt with PAUSED (`paused_by: question`). Notifications
-go to `daromadar.notifications` (spec 13) and are shown by the console and CLI (spec 09). Spec 12 implements both
-service traits in `daromadar-runtime` (there is no separate runtime hooks trait; tools cannot name a runtime type).
+`AskOutcome` is `Sent(NotificationId) | TurnHasQuestion(NotificationId)`. For the second the handler's outcome is PAUSED
+(`paused_by: question`, that `question_id`), stored with `executing → failed` (`fail_kind = interrupted`).
+Otherwise `ask_user` returns QUESTION_SENT with `question_id` = the `NotificationId` and `turn_effect =
+AskedUser{question_id}`. The dispatcher (spec 12) then answers further calls in this attempt with PAUSED (`paused_by:
+question`). Notifications go to `daromadar.notifications` (spec 13) and are shown by the console and CLI (spec 09). Spec
+12 implements both service traits in `daromadar-runtime` (there is no separate runtime hooks trait; tools cannot name a
+runtime type).
 
 ### 9.8 Artifacts (`artifact_read`, spill)
 ```rust
@@ -2171,6 +2215,8 @@ service traits in `daromadar-runtime` (there is no separate runtime hooks trait;
 pub trait ArtifactStore: Send + Sync {
     async fn put(&self, meta: NewArtifact, bytes: Vec<u8>) -> Result<ArtifactId, ArtifactError>;
     async fn meta(&self, ws: WorkspaceId, id: ArtifactId) -> Result<ArtifactMeta, ArtifactError>;     // NotFound across workspaces
+    /// Newest live artifact (not deleted, not past `expires_at_ms`) of this call and field (spec 12 §11.5).
+    async fn find_by_call(&self, ws: WorkspaceId, call_id: CallId, field: &str) -> Result<Option<ArtifactId>, ArtifactError>;
     async fn read_chars(&self, ws: WorkspaceId, id: ArtifactId, offset: u64, limit: u32) -> Result<CharSlice, ArtifactError>;
     async fn search(&self, ws: WorkspaceId, id: ArtifactId, needle: &str, from: u64, max: u32, ctx_chars: u32) -> Result<Vec<Match>, ArtifactError>;
 }
@@ -2180,9 +2226,11 @@ pub struct NewArtifact { pub workspace_id: WorkspaceId, pub run_id: RunId, pub c
 Implemented by the daemon over `daromadar.artifacts` (spec 13) and `<data>/artifacts/`. Column mapping:
 `media_type` → `mime` (no parameters; spilled text is `text/plain`, UTF-8), `trust` → `sensitivity`
 (`Trusted` → `normal`, `Untrusted` → `untrusted`), `call_id` → `source_call_id`, `taint` → `taint`, `field` →
-`label` (`"<tool>.<field>"`, e.g. `http_request.body`). A `MemArtifactStore` lives
+`label` (`"<tool>.<field>"`, e.g. `http_request.body`). `find_by_call` builds the same label and reads
+`ArtifactRecordStore::artifact_for_call` (spec 13). A `MemArtifactStore` lives
 in `daromadar-tools` for tests. `artifact_read` passes `run_id` of the artifact to policy (binding). The handler
-itself rejects other workspaces (`not_found`). Content is wrapped untrusted when `trust = untrusted`, and the
+itself rejects other workspaces and an artifact that is deleted or past its `expires_at_ms` (`not_found`). Context
+assembly also writes artifacts, with `field` `receipt` (spec 12 §11.5). Content is wrapped untrusted when `trust = untrusted`, and the
 artifact's taint is added to the run.
 
 ## 10. Configuration (`daromadar.toml`)
@@ -2361,7 +2409,11 @@ Tokens and authentication (`daromadar-types::dispatch` and `daromadar-mcp::auth`
   `attempt_ended_removes_cache_entry`, `run_ended_removes_all_entries_of_run`, `cache_capacity_evicts_lru`,
   `lookup_store_error_is_503_not_401`, `token_valid_while_attempt_starting` (a fake store in state `starting`
   authenticates `initialize` and `tools/list`; resolution A2), `closed_gate_is_401_while_store_row_is_unrevoked`,
-  `closed_gate_is_401_while_store_is_down`, `attempt_ended_at_gate_close_then_again_after_commit_is_idempotent`
+  `closed_gate_is_401_while_store_is_down`, `canary_bearer_lists_and_never_dispatches` (dispatcher and store fakes panic
+  if called; every catalog tool, an unknown tool, no call id; SEC-DSP-05),
+  `canary_bearer_dead_after_guard_drop_and_expiry`, `canary_hash_never_in_auth_cache_or_store_lookup`,
+  `canary_second_open_ends_first`, `canary_open_before_listener_is_err`, `canary_bearer_registered_with_scrubber`
+  (daemon), `attempt_ended_at_gate_close_then_again_after_commit_is_idempotent`
 
 Configuration (`daromadar-mcp::config`, `daromadar-tools::config`):
 - `defaults_parse_from_empty_tables`, `unit_strings_parsed` (durations and sizes), `unit_suffixed_key_rejected`
@@ -2482,12 +2534,13 @@ Handlers (fakes: `daromadar_memory::MemoryService::in_memory_for_tests` (dev edg
 - workspace: `path_relative_joined`, `path_absolute_inside_ok`, `path_escape_rejected`, `path_absolute_outside_rejected`,
   `exec_uses_sh_c_argv`, `exec_nonzero_exit_is_ok_status`, `exec_timeout_reported`, `exec_stdout_spill_to_artifact`,
   `read_window_and_next_start_line`, `read_long_line_cut`, `read_binary_unsupported`, `write_if_match_conflict`,
-  `write_if_match_absent`, `edit_not_found`, `edit_ambiguous_count`, `edit_replace_all`, `edit_same_strings_invalid`,
-  `list_dir_parses_find_fixture`, `glob_parses_rg_files_fixture`, `grep_parses_rg_json_fixture`, `grep_context_lines`,
-  `untrusted_when_network_touched`, `untrusted_when_volume_tainted`, `file_from_network_taint_from_tainted_volume`
-  (tainted run writes a project file, clean run reads it: wrapped and `FILE_FROM_NETWORK`),
-  `volume_mark_reported_for_tainted_write_edit_exec`, `no_volume_mark_for_clean_run`,
-  `workspace_trust_read_from_manager_not_driver`, `read_file_truncated_is_too_large`,
+  `write_if_match_absent`, `edit_file_is_effect` (catalog class; after a crash between write and commit the row is
+  `indeterminate`, the handler is not run again), `edit_not_found`, `edit_ambiguous_count`, `edit_replace_all`,
+  `edit_same_strings_invalid`, `list_dir_parses_find_fixture`, `glob_parses_rg_files_fixture`,
+  `grep_parses_rg_json_fixture`, `grep_context_lines`, `untrusted_when_network_touched`,
+  `untrusted_when_volume_tainted`, `file_from_network_taint_from_tainted_volume` (tainted run writes a project file,
+  clean run reads it: wrapped and `FILE_FROM_NETWORK`), `volume_mark_reported_for_tainted_write_edit_exec`,
+  `no_volume_mark_for_clean_run`, `workspace_trust_read_from_manager_not_driver`, `read_file_truncated_is_too_large`,
   `program_label_extraction_cases`, `program_not_in_binding_or_digest`,
   `list_glob_grep_bind_base_with_op`, `find_and_rg_argv_never_follow_symlinks`
 - schedules: `cron_xor_at`, `at_in_past_invalid`, `invalid_cron_pointer`, `same_name_same_spec_created_false`,
@@ -2495,9 +2548,11 @@ Handlers (fakes: `daromadar_memory::MemoryService::in_memory_for_tests` (dev edg
   `end_at_before_min_interval_invalid`, `invalid_end_at_maps_to_pointer`, `end_at_part_of_conflict_definition`,
   `list_reports_end_at_and_overlap`, `list_state_finished_cron_past_end_and_started_once`
 - interaction: `ask_user_returns_question_sent_with_notification_id_and_turn_effect`, `ask_user_options_limits`,
+  `ask_user_second_question_of_turn_is_paused`,
   `notify_dedupe_created_false`
 - artifacts: `read_offsets_char_boundaries`, `next_offset_null_at_end`, `other_workspace_not_found`, `search_matches_with_context`,
-  `binary_artifact_unsupported`, `untrusted_artifact_wrapped_and_taint_added`
+  `binary_artifact_unsupported`, `untrusted_artifact_wrapped_and_taint_added`,
+  `find_by_call_live_only` (another call, field or workspace, deleted, expired: `None`; two live copies: the newest)
 - dev (feature `dev-tools`): `dev_effect_append_appends_call_id_tab_line_and_fsyncs`, `dev_effect_append_rejects_newline`
 
 Conformance replay (fast tier, fixtures from step P): `replay_claude_<version>_*`, `replay_codex_<version>_*`,
@@ -2594,7 +2649,8 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
     IdempotentWrite after its executing marker, and never drops a pending approval. Disconnects are detected by our own
     response-body guard.
 12. No MCP client is assumed to send a per-call id: `vendor_call_id` is taken only from a client `_meta` key proven
-    by probe fixtures; API providers always pass the vendor's tool-use id (resolution B14). JSON-RPC ids are never
+    by probe fixtures; API providers always pass the vendor's tool-use id, scoped to the model request (resolution B14, spec 05
+    decision 65). JSON-RPC ids are never
     used for dedupe. Step P proved such a key for Claude: decision 53.
 13. The tools list is fixed per process (config groups only), not per run. Restrictions are enforced by policy.
     `ttlMs` is one hour, `cacheScope` private.
@@ -2747,6 +2803,13 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
     (§6.8); a handler with a committed `executing` marker is never aborted, an owner-approved Read included (§8.2);
     `record_question` ends the `ask_user` call itself (§9.7); token expiry and shutdown close the gate before the server
     stops answering (§4.3, §7.1).
+57. `workspace_edit_file` is an Effect (§5.2, §9.5). Its model-visible descriptor does not change, so the tools/list and
+    `catalog_digest` goldens do not either. A preimage digest argument was not added: it would cost the model a read
+    before every edit.
+58. `ask_user` gives one question per turn; a second call of the turn gets PAUSED (§9.7, spec 12 D-89).
+59. `CanaryTokens` (§4.2a): the self-test bearer is an in-memory credential of `daromadar-mcp` with its own principal
+    type, so it cannot reach the dispatcher. A `turns` row for it was rejected, because a self-test has no run and no
+    workspace.
 
 ## Changes from the Gemini draft
 

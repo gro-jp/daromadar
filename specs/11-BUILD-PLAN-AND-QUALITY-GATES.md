@@ -580,8 +580,8 @@ Acceptance scenario A — approval survives a daemon stop (variant A1: SIGTERM, 
 | 5 | Restart `daromadar serve` | run still `waiting_approval`; no new turn row; `effects.log` empty |
 | 6 | `daromadar approve <approval_id> --once` (no password: the local API token authorises every CLI approval decision, owner decision D8, spec 09 §3.6) | exit 0; approval `approved`; `AllowOnce` grant bound to the `call_digest` |
 | 7 | The workflow resumes: policy re-evaluated, `step_at_most_once("exec:<approval_id>")` runs | ledger `approved` → `executing` → `done`; `effects.log` has exactly one line, with this `call_id` |
-| 8 | Turn 2 starts with the receipt | turn 2 input (`messages`) contains the receipt block; turn 2 contains no `dev_effect_append` execution; run `completed` with final text |
-| 9 | `daromadar runs show <run_id>`; `daromadar audit verify` | shows receipt and final text; verify exits 0 |
+| 8 | Turn 2 starts with the receipt | turn 2 input (`messages`) lists the call with its DONE line, and the prompt that the CLI got contains the receipt block; turn 2 contains no `dev_effect_append` execution; run `completed` with final text |
+| 9 | `daromadar runs show <run_id>`; `daromadar audit verify` | shows receipt (rendered from the references, spec 12 §11.5) and final text; verify exits 0 |
 | 10 | `daromadar approve <approval_id> --once` again | exit 6 CONFLICT (already decided, spec 09 §9.2); `effects.log` still one line |
 
 Crash variant B — crash between effect and receipt (B1: `ExecAfterEffect`, B2: `ExecAfterMarker`):
@@ -633,10 +633,14 @@ Exit:
   gate ends owes a receipt (spec 12 §11.5); the attempt task that outlives a dropped step, and the two sticky stop facts
   (spec 12 §4.2, §10.1); the stop mapping (spec 05 §4.7, spec 12 §4.3, §4.4); the repair of `executing` rows of ended
   attempts (spec 12 §10.3, spec 13); the refusal markers and the injected user lines (spec 05 §5.4, §5.6); Claude never
-  gets `--json-schema` (spec 05 §13); MCP server replays every PM-1 request sequence through
-  `tower::ServiceExt::oneshot` (no socket) and returns 401 for a bad token and 403 for a foreign Origin; `init` step
-  engine and `migrate::plan` tests of spec 10's Tests list; dev build guard table (compiled with/without `dev-tools` ×
-  `[dev]` present/absent × `DAROMADAR_CRASHPOINT` set/unset).
+  gets `--json-schema` (spec 05 §13); the M2 gaps closed with step P (receipts until delivery is proven, receipts of
+  failed turns, the drain of unreported calls, one question per turn and questions after the turn, taint of rendered
+  parent records, the lockdown report, the canary port and its certification expectation, request-scoped API call ids;
+  specs 05, 12, 13 and 16, spec 14 decisions 60 and 61; what belongs to a later crate, such as compaction and reviewer
+  calls and the API loop, lands with it); MCP server
+  replays every PM-1 request sequence through `tower::ServiceExt::oneshot` (no socket) and returns 401 for a bad token
+  and 403 for a foreign Origin; `init` step engine and `migrate::plan` tests of spec 10's Tests list; dev build guard
+  table (compiled with/without `dev-tools` × `[dev]` present/absent × `DAROMADAR_CRASHPOINT` set/unset).
 - integration: both contract macros on `daromadar-store-pg` (PostgreSQL 16 and 18); `schema-snapshot --check`;
   `init` re-run on an initialised database changes nothing; scenarios A1, A2, A3, B1, B2, C, D, E, F with the
   scripted CLI; spec 12's crash matrix with `daromadar-scripted-cli` (the rows whose code M2 builds, C22, C24 and C28
@@ -2350,7 +2354,14 @@ Integration tier:
       more turns than those. The change of the plans, in a later pull request, changes both together.
     - No probe status changes here. The owner is asked before the changed probes run (G4: five turns more, and at most
       two for P-CL-10).
-    - New rows SEC-LOCK-13, SEC-EFF-07 and SEC-INJ-11, all at M2 (§10.2), and the fast tests of §3.4.
+    - New rows SEC-LOCK-13, SEC-EFF-07 and SEC-INJ-11, all at M2 (§10.2), and the fast tests of §3.4. SEC-DSP-05,
+      SEC-EFF-01, SEC-LOCK-01 and SEC-TNT-04 are widened (spec 14 decision 60) and keep their places. So is
+      SEC-EFF-03 (spec 14 decision 61).
+56. Owner decision (2026-12-01), acceptance scenario A step 8 (§3.4). Question: the stored turn input now holds receipts
+    as references and no result text (spec 12 §11.5, D-86), so may step 8 require that the stored turn input names the
+    call with its DONE line and that the prompt Claude really gets contains the receipt, instead of requiring the
+    receipt text in the stored turn input? Owner's choice: "Yes, reword it (Recommended)". Accepted cost: the old check
+    on the stored text is gone.
 
 ## Changes from the Gemini draft
 
