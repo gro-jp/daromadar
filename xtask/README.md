@@ -80,7 +80,7 @@ Files a run writes, all 0600 in 0700 directories. Those under `target/` are git-
 | `target/probes/server/server-<timestamp>-<pid>.effects` | one line per `probe_effect` or `probe_slow_effect` call (credential-like values `REDACTED` too) |
 | `target/probes/run.lock` | one `probes run` of this worktree at a time, whatever its data directory |
 | `<data>/run/probe-<id>-<timestamp>/capture/<variant>/` | only if `target/` took no output any more: the capture that should be under `raw/` |
-| `<data>/run/probe-P-CL-19-<timestamp>/empty-profile-…/` | the `CLAUDE_CONFIG_DIR` of P-CL-19's `logged-out` turn: new and empty before it, removed after it |
+| `<data>/run/probe-P-CL-19-<timestamp>/empty-profile-…/` | the `CLAUDE_CONFIG_DIR` of P-CL-19's `logged-out` turn: new and empty before it, removed after it. After a SIGKILL or a power loss it can remain, and you may delete it. If it cannot be removed, the run says so and goes on |
 | `<data>/probes/turns.toml` | the turn ledger: one for every worktree that uses this data directory, and `cargo clean` does not touch it |
 | `<data>/probes/turns.lock`, `<data>/probes/turns.toml.lock` | one `probes run` at a time; one ledger writer at a time |
 | `<data>/run/provider-claude.lock` | the profile lock (spec 05 §4.4), held exclusively during a run |

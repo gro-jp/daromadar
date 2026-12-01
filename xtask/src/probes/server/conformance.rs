@@ -647,7 +647,7 @@ fn the_slow_effect_is_offered_only_while_its_switch_is_on() {
 }
 
 #[test]
-fn only_the_first_matching_call_is_dropped_and_a_fast_one_keeps_its_answer() {
+fn only_the_first_running_call_is_dropped_and_a_fast_one_keeps_its_answer() {
     // The tool never ends, the drop comes at once.
     let fx = fixture_with(Vec::new(), Some(Arc::new(NeverSleeper)));
     *fx.shared.controls.write().unwrap() = ServerControls {
@@ -692,6 +692,10 @@ fn only_the_first_matching_call_is_dropped_and_a_fast_one_keeps_its_answer() {
     };
     assert_eq!(fx.post(&call).status, 200);
     assert!(fx.log().iter().all(|e| !e.dropped));
+    assert!(
+        fx.shared.controls.read().unwrap().drop_call.is_some(),
+        "left to the next call"
+    );
 }
 
 #[test]

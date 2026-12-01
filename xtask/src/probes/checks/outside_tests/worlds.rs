@@ -327,6 +327,7 @@ fn pm2(variant: &str, status: u16) -> Capture {
                 .to_string(),
         );
         c.server_log[1].status = Some(status);
+        c.timings.watch_complete = Some(true);
     })
 }
 

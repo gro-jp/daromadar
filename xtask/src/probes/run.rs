@@ -66,7 +66,7 @@
 //! - an init-only variant writes no stdin and stops the group with the `Kill` ladder once
 //!   `system/init` (or a startup failure, or the init wait) is seen;
 //! - PC-10, and PR-16-11's `sigterm`, wait until the server log shows the `tools/call` of the named tool,
-//!   wait the plan's delay, send the one signal to the process group (`kill -<sig> -- -<pgid>`), read ≤
+//!   wait the plan's delay (and for the next call, if that one was answered by then), send the one signal to the process group (`kill -<sig> -- -<pgid>`), read ≤
 //!   [`SIGNAL_OUTCOME_WAIT`] for a `result` or the exit **before** they close stdin (so the outcome is
 //!   the signal's, not the clean-up's), then end like a turn;
 //! - every wait for a message also watches for the CLI's exit, because a process that the CLI started can
@@ -94,7 +94,8 @@
 //! script `xtask/testdata/probes-fake-cli/claude`, passed explicitly; a missing or non-executable
 //! `--cli-bin` is refused ([`check_cli_bin`]) and never replaced by the `claude` on `PATH`. P-CL-19's
 //! `logged-out` variant runs in a profile directory that this run made, empty, and removes; it starts only
-//! if that directory is still new and empty and no variable besides the recipe's is in the environment.
+//! if that directory is still new and empty and no variable besides the recipe's is in the environment. `HOME`
+//! stays the owner's, as in every turn.
 //!
 //! The turn directories stay under `<data>/run/probe-<id>-<timestamp>/` after the run (without
 //! `mcp.json`), because PC-7 and P-CL-10 resume PC-6's session from its directory.
@@ -251,6 +252,8 @@ pub struct RunContext {
     pub dry_run: bool,
     /// Wall clock in epoch milliseconds (injected for tests).
     pub clock: fn() -> i64,
+    /// Waits between two tries of a clean-up (injected for tests).
+    pub pause: fn(Duration),
     /// Fills a buffer with random bytes (turn ids, session ids, stdin uuids; injected for tests).
     pub entropy: fn(&mut [u8]) -> anyhow::Result<()>,
     /// The binary as observed at the start of the invocation (P-CL-12 compares it with the end).
@@ -811,16 +814,15 @@ fn is_result(m: &Value) -> bool {
     msg_type(m) == Some("result")
 }
 
-/// True when the log slice has a client `tools/call` of `tool`.
-fn tool_call_logged(entries: &[LogEntry], tool: &str) -> bool {
+/// True when the log slice has a client `tools/call` of `tool` that was not answered yet.
+fn tool_call_runs(entries: &[LogEntry], tool: &str) -> bool {
     entries.iter().any(|e| {
         e.dir == Direction::C2s
             && e.body.get("method").and_then(Value::as_str) == Some("tools/call")
-            && e.body
-                .get("params")
-                .and_then(|p| p.get("name"))
-                .and_then(Value::as_str)
-                == Some(tool)
+            && e.body.pointer("/params/name").and_then(Value::as_str) == Some(tool)
+            && !entries
+                .iter()
+                .any(|a| a.dir == Direction::S2c && a.request_seq == Some(e.seq))
     })
 }
 
@@ -838,6 +840,22 @@ enum Waited {
     /// The child exited first, whether or not stdout is still open (only when the wait watches for it).
     /// What it had written before is read.
     Exited,
+    /// The wait ran out.
+    Timeout,
+}
+
+/// How the wait for `system/init` ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitWait {
+    /// It arrived.
+    Init,
+    /// A `result` arrived first.
+    Result {
+        /// Whether it is a success.
+        success: bool,
+    },
+    /// The child exited, or closed its stdout.
+    Gone,
     /// The wait ran out.
     Timeout,
 }
@@ -1064,25 +1082,62 @@ impl Driver {
         }
     }
 
-    /// Waits for `system/init` (it may have arrived already).
-    fn await_init(&mut self) -> anyhow::Result<Waited> {
+    /// Waits for `system/init` (it may have arrived already). A `result` that comes first ends the wait too: the
+    /// CLI has given its answer.
+    fn await_init(&mut self) -> anyhow::Result<InitWait> {
         if self.init.is_some() {
-            return Ok(Waited::Seen);
+            return Ok(InitWait::Init);
         }
-        let waited = self.read_until(INIT_WAIT, is_init)?;
-        match waited {
-            Waited::Seen => {}
-            Waited::Exited => self
-                .notes
-                .push("the CLI exited before system/init (startup failure)".to_owned()),
-            Waited::Eof => self
-                .notes
-                .push("stdout closed before system/init (startup failure)".to_owned()),
-            Waited::Timeout => self
-                .notes
-                .push(format!("no system/init within {} s", INIT_WAIT.as_secs())),
+        let waited = self.read_until(INIT_WAIT, |m| is_init(m) || is_result(m))?;
+        if waited == Waited::Seen && self.init.is_none() {
+            let last = self
+                .stdout
+                .last()
+                .and_then(|l| serde_json::from_str(l).ok());
+            let success = last.is_some_and(|v: Value| checks::stream::result_success(&v));
+            self.notes.push(format!(
+                "{} result came before system/init and before the prompt",
+                if success { "a successful" } else { "an error" }
+            ));
+            return Ok(InitWait::Result { success });
         }
-        Ok(waited)
+        Ok(match waited {
+            Waited::Seen => InitWait::Init,
+            Waited::Exited => {
+                self.notes
+                    .push("the CLI exited before system/init (startup failure)".to_owned());
+                InitWait::Gone
+            }
+            Waited::Eof => {
+                self.notes
+                    .push("stdout closed before system/init (startup failure)".to_owned());
+                InitWait::Gone
+            }
+            Waited::Timeout => {
+                self.notes
+                    .push(format!("no system/init within {} s", INIT_WAIT.as_secs()));
+                InitWait::Timeout
+            }
+        })
+    }
+
+    /// Whether a turn may write its prompt after the wait for `system/init`: not to a CLI that is gone, and not
+    /// after an error result.
+    fn ready_for_prompt(&mut self) -> anyhow::Result<bool> {
+        Ok(match self.await_init()? {
+            InitWait::Init | InitWait::Result { success: true } => true,
+            InitWait::Timeout => {
+                self.notes
+                    .push("prompt written without system/init (P-CL-01)".to_owned());
+                true
+            }
+            InitWait::Result { success: false } => {
+                self.notes
+                    .push("no prompt written: the CLI had reported an error".to_owned());
+                false
+            }
+            InitWait::Gone => false,
+        })
     }
 
     /// Writes one stdin line; a failed write is a note, not an error (the CLI misbehaving is
@@ -1263,25 +1318,29 @@ impl Driver {
         self.finish()
     }
 
-    /// Reads on, with stdin open, until `observe` has passed since `system/init` or the CLI exits (what a client
-    /// does after init, PM-2). Without an init, or with a closed stdout, there is nothing to watch.
+    /// Reads on, with stdin open, until `observe` has passed since `system/init` (what a client does after init,
+    /// PM-2), and records whether it came to that: without an init there is nothing to watch, and a CLI that exits
+    /// or closes its stdout ends the watch.
     fn watch_after_init(&mut self, observe: Duration) -> anyhow::Result<()> {
+        if observe.is_zero() {
+            return Ok(());
+        }
+        self.timings.watch_complete = Some(false);
         let Some(init_ms) = self.timings.init_ms else {
             return Ok(());
         };
-        if observe.is_zero() || self.eof || self.exit.is_some() {
-            return Ok(());
-        }
         let since = Duration::from_millis(self.ms().saturating_sub(init_ms));
-        let exited = self.read_to_exit(observe.saturating_sub(since))?;
+        let cut_short = self.eof
+            || self.exit.is_some()
+            || self.read_to_exit(observe.saturating_sub(since))?
+            || self.eof;
         let seconds = observe.as_secs();
-        self.notes.push(if exited {
-            format!(
-                "it exited by itself within {seconds} s of system/init, before stdin was closed"
-            )
+        self.notes.push(if cut_short {
+            format!("the watch of {seconds} s after system/init was cut short: the CLI exited or closed its stdout")
         } else {
             format!("observed for {seconds} s after system/init before stdin was closed")
         });
+        self.timings.watch_complete = Some(!cut_short);
         Ok(())
     }
 
@@ -1295,12 +1354,8 @@ impl Driver {
         if let Some(line) = initialize_line {
             self.write_line(line);
         }
-        match self.await_init()? {
-            Waited::Eof | Waited::Exited => return self.finish(),
-            Waited::Timeout => self
-                .notes
-                .push("prompt written without system/init (P-CL-01)".to_owned()),
-            Waited::Seen => {}
+        if !self.ready_for_prompt()? {
+            return self.finish();
         }
         self.prompt_and_finish(prompt_line, observe)
     }
@@ -1309,9 +1364,9 @@ impl Driver {
     /// passed (what a client does after init, PM-2).
     fn init_only(&mut self, observe: Duration) -> anyhow::Result<()> {
         match self.await_init()? {
-            Waited::Seen => {}
-            Waited::Eof | Waited::Exited => return self.finish(),
-            Waited::Timeout => self.timed_out = true,
+            InitWait::Init | InitWait::Result { .. } => {}
+            InitWait::Gone => return self.finish(),
+            InitWait::Timeout => self.timed_out = true,
         }
         if !observe.is_zero() && !self.eof && self.init.is_some() {
             let exited = self.read_to_exit(observe)?;
@@ -1339,20 +1394,36 @@ impl Driver {
         server: &dyn ProbeServerPort,
         mark: u64,
     ) -> anyhow::Result<()> {
-        match self.await_init()? {
-            Waited::Eof | Waited::Exited => return self.finish(),
-            Waited::Timeout => self
-                .notes
-                .push("prompt written without system/init (P-CL-01)".to_owned()),
-            Waited::Seen => {}
+        if !self.ready_for_prompt()? {
+            return self.finish();
         }
         if !self.write_prompt(prompt_line)? {
             return self.finish();
         }
         let mut budget = RESULT_WAIT;
-        let seen = loop {
-            if tool_call_logged(&server.log_since(mark)?, tool) {
-                break true;
+        let running = loop {
+            if tool_call_runs(&server.log_since(mark)?, tool) {
+                self.notes.push(format!(
+                    "{tool} call seen in the server log at {} ms",
+                    self.ms()
+                ));
+                if self.read_to_exit(delay)? {
+                    self.notes.push(format!(
+                        "the CLI exited before SIG{}; no signal",
+                        signal.name()
+                    ));
+                    break false;
+                }
+                if tool_call_runs(&server.log_since(mark)?, tool) {
+                    break true;
+                }
+                // It was answered meanwhile: the signal is for a call that runs.
+                if self.timings.result_ms.is_some() || self.eof {
+                    self.notes
+                        .push(format!("the turn ended and no {tool} call runs; no signal"));
+                    break false;
+                }
+                budget = budget.saturating_sub(delay);
             }
             if budget.is_zero() {
                 self.timed_out = true;
@@ -1380,20 +1451,9 @@ impl Driver {
                 Waited::Timeout => budget = budget.saturating_sub(slice),
             }
         };
-        if seen {
-            self.notes.push(format!(
-                "{tool} call seen in the server log at {} ms",
-                self.ms()
-            ));
-            if self.read_to_exit(delay)? {
-                self.notes.push(format!(
-                    "the CLI exited before SIG{}; no signal",
-                    signal.name()
-                ));
-            } else {
-                self.send(signal)?;
-                self.signal_outcome(signal)?;
-            }
+        if running {
+            self.send(signal)?;
+            self.signal_outcome(signal)?;
         }
         self.finish()
     }
@@ -2123,9 +2183,9 @@ fn empty_profile_dir(dirs: &TurnDirs) -> PathBuf {
     dirs.run_dir.join(name)
 }
 
-/// Refuses an environment in which a child of a [`Profile::Empty`] variant could find a login: only the
-/// variables of the recipe are allowed (spec 05 §4.2, §5.2), and none of them carries one. ([`check_env`] refuses
-/// only the names it knows.)
+/// Refuses an environment with any variable besides those of the recipe (spec 05 §4.2, §5.2), so that a child of a
+/// [`Profile::Empty`] variant gets no auth variable. ([`check_env`] refuses only the names it knows.) `HOME` is the
+/// owner's, as in every turn; whether the CLI can find a login elsewhere below it was not researched.
 ///
 /// # Errors
 ///
@@ -2149,7 +2209,7 @@ pub fn check_logged_out_env(env: &BTreeMap<String, String>) -> anyhow::Result<()
             || CLAUDE_ENV_ADDITIONS.iter().any(|(k, _)| *k == key.as_str());
         if !known {
             bail!(
-                "probes run: refusing to start a logged-out CLI with {key} in its environment (not a variable of the recipe)"
+                "probes run: refusing to start a CLI with an empty profile and {key} in its environment (not a variable of the recipe)"
             );
         }
     }
@@ -2162,7 +2222,8 @@ struct EmptyProfile {
     path: PathBuf,
     /// Device and inode: a directory that took its place is not ours to remove.
     id: (u64, u64),
-    removed: bool,
+    /// [`EmptyProfile::finish`] ran.
+    done: bool,
 }
 
 impl EmptyProfile {
@@ -2177,7 +2238,7 @@ impl EmptyProfile {
         Ok(Self {
             path,
             id: (meta.dev(), meta.ino()),
-            removed: false,
+            done: false,
         })
     }
 
@@ -2211,32 +2272,51 @@ impl EmptyProfile {
         Ok(())
     }
 
-    /// Removes it with what the CLI wrote into it. Nothing in it is read.
-    fn finish(&mut self) -> anyhow::Result<()> {
-        if self.removed {
+    /// Removes it with what the CLI wrote into it, trying [`REMOVE_TRIES`] times: something that the CLI left
+    /// running may still write there. Nothing in it is read. After a failure it is left alone.
+    fn finish(&mut self, mut pause: impl FnMut(Duration)) -> anyhow::Result<()> {
+        if self.done {
             return Ok(());
         }
-        match std::fs::symlink_metadata(&self.path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            _ if !self.is_ours() => bail!(
-                "probes run: {} stays: it is not the directory of this run any more",
-                self.path.display()
-            ),
-            _ => std::fs::remove_dir_all(&self.path).with_context(|| {
-                format!(
-                    "probes run: could not remove the empty profile {}",
+        self.done = true;
+        let mut tries = 1;
+        loop {
+            match std::fs::symlink_metadata(&self.path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                _ if !self.is_ours() => bail!(
+                    "probes run: {} stays: it is not the directory of this run any more",
                     self.path.display()
-                )
-            })?,
+                ),
+                _ => {}
+            }
+            match std::fs::remove_dir_all(&self.path) {
+                Ok(()) => return Ok(()),
+                Err(err) if tries == REMOVE_TRIES => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "probes run: could not remove the empty profile {}; delete it yourself",
+                            self.path.display()
+                        )
+                    });
+                }
+                Err(_) => {
+                    tries += 1;
+                    pause(REMOVE_PAUSE);
+                }
+            }
         }
-        self.removed = true;
-        Ok(())
     }
 }
 
+/// How often the removal of an empty profile is tried.
+const REMOVE_TRIES: u32 = 5;
+
+/// The wait between two tries.
+const REMOVE_PAUSE: Duration = Duration::from_millis(200);
+
 impl Drop for EmptyProfile {
     fn drop(&mut self) {
-        if let Err(err) = self.finish() {
+        if let Err(err) = self.finish(std::thread::sleep) {
             output::notice(&format!("{err:#}"));
         }
     }
@@ -2422,9 +2502,12 @@ fn cli_variant(
         problems.push(format!("{err:#}"));
     }
     if let Some(profile) = &mut empty_profile
-        && let Err(err) = profile.finish()
+        && let Err(err) = profile.finish(ctx.pause)
     {
-        problems.push(format!("{err:#}"));
+        // Nothing of the record is missing, and the next probe has a directory of its own.
+        let what = format!("{err:#}");
+        output::notice(&what);
+        notes.push(what);
     }
     // What the client sent before it ended is answered with the variant's switches, and waited for.
     let logged = driven.is_ok().then(|| server.finish_log(mark));
@@ -3491,6 +3574,7 @@ pub fn run_in(inv: &Invocation, args: RunArgs) -> anyhow::Result<Vec<(ProbeRun, 
         max_turns: args.max_turns,
         dry_run: args.dry_run,
         clock: wall_clock_ms,
+        pause: std::thread::sleep,
         entropy: os_entropy,
         binary_start: None,
         interrupt: inv.interrupt.clone(),

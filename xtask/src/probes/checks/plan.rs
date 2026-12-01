@@ -99,7 +99,8 @@ pub enum Start {
 pub enum Profile {
     /// The dedicated one, `<data>/providers/claude/config`.
     Dedicated,
-    /// A new empty directory of this run, removed afterwards: nobody is logged in there (P-CL-19).
+    /// A new empty directory of this run, removed afterwards (P-CL-19). `HOME` stays the owner's, as in every turn;
+    /// whether the CLI finds a login elsewhere below it was not researched.
     Empty,
 }
 

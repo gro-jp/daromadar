@@ -107,19 +107,24 @@ impl Shared {
         }
     }
 
-    /// When the connection of this request is to be dropped: the first `tools/call` that the variant's
-    /// [`ServerControls::drop_call`] names takes the switch with it.
-    fn take_drop(&self, body: &[u8]) -> Option<Duration> {
+    /// The drop that the variant plans for this request ([`ServerControls::drop_call`]).
+    fn planned_drop(&self, body: &[u8]) -> Option<super::DropCall> {
+        let planned = self.controls().drop_call?;
+        (called_tool(body).as_deref() == Some(planned.tool)).then_some(planned)
+    }
+
+    /// Takes the drop, when it is due. False when another call had it, or the variant is over: then this call is
+    /// answered. A call that is answered before its drop is due leaves it to the next one.
+    fn take_drop(&self, planned: super::DropCall) -> bool {
         let mut controls = self
             .controls
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let drop_call = controls.drop_call?;
-        if called_tool(body).as_deref() != Some(drop_call.tool) {
-            return None;
+        let due = controls.drop_call == Some(planned);
+        if due {
+            controls.drop_call = None;
         }
-        controls.drop_call = None;
-        Some(Duration::from_millis(drop_call.after_ms))
+        due
     }
 }
 
@@ -130,6 +135,27 @@ fn called_tool(body: &[u8]) -> Option<String> {
     (text("/method") == Some("tools/call"))
         .then(|| text("/params/name").map(str::to_owned))
         .flatten()
+}
+
+/// Logs that the connection of a request is dropped now, instead of an answer.
+fn log_drop(shared: &Shared, request_seq: u64) {
+    shared.append(|seq| LogEntry {
+        dir: Direction::S2c,
+        seq,
+        request_seq: Some(request_seq),
+        t_ms: shared.log.now_ms(),
+        method: None,
+        path: None,
+        status: None,
+        headers: std::collections::BTreeMap::new(),
+        auth: None,
+        body: serde_json::Value::Null,
+        stream: false,
+        sse: None,
+        head_ms: None,
+        oversize: false,
+        dropped: true,
+    });
 }
 
 /// Closes the connection. Its reads and writes fail from now on, so hyper drops it, and this future with it. Should
@@ -187,7 +213,7 @@ pub(crate) async fn serve(shared: Arc<Shared>, request: Request<Body>) -> Respon
     let response = match answer(&shared, &mut parts, read) {
         Ok(bytes) => {
             sse = sse_mechanism(&shared.controls(), &parts.headers, &bytes);
-            let drop_after = shared.take_drop(&bytes);
+            let planned = shared.planned_drop(&bytes);
             record = Arc::new(StreamRecord::for_mechanism(sse));
             parts.extensions.insert(Arc::clone(&record));
             let forwarded = Request::from_parts(parts, Body::from(bytes));
@@ -195,32 +221,23 @@ pub(crate) async fn serve(shared: Arc<Shared>, request: Request<Body>) -> Respon
                 Some(SseMechanism::ServiceMode) => &shared.mcp_sse,
                 _ => &shared.mcp,
             };
-            let handled = service.handle(forwarded);
-            let handled = match drop_after {
-                None => handled.await,
-                Some(wait) => tokio::select! {
-                    response = handled => response,
-                    () = tokio::time::sleep(wait) => {
-                        shared.append(|seq| LogEntry {
-                            dir: Direction::S2c,
-                            seq,
-                            request_seq: Some(request_seq),
-                            t_ms: shared.log.now_ms(),
-                            method: None,
-                            path: None,
-                            status: None,
-                            headers: std::collections::BTreeMap::new(),
-                            auth: None,
-                            body: serde_json::Value::Null,
-                            stream: false,
-                            sse: None,
-                            head_ms: None,
-                            oversize: false,
-                            dropped: true,
-                        });
-                        return hang_up(connection).await;
+            let mut handled = std::pin::pin!(service.handle(forwarded));
+            let early = match planned {
+                None => None,
+                Some(drop_call) => tokio::select! {
+                    response = &mut handled => Some(response),
+                    () = tokio::time::sleep(Duration::from_millis(drop_call.after_ms)) => {
+                        if shared.take_drop(drop_call) {
+                            log_drop(&shared, request_seq);
+                            return hang_up(connection).await;
+                        }
+                        None
                     }
                 },
+            };
+            let handled = match early {
+                Some(response) => response,
+                None => handled.await,
             };
             let (mut head, body) = handled.into_parts();
             head.headers

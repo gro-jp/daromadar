@@ -2675,7 +2675,7 @@ fn version_number(text: &str) -> Option<&str> {
 /// [`EXIT_AFTER_STDIN_CLOSE_MS`]; Fail when one took longer, was never reaped, or had to be
 /// signalled after the close. Only whole captures of the certified version and of a turn that succeeded are
 /// measured: how long a CLI takes
-/// to end after a login, plan-limit or API error, and how it ended when the runner or a signal from elsewhere
+/// to end after a login, plan-limit or API error, an exit before stdin was closed, and how it ended when the runner or a signal from elsewhere
 /// stopped it, is not the question. NeedsHuman: no such capture. Evidence: the largest gap, how many were left out.
 pub fn p_cl_13(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     let mut r = Report::of(run, inputs);
@@ -2687,7 +2687,10 @@ pub fn p_cl_13(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         let another_signal = c.exit.is_some_and(|e| e.signal.is_some()) && c.signals.is_empty();
         let succeeded = turn_succeeded(&Stream::parse(&c.stdout));
         let other_version = other_version(c, inputs.certified_version).is_some();
-        if !c.incomplete.is_empty() || !succeeded || another_signal || other_version {
+        // It did not wait for the closing of stdin.
+        let before_close = c.timings.exit_before_stdin_close == Some(true) && c.signals.is_empty();
+        if !c.incomplete.is_empty() || !succeeded || another_signal || other_version || before_close
+        {
             left_out += 1;
             continue;
         }
@@ -2721,7 +2724,7 @@ pub fn p_cl_13(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     }
     r.add("captures measured", gaps.len().to_string(), "");
     r.add(
-        "captures without a successful turn of the certified version, left out",
+        "captures without a successful turn of the certified version that stdin's closing ended, left out",
         left_out.to_string(),
         "",
     );
@@ -2825,10 +2828,71 @@ fn failed_start_facts(r: &mut Report, c: &Capture) -> String {
     }
     r.add_exit(c);
     r.add_stderr_head(c);
-    if turn_succeeded(&s) {
-        return format!("{name}: the turn succeeded, so nothing failed to record");
+    let src = r.exit_src(c);
+    r.add(
+        &format!("{name} prompt written"),
+        c.timings.prompt_written_ms.is_some().to_string(),
+        src,
+    );
+    let not_asked = if turn_succeeded(&s) {
+        Some("the turn succeeded".to_owned())
+    } else if name == "logged-out" {
+        limit_or_outage(c, &s)
+    } else {
+        outside_reason(c, &s)
+    };
+    let waited = if c.timed_out {
+        ", a wait of the runner ran out"
+    } else {
+        ""
+    };
+    if let Some(why) = not_asked {
+        let src = r.exit_src(c);
+        r.add(&format!("{name} outside reason"), &why, src);
+        return format!("{name}: did not ask its question ({why}){waited}");
     }
-    format!("{name}: {order}, result {class}, {}", exit_text(c))
+    format!("{name}: {order}, result {class}, {}{waited}", exit_text(c))
+}
+
+/// Why a start without a login says nothing about a missing login: a plan limit, a 429 or a 5xx. (Any other API error
+/// or login message is what the variant is there to record.)
+fn limit_or_outage(c: &Capture, s: &Stream) -> Option<String> {
+    const WORDS: &[&str] = &[
+        "usage limit",
+        "session limit",
+        "weekly limit",
+        "rate limit",
+        "rate_limit",
+        "quota",
+        "overloaded",
+        "internal server error",
+        "service unavailable",
+    ];
+    let says = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        WORDS.iter().any(|word| lower.contains(word))
+    };
+    let of_message = |m: &stream::Message| match &m.kind {
+        Kind::Result => {
+            let status = m.value.get("api_error_status").and_then(Value::as_i64);
+            matches!(status, Some(429 | 500..=599))
+                || ["result", "errors"]
+                    .iter()
+                    .filter_map(|key| m.value.get(*key))
+                    .any(|v| says(&compact(v)))
+        }
+        Kind::Assistant => says(stream::str_of(&m.value, "error")),
+        Kind::RateLimitEvent => {
+            let status = m
+                .value
+                .pointer("/rate_limit_info/status")
+                .or_else(|| m.value.get("status"));
+            status.and_then(Value::as_str) == Some("rejected")
+        }
+        _ => false,
+    };
+    let hit = s.messages.iter().any(of_message) || says(&c.stderr) || other_lines(c, s).any(says);
+    hit.then(|| "a plan limit, rate limit or API outage".to_owned())
 }
 
 /// The scrubbed head of a text that the CLI printed.
@@ -2842,8 +2906,9 @@ fn text_head(text: &str) -> String {
 /// Always NeedsHuman: it records facts. Per variant (`missing-session`, `logged-out`): which of `system/init` and the
 /// first `result` came first, whether init came before the prompt, `apiKeySource`, the class of the result
 /// (`subtype`, `is_error`, `api_error_status`, an assistant `error`), the head of its text and of the other output
-/// (scrubbed), and the exit status. A turn that succeeded is named: the CLI then started a session, or found a login,
-/// and the variant did not ask its question.
+/// (scrubbed), whether a prompt was written, the exit status, and whether a wait of the runner ran out. A variant "did
+/// not ask its question" when its turn succeeded (the CLI then started a session, or found a login), when
+/// `missing-session` names an outside reason ([`outside_reason`]), or when `logged-out` met a plan limit, a 429 or a 5xx.
 pub fn p_cl_19(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     let mut r = Report::of(run, inputs);
     let mut parts = Vec::new();

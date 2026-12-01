@@ -233,7 +233,8 @@ pub struct ServerControls {
     /// Offer [`tools::PROBE_SLOW_EFFECT`] besides the four normal tools (PR-16-11).
     pub slow_effect: bool,
     /// Close the TCP connection of one `tools/call` without an answer, while the call runs (PR-16-11). The
-    /// first matching call uses it up, so a repeat of it is answered like any other call.
+    /// first matching call that still runs when its drop is due uses it up, so a repeat is answered like any other
+    /// call.
     pub drop_call: Option<DropCall>,
 }
 

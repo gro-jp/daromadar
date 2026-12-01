@@ -3273,6 +3273,8 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     the one question it was: its run stays valid (spec 11 decision 57). The logged-out run uses an empty
     `CLAUDE_CONFIG_DIR` of its own, because logging the dedicated profile out would cost the owner a login, and the login
     is keyed to that directory (its `.credentials.json` and its macOS keychain entry [research: claude, skeptic gap 1]).
+    `HOME` stays the owner's, as in every turn; a login kept elsewhere under it was not researched, so a turn that
+    succeeds is reported as one that did not ask its question. Daromadar itself reads no credential.
 
 ## Changes from the Gemini draft
 

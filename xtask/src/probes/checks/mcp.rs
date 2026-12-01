@@ -533,6 +533,25 @@ fn pm2_requests(log: &[LogEntry]) -> (Vec<&LogEntry>, usize) {
     (own, foreign)
 }
 
+/// The `/mcp` requests before and after the prompt was written: the client waits for its prompt in between (up to a
+/// minute), and tries in both are no loop. Without a prompt there is one phase. When the clocks of the runner and
+/// the server cannot be related, there is none: what went on is then not known.
+fn pm2_phases<'a>(c: &Capture, mcp: &[&&'a LogEntry]) -> Vec<Vec<&'a LogEntry>> {
+    let all = || mcp.iter().map(|e| **e);
+    let Some(prompt_ms) = c.timings.prompt_written_ms else {
+        return vec![all().collect()];
+    };
+    let Some(at) = c
+        .spawned_at_ms
+        .zip(i64::try_from(prompt_ms).ok())
+        .map(|(spawned, ms)| spawned + ms)
+    else {
+        return Vec::new();
+    };
+    let (before, after) = all().partition(|e| e.t_ms < at);
+    vec![before, after]
+}
+
 /// One PM-2 variant: `expected` is the status the server answers (401 or the forced 403).
 fn pm2_variant(r: &mut Report, c: &Capture, expected: u16) -> Status {
     let log = &c.server_log;
@@ -646,7 +665,32 @@ fn pm2_variant(r: &mut Report, c: &Capture, expected: u16) -> Status {
     });
     // A bounded number of tries that ends in `failed` is no loop, however many they were.
     let many = mcp.len() > PM2_MAX_MCP_REQUESTS;
-    let goes_on = many && (!failed || span_ms >= PM2_LOOP_SPAN_MS);
+    let phases = pm2_phases(c, &mcp);
+    let span = |phase: &[&LogEntry]| {
+        let times = || phase.iter().map(|e| e.t_ms);
+        times().max().unwrap_or(0) - times().min().unwrap_or(0)
+    };
+    let goes_on = phases.iter().any(|phase| {
+        phase.len() > PM2_MAX_MCP_REQUESTS && (!failed || span(phase) >= PM2_LOOP_SPAN_MS)
+    });
+    let counts = phases
+        .iter()
+        .map(|phase| format!("{} over {} ms", phase.len(), span(phase)));
+    let src = r.src(c, crate::probes::run::capture::files::SERVER, None);
+    r.add(
+        &format!("{name} /mcp requests per phase"),
+        join(counts),
+        src,
+    );
+    let watched = c.timings.watch_complete;
+    let src = r.exit_src(c);
+    r.add(
+        &format!("{name} watched to the end after init"),
+        watched.map_or_else(|| "no".to_owned(), |w| w.to_string()),
+        src,
+    );
+    let ended_well =
+        c.exit.and_then(|e| e.code) == Some(0) && c.timings.exit_before_stdin_close == Some(false);
     let outside = outside_reason(c, &s);
     if let Some(why) = &outside {
         let src = r.exit_src(c);
@@ -659,6 +703,8 @@ fn pm2_variant(r: &mut Report, c: &Capture, expected: u16) -> Status {
     } else if well_known_not_404
         || init.is_none()
         || !turn_succeeded(&s)
+        || watched != Some(true)
+        || !ended_well
         || c.timed_out
         || many
         || foreign > 0
@@ -676,17 +722,20 @@ fn pm2_variant(r: &mut Report, c: &Capture, expected: u16) -> Status {
 ///
 /// Assumption (spec 16 §2.3 check 5, §2.1 "not offered: OAuth metadata"): the client fails
 /// cleanly. Per variant (`wrong-token` → 401, `forbidden` → forced 403): Fail when `system/init`
-/// shows `daromadar` connected, more than [`PM2_MAX_MCP_REQUESTS`] `/mcp` requests arrive and go on (over
-/// [`PM2_LOOP_SPAN_MS`], or while init does not show the server `failed`), or one `/.well-known/*` path is
+/// shows `daromadar` connected, more than [`PM2_MAX_MCP_REQUESTS`] `/mcp` requests arrive in one phase (before the
+/// prompt was written, or after it: `pm2_phases`) and go on (over [`PM2_LOOP_SPAN_MS`], or while init does not show
+/// the server `failed`), or one `/.well-known/*` path is
 /// requested more than [`PM2_MAX_WELL_KNOWN_REPEATS`] times (a loop), although the server answered the variant's
 /// status and accepted nothing. Only the client's own requests count (`pm2_requests`). NeedsHuman when no
 /// request arrived, the server never answered the variant's status or accepted a request (the variant then
-/// asked something else), a `/.well-known/*` request did not get 404, another program sent requests, a burst of more
-/// requests ended in `failed` (it is counted in the evidence), the CLI names an outside reason ([`outside_reason`]:
+/// asked something else), a `/.well-known/*` request did not get 404, another program sent requests, more requests than
+/// that arrived and ended in `failed` (it is counted in the evidence), the CLI names an outside reason ([`outside_reason`]:
 /// an expired login also ends a CLI before init), there is no init (the report of the failed server is in it, and it
 /// follows the prompt: spec 11 decision 55) or no successful result (the turn was then cut short, and the watch with
-/// it), or init shows another status than `failed` (a `pending` server may still retry). A variant is clean when init
-/// shows the server `failed` and the turn succeeded; the runner keeps stdin open and watches for
+/// it), the watch was cut short (the CLI exited or closed its stdout before its time was over: `watch_complete`), the
+/// CLI did not end with status 0 after stdin was closed, or init shows another status than `failed` (a `pending`
+/// server may still retry). A variant is clean when init shows the server `failed`, the turn succeeded, the watch ran
+/// to its end and the CLI ended with status 0; the runner keeps stdin open and watches for
 /// [`super::plan::PM2_OBSERVE_MS`] after init, so a loop that starts later is in the log. Two clean variants pass (Codex
 /// and agy: PX-10, PA-10). Evidence: request paths and statuses, the init `mcp_servers` entry, `mcp_server_errors`.
 pub fn pm_2(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
@@ -1639,23 +1688,36 @@ pub fn pr_16_09(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     other_client(run, inputs, "codex", "PX-3")
 }
 
-/// What interrupted the call of a PR-16-11 variant, and when (epoch milliseconds).
-fn interruption(c: &Capture) -> Option<(&'static str, i64)> {
-    match c.variant.as_str() {
-        "sigterm" => {
-            let sent = c.signals.iter().find(|s| s.signal == Signal::Term)?;
-            let at = i64::try_from(sent.at_ms).ok()?;
-            Some(("the signal", c.spawned_at_ms? + at))
-        }
-        _ => {
-            let calls = tool_calls(&c.server_log, PROBE_SLOW_EFFECT);
-            let of_call = |e: &&LogEntry| {
-                e.dropped && calls.iter().any(|call| e.request_seq == Some(call.seq))
-            };
-            let dropped = c.server_log.iter().find(of_call)?;
-            Some(("the drop", dropped.t_ms))
-        }
+/// What interrupted a PR-16-11 variant, when (epoch milliseconds), and the `tools/call` that was running then.
+struct Interruption<'a> {
+    what: &'static str,
+    at: i64,
+    call: Option<&'a LogEntry>,
+}
+
+/// The interruption of a PR-16-11 variant: the runner's SIGTERM, or the drop in the server's log.
+fn interruption<'a>(c: &Capture, log: &'a [LogEntry]) -> Option<Interruption<'a>> {
+    let calls = tool_calls(log, PROBE_SLOW_EFFECT);
+    if c.variant == "sigterm" {
+        let sent = c.signals.iter().find(|s| s.signal == Signal::Term)?;
+        let at = c.spawned_at_ms? + i64::try_from(sent.at_ms).ok()?;
+        let runs = |e: &&LogEntry| {
+            e.t_ms <= at && response_to(log, e.seq).is_none_or(|answer| answer.t_ms > at)
+        };
+        return Some(Interruption {
+            what: "the signal",
+            at,
+            call: calls.into_iter().rfind(runs),
+        });
     }
+    let dropped = log.iter().find(|e| e.dropped)?;
+    Some(Interruption {
+        what: "the drop",
+        at: dropped.t_ms,
+        call: calls
+            .into_iter()
+            .find(|call| dropped.request_seq == Some(call.seq)),
+    })
 }
 
 /// Records the calls of one PR-16-11 variant; returns its part of the summary.
@@ -1664,17 +1726,15 @@ fn interrupted_call_facts(r: &mut Report, c: &Capture) -> String {
     let name = c.variant.clone();
     let s = Stream::parse(&c.stdout);
     let calls = tool_calls(log, PROBE_SLOW_EFFECT);
-    let event = interruption(c);
+    let event = interruption(c, log);
     let src = r.exit_src(c);
     r.add(
         &format!("{name} interruption"),
-        event.map_or_else(
+        event.as_ref().map_or_else(
             || "none".to_owned(),
-            |(what, at)| {
-                calls.first().map_or_else(
-                    || format!("{what}, but no call arrived"),
-                    |call| format!("{what}, {} ms after the call arrived", at - call.t_ms),
-                )
+            |i| match i.call {
+                Some(call) => format!("{}, {} ms after the call arrived", i.what, i.at - call.t_ms),
+                None => format!("{}, while no call ran", i.what),
             },
         ),
         src,
@@ -1690,65 +1750,60 @@ fn interrupted_call_facts(r: &mut Report, c: &Capture) -> String {
         let src = r.exit_src(c);
         r.add(&format!("{name} outside reason"), why, src);
     }
-    let Some(first) = calls.first().copied() else {
-        return format!("{name}: precondition not met (no {PROBE_SLOW_EFFECT} call)");
-    };
     let arguments = |e: &LogEntry| e.body.pointer("/params/arguments").cloned();
-    let same: Vec<&LogEntry> = calls
-        .iter()
-        .copied()
-        .filter(|e| arguments(e) == arguments(first))
-        .collect();
     let tool_use_id = |e: &LogEntry| {
         e.body
             .pointer("/params/_meta")
             .and_then(|meta| meta.get("claudecode/toolUseId"))
             .cloned()
     };
-    for (n, call) in same.iter().enumerate() {
-        let after = event.map_or_else(String::new, |(what, at)| {
-            format!("; {} ms after {what}", call.t_ms - at)
+    let target = event.as_ref().and_then(|i| i.call);
+    for (n, call) in calls.iter().enumerate() {
+        let after = event.as_ref().map_or_else(String::new, |i| {
+            format!("; {} ms after {}", call.t_ms - i.at, i.what)
         });
-        let answer = response_to(log, call.seq);
-        let answered = if answer.is_some_and(|a| a.dropped) {
+        let answered = if response_to(log, call.seq).is_some_and(|a| a.dropped) {
             "connection dropped".to_owned()
         } else {
             call_outcome(log, call).describe()
+        };
+        let role = match target {
+            Some(target) if target.seq == call.seq => "; the interrupted call",
+            Some(target) if arguments(target) != arguments(call) => "; other arguments",
+            _ => "",
         };
         let src = r.server_src(c, line_of(log, call));
         r.add(
             &format!("{name} call {}", n + 1),
             format!(
-                "id {}; toolUseId {}{after}; {answered}",
+                "id {}; toolUseId {}{after}; {answered}{role}",
                 call.body.get("id").map(compact).unwrap_or_default(),
                 tool_use_id(call).map_or_else(|| "absent".to_owned(), |v| compact(&v)),
             ),
             src,
         );
     }
-    let others = calls.len() - same.len();
-    if others > 0 {
-        let src = r.server_src(c, line_of(log, first));
-        r.add(
-            &format!("{name} calls with other arguments"),
-            others.to_string(),
-            src,
-        );
+    if calls.is_empty() {
+        return format!("{name}: precondition not met (no {PROBE_SLOW_EFFECT} call)");
     }
-    let Some((what, at)) = event else {
-        return format!("{name}: precondition not met (nothing interrupted the call)");
+    let Some(Interruption { what, at, call }) = event else {
+        return format!("{name}: precondition not met (nothing interrupted a call)");
     };
-    let answered_before = response_to(log, first.seq).is_some_and(|a| !a.dropped && a.t_ms <= at);
-    if first.t_ms > at || answered_before {
-        return format!("{name}: precondition not met (the call did not run at {what})");
-    }
-    let repeats = same.iter().filter(|e| e.seq != first.seq);
-    let same_use =
-        |e: &&&LogEntry| tool_use_id(e).is_some() && tool_use_id(e) == tool_use_id(first);
+    let Some(target) = call else {
+        return format!("{name}: precondition not met (no call ran at {what})");
+    };
+    let repeats: Vec<&LogEntry> = calls
+        .into_iter()
+        .filter(|e| e.seq > target.seq && e.t_ms >= at && arguments(e) == arguments(target))
+        .collect();
+    let id = tool_use_id(target);
+    let same_use = repeats
+        .iter()
+        .filter(|e| id.is_some() && tool_use_id(e) == id)
+        .count();
     format!(
-        "{name}: {} repeat(s) after {what}, {} with the same toolUseId",
-        repeats.clone().filter(|e| e.t_ms >= at).count(),
-        repeats.filter(same_use).count(),
+        "{name}: {} repeat(s) after {what}, {same_use} with the same toolUseId",
+        repeats.len()
     )
 }
 
@@ -1757,10 +1812,11 @@ fn interrupted_call_facts(r: &mut Report, c: &Capture) -> String {
 ///
 /// Always NeedsHuman: it records facts. From every Claude server log, its own included: `tools/call` requests with
 /// equal name and arguments within one capture, each with its JSON-RPC ids and `_meta` keys. From its own variants,
-/// `sigterm` (SIGTERM during a `probe_slow_effect` call) and `dropped` (the server drops the connection of one): how
-/// many calls with the same arguments came, their JSON-RPC ids and `_meta["claudecode/toolUseId"]`, their time after
-/// the signal or the drop, how each was answered, how many `tool_use` blocks the model wrote, and whether the
-/// precondition held (a call arrived and still ran at the signal or the drop).
+/// `sigterm` (SIGTERM during a `probe_slow_effect` call) and `dropped` (the server drops the connection of one): every
+/// call with its JSON-RPC id, its `_meta["claudecode/toolUseId"]`, its time after the signal or the drop and how it was
+/// answered; which call was interrupted (the one that ran at the signal, the one whose connection was dropped), and how
+/// many calls with its arguments came after that, with how many of its tool-use id; how many `tool_use` blocks the model
+/// wrote; and whether the precondition held (a call ran at the signal or the drop).
 pub fn pr_16_11(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     let mut r = Report::of(run, inputs);
     let mut scanned = 0;

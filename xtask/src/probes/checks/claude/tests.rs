@@ -346,6 +346,24 @@ fn pc_2_covers_every_outcome() {
 }
 
 #[test]
+fn p_cl_13_an_exit_before_stdin_was_closed_is_not_measured() {
+    let check = |before_close: bool| {
+        let mut c = capture("PC-1", "main", data::ECHO_STDOUT, data::ECHO_SERVER);
+        c.timings.exit_before_stdin_close = Some(before_close);
+        let i = inputs().with(run_of("PC-1", vec![c]));
+        p_cl_13(&run_of("P-CL-13", vec![]), &i.get())
+    };
+    assert_eq!(check(false).status, Status::Pass);
+    let v = check(true);
+    assert_eq!(v.status, Status::NeedsHuman, "{v:?}");
+    let text = evidence_text(&v);
+    assert!(
+        text.contains("captures measured: 0") && text.contains("left out: 1"),
+        "{text}"
+    );
+}
+
+#[test]
 fn p_cl_19_records_the_order_the_class_and_the_text() {
     let i = inputs();
     let of = |variant: &str, stdout: &str| {
@@ -387,6 +405,48 @@ fn p_cl_19_records_the_order_the_class_and_the_text() {
         assert!(text.contains(needle), "{needle}: {text}");
     }
     assert!(!text.contains("someone@"), "{text}");
+
+    // What else keeps a start from asking its question.
+    for text in [
+        "Please run /login",
+        "You have hit your usage limit",
+        "API Error: 529 overloaded",
+    ] {
+        let mut c = missing.clone();
+        edit_line(&mut c, 0, |v| v["errors"] = json!([text]));
+        let v = p_cl_19(&run_of("P-CL-19", vec![c]), &i.get());
+        assert!(
+            v.summary
+                .contains("missing-session: did not ask its question"),
+            "{}",
+            v.summary
+        );
+    }
+    for (key, value) in [
+        ("api_error_status", json!(429)),
+        ("api_error_status", json!(503)),
+        ("result", json!("Weekly limit reached")),
+    ] {
+        let mut c = logged_out.clone();
+        edit_line(&mut c, 2, |v| v[key] = value.clone());
+        let v = p_cl_19(&run_of("P-CL-19", vec![c]), &i.get());
+        assert!(
+            v.summary.contains("logged-out: did not ask its question"),
+            "{value}: {}",
+            v.summary
+        );
+    }
+    let mut asked = logged_out.clone();
+    edit_line(&mut asked, 2, |v| v["api_error_status"] = json!(401));
+    asked.timed_out = true;
+    asked.timings.prompt_written_ms = None;
+    let v = p_cl_19(&run_of("P-CL-19", vec![asked]), &i.get());
+    assert!(
+        v.summary.ends_with("logged-out: init before result, result success (is_error), code 1, a wait of the runner ran out"),
+        "{}",
+        v.summary
+    );
+    assert!(evidence_text(&v).contains("logged-out prompt written: false"));
 
     // The other order, and a turn that worked, are said too.
     let mut reversed = logged_out.clone();

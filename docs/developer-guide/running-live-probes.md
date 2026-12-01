@@ -60,7 +60,8 @@ daromadar's data directory (step 1), so the count stays with the profile whose q
 the same one, and `cargo clean` does not reset it. The count is written **before** the CLI starts, so a crash counts
 too much and never too little. If the count plus the selected probes would pass `--max-turns` (default 40 per label),
 the command exits with status 1 and starts nothing. Only you raise the cap, on the command line. Some probes reserve a
-turn they do not use (P-CL-07, P-CL-13, usually the second one of PC-2), so the real number of
+turn they do not use (P-CL-07, P-CL-13, usually the second one of PC-2, and
+P-CL-19's `missing-session` if the CLI reports the error before it gets the prompt), so the real number of
 turns is at most the reserved one. `--milestone` accepts only real labels (`P`, `M0` to `M8`, or a branch that the
 registry names), because every label has a count of its own. Two runs cannot go on at the same time, not even from two
 worktrees: the second one is refused. A run with another data directory (a rehearsal) is refused too while one of the
@@ -322,14 +323,20 @@ Things a verdict does not cover:
 - PR-16-11: read the two variants in the evidence. `sigterm` is a SIGTERM during a destructive call, `dropped` a
   connection that the server closed during one. A variant whose precondition was not met (no call, or nothing interrupted
   it) says nothing. A second call with another `toolUseId` is the model's own, not a repeat of the client.
-- P-CL-19: `missing-session` resumes a session id that was made up; `logged-out` runs with a new, empty profile directory
-  that the run makes under `<data>/run/` and removes. Your login is not touched. If a turn succeeded, the summary says so,
-  and the variant did not ask its question.
+- P-CL-19: `missing-session` resumes a session id that was made up. In `logged-out`, `CLAUDE_CONFIG_DIR` is a new, empty
+  directory that the run makes under `<data>/run/` and removes, and no auth variable is passed. `HOME` stays yours, as in
+  every turn; whether the CLI finds a login kept elsewhere under `HOME` was not researched. A turn that succeeds is
+  reported as "did not ask its question", and so is one that met a plan limit or an API outage. daromadar itself reads no
+  credential. After a SIGKILL or a power loss the directory can remain, as
+  `<data>/run/probe-P-CL-19-<timestamp>/empty-profile-…/`; you may delete it. If it could not be removed at the end of the
+  turn, the run says so and goes on.
+- PM-2: a `pass` needs the whole watch of 15 s after `system/init` (`watch_complete` in `exit.toml`) and exit status 0. A
+  loop is more than 5 requests that go on in one phase: before the prompt was written, or after it.
 - PM-1, PM-2 (which also stands for PR-16-05), PR-16-07, PR-16-08 and PR-16-12 ask about Claude only. The same questions
   about Codex and Antigravity are the entries PX-10 and PA-10, which wait for those groups (before M6).
 - PR-16-02, PR-16-03 and PR-16-09 stay `needs-human` until the Codex and Antigravity captures exist.
 - PC-5, PC-11, P-CL-07, P-CL-12 and P-SYS-01 record formats or events. Read the evidence in `verdict.toml`.
-- P-CL-13 measures only captures whose turn succeeded. How many it left out is in the evidence.
+- P-CL-13 measures only captures whose turn succeeded and whose CLI did not exit before stdin was closed. How many it left out is in the evidence.
 
 Then run the checks and open a pull request with the fixtures, the registry entries and any spec changes:
 

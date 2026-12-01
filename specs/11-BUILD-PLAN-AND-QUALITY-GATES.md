@@ -364,7 +364,9 @@ Probe questions added by the round-2 review (each belongs to the entry named; th
   failed `--resume` (missing session) and a logged-out profile print, and whether `system/init` comes before the error
   `result`. Two short turns, both with the normal recipe: `--resume <fresh random uuid>`; and a `CLAUDE_CONFIG_DIR` that
   is a new empty 0700 directory of the run below `<data>/run/`, removed afterwards. Before it starts the second one the
-  runner refuses a directory that is not new and empty, and any environment variable that is not the recipe's. Not
+  runner refuses a directory that is not new and empty, and any environment variable that is not the recipe's, so no auth
+  variable is passed. `HOME` stays the owner's, as in every turn; whether the CLI finds a login kept elsewhere under it
+  was not researched, and a turn that succeeds is reported as "did not ask its question". Not
   measured yet; until then spec 05 §5.5 rule 5 covers both orders.
 - **Probe:** P-SBX-09 extension (group S, M5 entry). `browser_evaluate` with an element target runs the v3 inspector
   and a submit evaluate (with the bound values as embedded JSON constants); `HTMLElement.prototype.click.call(def)`
@@ -2357,7 +2359,7 @@ Integration tier:
       own, P-CL-19, since decision 57).
     - The turn counts in the table of §3.2 and for PR-16-11 are those of the new methods. `xtask/probes.toml` keeps the
       `turns` of the plans that xtask holds today (PC-3 1; PC-12, PM-2 and PR-16-11 0), because a run can start no
-      more turns than those. The change of the plans, in a later pull request, changes both together.
+      more turns than those. The change of the plans, in a later pull request, changes both together (decision 57).
     - No probe status changes here. The owner is asked before the changed probes run (G4: five turns more, and at most
       two for P-CL-10).
     - New rows SEC-LOCK-13, SEC-EFF-07 and SEC-INJ-11, all at M2 (§10.2), and the fast tests of §3.4. SEC-DSP-05,
@@ -2373,14 +2375,20 @@ Integration tier:
     - PC-3 and PC-12 are one short turn each and PM-2 is two, with the CLI watched for 15 s after `system/init`, also
       after its `result`, before stdin is closed. The method that wrote a prompt only if init showed the server is
       removed. PC-12 passes only with a successful result and exit status 0. PM-2 passes only with an init that shows the
-      server `failed` and a successful result: a missing init decides nothing any more, and a prompt is no reason
-      against a pass. The rules for a loop, the 404 and the requests of other programs stay.
+      server `failed`, a successful result, the whole watch with stdin open, and exit status 0; a missing init is never a
+      pass any more, and a prompt is no reason against one. A loop that the log proves is a `fail` also without an init:
+      more than 5 `/mcp` requests in one phase (before the prompt was written, or after it; without a prompt all are one
+      phase) that span at least 7.5 s, or that init does not end with `failed`. The CLI waits for its prompt between the
+      phases, for up to a minute. More than 5 requests in all without such a phase are `needs-human`. The rules for a
+      discovery loop, the 404 and the requests of other programs stay.
     - PR-16-11 has two turns of its own (`sigterm`, `dropped`) and still reads every Claude capture. The probe server
       offers `probe_slow_effect` and drops a connection only while a variant switches that on.
     - P-CL-19 is new: a missing session and a logged-out profile, two turns. They are not part of P-CL-10 any more,
       because its question was answered by the run of 2026-11-30 and a widened method would make it run again.
     - The `turns` of `xtask/probes.toml` are now those of §3.2 (PC-12 1, PM-2 2, PR-16-11 2, P-CL-19 2). The five probes
       cost 8 turns together; the owner is asked before they run (G4). No probe status changes here.
+    - A `result` before init ends the wait for init, and after an error result no prompt is written. P-CL-13 leaves out
+      a capture whose CLI exited before stdin was closed.
     - PR-16-01b keeps its start without a prompt: the request log answers it, and did on 2026-11-30.
 
 ## Changes from the Gemini draft
