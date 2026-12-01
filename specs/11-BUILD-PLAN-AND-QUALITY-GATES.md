@@ -2386,17 +2386,17 @@ Integration tier:
       offers `probe_slow_effect` and drops a connection only while a variant switches that on.
     - P-CL-19 is new: a missing session and a logged-out profile, two turns. They are not part of P-CL-10 any more,
       because its question was answered by the run of 2026-11-30 and a widened method would make it run again.
+    - The `turns` of `xtask/probes.toml` are now those of §3.2 (PC-12 1, PM-2 2, PR-16-11 2, P-CL-19 2). The five probes
+      cost 8 turns together; the owner is asked before they run (G4). No probe status changes here.
+    - A `result` before init ends the wait for init, and after an error result no prompt is written. P-CL-13 leaves out
+      a capture whose CLI exited before stdin was closed.
+    - PR-16-01b keeps its start without a prompt: the request log answers it, and did on 2026-11-30.
 
 58. `probes run --model <model>` (2026-12-01). In the run of that day the weekly limit of the default model was used up,
     so six of eight turns ended with a limit error before a model answered. Asked about the repeat of PC-12, PM-2 and
     PR-16-11 (5 turns), the owner answered "Yes, Sonnet 5.5 (Recommended)". These probes ask about the CLI and the MCP
     connection. The argv of the recording and `system/init` name the model, and a name that could be read as another
     option is refused.
-    - The `turns` of `xtask/probes.toml` are now those of §3.2 (PC-12 1, PM-2 2, PR-16-11 2, P-CL-19 2). The five probes
-      cost 8 turns together; the owner is asked before they run (G4). No probe status changes here.
-    - A `result` before init ends the wait for init, and after an error result no prompt is written. P-CL-13 leaves out
-      a capture whose CLI exited before stdin was closed.
-    - PR-16-01b keeps its start without a prompt: the request log answers it, and did on 2026-11-30.
 
 ## Changes from the Gemini draft
 
