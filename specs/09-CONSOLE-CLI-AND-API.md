@@ -438,7 +438,7 @@ Every page shows the vault-sealed banner and the pending-approval badge, both fe
 | `/policies` | policy view | active version, preset, source digest, loaded at, policy list (id, effect, `@ask` reason, summary), guardrail forbids, budget settings | check form (tool + args JSON + optional run id + taint → verdict, obligations, determining policy ids, matching grants), "reload policy.toml" (dry-run diff → confirm, sensitive) | none |
 | `/grants` | grants | active grants (scope `run`/`permanent`, obligation kind, rule id, action, resource constraint, created from approval, created/expires), toggle "show revoked". While the vault is sealed a banner says "Grants cannot be verified while the vault is sealed; matching calls ask again" (control-row MAC, spec 13) | revoke (confirm) | none |
 | `/schedules` | schedules | name, cron, time zone, next tick, end time (if set), overlap mode (`skip` / `queue` / `allow`), state (including `finished` once the end time has passed), last tick result + run link, misfire policy, provider/skill. Warning when no provider in the chain has `allow_unattended = true` (spec 05) | create (with optional end time and overlap mode, `CreateSchedule` §7.2), delete | none |
-| `/providers` | provider health | per provider: enabled, `auth` mode, `allow_unattended`, login state + checked at, installed CLI version vs certified version (spec 05), vendor-terms acknowledgement (time, and "re-acknowledge" when the shipped quote set's digest differs from `terms_digest`), quota state (status, utilization, resets at), last self-test (ok / findings), a static note for `agy` that subscription use is the owner's accepted risk (D4, spec 14 register) | refresh status, run self-test, hold/release. Login and terms acknowledgement are NOT done in the browser: the page shows the commands `daromadar providers login <id>` and `daromadar providers terms <id> --accept` | `/events` |
+| `/providers` | provider health | per provider: enabled, `auth` mode, `allow_unattended`, login state + checked at, installed CLI version vs certified version (spec 05), vendor-terms acknowledgement (time, and "re-acknowledge" when the shipped quote set's digest differs from `terms_digest`), quota state (status, utilization, resets at), last self-test and last failed canary (ok / findings / version / differences), a static note for `agy` that subscription use is the owner's accepted risk (D4, spec 14 register) | refresh status, run self-test, hold/release. Login and terms acknowledgement are NOT done in the browser: the page shows the commands `daromadar providers login <id>` and `daromadar providers terms <id> --accept` | `/events` |
 | `/skills` | skills | name, version/digest, source path, declared domains, allowed tools, enabled, approved by/at, provenance (spec 12, spec 13 `skills`) | view body (escaped plain text). Registration is CLI-only (`skills add|update`, §9.3), because it reads files from the owner's disk | none |
 | `/analytics` | retrospective analytics | panels from spec 08 §17's reports (`usage`, `cache`, `loops`, `approvals`, `quota`) via `/api/v1/stats/{report}` (ClickHouse). When ClickHouse is unreachable: banner + `usage` with `source=pg` (PostgreSQL `turns` totals) + telemetry outbox backlog (`/api/v1/stats/backlog`) | link "Open ClickStack UI" (`telemetry.clickhouse.ui_url`, spec 08 §19, default `http://localhost:8123` [research: clickstack C4]) | none |
 | `/audit` | audit integrity | per chain: head seq + hash, latest signed checkpoint (seq, hash, time, file), last verification (time, result `ok` / `mismatch{first_bad_seq}` / `checkpoint_missing` / `checkpoint_ahead` / `deferred_sealed`). An unacknowledged `audit.head_mismatch` shows a red banner (also on the dashboard chip): "Effect tools are blocked (`audit_integrity`) and checkpoint signing is suspended until you run `daromadar audit verify` and `daromadar audit acknowledge`" (spec 08 §6.4) | verify now (background job), export link. Acknowledgement is CLI/API only (sensitive, §3.6) | `/events` |
@@ -626,7 +626,8 @@ pub struct RekeyView { pub status: VaultStatus, pub rotated_host_root: bool, pub
     async fn get(&self, c: &Caller, id: &ProviderId) -> Result<ProviderView, ServiceError>;
     async fn refresh(&self, c: &Caller, id: &ProviderId) -> Result<ProviderView, ServiceError>;
     /// spec 05 §4.10 self_test: Static, or Static then Canary (spends a little quota).
-    /// `accept_changes`: owner certification after a violation (spec 05 §4.10); needs `canary`.
+    /// One report per call, at its end. `accept_changes`: owner certification after a violation (spec 05 §4.10). Without
+    /// `canary` → `Validation { field: "accept_changes" }`, nothing is run. `c` gives the audited actor and `via`.
     async fn self_test(&self, c: &Caller, id: &ProviderId, canary: bool, accept_changes: bool)
         -> Result<String /*self_test_id*/, ServiceError>;
     /// hold=true: no new turns start on this provider; resolves when in-flight turns finished (ProviderBusy after 60 s).
@@ -834,7 +835,7 @@ Auth column: `—` none, `T` bearer token, `R` token + fresh reauth (§3.6).
 | GET | `/api/v1/providers` | T | | `{"items":[ProviderView]}` |
 | GET | `/api/v1/providers/{provider_id}` | T | | `ProviderView` |
 | POST | `/api/v1/providers/{provider_id}/refresh` | T | | `ProviderView` |
-| POST | `/api/v1/providers/{provider_id}/self-test` | T | `{"canary":true,"accept_changes":false}` | 202 `{"self_test_id"}` (result via SSE `provider` and `ProviderView.last_self_test`, matched by `last_self_test.self_test_id`) |
+| POST | `/api/v1/providers/{provider_id}/self-test` | T | `{"canary":true,"accept_changes":false}` | 202 `{"self_test_id"}` (result via SSE `provider` and `ProviderView.last_self_test`, matched by `last_self_test.self_test_id`). `accept_changes` absent = `false`; `accept_changes: true` with `canary: false` → 422 `validation_failed` (`details.field = "accept_changes"`), nothing is run |
 | POST | `/api/v1/providers/{provider_id}/hold` | T | `{"hold":true}` | `ProviderView`; 409 `provider_busy` |
 | GET | `/api/v1/providers/{provider_id}/terms` | T | | `TermsView` |
 | POST | `/api/v1/providers/{provider_id}/terms-ack` | R | `{"terms_digest":"sha256:…","quote_set_version"}` | `ProviderView`; 409 `terms_changed` |
@@ -924,7 +925,11 @@ ProviderView {"provider_id","enabled","auth":"subscription|api_key","allow_unatt
               "version_status":"certified|uncertified|unsupported","login":{"state":"logged_in|logged_out|unknown","checked_at_ms"},
               "terms":{"acknowledged_at_ms"|null,"current":bool}|null,       // null for api:* providers
               "quota":{"status":"allowed|allowed_warning|rejected|unknown","utilization"|null,"resets_at_ms"|null},
-              "held":false,"last_self_test":{"self_test_id","ok","at_ms","kind":"static|canary","findings":[…]}|null}
+              "held":false,"last_self_test":SelfTest|null,
+              "last_failed_canary":SelfTest|null}                             // what --accept-changes would accept
+SelfTest     {"self_test_id","ok","at_ms","kind":"static|canary","version"|null,"binary_sha256":"sha256:…"|null,
+              "differences":[{"field":"skills|agents|slash_commands|api_key_source","change":"added|removed","name"}],
+              "findings":[…]}
 TermsView    {"provider_id","quote_set_version","text","terms_digest":"sha256:…","label":"owner's risk decision D4, not vendor policy"|null,
               "acknowledged_at_ms"|null,"acknowledged_digest"|null}
 NotificationView {"notification_id","run_id"|null,"kind","severity":"info|warning|action_required","title","body",
@@ -937,7 +942,9 @@ DoctorCheck  {"id","title","status":"pass|warn|fail|skip","detail","fix"|null}
 §15's verbatim quote set for that vendor, compiled into `daromadar-providers`; `terms_digest = SHA-256` of exactly
 that text (spec 05 §14.4). `NotificationView.kind` values are spec 13's. `ProviderView.last_self_test.self_test_id`
 is the id returned by `POST …/self-test`, stored in spec 05's `SelfTestReport`, i.e. in the `provider_profiles`
-`last_selftest_report` jsonb, so a client can tell its own self-test result from an earlier one.
+`last_selftest_report` jsonb, so a client can tell its own self-test result from an earlier one. `last_failed_canary` is
+spec 05's `last_failed_canary_report`. The names in `differences` come from the vendor and are shown as escaped plain
+text.
 
 `ToolCallView.deny_source` and `fail_kind` carry spec 13's `tool_calls` CHECK values unchanged (spec 12 owns their
 meaning): a failed post-approval re-check is `failed` with `reeval_blocked` or `binding_changed`, an inline re-check
@@ -1284,7 +1291,7 @@ semantics; this table fixes its name, flags, daemon requirement and exit codes.
 | `schedule rm` | `<schedule-id\|name>`, `--yes` | api | |
 | `providers list` | | api | id, enabled, auth, unattended, login, version status, terms, quota |
 | `providers status` | `[<id>]`, `--refresh` | api | detail, incl. last self-test findings and terms acknowledgement |
-| `providers self-test` | `<id>`, `--static` (skip the canary turn, which spends a little quota), `--accept-changes` (not with `--static`; accept the skills, agents and slash commands that the last failed canary listed for the changed binary, spec 05 §4.10), `--timeout <dur>` (default `5m`) | api | spec 05 §4.10 self-test. The CLI opens `GET /api/v1/events` before the POST. It waits for a `provider` event for `<id>` whose `last_self_test.self_test_id` equals the returned `self_test_id`. It also polls `GET /api/v1/providers/{id}` every 5 s for the same match. It stops after `--timeout`; on timeout it prints `self-test result not observed` and exits 9. Prints findings; exit 0 passed, 9 not passed. The only name for this command (not `probe` or `test`) |
+| `providers self-test` | `<id>`, `--static` (skip the canary turn, which spends a little quota), `--accept-changes` (not with `--static`; accept the skills, agents and slash commands that the last failed canary listed for the changed binary, spec 05 §4.10), `--timeout <dur>` (default `5m`) | api | spec 05 §4.10 self-test. The CLI opens `GET /api/v1/events` before the POST. It waits for a `provider` event for `<id>` whose `last_self_test.self_test_id` equals the returned `self_test_id`. It also polls `GET /api/v1/providers/{id}` every 5 s for the same match. It stops after `--timeout`; on timeout it prints `self-test result not observed` and exits 9. Prints findings and `differences`; exit 0 passed, 9 not passed. The only name for this command (not `probe` or `test`) |
 | `providers login` | `<id>`, `--oauth-token` (claude only), `--accept-terms` (non-TTY), `--timeout <dur>` (self-test wait, default `5m`) | no (uses api if up) | §9.6. Takes the provider profile lock `<data>/run/provider-<id>.lock` for the login (exit 6 when it is held) |
 | `providers terms` | `<id>`, `--accept`, `--accept-terms` (non-TTY) | api (R with `--accept`) | prints the verbatim quote set and the acknowledgement state; `--accept` runs the acknowledgement step of §9.6 without a new login (needed after a release changes the quoted text, spec 05 §14.4) |
 | `providers hold` | `<id>`, `--release` | api | stop starting new turns on the provider (waits for in-flight turns, 409 `provider_busy` after 60 s) or release it |
@@ -1428,7 +1435,8 @@ Sequence:
    §14.4). The CLI opens `GET /api/v1/events` before the POST. It waits for a `provider` event for `<id>` whose
    `last_self_test.self_test_id` equals the returned `self_test_id`. It also polls `GET /api/v1/providers/{id}` every
    5 s for the same match. It stops after `--timeout` (default 5 min); on timeout it prints `self-test result not
-   observed` and exits 9. On a match it prints login state and self-test findings. Daemon not reachable: skip;
+   observed` and exits 9. On a match it prints login state and self-test findings (a skipped canary is the finding
+   `canary_skipped:<reason>`, spec 05 §4.10: not passed, exit 9). Daemon not reachable: skip;
    the daemon's startup self-test (§10 step 10) or `init` (spec 10 §6 step 11) runs it.
 
 Exit: 0 login succeeded and the self-test passed (or was deferred); 1 vendor login failed or terms declined; 2
@@ -1655,6 +1663,8 @@ inputs and assert sequences, never durations.
     the event with the returned id ends the wait (exit 0 passed / 9 not passed); with no event, the 5 s poll of
     `GET /api/v1/providers/{id}` finds the match; neither within `--timeout` (fake clock) → `self-test result not
     observed`, exit 9.
+46t2. `self_test_accept_changes_needs_canary`: `accept_changes: true` with `canary: false` → 422, the fake harness is not
+    called; without the field `accept_changes` is `false`; `--accept-changes --static` → exit 2.
 46u. `vault_rekey_route`: without reauth → 401 `reauth_required`; sealed → 423 (CLI exit 8); quarantined → 409
     `vault_quarantined` (exit 6); with `rotate_host_root` → the fake `VaultService` receives `export_previous`
     containing both labels, and the response carries one `remac` entry per `ControlTable`; a request that would leave

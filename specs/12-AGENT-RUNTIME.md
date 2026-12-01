@@ -609,6 +609,7 @@ records the outcome (spec 08 §4.12).
 | `allowed` | handler returned | `done` / `failed` | Read only, not owner-approved, not `ask_user` | Dispatcher (step 8) | `tool_call.done` / `tool_call.failed` |
 | `allowed` | attempt abandoned; run cancelled (`request_cancel`: every `allowed` row without an `executing` marker, including a Read whose handler is running, whose result is then discarded) | `failed` (`Interrupted`) | any | Recovery, or `request_cancel` | `tool_call.failed` |
 | `executing` | handler returned Ok / Err (`ask_user`, Ok: `record_question` itself commits `done`, 8.1) | `done` / `failed` | any | Dispatcher or step `exec:{id}` | `tool_call.done` / `tool_call.failed` |
+| `executing` | `ask_user`: `record_question` returned `TurnHasQuestion` (8.1) | `failed` (`Interrupted`, result PAUSED, receipt owed) | Read | Dispatcher or step `exec:{id}` | `tool_call.failed` |
 | `executing` | process died, or the handler future was dropped | `indeterminate` | Effect | Recovery, `exec_unknown:{id}`, orphan repair (10.3) | `tool_call.indeterminate` |
 | `executing` | process died, or the handler future was dropped | `failed` (`InterruptedIdempotent`) | IdempotentWrite | Recovery, `exec_unknown:{id}`, orphan repair (10.3) | `tool_call.failed` |
 | `executing` | process died, or the handler future was dropped | `failed` (`Interrupted`) | Read | Recovery, `exec_unknown:{id}`, orphan repair (10.3) | `tool_call.failed` |
@@ -1505,7 +1506,7 @@ records the decision in `runs.status_detail` (retry counter, excluded providers 
 | `AuthRequired`, `KeyringLocked` | `Reroute` (the status update and owner notification are spec 05's); a later `WaitForLogin` route parks the run |
 | `LockdownViolation`, `ConfigDrift`, `VersionUncertified` | `Reroute` (self-test scheduled by spec 05) |
 | `SessionUnavailable` | `RetryReplay` once (fresh session), also with `gate_not_reached` (the only retry on the same provider then), then as `Transient` |
-| `ContextOverflow` | `CompactAndRetry` once (forces `compact:{n+1}`, replay; with `gate_not_reached` the provider is excluded), then `Reroute`, then `Fail(ContextOverflow)` |
+| `ContextOverflow` | `CompactAndRetry` once per row of failed turns, and only when 11.6 has a turn to summarise (forces `compact:{n+1}`, replay; with `gate_not_reached` the provider is excluded), then `Reroute`, then `Fail(ContextOverflow)` |
 | `Busy` | `Reroute` with the provider excluded |
 | `VaultSealed` | `WaitForUnseal` |
 | `Refusal`, `InvalidRequest` | `Fail(Refused)` |
@@ -1927,11 +1928,10 @@ are not rendered either: their input is carried by the retry turn (`NextInput::R
 receipts. A turn is a failed turn when its last attempt ended `QuotaExhausted`, `ProviderError`, `Interrupted` or
 `NotStarted`, was abandoned with a stop fact (10.1 step 4b), or, in a terminal run, was abandoned without a
 `pause_reason`. In B4 of a child run the owner's own messages of the parent's last turn are rendered even then, because
-no retry carries them. A call whose receipt in this prompt (B4 or B5, by `receipt_turn_no`) shows its result or an
-artifact ref is shown without its result, as `→ <state>: see the RECEIPTS of turn <n>`, so each result appears once.
-Where that receipt says `result omitted` (11.5), B4 keeps the call's own line with its truncated result, also for a call
-whose attempt or turn B4 does not render otherwise. The receipts of a past `turn_input` are rendered from the ledger
-(11.5).
+no retry carries them. A call whose receipt is in this prompt (B4 or B5, by `receipt_turn_no`) is shown without its
+result, as `→ <state>: see the RECEIPTS of turn <n>`, so each result appears at most once, under the share of 11.5: B4
+keeps no result that a receipt had to leave out. The receipts of a past `turn_input` are rendered from the ledger, all
+under the one share of 11.5.
 
 ### 11.3 Untrusted wrapping
 
@@ -2015,11 +2015,16 @@ rendered records (3.3). The owner's transcript (console, CLI, spec 09 §7) is re
 apply (spec 09's `truncated` does).
 
 **Bound.** The arguments on a receipt line are cut to 200 characters and each result or error message to
-`context.history_result_chars`. In one turn input, its "receipts so far" included, these results and messages together
-take at most 20 % of `window − reserve_output` (11.4, for the provider of the attempt). They are granted newest call
-first; a line beyond the bound keeps its call and state and shows the artifact ref, or else `result omitted`, and then
-B4 shows the result (11.2) and the turn replays (13). Compaction
-cannot shrink B5, so without the bound one long turn could make every later input too large. Every call is still listed.
+`context.history_result_chars`. In one assembled prompt, these arguments, results and messages together take at
+most one share: 20 % of `window − reserve_output` (11.4, for the provider of the attempt). The share covers B5, its
+"receipts so far" and every past `turn_input` that B4 renders. It is granted newest call first, whichever of these a call
+is in; a line beyond the share keeps its call, tool and state and
+shows the artifact ref instead. If the result has no artifact, assembly (4.2 step 5) first spills it: the scrubbed
+result, without markers, goes to `ArtifactStore::put` (spec 16 §9.8) with the call, its run, its trust and taint and
+`field = "receipt"`, unless `ArtifactStore::find_by_call(ws, call_id, "receipt")` finds a live one, which is then used.
+This lookup is made on every rendering, because `tool_calls` is not changed. If that fails, or the attempt's tools lack
+`artifact_read`, the line says `result omitted`. Compaction cannot shrink B5, so without the bound one long turn could
+make every later input too large. Every call is still listed.
 
 Receipt lines (format fixed, parsed by tests):
 
@@ -2054,7 +2059,10 @@ Step `compact:{n}` runs before each turn. If `estimate(B0..B5) > compact_at · (
 0.4), keeping at least `context.recent_turns_min` (default 4) turns verbatim. The summary is an auxiliary tool-less
 model call (router role `summarizer`, D-10) over the rendered turns (already scrubbed; untrusted parts wrapped), with
 fixed instructions: keep owner requests, decisions, approvals, receipts, open questions and artifact ids; drop tool
-output detail. Like a tribunal reviewer (9.5) it first calls `BudgetStore::settle_orphans(OrphanScope::Aux { run_id,
+output detail. It covers B4 only: a covered turn goes with its calls and the receipts of its `turn_input` (an artifact
+ref stays readable); B5 is never summarised, and the share of 11.5 bounds the receipts of both. When no turn is left to summarise, the step
+makes no call and the turn starts as it is. The forced compaction after a `ContextOverflow` (9.1) runs once per row of
+failed turns; if it had nothing to summarise, the turn goes straight to `Reroute`, so an overflow never loops. Like a tribunal reviewer (9.5) it first calls `BudgetStore::settle_orphans(OrphanScope::Aux { run_id,
 aux_key, live }, now)` with `aux_key = "compact:<n>"` and `live` = the reservation ids of this key held by executions
 still running in this process (`AuxRegistry`, 9.5), then reserves against the run with `try_reserve(ReserveRequest {
 turn_id: None, attempt: None, aux_key: Some("compact:<n>"), .. })` (spec 07 §12.3), and reconciles that reservation
@@ -2092,7 +2100,7 @@ a vendor stream never becomes a message: the harness uses it as an acknowledgeme
 
 Tool calls and results are not copied into `messages`; renderers join `tool_calls` (and `artifacts`) by id.
 Redaction (`TranscriptStore::redact_message`, `LedgerStore::redact_call`) replaces content with
-`[redacted: <reason>]`, keeps the digest, and records `data.redacted` (spec 08 §4.9), whose payload names the row,
+`[redacted: <reason>]`, keeps the digest (a redacted call's spilled receipt artifacts, 11.5, expire with it), and records `data.redacted` (spec 08 §4.9), whose payload names the row,
 not the content; audit payload purge is spec 08.
 
 ## 13. Vendor sessions and failover
@@ -2100,8 +2108,7 @@ not the content; audit payload purge is spec 08.
 `runs.vendor_session` stores spec 05's `VendorSessionRef`. Whether turn n resumes it is decided by spec 05 §4.11's
 `ProviderHarness::resume_verdict(prior, ctx)`; this spec does not restate the rule. `prior` = `RunRecord.vendor_session`
 (spec 05 `VendorSessionRef`). With no `runs.vendor_session` (first turn, or the field was cleared) the mode is
-`replay` without calling `resume_verdict`, and so it is when a line of B5 says `result omitted`, because only B4 shows
-that result (11.5). On `Resume`, `TurnRequest.prior_usage_snapshot = prior.usage_snapshot`; on
+`replay` without calling `resume_verdict`. On `Resume`, `TurnRequest.prior_usage_snapshot = prior.usage_snapshot`; on
 `Replay` it is `None`. `turns.session_mode` records the mode the attempt was begun with and never changes. The runtime fills spec 05's
 `ResumeContext` (§3) with the facts only it knows, using spec 05's field names:
 
@@ -2986,8 +2993,12 @@ Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaa
   redacted after the turn is redacted in B5 of a later attempt, B4, a child run and compaction; untrusted fields
   wrapped, two renderings have different nonces; the STILL RUNNING ids survive a restart),
   `receipts_bounded_and_complete` (500 owed calls: the results stay under the bound, newest kept, every call listed with
-  its state; each `result omitted` is in B4 of the same prompt, also for a call of an abandoned attempt or a failed
-  turn, or has an artifact ref; a resumable session then replays),
+  its state; each other result is in neither B5 nor B4 and has an artifact ref, spilled once over a re-run and
+  a next turn; owed calls spread over five turns, each input alone near the share: the receipts of B4 and B5 together
+  stay under one share, and the prompt fits with nothing to summarise; a failed
+  spill gives `result omitted`; `redact_call` expires the spilled copy), `overflow_never_loops` (a second
+  `ContextOverflow`, or a first one with nothing to summarise: `Reroute`, then `Fail`; B5 over `compact_at` alone starts
+  the turn without a summary call),
   `cancelled_parent_owed_calls_in_child_prompt` (a parent cancelled with a done, an indeterminate and an executing
   Effect,
   also one whose attempt the startup reconciler abandoned: the child's first prompt lists all three; after a failed
@@ -3061,7 +3072,8 @@ Red-team (fast tier, modules `redteam`, spec 14 §10): `sec_eff_03_…` (duplica
 Slow tier (`::slow::`): `cas_single_executor_race` with 100 000 seeds; workflow fuzz — random interleavings of
 decisions, crashes, grant revocations and timer firings over MemJournal, invariant: no `Effect` call executes twice,
 no approved intent executes after its grant was revoked or its policy turned to Deny, every `indeterminate` call is
-reported in exactly one receipt, every run reaches a terminal or waiting status.
+reported in the input of at least one turn that did not fail, and not again after that without an annotation (continued
+runs, and runs that had no later turn that did not fail, excepted), every run reaches a terminal or waiting status.
 
 Integration tier (gated by `DAROMADAR_IT_PG_URL`; `DAROMADAR_IT_REQUIRED=1` turns a missing service into a failure).
 The contract run against `PgControlStore` is spec 13's (`daromadar-store-pg`'s integration target). Tests that drive
@@ -3387,7 +3399,7 @@ and the `live` submodule `real_cli_paused_turn`.
 - D-85 The child's taint covers every parent record that its prompt renders, persisted before `begin_turn`: copying the
   parent's taint at creation misses a result that commits later (3.3, spec 14 INV-10).
 - D-86 A terminal MCP result owes a receipt until the vendor stream proves that it arrived, and B4 does not repeat it,
-  unless the receipt had to omit it (11.2, 11.5). The earlier rule looked at the connection when the result committed
+  also not a result beyond the receipts' one share, which becomes an artifact ref (11.2, 11.5). The earlier rule looked at the connection when the result committed
   and missed a response lost later. A
   `turn_input` stores references, not result text, so redaction and wrapping (11.3) hold for receipts; their results
   are bounded, because compaction cannot shrink B5. Every terminal call of an abandoned attempt owes one.

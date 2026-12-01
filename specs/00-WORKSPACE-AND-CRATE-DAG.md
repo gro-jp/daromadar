@@ -1541,7 +1541,8 @@ pub struct DispatchRequest {
     pub tool: String,                                 // catalog name; the dispatcher resolves its ToolSpec
     pub arguments: serde_json::Map<String, serde_json::Value>,
     /// Dedupe key with the turn attempt (brief §6.1 step 3), set by the caller from the attempt's provider, never
-    /// from a client header: api:* the vendor's tool-use id; claude `_meta["claudecode/toolUseId"]`, required
+    /// from a client header: api:* the tool-use id scoped to its model request, `r{i}:{id}`, or `r{i}#{k}` for an
+    /// unusable id (spec 05 §8.1); claude `_meta["claudecode/toolUseId"]`, required
     /// (spec 16 §7.4 step 5); codex and agy None until a probe shows a key. A JSON-RPC id is never used.
     pub vendor_call_id: Option<String>,
     pub origin: CallOrigin,

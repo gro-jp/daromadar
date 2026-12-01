@@ -2215,6 +2215,8 @@ runtime type).
 pub trait ArtifactStore: Send + Sync {
     async fn put(&self, meta: NewArtifact, bytes: Vec<u8>) -> Result<ArtifactId, ArtifactError>;
     async fn meta(&self, ws: WorkspaceId, id: ArtifactId) -> Result<ArtifactMeta, ArtifactError>;     // NotFound across workspaces
+    /// Newest live artifact (not deleted, not past `expires_at_ms`) of this call and field (spec 12 §11.5).
+    async fn find_by_call(&self, ws: WorkspaceId, call_id: CallId, field: &str) -> Result<Option<ArtifactId>, ArtifactError>;
     async fn read_chars(&self, ws: WorkspaceId, id: ArtifactId, offset: u64, limit: u32) -> Result<CharSlice, ArtifactError>;
     async fn search(&self, ws: WorkspaceId, id: ArtifactId, needle: &str, from: u64, max: u32, ctx_chars: u32) -> Result<Vec<Match>, ArtifactError>;
 }
@@ -2224,9 +2226,11 @@ pub struct NewArtifact { pub workspace_id: WorkspaceId, pub run_id: RunId, pub c
 Implemented by the daemon over `daromadar.artifacts` (spec 13) and `<data>/artifacts/`. Column mapping:
 `media_type` → `mime` (no parameters; spilled text is `text/plain`, UTF-8), `trust` → `sensitivity`
 (`Trusted` → `normal`, `Untrusted` → `untrusted`), `call_id` → `source_call_id`, `taint` → `taint`, `field` →
-`label` (`"<tool>.<field>"`, e.g. `http_request.body`). A `MemArtifactStore` lives
+`label` (`"<tool>.<field>"`, e.g. `http_request.body`). `find_by_call` builds the same label and reads
+`ArtifactRecordStore::artifact_for_call` (spec 13). A `MemArtifactStore` lives
 in `daromadar-tools` for tests. `artifact_read` passes `run_id` of the artifact to policy (binding). The handler
-itself rejects other workspaces (`not_found`). Content is wrapped untrusted when `trust = untrusted`, and the
+itself rejects other workspaces and an artifact that is deleted or past its `expires_at_ms` (`not_found`). Context
+assembly also writes artifacts, with `field` `receipt` (spec 12 §11.5). Content is wrapped untrusted when `trust = untrusted`, and the
 artifact's taint is added to the run.
 
 ## 10. Configuration (`daromadar.toml`)
@@ -2547,7 +2551,8 @@ Handlers (fakes: `daromadar_memory::MemoryService::in_memory_for_tests` (dev edg
   `ask_user_second_question_of_turn_is_paused`,
   `notify_dedupe_created_false`
 - artifacts: `read_offsets_char_boundaries`, `next_offset_null_at_end`, `other_workspace_not_found`, `search_matches_with_context`,
-  `binary_artifact_unsupported`, `untrusted_artifact_wrapped_and_taint_added`
+  `binary_artifact_unsupported`, `untrusted_artifact_wrapped_and_taint_added`,
+  `find_by_call_live_only` (another call, field or workspace, deleted, expired: `None`; two live copies: the newest)
 - dev (feature `dev-tools`): `dev_effect_append_appends_call_id_tab_line_and_fsyncs`, `dev_effect_append_rejects_newline`
 
 Conformance replay (fast tier, fixtures from step P): `replay_claude_<version>_*`, `replay_codex_<version>_*`,

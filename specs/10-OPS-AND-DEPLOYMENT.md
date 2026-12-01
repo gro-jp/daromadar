@@ -1356,8 +1356,8 @@ recomputes the SHA-256 and reads `claude --version`, `codex --version`, `agy --v
    audit `provider.version_changed`;
 2. with `on_version_change = "self_test"` (routing.toml, per provider, the default) the daemon runs
    `self_test(Canary)`; on pass the new version and SHA-256 become certified (audit `provider.version_certified`,
-   notification); on fail, or with `"disable"`, it stays `uncertified` and the owner is notified
-   (`daromadar.notifications`) to run `daromadar providers self-test <name>` after checking the release.
+   notification `provider_certified`); on fail, or with `"disable"`, it stays `uncertified` and the owner is notified
+   (`provider_degraded`, or `provider_lockdown_failed` for a violation) to run `daromadar providers self-test <name>` after checking the release.
 
 Auto-update: agy's spawn environment sets `AGY_CLI_DISABLE_AUTO_UPDATE=true` [brief §7; research: agy
 recommendations]; equivalent switches for Claude and Codex are **Probe** items. Version changes are detected either

@@ -338,7 +338,7 @@ and not a durability point (spec 04 §19 item 10).
 | `provider.status_changed` | sys/tx | `provider_status` row `(provider_id, quota_window)` | `provider_id`, `window` (`five_hour\|seven_day\|seven_day_model:<m>\|overage\|api\|unknown\|provider`; `provider` is the row for provider-wide states such as `auth_required`, `uncertified`, `disabled` and `backoff`, spec 05 §10.1, spec 13 `provider_status`), `from`, `to` (spec 05 `ProviderState`: `available\|warning\|exhausted\|backoff\|auth_required\|uncertified\|disabled`), `last_error_class?`, `utilization_permille?:u16`, `resets_at_ms?`, `backoff_until_ms?` |
 | `provider.version_changed` | sys/after | — | `provider_id`, `old_version?`, `new_version`, `binary_sha256` |
 | `provider.self_test` | sys/after | — | `provider_id`, `kind` (`static\|canary`), `passed:bool`, `version`, `binary_sha256`, `failures[]` (codes) |
-| `provider.version_certified` | sys/tx | `provider_profiles` (`certified_version`, `certified_binary_sha256`, `certified_at_ms`, `init_baseline`) | `provider_id`, `version`, `binary_sha256`, `baseline_digest`, `owner_accepted:bool` (`--accept-changes` was used, spec 05 §4.10) |
+| `provider.version_certified` | sys/tx | `provider_profiles` (`certified_version`, `certified_binary_sha256`, `certified_at_ms`, `init_baseline`) | `provider_id`, `version`, `binary_sha256`, `baseline_digest`, `differences[]` (`{field, change, name}`, what the new baseline accepted; spec 05 §4.10), `owner_accepted:bool` (`--accept-changes` took effect), `actor_id?` (the owner who started the self-test; absent for an automatic one), `via` (`console\|cli\|api\|daemon`). Notification `provider_certified` |
 
 ### 4.7 Egress (spec 06)
 

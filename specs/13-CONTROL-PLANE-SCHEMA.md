@@ -508,7 +508,8 @@ CREATE TABLE daromadar.provider_profiles (              -- one row per vendor pe
     context_window_tokens   bigint  CHECK (context_window_tokens > 0),          -- spec 12 §11.4
     last_selftest_at_ms     bigint,
     last_selftest_ok        boolean,
-    last_selftest_report    jsonb,
+    last_selftest_report    jsonb,                    -- spec 05 SelfTestReport (version, binary_sha256, differences[], …)
+    last_failed_canary_report jsonb,                  -- SelfTestReport of the last failed canary (spec 05 §4.10)
     updated_at_ms           bigint  NOT NULL,
     CHECK ((provider_id LIKE 'api:%') = (kind IN ('anthropic_messages','openai_chat'))),
     CHECK (provider_id LIKE 'api:%' OR kind = provider_id || '_cli'),
@@ -524,7 +525,8 @@ CREATE TABLE daromadar.provider_profiles (              -- one row per vendor pe
     CHECK ((certified_version IS NULL) = (certified_at_ms IS NULL)),
     CHECK ((terms_ack_at_ms IS NULL) = (terms_digest IS NULL)),
     CHECK ((terms_ack_at_ms IS NULL) = (terms_quote_set_version IS NULL)),
-    CHECK ((last_selftest_at_ms IS NULL) = (last_selftest_ok IS NULL))
+    CHECK ((last_selftest_at_ms IS NULL) = (last_selftest_ok IS NULL)),
+    CHECK (last_failed_canary_report IS NULL OR last_selftest_at_ms IS NOT NULL)
 );
 
 CREATE TABLE daromadar.provider_status (                -- one row per (provider, quota window) (spec 05 §10.1)
@@ -591,7 +593,8 @@ columns are this spec's: `profile_dir` (the dedicated profile directory, brief �
 handle for `oauth_token` and for `api_key` on `agy_cli` and the API kinds; NULL for `api_key` on `claude_cli` /
 `codex_cli`, whose vendor login stores the key, spec 05 §4.10), `config_snapshot` / `config_digest`, the observed `cli_version` /
 `binary_sha256` of `binary_path` (compared with the certified pair to detect a version change, spec 05 §4.10),
-`login_status` / `login_detail`, `context_window_tokens` (spec 12 §11.4) and the `last_selftest_*` columns. The
+`login_status` / `login_detail`, `context_window_tokens` (spec 12 §11.4), the `last_selftest_*` columns and `last_failed_canary_report`, which only a failed canary sets and only
+a passed one clears. The
 transport is derived from `kind` (`*_cli` = CLI subprocess, `anthropic_messages` / `openai_chat` = in-process API);
 there is no separate `transport` column. The terms acknowledgement (spec 05 §14.4 step 3) writes `terms_ack_at_ms`,
 `terms_digest` and `terms_quote_set_version` together in `save_profile`'s transaction, with its audit event.
@@ -1509,7 +1512,7 @@ CREATE TABLE daromadar.notifications (
                                      'run_failed','run_cancelled','run_waiting_quota','run_waiting_unseal',
                                      'call_indeterminate','schedule_tick_skipped','breaker_open',
                                      'provider_lockdown_failed','provider_auth_required',
-                                     'provider_degraded','memory_review','audit_alert')),
+                                     'provider_degraded','provider_certified','memory_review','audit_alert')),
     severity               text    NOT NULL CHECK (severity IN ('info','warning','action_required')),
     trust                  text    NOT NULL CHECK (trust IN ('owner','daemon','untrusted')),   -- INV-12 label
     source_taint           integer NOT NULL DEFAULT 0 CHECK (source_taint BETWEEN 0 AND 65535),  -- run taint at creation
@@ -2247,7 +2250,7 @@ policy evaluation (spec 12 §7.4 step 2).
 | approved | pending_approval | any | `exec:{id}`: re-check `NeedsNewApproval` → `reapprove_call` (new approval row, new `approval_id`, one transaction) | new `approval_id`; the earlier approval row stays `approved` |
 | approved | cancelled | any | `request_cancel` before `exec:{id}`; `set_run_status` to failed | |
 | executing | done | any | dispatcher or `exec:{id}`; for `ask_user` `record_question` | result, taint, `receipt` |
-| executing | failed | any | handler error; dispatcher, in-turn call whose handler was never started because the attempt's gate was closed at the last check (`interrupted` for every class: a proven non-start, spec 12 §6.2); recovery (`abandon_turn`, or `repair_orphan_executing` for a terminal run or an ended attempt) for idempotent_write (`interrupted_idempotent`) and read (`interrupted`) | `fail_kind`; `receipt` |
+| executing | failed | any | handler error; dispatcher, in-turn call whose handler was never started because the attempt's gate was closed at the last check (`interrupted` for every class: a proven non-start, spec 12 §6.2); dispatcher or `exec:{id}`, `ask_user` whose `record_question` returned `TurnHasQuestion` (`interrupted`, result PAUSED, receipt owed, spec 12 §8.1); recovery (`abandon_turn`, or `repair_orphan_executing` for a terminal run or an ended attempt) for idempotent_write (`interrupted_idempotent`) and read (`interrupted`) | `fail_kind`; `receipt` |
 | executing | indeterminate | effect only | recovery found the marker without a result (`abandon_turn`; `exec_unknown` on replay; `repair_orphan_executing` when the run became terminal, or the attempt of an in-turn call ended, and the call has no `InflightCalls` entry in this process, spec 12 §10.3, e.g. a crash or dropped handler future after cancel, before the handler's result was stored; a handler still running after cancel keeps its row and ends `done` / `failed`); never retried | `call_indeterminate` notification |
 
 Not allowed: `requested → cancelled` (run cancel denies instead), `allowed → cancelled` (an abandoned or
@@ -2926,7 +2929,8 @@ pub trait LedgerStore: Send + Sync {
     /// Indeterminate calls only; makes the receipt owed again.
     async fn annotate_call(&self, ws: WorkspaceId, call: CallId, a: OwnerAnnotation, by: ActorId, now: EpochMs, emit: Emit)
         -> StoreResult<CallRecord>;
-    /// Replaces `args` / `result`, sets `redacted_at_ms`, `redaction_no + 1`; repeatable (§6.4).
+    /// Replaces `args` / `result`, sets `redacted_at_ms`, `redaction_no + 1`; repeatable (§6.4). Same transaction:
+    /// `expires_at_ms = now` on the call's `<tool>.receipt` artifacts (spec 12 §11.5); the §11 GC removes the files.
     async fn redact_call(&self, call: CallId, reason: String, now: EpochMs, emit: Emit) -> StoreResult<()>;
     /// Reconciler listing (spec 12 §10.3, startup and periodic): `executing` rows whose run is terminal (completed /
     /// failed / cancelled), and those with `executing_from = 'allowed'` whose attempt is finished or abandoned, ordered
@@ -3126,6 +3130,9 @@ pub trait ArtifactRecordStore: Send + Sync {
     async fn insert_artifact(&self, a: NewArtifact, emit: Emit) -> StoreResult<ArtifactRecord>;
     async fn artifact(&self, ws: WorkspaceId, id: ArtifactId) -> StoreResult<ArtifactRecord>;
     async fn artifacts_for_run(&self, run: RunId) -> StoreResult<Vec<ArtifactRecord>>;
+    /// Newest row of `source_call_id` (index `artifacts_call`) and `label` with `deleted_at_ms` NULL and `expires_at_ms`
+    /// NULL or > `now`; the latest `created_at_ms`, then `artifact_id`, wins. Serves spec 16's `find_by_call`.
+    async fn artifact_for_call(&self, ws: WorkspaceId, call: CallId, label: &str, now: EpochMs) -> StoreResult<Option<ArtifactRecord>>;
     async fn expired_artifacts(&self, now: EpochMs, limit: u32) -> StoreResult<Vec<ArtifactRecord>>;
     async fn mark_artifact_deleted(&self, id: ArtifactId, now: EpochMs) -> StoreResult<()>;
     async fn sha256_referenced(&self, sha: &Sha256) -> StoreResult<bool>;   // any live row besides deleted ones
@@ -3815,10 +3822,10 @@ Integration tier (`tests/pg_*.rs` in `daromadar-store-pg`, gated by `DAROMADAR_I
   `approved`, by the new method `reapprove_call`.
 - `runs.fail_kind` (not `error_class`) holds spec 12's ten `FailKind` values exactly (incl. `integrity_check_failed`);
   `tool_calls.deny_source` includes `audit_integrity` (resolution B6); `notifications.kind` includes `run_cancelled`
-  and `breaker_open` (spec 12 §17.2).
+  and `breaker_open` (spec 12 §17.2), and `provider_certified` (spec 05 §4.10).
 - `provider_profiles` has spec 05 §4.10's columns (`kind`, `binary_path`, `terms_quote_set_version` included) plus
   this spec's `profile_dir`, `credential_handle`, `config_snapshot`, `config_digest`, observed `cli_version` /
-  `binary_sha256`, login, context-window and self-test columns; `transport` is derived from `kind` and not stored.
+  `binary_sha256`, login, context-window and self-test columns (`last_failed_canary_report` included); `transport` is derived from `kind` and not stored.
   `credential_handle` is required for `oauth_token` and for `api_key` on `agy_cli` and the API kinds, and must be NULL
   for `api_key` on `claude_cli` / `codex_cli`, where the vendor's own login stores the key (spec 05 §4.10, decision 4).
 - Approval kinds `tool`, `egress`, `budget` in one table; egress cards have no promise and are unique per pending
@@ -3945,7 +3952,9 @@ Integration tier (`tests/pg_*.rs` in `daromadar-store-pg`, gated by `DAROMADAR_I
   question of the run, not only egress cards: a refusal ends a run that may have them (spec 12 §3.2, §4.4 rule 2).
 - Run fence (spec 12 D-82): §7.1. `record_question` ends its call itself (spec 12 D-79), so neither `abandon_turn` nor
   the orphan repair needs a result built by this crate (R12a).
-- Receipts (spec 12 D-86, D-87): `AttemptEnd.delivered` is the only way that a required receipt is cleared, and the
+- Receipts (spec 12 D-86, D-87): a result beyond the receipt share is an artifact found by `source_call_id` and label
+  (`artifact_for_call`), so
+  `tool_calls` is not touched. `AttemptEnd.delivered` is the only way that a required receipt is cleared, and the
   guard lets `receipt_turn_no` go back to NULL when the turn that reported it failed. No column is added.
 - Questions (spec 12 D-89): one per `(run_id, turn_no)`, decided in `record_question` under the run lock; a post-turn
   `ask_user` writes no `turns` row.

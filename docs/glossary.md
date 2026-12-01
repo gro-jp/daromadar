@@ -429,8 +429,10 @@ dies while one runs, the call is marked failed and may be repeated. See
 expands through the graph with PPR, filters by trust and packs the result into a token budget with a citation for
 every item. See [spec 15 §7](../specs/15-MEMORY.md).
 
-**Receipt.** Text in the next turn's input that tells the model what happened to calls it could not see finish: an
-approved call that ran after the turn, an expired approval, an outcome unknown. See
+**Receipt.** Text in the next turn's input that tells the model what happened to calls whose outcome it is not proven to
+know: an approved call that ran after the turn, an expired approval, an unknown outcome, a call that is still running, a
+call of a failed or stopped turn, or a finished call whose result may not have reached the model. The results together
+have a size limit; a result beyond it is stored as an artifact and the receipt names it. See
 [spec 12 §11.5](../specs/12-AGENT-RUNTIME.md).
 
 **Reconciler.** A repair pass that runs at daemon start and periodically (default every 60 seconds): it starts runs
