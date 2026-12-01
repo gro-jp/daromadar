@@ -649,9 +649,10 @@ that. `service install` re-renders the unit when the resolved directories change
 unit's three paths with the current resolution and warns on a mismatch. The daemon never inherits other variables
 into provider children (spec 05 builds each child's environment explicitly).
 
-`stop_timeout_s` = `daemon.shutdown_grace` + 15 s, computed at install time (45 s with the default 30 s): the
-shutdown sequence (§7.3, spec 09 §10) waits up to `daemon.shutdown_grace` for in-flight turns, then gives vendor
-subprocesses 5 s between SIGTERM and SIGKILL, then flushes for at most 5 s; the extra 5 s is margin. `service install`
+`stop_timeout_s` = `daemon.shutdown_grace` + max(`mcp.shutdown_grace`, `zaamin.shutdown_grace`) + 15 s, computed at
+install time (60 s with the defaults): the shutdown sequence (§7.3, spec 09 §10) waits up to `daemon.shutdown_grace` for
+in-flight turns, then gives vendor subprocesses 5 s between SIGTERM and SIGKILL, then stops the MCP server and zaamin at
+the same time, then flushes for at most 5 s; the extra 5 s is margin. `service install`
 re-renders the unit when the value changes.
 
 Core dumps are off for the daemon, because it holds the unsealed vault key and decrypted secrets in memory (spec 04
@@ -773,7 +774,7 @@ WantedBy=default.target
 | schema up to date | run the grant pass only if `"auto"`; otherwise nothing (the app role cannot run it) | — |
 | optional service down | start degraded, report in `/api/v1` health (spec 09) | — |
 | vault sealed (default after start) | start; secret-needing runs park `waiting_unseal` [brief §1]; if `policy.toml` compiles to a different hash than built-in balanced, every run parks `waiting_unseal` until unseal (spec 07 §9.5 sealed hold) | — |
-| SIGTERM / SIGINT | spec 09 §10 owns the sequence; in order: stop accepting runs and claiming work; wait for in-flight turns up to `daemon.shutdown_grace`; terminate the remaining vendor subprocesses (SIGTERM, SIGKILL after 5 s; those turns re-run as new attempts after restart); release leases; write final audit checkpoints (spec 08 §7.3); flush the outbox consumer's in-flight batch; `TelemetryGuard::shutdown(5 s)` (`force_flush` then `shutdown_with_timeout` inside `spawn_blocking` [research: clickstack Q4d], spec 08 §11); the unit stop timeout covers the whole sequence (§7) | 0 |
+| SIGTERM / SIGINT | spec 09 §10 owns the sequence; in order: stop accepting runs and starting attempts, approved executions and auxiliary model calls; wait for in-flight turns up to `daemon.shutdown_grace`; close the gate of every turn left and terminate its vendor subprocess (SIGTERM, SIGKILL after 5 s; those turns re-run as new attempts after restart); stop the MCP server and the zaamin worker (which stops claiming and releases its leases); write final audit checkpoints (spec 08 §7.3); flush the outbox consumer's in-flight batch; `TelemetryGuard::shutdown(5 s)` (`force_flush` then `shutdown_with_timeout` inside `spawn_blocking` [research: clickstack Q4d], spec 08 §11); the unit stop timeout covers the whole sequence (§7) | 0 |
 | SIGHUP, or `daromadar config reload` (spec 09) | reload `policy.toml` and `routing.toml` (new `policy_versions` row, spec 07; routing per spec 05); `daromadar.toml` changes need a restart | — |
 
 ## 8. `daromadar doctor`
@@ -918,7 +919,7 @@ config_version = 1                      # daemon refuses higher values (exit 78)
 [daemon]                                # this spec owns the table; max_concurrent_turns semantics are spec 12 §19's
 workspace = "default"
 shutdown_grace = "30s"                  # wait for in-flight turns on SIGTERM (spec 09 §10); zaamin.shutdown_grace and
-                                        # mcp.shutdown_grace must be smaller; unit stop timeout = this + 15s (§7)
+                                        # mcp.shutdown_grace must be smaller and start after it; unit stop timeout: §7
 health_recheck = "60s"
 max_concurrent_turns = 2                # integer >= 1; spec 12 §19 owns semantics (live agent_run turn attempts across runs)
                                         # concurrent runs are bounded by zaamin.max_concurrent_runs (spec 01 §9.1), not here
@@ -935,7 +936,7 @@ sweep_batch = 100
 retention = "30d"                       # "0" = keep forever (None)
 retention_every = "1h"
 heartbeat_every = "10s"
-shutdown_grace = "10s"                  # < daemon.shutdown_grace
+shutdown_grace = "10s"                  # < daemon.shutdown_grace; starts after the turns ended
 payload_max = "1MiB"                    # WorkerConfig.payload_max_bytes
 
 [console]                               # spec 09 §11 owns these keys (excerpt)
@@ -954,10 +955,11 @@ client_timeout = "600s"                 # written into the per-turn client confi
 sse_keep_alive = "15s"
 progress_interval = "30s"
 max_concurrent_calls_per_turn = 8
+init_gate_wait = "5s"                   # longest hold of a tools/call before the init gate opened (spec 16 §7.1); 1s..=10s
 token_grace = "60s"                     # token expiry = turn start + routing.toml defaults.turn_timeout + token_grace (spec 05 §4.8, spec 16 §4.1)
 auth_cache_entries = 256
 auth_cache_ttl = "5s"
-shutdown_grace = "15s"                  # < daemon.shutdown_grace
+shutdown_grace = "15s"                  # < daemon.shutdown_grace; starts after the turns ended
 
 [tools]                                 # spec 16 §10 (excerpt)
 browser = true
@@ -1439,6 +1441,7 @@ Fast tier (`daromadar-daemon`, `daromadar-cli`, `xtask`; no network, no database
   `daemon.max_concurrent_runs` and `sandbox.workspace.exec_max_timeout` rejected as unknown;
   `daemon.max_concurrent_turns` is accepted, defaults to 2, and `0` is rejected (exit 78);
   `tools.screenshot.max_size` defaults to 819,200 bytes; non-loopback `console.listen` and `mcp.bind` rejected;
+  `mcp.init_gate_wait` defaults to `5s` and is rejected outside 1 s to 10 s (spec 16 §10);
   `telemetry.clickhouse.ui_url` defaults to `http://localhost:8123`; `capture_content` accepts only
   `no_content|event_only`; `db.migrate_on_start` defaults to `check`; `backup.age_recipient` accepts empty or an
   `age1…` X25519 recipient and rejects anything else; `[grants] permanent_ttl` (`"0"` accepted) and `[suggest]
@@ -1451,8 +1454,8 @@ Fast tier (`daromadar-daemon`, `daromadar-cli`, `xtask`; no network, no database
   and every listed option is a model id in spec 02's manifest (fixture shared with spec 02).
 - `discover_socket`: each precedence level with a fake `FsProbe`; `tcp://` DOCKER_HOST rejected; none found.
 - `render_launchd_plist` and `render_systemd_user_unit`: golden files (`insta`); `path_env` de-duplication; core
-  limit 0 in both (`Core` in both plist limit dictionaries, `LimitCORE=0`); stop timeout = `daemon.shutdown_grace` +
-  15 s (45 s default, 75 s for a 60 s grace).
+  limit 0 in both (`Core` in both plist limit dictionaries, `LimitCORE=0`); stop timeout = §7's sum (60 s default,
+  90 s for a 60 s turn wait, 65 s for `mcp.shutdown_grace = "20s"`).
 - bootstrap renderer: golden output of the executed statements (literal quoting: quote and backslash cases) and of
   the `bootstrap-sql` psql script (no password in it; the two `\set` lines read the password files); statement set equals spec
   13 §4.2 (fixture shared with spec 13's tests).
@@ -1466,8 +1469,10 @@ Fast tier (`daromadar-daemon`, `daromadar-cli`, `xtask`; no network, no database
 - lifecycle table §7.3: each condition maps to the stated exit code (fake checks), including a 0644 `local-api.token`
   → 78, a missing or 0644 `auth-mac.key` → 78, a fake `auth.rows` failure → 78, pending migrations with `"check"` → 78, a failing fake `setrlimit` → 78, and under `"auto"` a failing fake
   migrator or missing `pg-owner.pass` → 78 and a fake `LockTimeout` → 75 (spec 09 §9.2).
-- shutdown order with recording fakes: stop accepting → wait for turns (bounded by `daemon.shutdown_grace`) →
-  subprocess SIGTERM/SIGKILL → leases released → final checkpoints → outbox flush → `TelemetryGuard::shutdown`.
+- shutdown order with recording fakes: stop accepting → wait for turns (bounded by `daemon.shutdown_grace`; MCP
+  serving and the zaamin worker running meanwhile, no new attempt, `exec:{id}` claim or auxiliary call) → gates closed →
+  subprocess SIGTERM/SIGKILL → MCP server and zaamin stopped, leases released → final checkpoints → outbox flush →
+`TelemetryGuard::shutdown`.
 - doctor: status aggregation → exit code 0 / 14 / 9; `--only` and `--skip` filters; `--fix` changes only modes and
   the grant pass; thresholds of `db.version`, `clock.db_skew`, `disk.free`, `outbox.lag`; `clickstack.url` warns for
   `http://127.0.0.1:8123` and passes for the default; `audit.mirror` warns when unset and when the mirror's `st_dev`
@@ -1680,6 +1685,9 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
   `defaults.turn_timeout` (spec 05 §11) + `mcp.token_grace`. The workspace exec timeout is bounded only by
   `[tools.workspace_exec] max_timeout` (480 s, below `mcp.client_timeout − 60 s`); `[sandbox.workspace]` has no exec
   timeout keys.
+- `mcp.init_gate_wait` (`"5s"`) is spec 16's key: how long an early `tools/call` is held until the provider's init gate
+  passed. It exists because Claude reports its tools only after the prompt (step P, 2026-11-30, F1 of spec 11 decision
+  55; spec 16 decision 52).
 - `[memory.embedder] model_id` uses spec 02's full model ids (`BAAI/bge-small-en-v1.5` default,
   `minishlab/potion-retrieval-32M`, `minishlab/blink-8M`). The `[memory.*]` tables are spec 15 §14's, copied in full.
 - `[retention] budget_reservations` (spec 13 §11's name) for closed budget reservations.
@@ -1729,8 +1737,10 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
   Doctor does not probe the running daemon's limit: `serve` cannot run unless it lowered both the soft and the hard
   limit to 0, and an unprivileged process cannot raise its hard limit again, so a running daemon's limit is 0 by
   construction (the integration tier checks it).
-- Unit stop timeout (`ExitTimeOut`, `TimeoutStopSec`) = `daemon.shutdown_grace` + 15 s, because spec 09 §10's
-  shutdown waits up to the grace for turns, then 5 s for subprocess kill and 5 s for the telemetry flush.
+- Unit stop timeout (`ExitTimeOut`, `TimeoutStopSec`) = `daemon.shutdown_grace` + the larger of `mcp.shutdown_grace` and
+  `zaamin.shutdown_grace` + 15 s, because spec 09 §10's shutdown waits up to the grace for turns, then 5 s for
+  subprocess kill, then stops the MCP server and zaamin, then 5 s for the telemetry flush. zaamin's own grace runs after
+  the turn wait: stopped earlier, it would drop the steps of turns that still have time (2026-12-01).
   `daemon.shutdown_grace` is the in-flight-turn wait, not a whole-process budget.
 - `db migrate` has one flag, `--status` (spec 09's); `--dry-run` and `--no-pre-migration-dump` are dropped
   (`backup.pre_migration = false` skips the dump). `db rotate-passwords [--role owner|app|both]` needs no admin URL:

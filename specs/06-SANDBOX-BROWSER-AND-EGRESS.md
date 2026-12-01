@@ -1050,7 +1050,7 @@ pub enum SandboxError {
     #[error("secret value in sandbox environment")] SecretInSandboxEnv,
     #[error("reserved environment variable: {0}")] ReservedEnv(&'static str),
     #[error("lock busy: {key}")]                   LockBusy { key: String, held_by: RunId },
-    #[error("holder revoked")]                     HolderRevoked,   // handle op by a holder whose turn/exec ended (§12.1)
+    #[error("holder revoked")]                     HolderRevoked,   // handle op or lock acquire by a holder whose turn/exec ended (§12.1)
     #[error("trust record: {0}")]                  TrustStore(&'static str),   // SandboxTrustStore failure (§12.2)
     #[error("forbidden")]                          Forbidden,                  // mark_volume_trusted by a non-owner (§12.2)
     #[error("unsupported on driver {driver}: {op}")] Unsupported { driver: &'static str, op: &'static str },
@@ -1262,7 +1262,7 @@ escalation, records `create` bodies for golden comparison, and keeps a simulated
 /// `RunHolder { run_id, op: HolderOp::Exec { call_id } }`. The runtime never names this trait.
 #[async_trait::async_trait]
 pub trait SandboxLifecycle: Send + Sync {
-    async fn on_turn_end(&self, holder: &RunHolder);     // attempt finished OR abandoned: revoke, close, drain, release
+    async fn on_turn_end(&self, holder: &RunHolder);     // attempt ended or lease lost: revoke, close, drain, release
     /// Post-turn `exec:{id}` finished: release its locks, clear its holders (same four steps as on_turn_end).
     async fn on_exec_end(&self, holder: &RunHolder);
     async fn on_run_parked(&self, run: RunId);           // run entered waiting_* / sleeping: start idle-stop timers
@@ -1302,15 +1302,19 @@ impl WorkspaceHandle {
 
 `daromadar-tools` holds `Arc<SandboxManager>` (spec 16 `ToolServices.sandbox`), not a bare `SandboxDriver`: the driver
 has no registry, holders, locks or volume trust state. The daemon's `RunLifecycle` implementation calls the hooks at
-the points spec 12 §17.3 lists: `on_turn_end` at §4.2 step 10 (attempt finished) and §10.1 step 3 (an earlier attempt
-marked abandoned); `on_exec_end` when a post-turn `exec:{id}` step returns; `on_run_parked` on every §3.2 transition
-into `waiting_approval`, `waiting_user`, `waiting_quota`, `waiting_unseal` or `sleeping`; `on_run_terminal` at
-`finish:{n}` and on §16 cancellation. A missed call is harmless for safety: without a holder the proxy refuses traffic
-(SBX-3), idle timers stop containers, and the periodic reaper (§12.5) removes resources of terminal runs.
+the points spec 12 §17.3 lists: `on_turn_end` at §4.2 step 10 (attempt finished), at §4.3 when the gate closed
+after lease loss or a panic of the attempt task (before the re-run step waits for the handlers), and at §10.1 steps 3
+and 4a (an earlier attempt abandoned, or finished before its step committed); `on_exec_end` when a post-turn `exec:{id}`
+step returns; `on_run_parked` on every §3.2 transition into `waiting_approval`, `waiting_user`, `waiting_quota`,
+`waiting_unseal` or `sleeping`; `on_run_terminal` at `finish:{n}` and on §16 cancellation. A missed call is harmless for
+safety: without a holder the proxy refuses traffic (SBX-3), idle timers stop containers, and the periodic reaper (§12.5)
+removes resources of terminal runs.
 
 **Ending a holder.** `on_turn_end(holder)` and `on_exec_end(holder)` run four ordered steps and are idempotent:
-1. Mark the holder revoked, so later `WorkspaceHandle` / `BrowserSessionHandle` operations by it fail with
-   `SandboxError::HolderRevoked`.
+1. Mark the holder revoked, so later `WorkspaceHandle` / `BrowserSessionHandle` operations by it, and taking a new
+   handle with it, fail with
+   `SandboxError::HolderRevoked`; and `locks.revoke(holder)`, so that no handler of it that still waits for a lock gets
+   one after step 4.
 2. `registry.set_holder(sid, None)` for each sandbox it holds, which revokes its lease and closes its tunnels and
    in-flight absolute-form requests (§6.1, §6.2).
 3. Wait until that holder's `OpGuard` count reaches 0, at most `sandbox.drain_timeout` (default `"30s"`). On timeout,
@@ -1326,15 +1330,20 @@ acquire API; none of that fits a lock that a tool handler takes inside a turn.
 
 ```rust
 pub struct SandboxLocks { /* tokio::sync::Mutex<HashMap<LockKey, LockState>> */ }
+// The table also keeps the revoked holders; they are checked and set under the same mutex.
 struct LockState { holder: RunHolder, waiters: std::collections::VecDeque<(RunHolder, tokio::sync::oneshot::Sender<()>)> }
 pub struct LockKey(String);   // "sandbox:browser:<workspace_id>:<profile>" | "sandbox:project:<workspace_id>:<project>"
 
 impl SandboxLocks {
     pub fn new() -> Self;
     /// Re-entrant for the same holder. FIFO among waiters. Waits at most `wait_ms` (tokio::time::timeout),
-    /// then Err(LockBusy { key, held_by }) without side effects.
+    /// then Err(LockBusy { key, held_by }) without side effects. A revoked holder gets Err(HolderRevoked), also when
+    /// it is revoked while it waits or already holds the key.
     pub async fn acquire(&self, key: &LockKey, holder: &RunHolder, wait_ms: u64) -> Result<(), SandboxError>;
     pub async fn release(&self, key: &LockKey, holder: &RunHolder);      // hands the lock to the next live waiter
+    /// on_turn_end / on_exec_end step 1: removes the holder's queued waiters (they fail HolderRevoked) and refuses its
+    /// later acquires. Locks it already holds stay held until release_all. Idempotent.
+    pub async fn revoke(&self, holder: &RunHolder);
     pub async fn release_all(&self, holder: &RunHolder) -> Vec<LockKey>;  // on_turn_end / on_exec_end step 4
     pub async fn snapshot(&self) -> Vec<(LockKey, RunHolder, usize /* waiters */)>;   // `sandbox status`
 }
@@ -1345,7 +1354,8 @@ Rules:
   use of the browser profile or project volume inside it, released by `on_turn_end` / `on_exec_end` (§12.1 "Ending a
   holder", step 4). Run-scoped volumes need no lock.
 - `HolderOp::Exec` and `HolderOp::Turn` holders of the same run are distinct holders under the normal FIFO.
-- A waiter whose oneshot receiver was dropped (its call was cancelled) is skipped on hand-over.
+- A waiter whose oneshot receiver was dropped (its call was cancelled) is skipped on hand-over, and so is a waiter of a
+  revoked holder. A lock handed over before the revocation is held, so step 4 releases it.
 - If the lock is held by an earlier attempt of the same run and turn, the requester runs that holder's `on_turn_end`
   (revoke, close, drain or terminate) and only then takes the lock; it never takes over while the earlier holder's
   `OpGuard`s are live.
@@ -2173,7 +2183,9 @@ Fast tier (`cargo nextest run --workspace --lib`, no sockets, no Docker, paused 
 - Locks (`SandboxLocks`, paused time): second holder waits and gets the lock FIFO on release; times out after
   `wait_ms` with `LockBusy { held_by }` and no side effect; re-entrant for the same holder; attempt k+1 of the same run
   and turn takes over from attempt k only after running attempt k's `on_turn_end` and waiting for attempt k's
-  `OpGuard`s; a cancelled waiter is skipped; `release_all` releases every key of a holder; an `Exec` holder and a
+  `OpGuard`s; a cancelled waiter is skipped; `revoked_holder_waiter_gets_no_lock` (a handler of the ended holder waits
+  behind another run: `on_turn_end` fails it with `HolderRevoked`, the next live waiter gets the lock, a later `acquire`
+  by the revoked holder fails, and a lock handed to it just before the revocation is released in step 4); `release_all` releases every key of a holder; an `Exec` holder and a
   `Turn` holder of the same run queue FIFO as distinct holders.
 - Lifecycle state machine: every row of §12.3; partial-create failure removes created resources (mock resource list
   empty); browser lock busy → `LockBusy` after `lock_wait`; `on_turn_end` releases locks and clears the holder in

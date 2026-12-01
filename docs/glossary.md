@@ -274,9 +274,9 @@ terminal, never retried automatically, reported to the owner, and the model is t
 The owner may annotate whether it happened. See [spec 12 §5.2](../specs/12-AGENT-RUNTIME.md).
 
 **Init gate.** The check at the start of every vendor CLI turn that the only callable tools are daromadar's MCP tools,
-using what the CLI reports about itself (for Claude, its `system/init` event). A failure stops the process, marks the
-provider uncertified and notifies the owner. See [spec 05 §4.6](../specs/05-PROVIDERS-AND-ROUTING.md) and
-[spec 14 INV-06](../specs/14-THREAT-MODEL.md).
+using what the CLI reports about itself (for Claude, its `system/init` event). A failure stops the process; if the CLI
+reported something that must not be there, the provider is also marked uncertified and the owner is notified. See [spec
+05 §4.6](../specs/05-PROVIDERS-AND-ROUTING.md) and [spec 14 INV-06](../specs/14-THREAT-MODEL.md).
 
 **Inline wait.** A short wait (default 20 seconds) inside a turn for the owner to decide an approval, so a quick
 decision does not cost a new turn. If no decision arrives, the call is parked and the turn ends. See

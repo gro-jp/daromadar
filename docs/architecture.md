@@ -282,11 +282,18 @@ context window), then runs the turn:
    for this attempt only.
 5. **Spawn.** The vendor CLI starts as a new process in an empty per-turn directory, with a dedicated profile, a
    scrubbed environment and flags that switch off its built-in tools. The **init gate** checks what the CLI reports
-   about itself (for Claude, the `system/init` event with the tool list and MCP server status, checked before the
-   model can call any tool; whether it arrives before the prompt is written is probe P-CL-01).
+   about itself (for Claude, the `system/init` event with the tool list and MCP server status). Claude sends that
+   event only after it got the prompt, so the prompt is written first. Until the check passed, daromadar runs no tool
+   call and accepts no model output: an early tool call waits a few seconds for the check, then is refused. If no such
+   event comes within 25 seconds (a setting), the process is stopped and the turn counts as timed out. The stop itself
+   takes at most 5 seconds more, so while the daemon runs the prompt never runs without a passed check for more than
+   30 seconds. A process left behind by a daemon crash is stopped at the next start.
    Anything unexpected stops the turn (section 8).
 6. **Supervise.** The runtime records the model's text and usage as the stream arrives. The turn ends when the model
-   ends it, when it pauses for an approval or a question, or on a timeout or error.
+   ends it, when it pauses for an approval or a question, or on a timeout or error. Before daromadar signals the
+   process to stop it, it closes the attempt's gate in memory, so a call the CLI repeats while it is dying is refused.
+   If the vendor's safety filter refuses and another model answers instead, that answer is not used and the run fails as
+   refused; nothing that still waited for an approval is executed.
 
 API providers (`api:anthropic`, OpenAI-compatible endpoints) run the same turn as a loop inside the daemon and call
 the dispatcher directly instead of going through MCP.
@@ -300,12 +307,12 @@ as the exact page origin the browser is on, so the approval and the later re-che
 | step | what happens |
 |---|---|
 | Perimeter | the MCP server checks the per-turn bearer token, the `Host` header and the `Origin` header |
-| Live check | the call must belong to the newest live attempt of a run that is not being cancelled |
-| Validate and bind | arguments are checked against the tool's schema and normalised; live facts are bound (for example the browser page's origin); a **call digest** (SHA-256 over tool, arguments and binding) is computed |
+| Gate and live check | the attempt's gate must be open (a call before the init gate passed waits briefly); the call must belong to the newest live attempt of a run that is not being cancelled |
+| Validate and bind | arguments are checked against the tool's schema and normalised; a repeat of a call that carries the same vendor call id is answered from the first call's row and does not run again; live facts are bound (for example the browser page's origin); a **call digest** (SHA-256 over tool, arguments and binding) is computed |
 | Ledger | a row in state `requested` is written, together with its audit event |
 | Pause, skill and audit checks | a call in a paused attempt, a tool outside the skill's allowlist, or an `Effect` call while the audit chain is on hold is denied |
 | Policy | Cedar evaluates the call with the run's taint, trusted hosts, budget and grants: **Deny**, **Ask** or **Allow** |
-| Execute | for writes and effects the ledger moves to `executing` and commits *before* the handler runs |
+| Execute | for writes and effects the ledger moves to `executing` and commits *before* the handler runs; the gate is checked once more right before the handler |
 | Store | the result is scrubbed of secrets, stored, and any taint it adds is saved to the run in one transaction, before the model sees anything |
 | Return | untrusted parts of the result are wrapped in markers with a fresh random nonce (a one-time random value), so the model can tell data from instructions |
 
@@ -579,12 +586,12 @@ allowed.
 
 ### 6.4 Residual risks, honestly
 
-These risks remain in v1 ([spec 14 §8](../specs/14-THREAT-MODEL.md)). Two of them are risks the owner accepted
-explicitly.
+These risks remain in v1 ([spec 14 §8](../specs/14-THREAT-MODEL.md)). Three of them contain risks the owner
+accepted explicitly (the window in R-01, R-17 for `agy`, and R-20).
 
 | id | risk in plain words | what limits it |
 |---|---|---|
-| R-01 | The vendor CLI runs as your user on the host. The lockdown is application-level (flags, gate, stream checks), not a kernel sandbox; a lockdown regression or a CLI exploit could reach your files. | init gate, empty per-turn directory, dedicated profile, self-test on version change, a canary-file probe |
+| R-01 | The vendor CLI runs as your user on the host. The lockdown is application-level (flags, gate, stream checks), not a kernel sandbox; a lockdown regression or a CLI exploit could reach your files. Claude reports its tools only after it got the prompt, so a built-in tool that an update brought back could act until the kill that follows a failed check has ended the process, or for at most 30 seconds (25 seconds to the limit and 5 for the kill) while the daemon runs when the check never comes; after a daemon crash, until the next start stops the process (owner decision of 2026-12-01). | init gate, empty per-turn directory, dedicated profile, self-test on a version change that daromadar noticed before the turn, a canary-file probe |
 | R-02 | `codex exec` reports no tool inventory, and some of its tools cannot be removed by flag; its read-only sandbox can still read the disk. | full override list, read-only sandbox, a fail-closed allowlist on its event stream, probes |
 | R-03 | `agy` may load your global Antigravity MCP and hook configuration. | hook denies other servers; `daromadar doctor` (planned, available from milestone M7) warns; probes |
 | R-04, R-05 | Scripts on a website where a password was filled can read it, and a logged-in session can act anywhere on that site. | exact-origin pins, frame and form checks, one-operation check-and-fill, per-site browser profiles |
@@ -686,8 +693,11 @@ may use.
 | `agy` | `agy -p` with stream-json input and output | settings file, slash commands off, `--sandbox` for terminal commands, a hook that denies every non-daromadar tool | checks on the reported tool list, and every step in the stream must have an allowlisted type |
 | `api:anthropic`, `api:<name>` | an in-process loop in the daemon (Anthropic Messages, or OpenAI-compatible Chat Completions such as OpenAI or Ollama) | no vendor process; only daromadar's tools are offered | not needed |
 
-If a check fails, the process group is stopped, the provider is marked uncertified, an audit event and a notification
-are written, and the router moves on. After any change of a CLI's version, the provider is not used again until a
+If a check finds something that must not be there (an extra tool, server or plugin, a wrong value), the process group is
+stopped, the provider is marked uncertified, an audit event and a notification are written, and the router moves on. If
+the CLI's report is only missing or says that daromadar's server did not connect or that nobody is logged in, the turn
+is stopped in the same way (a logged-out turn runs to its own error) and nothing of it is accepted, but the provider
+keeps its certification. After any change of a CLI's version, the provider is not used again until a
 self-test passes. The guarantee daromadar makes is that every daromadar-dispatched effect is mediated; the CLI
 lockdown is verified application-level defence for one certified binary version, not an OS sandbox (residual risk
 R-01).

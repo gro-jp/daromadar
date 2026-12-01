@@ -863,7 +863,7 @@ below, and spec 10 §9.2 lists them with these defaults. The daemon converts eac
 | `retention` | `retention_ms` | `"30d"` | `"0"` = keep forever (`None`) |
 | `retention_every` | `retention_every_ms` | `"1h"` | |
 | `heartbeat_every` | `heartbeat_every_ms` | `"10s"` | |
-| `shutdown_grace` | `shutdown_grace_ms` | `"10s"` | must be < spec 10's `[daemon] shutdown_grace` (whole-process budget) |
+| `shutdown_grace` | `shutdown_grace_ms` | `"10s"` | must be < spec 10's `[daemon] shutdown_grace` (the turn wait, which ends before the daemon fires the worker's shutdown signal, spec 09 §10) |
 | `payload_max` | `payload_max_bytes` | `"1MiB"` | size string; the daemon passes the same value to the store, `RunAdmin` and `PromiseResolver` (`with_payload_max`) |
 
 Any other key in `[zaamin]` is rejected (`deny_unknown_fields`, spec 10 §9.2). Config errors, including a violated

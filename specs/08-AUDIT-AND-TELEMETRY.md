@@ -223,9 +223,9 @@ Common payload objects, referenced by name below:
 | event_type | scope/class | tx with | payload |
 |---|---|---|---|
 | `turn.started` | ws/tx | `turns` insert (`TurnStore::begin_turn`) | `turn_id`, `turn_no:u32`, `attempt:u16`, `provider_id`, `provider_version`, `transport` (`cli\|api`), `auth_mode` (`subscription\|oauth_token\|api_key\|none`), `model?`, `session_mode` (`resume\|replay`, spec 13 `turns.session_mode`; `replay` = a new vendor session built from the full context, spec 05 `SessionDirective::Fresh`; a first turn is always `replay`), `receipts_injected:u32` |
-| `turn.finished` | ws/tx | `turns` update (`TurnStore::end_turn`) | `turn_id`, `end` (spec 13 `AttemptOutcome` in snake_case: `completed\|paused_for_approval\|asked_user\|quota_exhausted\|provider_error\|interrupted\|not_started`; `not_started` = the attempt ended before any spawn because its budget reservation was `Rejected`, spec 12 §4.2 step 7), `provider_error_class?`, `gate` (`passed\|not_applicable`; codex reports no inventory, spec 05 §6.5; always `not_applicable` for `not_started`), `usage` (for `not_started`: every count absent, `source = unavailable`), `duration_ms:u64`, `compactions:u32`, `native_denials:u32`, `vendor_session_id_digest?`, `resets_at_ms?`. A `not_started` end carries no `llm_turns` outbox record (§15.1 rule 1) |
+| `turn.finished` | ws/tx | `turns` update (`TurnStore::end_turn`) | `turn_id`, `end` (spec 13 `AttemptOutcome` in snake_case: `completed\|paused_for_approval\|asked_user\|quota_exhausted\|provider_error\|interrupted\|not_started`; `not_started` = the attempt ended before any spawn because its budget reservation was `Rejected`, spec 12 §4.2 step 7), `provider_error_class?`, `gate` (`passed\|failed\|not_reached\|not_applicable`, from spec 05 `TurnReceipt.init_gate`; `failed` = a violation with `phase = init_gate`, also one after a pass; `not_reached` = a provider with an inventory whose attempt ended before the gate passed without such a violation: by a stop, a timeout (the startup limit included), an error, an exit, an init without a connected `daromadar` or with a logged-out profile (spec 05 §5.5 rule 2), or an `Err`; `not_applicable` = codex and `api:*`, which report no inventory, spec 05 §6.5; always `not_applicable` for `not_started`), `usage` (for `not_started`: every count absent, `source = unavailable`), `duration_ms:u64`, `compactions:u32`, `native_denials:u32`, `vendor_session_id_digest?`, `resets_at_ms?`. A `not_started` end carries no `llm_turns` outbox record (§15.1 rule 1) |
 | `turn.abandoned` | ws/tx | `turns` update + ledger repair (`TurnStore::abandon_turn`, once per open attempt in recovery) | `turn_id`, `attempt:u16`, `repaired_calls:u32`, `indeterminate_calls:u32` |
-| `provider.lockdown_violation` | ws/tx | `turns` update | `turn_id`, `provider_id`, `provider_version`, `phase` (`init_gate\|mid_stream`), `prompt_sent:bool`, `violations[]` (codes: `unexpected_tool:<name>`, `mcp_server_missing`, `mcp_server_error`, `extra_skill`, `extra_plugin`, `api_key_source_mismatch`, `native_item:<type>`, `baseline_mismatch`). The provider's move to `uncertified` is a separate `provider.status_changed` |
+| `provider.lockdown_violation` | ws/tx | the `turns` update that ends the attempt, once: `TurnStore::end_turn`, or `TurnStore::abandon_turn` when `stop_violation` is set (spec 12 §10.1) | `turn_id`, `provider_id`, `provider_version` (from `abandon_turn`: `provider_profiles.cli_version`), `phase` (`init_gate\|mid_stream\|unknown`; `unknown` only from `abandon_turn`), `prompt_sent:bool` (from `abandon_turn` always `true`: not known, assumed), `violations[]` (codes: `unknown` (only, and alone, from `abandon_turn`), `unexpected_tool:<name>`, `mcp_server_missing`, `mcp_server_error` (these two only beside another code, unless the error names a foreign server; spec 05 §4.6), `extra_skill`, `extra_plugin`, `api_key_source_mismatch`, `native_item:<type>`, `baseline_mismatch`). The provider's move to `uncertified` is a separate `provider.status_changed` |
 | `session.resume_failed` | ws/tx | `turns` update (`TurnStore::end_turn` of the `resume` attempt that ended `provider_error`/`SessionUnavailable`; the `RetryReplay` attempt that follows is a new `turns` row with `session_mode = replay`, spec 12 §9.1; `session_mode` itself is immutable) | `turn_id`, `provider_id`, `reason_code` |
 | `provider.failover` | ws/tx | `turns` insert + `runs.current_provider_id` update (`TurnStore::begin_turn` of the first attempt on the new provider) | `run_id`, `turn_no:u32`, `from_provider`, `to_provider`, `reason` (`quota_exhausted\|provider_error\|lockdown_violation\|auth_required\|uncertified\|terms_not_acknowledged`) |
 | `context.compacted` | ws/tx | `messages` insert, kind `summary` (`put_summary`) | `run_id`, `message_id`, `covers_from_turn:u32`, `covers_to_turn:u32`, `est_tokens_before:u64`, `est_tokens_after:u64`, `summarizer_provider_id`, `taint_bits` |
@@ -268,7 +268,7 @@ rule 3) is `tool_call.failed { error_class: reeval_blocked, blocked_by: audit_in
 | `tool_call.requested` | ws/tx | `tool_calls` insert (`insert_call`) | `call_id`, `turn_id`, `tool`, `tool_class` (`read\|idempotent_write\|effect`), `call_digest`, `vendor_call_id?`, `resource_binding` (string, e.g. origin or path), `args` (§3.3), `args_truncated:bool` |
 | `tool_call.denied` | ws/tx | `tool_calls` → `denied` | `call_id`, `reason` (spec 12 `DenySource` in snake_case: `policy\|approval\|policy_recheck\|turn_paused\|skill_scope\|audit_integrity\|attempt_abandoned\|run_cancelled`; `audit_integrity` = the §6.4 hold, checked by the dispatcher before policy evaluation, so it carries no `evaluation`), `evaluation?` (when `reason = policy`, and for `policy_recheck` when a policy evaluation ran), `recheck?` (`blocked\|binding_changed\|digest_mismatch`; only when `reason = policy_recheck`), `approval_id?`, `feedback?` (§3.3, when `reason = approval`) |
 | `tool_call.allowed` | ws/tx | `tool_calls` → `allowed` | `call_id`, `evaluation` (the step-5 evaluation, or the inline re-check when decided within the inline wait), `approval_id?` (decided within the inline wait) |
-| `tool_call.pending_approval` | ws/tx | `tool_calls` → `pending_approval` | `call_id`, `approval_id` (for `from = approved`: the NEW approval), `from` (`requested\|approved`), `reason` (`inline_wait_elapsed\|client_cancelled\|sibling_paused\|needs_new_approval`), `evaluation?` (only `needs_new_approval`: the re-check that raised the new obligations), `previous_approval_id?` (only `from = approved`) |
+| `tool_call.pending_approval` | ws/tx | `tool_calls` → `pending_approval` | `call_id`, `approval_id` (for `from = approved`: the NEW approval), `from` (`requested\|approved`), `reason` (`inline_wait_elapsed\|client_cancelled\|sibling_paused\|needs_new_approval\|attempt_ended`; `attempt_ended` = the attempt's gate closed during the inline wait, spec 12 §7.2; only with `from = requested`), `evaluation?` (only `needs_new_approval`: the re-check that raised the new obligations), `previous_approval_id?` (only `from = approved`) |
 | `tool_call.approved` | ws/tx | `tool_calls` → `approved` (`settle_approval`) | `call_id`, `approval_id`. No `evaluation`: settling runs no policy evaluation |
 | `tool_call.rejected` | ws/tx | `tool_calls` → `rejected` (`settle_approval`) | `call_id`, `approval_id`, `reason` (`owner`; spec 12 `RejectSource` has no other value) |
 | `tool_call.expired` | ws/tx | `tool_calls` → `expired` | `call_id`, `approval_id` |
@@ -278,10 +278,10 @@ rule 3) is `tool_call.failed { error_class: reeval_blocked, blocked_by: audit_in
 | `tool_call.failed` | ws/tx | `tool_calls` → `failed` | `call_id`, `error_class` (spec 12 `CallFailKind` in snake_case: `handler\|timeout\|client_cancelled\|interrupted\|interrupted_idempotent\|vault_sealed\|binding_changed\|reeval_blocked`), `tool_error?` (only `error_class = handler`: spec 16 `ToolErrorKind` in snake_case, e.g. `upstream`, `permit_mismatch`, `internal`), `blocked_by?` (only `reeval_blocked`, and then required: `policy\|control_mac\|audit_integrity\|grant_unavailable`, the blocking step per the table above; `grant_unavailable` = the once-grant consumption in the `executing` transaction failed, spec 12 §7.5 step 4), `evaluation?` (only `reeval_blocked` with `blocked_by = policy`: the re-check), `result_digest?`, `exec_ms?`, `taint_after`, `vault_handles[]` |
 | `tool_call.indeterminate` | ws/tx | `tool_calls` → `indeterminate` | `call_id`, `detected_in_attempt:u16` |
 | `tool_call.annotated` | ws/tx | `tool_calls` update (`annotate_call`) | `call_id`, `annotation` (spec 12 `OwnerAnnotation` kind, snake_case), `note_digest?` |
-| `question.asked` | ws/tx | `notifications` insert (kind `question`) + `messages` insert, kind `question` (`NotificationStore::record_question`) | `notification_id` (= the question id; promise `answer:<notification_id>`, spec 12 §8.1), `call_id` (the `ask_user` call = `notifications.source_call_id`), `turn_id`, `text_digest`, `options:u32`, `deadline_ms?` |
+| `question.asked` | ws/tx | `notifications` insert (kind `question`) + `messages` insert, kind `question`, with the call's `tool_call.done` (`NotificationStore::record_question`) | `notification_id` (= the question id; promise `answer:<notification_id>`, spec 12 §8.1), `call_id` (the `ask_user` call = `notifications.source_call_id`), `turn_id`, `text_digest`, `options:u32`, `deadline_ms?` |
 | `question.answered` | ws/tx | `messages` insert, kind `answer` + `notifications` → answered (`NotificationStore::answer_question`) | `notification_id`, `call_id`, `message_id`, `via` (`console\|cli\|api`), `answer_digest` |
 | `question.expired` | ws/tx | `notifications` → expired (`NotificationStore::settle_question` with `QuestionSettlement::Expired`, from spec 12 §8.1 `answer_settle:{q}` on `TimedOut`) | `notification_id`, `call_id`, `deadline_ms` |
-| `question.cancelled` | ws/tx | `notifications` → cancelled (spec 13 `request_cancel`, which closes every `open` question of the run in its own transaction, spec 12 §16 step 1; `QuestionSettlement::Cancelled`) | `notification_id`, `call_id`, `reason_code` (`run_cancelled`) |
+| `question.cancelled` | ws/tx | `notifications` → cancelled (spec 13 `request_cancel`, which closes every `open` question of the run in its own transaction, spec 12 §16 step 1; the terminal transaction of a run that ends failed with an open question, spec 12 §4.4; `QuestionSettlement::Cancelled`) | `notification_id`, `call_id`, `reason_code` (`run_cancelled\|run_finished`) |
 
 ### 4.4 Approvals, grants, budgets, policy (spec 07, spec 12)
 
@@ -290,7 +290,7 @@ rule 3) is `tool_call.failed { error_class: reeval_blocked, blocked_by: audit_in
 | `approval.requested` | ws/tx | `approvals` insert | `approval_id`, `kind` (`tool\|budget\|egress`, the values of spec 13's `approvals.kind` CHECK), `call_id?`, `call_digest?`, `tool?`, `egress_origin?` (kind `egress` only), `previous_approval_id?` (a re-approval from `approved`, spec 12 §5.2), `obligations[]`, `expires_at_ms?`, `inline_wait_ms:u64` |
 | `approval.decided` | ws/tx | `approvals` decided | `approval_id`, `decision` (`allow_once\|allow_for_run\|always_allow_scoped\|deny`), `via` (`console\|cli\|api`), `inline:bool`, `wait_ms:u64`, `grant_id?`, `feedback?` (§3.3), `tribunal?{verdict,quorum}` |
 | `approval.expired` | ws/tx | `approvals` → `expired` (`settle_approval`; for kind `egress` also the stale-card settle inside `create_approval` and `expire_stale_egress_cards`, called by spec 12 §10.3's reconciler; spec 13 §13) | `approval_id`, `expires_at_ms` |
-| `approval.cancelled` | ws/tx | `approvals` → `cancelled` (including the run's pending egress cards closed in the `finish:{n}` terminal transaction, spec 12 §3.2) | `approval_id`, `reason_code` (`run_cancelled\|attempt_abandoned\|superseded\|run_finished`; `run_finished` = a pending egress card of a run that completed or failed) |
+| `approval.cancelled` | ws/tx | `approvals` → `cancelled` (including the run's pending egress cards, and the pending approvals of a run that ends failed, closed in the run's terminal transaction, spec 12 §3.2) | `approval_id`, `reason_code` (`run_cancelled\|attempt_abandoned\|superseded\|run_finished`; `run_finished` = a pending egress card of a run that completed or failed, or a pending approval of a run that ended failed, such as after a refusal) |
 | `grant.created` | ws/tx | `grants` insert | `grant_id`, `grant_digest` (spec 07 §11.6, 64 hex), `scope` (`once\|run\|permanent`, spec 07 `GrantScope`), `run_id?` (`once`/`run`), `once_call_id?` (scope `once` only, and then required: the call the grant was approved for), `obligation_kind` (`rule_ask\|taint_step_up\|soft_budget`), `rule_id?`, `action` (Cedar action name), `constraint` (common object above), `soft_threshold?:u64`, `taint_snapshot?` (TaintSet bits), `max_uses?:u32`, `expires_at_ms?`, `created_from_approval?`, `created_by` (actor id) |
 | `grant.revoked` | ws/tx | `grants` revoked | `grant_id`, `reason_code` |
 | `grant.consumed` | ws/tx | `grants` consumed (`consume_once`, same tx as `tool_call.executing`) | `grant_id`, `call_id` |
@@ -447,7 +447,7 @@ use. Their audit-event tests assert the canonical strings (§Tests, catalog case
 | spec 08 draft, earlier spec 07 draft (`DenyReason::AuditIntegrity`, `EvalInput.audit_hold`; deleted, spec 07 §13.6) | `tool_call.denied { reason: policy, evaluation.deny_reason: audit_integrity }` | `tool_call.denied { reason: audit_integrity }`; the hold is a dispatcher check, not a policy evaluation, and no `DenyReason` names it |
 | spec 12 §5.2, §7.5 | `failed(ReevalBlocked)` for a failed once-grant consumption | `tool_call.failed { error_class: reeval_blocked, blocked_by: grant_unavailable }` (§4.3) |
 | spec 13 `set_skill_enabled` (`emit`), spec 12 §14, spec 09 `skills remove` | skill disable / re-enable | `skill.enabled_changed` (row in §4.9) |
-| spec 13 §13 (egress cards), spec 12 §3.2 `finish:{n}` | stale egress card expired; pending egress card of a finished run | `approval.expired`; `approval.cancelled { reason_code: run_finished }` (§4.4) |
+| spec 13 §13 (egress cards), spec 12 §3.2 `finish:{n}` | stale egress card expired; pending egress card of a finished run, and the pending approvals of a run that ended failed | `approval.expired`; `approval.cancelled { reason_code: run_finished }` (§4.4) |
 | spec 06 §6.8 | "first allowed contact of a host by a run" | `egress.host_contacted` |
 | spec 06 §6.8 | deny / ask_denied | `egress.denied` with `verdict` |
 | spec 06 §14 (secret fill, step 8) | `secret_possibly_exposed` | `vault.secret_possibly_exposed` |
@@ -469,7 +469,7 @@ use. Their audit-event tests assert the canonical strings (§Tests, catalog case
 | spec 12 §10.3 | `run.status_repaired` | same (row in §4.1) |
 | spec 12 §5.2, §7.5 | `approval.cancelled`, `approval.expired` | same (rows in §4.4) |
 | spec 12 §8 | `question.asked`, `question.answered` | same (rows in §4.3) |
-| spec 12 §8.1 `answer_settle:{q}`, §16 step 1; spec 13 `settle_question`, `request_cancel` | question expired / cancelled (`QuestionSettlement::Expired`, `Cancelled`) | `question.expired`, `question.cancelled { reason_code: run_cancelled }` (rows in §4.3) |
+| spec 12 §3.2, §8.1 `answer_settle:{q}`, §16 step 1; spec 13 `set_run_status`, `settle_question`, `request_cancel` | question expired / cancelled (`QuestionSettlement::Expired`, `Cancelled`) | `question.expired`, `question.cancelled { reason_code: run_cancelled\|run_finished }` (rows in §4.3) |
 | spec 12 §4.2 step 7, spec 13 `end_turn` (`AttemptOutcome::NotStarted`) | attempt ended before spawn (budget reservation rejected) | `turn.finished { end: not_started }` (§4.2) |
 | spec 12 (`TurnOutcome::AskedUser { question_id }`) | payload field `question_id` | the payload field is `notification_id` (the same `NotificationId` value, named after `notifications.notification_id`, spec 09's answer route and resolution A3); `call_id` is the `ask_user` call |
 | spec 12 §15 | `schedule.created` | same; cancel/pause/resume are `schedule.changed` |
@@ -2441,9 +2441,10 @@ file modes (spec 10).
   and `once_call_id` is present iff `scope = once` (a `once` grant without it, or a `run`/`permanent` grant with it,
   is rejected);
   `question.asked`/`answered`/`expired`/`cancelled` require `notification_id` and `call_id`, `question.expired`
-  requires `deadline_ms`, and `question.cancelled.reason_code` accepts only `run_cancelled`; `turn.finished.end`
+  requires `deadline_ms`, and `question.cancelled.reason_code` accepts only `run_cancelled` and `run_finished`;
+  `turn.finished.gate` accepts exactly `passed`, `failed`, `not_reached` and `not_applicable`; `turn.finished.end`
   accepts every spec 13 `AttemptOutcome` value including `not_started`, and a `not_started` end with any usage count
-  present or `gate = passed` is rejected; `tool_call.failed.tool_error` is accepted only with
+  present or a `gate` other than `not_applicable` is rejected; `tool_call.failed.tool_error` is accepted only with
   `error_class = handler`, and `blocked_by` only with `error_class = reeval_blocked` (where it is required and
   accepts exactly `policy|control_mac|audit_integrity|grant_unavailable`; `evaluation` only with `policy`);
   `tool_call.executing` requires `tool_class`; `skill.enabled_changed` requires `enabled` and `via`;
@@ -2463,7 +2464,8 @@ file modes (spec 10).
 - Ledger payloads (§4.3): `tool_call.denied.reason` accepts exactly spec 12's `DenySource` values (including
   `policy_recheck` and `audit_integrity`); `tool_call.rejected.reason` accepts only `owner`; `ToolCallApproved` has no `evaluation`
   field (deserialising a payload with one fails under `deny_unknown_fields`); `tool_call.pending_approval` with
-  `from = approved` requires `previous_approval_id`; `tool_call.failed.error_class` accepts exactly spec 12's
+  `from = approved` requires `previous_approval_id`, and its `reason` accepts exactly the five values of §4.3, with
+  `attempt_ended` only for `from = requested`; `tool_call.failed.error_class` accepts exactly spec 12's
   `CallFailKind` values; `approval.requested.kind` accepts exactly `tool|budget|egress`. A table test walks every
   edge of spec 12 §5.2 (including `approved → pending_approval`) and asserts the event built for it is the §4.3 row
   of its target state.
@@ -2866,6 +2868,12 @@ and by `daromadar-store-pg` on PostgreSQL in its integration tier; spec 14 SEC-A
 - Forecast math runs in Rust (pure); SQL only fetches points.
 - Approval friction suggests grants or `policy.toml` edits, never generated Cedar permit text.
 - `egress_events` store the host only (no path or query).
+
+- Step P additions (2026-11-30; F1 to F7 in spec 11 decision 55): `turn.finished.gate` gains `failed` and `not_reached`,
+  because a Claude attempt ends after the prompt whether or not its init gate passed (spec 05 §5.5);
+  `tool_call.pending_approval.reason` gains `attempt_ended` for an inline wait that the closed gate parks (spec 12
+  §7.2); `run_finished` also closes the pending approvals and open questions of a run that ends failed, which a refusal
+  makes possible (spec 12 §4.4).
 
 ## Changes from the Gemini draft
 

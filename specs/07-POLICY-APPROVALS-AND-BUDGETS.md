@@ -1671,11 +1671,11 @@ max_run_tokens`, or the unknown-usage limit → `Deny`; a crossed, undischarged 
 parks the run on an approval of kind `budget`, §13.1).
 
 `turn_count` counts each `turn_no` exactly once, whichever attempt finishes it. Spec 13's `end_turn` advances
-`turns_used` by 1 when the outcome is not `not_started` and no other attempt of the same `(run_id, turn_no)` has
-already been counted (under the run lock: no other `finished` attempt of that `turn_no` with outcome `<>
-'not_started'`). `abandon_turn` never counts. A turn whose attempt 1 crashed (abandoned) and whose attempt 2 finished
-counts once, so crash re-runs neither add turns nor escape the limit. A replayed `end_turn` changes nothing (spec 13
-contract case `turns_used_counts_turn_after_abandoned_attempt`).
+`turns_used` by 1 when the outcome is not `not_started`, nor `interrupted` before the prompt was sent, and no other
+attempt of the same `(run_id, turn_no)` has already been counted (under the run lock: no other `finished` attempt of
+that `turn_no` with outcome `<> 'not_started'`). `abandon_turn` never counts. A turn whose attempt 1 crashed (abandoned)
+and whose attempt 2 finished counts once, so crash re-runs neither add turns nor escape the limit. A replayed `end_turn`
+changes nothing (spec 13 contract case `turns_used_counts_turn_after_abandoned_attempt`).
 
 The counters live on the run row (spec 13 `daromadar.runs`: `tokens_used`, `turns_used` (read as `turn_count`),
 `consecutive_tool_errors`, `consecutive_unknown_usage`); `tokens_reserved_open` is the sum of the run's `open`
@@ -1798,8 +1798,8 @@ instead of resuming the session. It is a cost and quota control, not a Deny.
 
 `record_tool_outcome`: `Success` resets the counter to 0; `ToolError` and `PolicyDenied` increment it; `OwnerDenied`
 and `Pending` leave it unchanged. This crate owns the classification; spec 16 maps each tool result status (spec 16
-§6.6, table §6.7) onto it, and spec 12 calls `record_tool_outcome` once per tool result returned to the model (it does not count
-ledger rows):
+§6.6, table §6.7) onto it, and spec 12 calls `record_tool_outcome` once per tool result returned to the model, except
+for answers to matching duplicates and gate refusals (spec 12 §6.2, spec 16 §6.7). It does not count ledger rows:
 
 | spec 16 status (and reason) | `ToolOutcomeClass` | why |
 |---|---|---|
@@ -1915,6 +1915,8 @@ Egress cards have no promise and no workflow step, so the store closes them (spe
 `approval.expired`) either by the next refused connection to the same origin, which then opens a fresh card, or by
 the periodic reconciler's `expire_stale_egress_cards(now, limit)`; when a run reaches a terminal status, its
 `finish:{n}` transaction cancels its pending egress cards with `approval.cancelled { reason_code: run_finished }`.
+The same transaction cancels, with the same reason, approvals that are still pending when a run ends failed: after a
+vendor refusal (spec 12 §4.4) the run has no further turn, and nothing that waited for an approval is executed.
 
 ### 13.4 Re-evaluation before execution (confirmed by the claiming transaction)
 
@@ -2113,7 +2115,7 @@ redirect following exists only for `ModelDownload`, whose every hop must stay in
   | re-evaluation before execution (§13.4) | per spec 08's §4.3 re-check table | `Proceed` → `tool_call.allowed` (inline) / `tool_call.executing` (`exec:{id}`); `Blocked` → `tool_call.denied {reason: policy_recheck, recheck: blocked}` / `tool_call.failed {error_class: reeval_blocked}`; `BindingChanged` → `tool_call.denied {reason: policy_recheck, recheck: binding_changed}` / `tool_call.failed {error_class: binding_changed}`; `NeedsNewApproval` → `tool_call.pending_approval {reason: needs_new_approval}`. The `denied` forms apply only while the inline row is `requested`; once it is `allowed` (stale basis exhausted, non-`Proceed` repeat, once-grant consumption failed) the event is `tool_call.failed {error_class: reeval_blocked, blocked_by: policy | grant_unavailable}`, and a failed consumption post-turn is the same from `approved`. Each carries the re-check's `evaluation` where spec 08 lists it |
   | refused connection (§14) | `egress.denied` | spec 06 §6.8 emits it: `verdict = deny` (`reason` set by spec 06, e.g. `policy_deny`) or `ask_denied` (`reason = ask_required`), `rule_ids[]` = `Evaluation.determining`. Allowed connections are egress events (spec 06 §6.8), not audit rows |
   | approval opened / decided | `approval.requested` / `approval.decided` | `approval.requested` carries `kind` (`tool`\|`egress`\|`budget`); an egress card's further refusals bump its attempt counter and emit no second `approval.requested` (each refusal is still an `egress.denied`) |
-  | approval expired / cancelled (§13.3) | `approval.expired` / `approval.cancelled` | `approval.cancelled.reason_code` is `run_cancelled`, `attempt_abandoned`, `superseded` or `run_finished` (pending egress cards of a run that reached a terminal status, §13.3; requested from spec 08 §4.4). An expired egress card emits `approval.expired` like any other kind |
+  | approval expired / cancelled (§13.3) | `approval.expired` / `approval.cancelled` | `approval.cancelled.reason_code` is `run_cancelled`, `attempt_abandoned`, `superseded` or `run_finished` (pending egress cards of a run that reached a terminal status, and pending approvals of a run that ended failed, §13.3; spec 08 §4.4). An expired egress card emits `approval.expired` like any other kind |
   | grant created / revoked | `grant.created` / `grant.revoked` | `grant.created`: spec 08 §4.4 payload: full §11.6 `constraint` object + `grant_digest` (resolution A7); `grant.revoked` per spec 08 |
   | grant or policy-version row fails its control-MAC check (§9.5) | `control.mac_invalid` | `table`, `row_id`; recorded once per row per daemon process; requested from spec 08 |
   | control rows re-MAC'd after a host-root rotation (§9.5) | `control.mac_rekeyed` | `table` (`ControlTable` name), `rows` (count rewritten); one per table, in that table's `remac_rows` transaction, written by `daromadar-daemon` through spec 13's `ControlStore` (no `PolicyAuditFact`); spec 08 §4.4 row (write class sys/tx: one transaction spans every workspace's rows) |
@@ -2515,6 +2517,8 @@ executed) are spec 12's.
   protected path; allow rules never do. `paths` rules warn `PathsNotExclusive` while `workspace_exec` is allowed.
   Cedar string literals escape control characters. IPv6 origins are bracketed (the `host` fact is not). A
   `SoftBudget` grant's `AnyResource` matches every action.
+- `record_tool_outcome` leaves out answers to matching duplicates and gate refusals, and a run that ends failed cancels
+  its pending approvals (step P, 2026-11-30, F3 and F7 of spec 11 decision 55; §12.6, §13.3).
 - No new crates.
 - The spec runs past the brief's 1,100-line target because the full generated Cedar for the guardrails and both
   presets is included verbatim and is also the snapshot fixture for test S2.
