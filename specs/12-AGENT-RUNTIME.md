@@ -228,7 +228,7 @@ pub struct TurnResult {                       // value committed by step "turn:{
     pub also_asked: Option<NotificationId>,   // ask_user recorded in the same attempt, when the outcome is not AskedUser
     pub needs_unseal: bool,                   // a call failed with vault_sealed before any effect
     pub refusal_seen: bool,                   // a refusal marker was read, whatever the outcome (4.4)
-    pub gate_not_reached: bool,               // the receipt's init_gate is NotReached (9.1); false without a receipt
+    pub gate_not_reached: bool,               // receipt: prompt_sent and init_gate NotReached (9.1); false without one
     pub breaker_open: bool,                   // spec 07 §12.6 consecutive-error breaker reached its limit
     pub recovered: bool,                      // outcome taken from an earlier attempt of (run, n) rather than produced by this execution: an abandoned paused attempt or a finished attempt whose turn:{n} result was not committed (10.1)
 }
@@ -317,8 +317,9 @@ running (10.1) from before `begin_turn`, makes the gate first and owns the turn 
 a drop guard, disarmed by that result, closes the gate, calls `attempt_ended` and hands the supervisor the stop "lease
 lost" (4.3); the task itself goes on to its end. That `execute_turn` returned is marked by an RAII guard of the task. A
 panic in the task is caught at its root: gate closed, `attempt_ended`, `interrupt(turn, Kill)`, which after a dropped
-`execute_turn` returns when the process group is reaped (spec 05 §3.1), the durable revocation started, and only then
-that guard drops. `run_turn` then fails as `Retryable`, and 10.1 takes over.
+`execute_turn` returns when the process group is reaped (spec 05 §3.1), the durable revocation started,
+`RunLifecycle::on_turn_end` called (4.3), and only then that guard drops. `run_turn` then fails as `Retryable`, and 10.1
+takes over.
 
 6. **Begin attempt**: acquire one permit of the process-wide turn semaphore (`[daemon] max_concurrent_turns`,
    section 19; released after step 10). **Shutdown drain** (spec 09 §10): from SIGTERM
@@ -344,8 +345,8 @@ that guard drops. `run_turn` then fails as `Retryable`, and 10.1 takes over.
    `TurnStore::end_turn(turn, AttemptEnd { outcome: AttemptOutcome::NotStarted, usage: <all fields Unavailable>,
    vendor_session: None, end_kind: None, run_vendor_session: None /* runs.vendor_session unchanged */, step_result:
    None, .. }, Emit { audit: [turn.finished] })` (no `llm_turns` outbox row; spec 13
-   allows `starting → finished` with outcome `not_started`), then the 6.1 revocation calls, then
-   `Abort(BudgetExhausted)`.
+   allows `starting → finished` with outcome `not_started`), then `attempt_ended(turn_id)`, then
+   `Abort(BudgetExhausted)`. The registry entry leaves as 6.1 says, not here.
 8. **Spawn**: `ProviderHarness::execute_turn(TurnRequest { …, tools, limits, control, gate }, sink)` (spec 05 §3.1; there
    is no separate dispatcher parameter). `gate` is a clone of the attempt's `AttemptGate`; only the harness opens it,
    and the harness closes it before the first signal of any stop (4.3). `tools` = `ToolExposure::Mcp { url, bearer,
@@ -412,22 +413,24 @@ that guard drops. `run_turn` then fails as `Retryable`, and 10.1 takes over.
     it as `AttemptEnd.step_result`. Then `TurnStore::end_turn(turn, AttemptEnd { outcome: <the TurnOutcome variant as
     AttemptOutcome>, usage, vendor_session, end_kind: Some(<spec 05 TurnEnd variant name in snake_case, spec 13's
     CHECK>), run_vendor_session, step_result, .. }, Emit {
-    audit: [turn.finished], outbox: [llm_turns] })`: the same transaction revokes the token, marks the attempt
-    `finished`, stores `step_result` and writes `runs.vendor_session`. The `AttemptEnd` is put into the registry entry
-    first and stays there until it committed. The store calls of this step are retried in place, without limit, on
-    `StoreError::Unavailable | Backend` (the intervals of 4.3), so one transient error loses no outcome. After that
-    commit, `CrashPoints::hit(AfterEndTurnCommit)`. Then run the post-commit calls, which are idempotent: the 6.1
-    revocation calls (`AttemptRegistry` removal,
-    `AttemptRevocations::attempt_ended(turn_id)`) and
-    `RunLifecycle::on_turn_end(attempt_ref)`. `on_turn_end` performs spec 06 §12.1's sequence: revoke the holder, close
-    its tunnels, drain-or-terminate, then release the sandbox locks. A handler still `executing` (6.1: handlers are not
-    aborted) therefore finishes or is terminated before the locks are handed over; its result is still recorded, and
-    a terminated Effect is recorded as `failed` with outcome unknown, exactly as for `BrowserSessionLost` or an exec
-    restart. Nothing at step 10 assumes the attempt's handlers are dead. Return exactly the stored value.
-    `execute_turn` returning `Err` (nothing reached the vendor) is `ProviderError { class }` with the reservation
-    released (`BudgetStore::release(reservation_id, now_ms)`) instead of reconciled. A `ReconcileOutcome.cached_cap_exceeded` (spec 07 §12.5) is stored
-    in the attempt's `turns.outcome_detail` (`cached_cap_exceeded: true`); the next `compact:{n+1}` then compacts
-    regardless of the threshold, which also makes the next turn replay into a fresh vendor session (13).
+    audit: [turn.finished, provider.lockdown_violation?], outbox: [llm_turns], notifications:
+    [provider_lockdown_failed?] })` (the two marked `?` for a `LockdownViolation`, spec 05 §4.6): the same transaction
+    revokes the token, marks the attempt `finished`, stores `step_result` and writes `runs.vendor_session`. The
+    `AttemptEnd` is put into the registry entry first and stays there until it committed. The store calls of this step
+    are retried in place, without limit, on `StoreError::Unavailable | Backend` (the intervals of 4.3), so one transient
+    error loses no outcome. After that commit, `CrashPoints::hit(AfterEndTurnCommit)`. Then run the post-commit calls,
+    which are idempotent: `AttemptRevocations::attempt_ended(turn_id)` and `RunLifecycle::on_turn_end(attempt_ref)`. The
+    `AttemptRegistry` entry is not removed here: the attempt task still runs, and the entry leaves as 6.1 says. After
+    lease loss `on_turn_end` already ran when the gate closed (4.3). `on_turn_end` performs spec 06 §12.1's sequence:
+    revoke the holder, close its tunnels, drain-or-terminate, then release the sandbox locks. A handler still
+    `executing` (6.1: handlers are not aborted) therefore finishes or is terminated before the locks are handed over;
+    its result is still recorded, and a terminated Effect is recorded as `failed` with outcome unknown, exactly as for
+    `BrowserSessionLost` or an exec restart. Nothing at step 10 assumes the attempt's handlers are dead. Return exactly
+    the stored value. `execute_turn` returning `Err` (nothing reached the vendor) is `ProviderError { class }` with the
+    reservation released (`BudgetStore::release(reservation_id, now_ms)`) instead of reconciled. A
+    `ReconcileOutcome.cached_cap_exceeded` (spec 07 §12.5) is stored in the attempt's `turns.outcome_detail`
+    (`cached_cap_exceeded: true`); the next `compact:{n+1}` then compacts regardless of the threshold, which also makes
+    the next turn replay into a fresh vendor session (13).
 
 ### 4.3 Supervision and ending the provider process
 
@@ -453,21 +456,26 @@ When the gate closes, whoever closed it, the supervisor
    A fact that arrives after the revocation committed is written by a second call. The flags are sticky and independent:
    they survive a crash and the loss of the receipt (10.1 step 4b).
 
-The registry entry stays, marked closed, until one of those committed and `execute_turn` returned (6.1), so a database
-outage cannot admit the token again and a process that is still dying still counts as live (10.1, 10.3). A daemon that
-dies first leaves the revocation to the startup reconciler, which runs before the MCP listener (10.3).
+After lease loss or a panic of the attempt task (4.2), `RunLifecycle::on_turn_end(attempt_ref)` is also called right
+after the signal, concurrently with 2, not after `end_turn`, which may never come: it revokes the holder, closes its
+tunnels and drains its sandbox handlers, or terminates them after `sandbox.drain_timeout` (spec 06 §12.1). So the wait
+of the re-run step (10.1) does not wait for a sandbox handler longer than that. Its result is still recorded.
+
+The registry entry stays, marked closed, until the attempt task has ended and one of those committed (6.1), so a
+database outage cannot admit the token again and a process that is still dying still counts as live (10.1, 10.3). A
+daemon that dies first leaves the revocation to the startup reconciler, which runs before the MCP listener (10.3).
 `notifications/cancelled` is never relied on: Claude sent none on SIGINT or on SIGTERM (step P, 2026-11-30).
 
 | trigger | action |
 |---|---|
 | attempt becomes `Paused` (approval, question or vault sealed) | the dispatcher publishes `TurnSignal { paused: true, … }` / `asked_user: true`; the harness waits `defaults.pause_grace` (routing.toml) for the vendor's terminal event, the gate staying open so that further calls get PAUSED, then closes the gate and interrupts with `Graceful` (spec 05 §4.9) |
-| run cancelled | `AttemptGate::close()`, then `ProviderHarness::interrupt(turn, InterruptKind::Graceful)` (section 16). A queued or starting turn is stopped before its next step (spec 05 §4.4): no spawn, no prompt |
+| run cancelled | `AttemptGate::close()`, then `ProviderHarness::interrupt(turn, InterruptKind::Graceful)` (section 16); before the init gate passed the harness uses the `Kill` ladder for it (spec 05 §4.7). A queued or starting turn is stopped before its next step (spec 05 §4.4): no spawn, no prompt |
 | wall-clock or idle deadline | handled inside the harness, which closes the gate first (`end = ProviderError{Timeout}`, spec 05 §4.8) |
 | init gate failed with affirmative evidence, output before init, or a violation in mid-stream | handled inside the harness: gate closed, then SIGTERM (`end = ProviderError{LockdownViolation}`, spec 05 §4.6) |
 | no init within `defaults.startup_timeout`, or an init whose only fault is the `daromadar` server or an `apiKeySource` of `none` | handled inside the harness: gate closed, then stopped as spec 05 §5.5 rule 2 says (`Timeout`, `ToolTransportFailed`, `AuthRequired`); no violation |
-| refusal marker in the stream (`system/model_refusal_fallback`, `_no_fallback`) | handled inside the harness: gate closed, then SIGINT (`end = ProviderError{Refusal}` even if a success result follows, spec 05 §5.6); text after the marker is never handed on; handlers that already started settle normally; the run fails (4.4 rule 2) |
+| refusal marker in the stream (`system/model_refusal_fallback`, `_no_fallback`) | handled inside the harness: gate closed, then SIGINT (before the init gate passed SIGTERM, spec 05 §4.7; `end = ProviderError{Refusal}` even if a success result follows, spec 05 §5.6); text after the marker is never handed on; handlers that already started settle normally; the run fails (4.4 rule 2) |
 | stream `ProtocolError` (spec 05 §4.5) | handled inside the harness: gate closed, then the `Kill` ladder (`end = ProviderError{ProtocolError}`, spec 05 §4.7) |
-| lease lost: the step future was dropped (4.2) | the drop guard: `AttemptGate::close()` and `AttemptRevocations::attempt_ended(turn_id)` (new calls → 401; in-flight calls are cancelled with `TokenRevoked` as spec 16 §8.2 defines per phase); the supervisor then calls `interrupt(turn, Kill)` and starts the durable revocation above. zaamin gets no value and commits nothing. The task goes on to step 10, and the re-run of the step waits for it and its handlers (10.1) |
+| lease lost: the step future was dropped (4.2) | the drop guard: `AttemptGate::close()` and `AttemptRevocations::attempt_ended(turn_id)` (new calls → 401; in-flight calls are cancelled with `TokenRevoked` as spec 16 §8.2 defines per phase); the supervisor then calls `interrupt(turn, Kill)`, and starts the durable revocation and `on_turn_end` above. zaamin gets no value and commits nothing. The task goes on to step 10, and the re-run of the step waits for it and its handlers (10.1) |
 | the attempt's token expired (`lookup` found it, 6.1; for example after the machine slept) | `lookup` closed the gate before it answered 401; `deadline_ms` has passed, so the harness starts its deadline stop (`Timeout`, spec 05 §4.6a) |
 | daemon shutdown (SIGTERM to daemon), when `daemon.shutdown_grace` has passed (spec 09 §10) | for every `AttemptRegistry` entry `AttemptGate::close()`, then `interrupt(turn, Kill)` (spec 05 §4.7), before the MCP server stops answering and before zaamin drops the step. From this sweep on (one flag, set under the registry lock) a new entry is made with a closed gate, so an attempt that was still in `begin_turn` or `try_reserve`, where `interrupt` finds nothing to stop, neither spawns nor sends a prompt (spec 05 §4.4); an attempt that this interrupted is left open (4.2 step 10), and the next daemon process starts attempt k+1 (section 10) |
 
@@ -744,7 +752,8 @@ pub trait AttemptRevocations: Send + Sync + 'static {   // impl daromadar_mcp::M
   cancel of a non-`executing` call, the MCP request ending (spec 16 §6.6 INDETERMINATE "still running") or the run
   becoming terminal never removes an entry. The orphan repair of 10.3 and the liveness check of 10.1 read this
   registry. A handler that keeps running after revocation keeps no network authority: its sandbox holder is cleared
-  and its tunnels are closed (spec 06 §6.1). Further sandbox operations by it fail `HolderRevoked`.
+  and its tunnels are closed (`on_turn_end`, after lease loss when the gate closed, 4.3; spec 06 §6.1). Further sandbox
+  operations by it fail `HolderRevoked`.
 
 ```rust
 pub struct InflightCalls { inner: std::sync::Mutex<BTreeMap<CallId, InflightEntry>>, drained: tokio::sync::Notify }
@@ -1437,13 +1446,13 @@ records the decision in `runs.status_detail` (retry counter, excluded providers 
 
 | spec 05 class | `ErrorAction` |
 |---|---|
-| `Timeout` with `gate_not_reached` (no init came; spec 05 §12.3) | `Reroute` with the provider excluded, no `Backoff`: a retry would run the prompt without a passed gate again (spec 14 R-01) |
-| `Transient`, `Overloaded`, `ProcessFailed`, any other `Timeout`, `ProtocolError`, `ToolTransportFailed` | `Backoff` (same provider, at most `defaults.max_transient_retries`, backoff of spec 05 §10.3), then `Reroute` with the provider excluded |
-| `AuthRequired`, `KeyringLocked` | `Reroute` (the status update and owner notification are spec 05's); a later `WaitForLogin` route parks the run |
 | any class with `refusal_seen` (4.4) | `Fail(Refused)`, before every other row |
+| `Transient`, `Overloaded`, `ProcessFailed`, `Timeout`, `ProtocolError`, `ToolTransportFailed`, `Unknown` with `gate_not_reached` (the prompt was sent and init never passed; spec 05 §12.3) | `Reroute` with the provider excluded, no `Backoff`: a retry would run the prompt without a passed gate again (spec 14 R-01) |
+| `Transient`, `Overloaded`, `ProcessFailed`, `Timeout`, `ProtocolError`, `ToolTransportFailed`, otherwise | `Backoff` (same provider, at most `defaults.max_transient_retries`, backoff of spec 05 §10.3), then `Reroute` with the provider excluded |
+| `AuthRequired`, `KeyringLocked` | `Reroute` (the status update and owner notification are spec 05's); a later `WaitForLogin` route parks the run |
 | `LockdownViolation`, `ConfigDrift`, `VersionUncertified` | `Reroute` (self-test scheduled by spec 05) |
-| `SessionUnavailable` | `RetryReplay` once (fresh session), then as `Transient` |
-| `ContextOverflow` | `CompactAndRetry` once (forces `compact:{n+1}`, replay), then `Reroute`, then `Fail(ContextOverflow)` |
+| `SessionUnavailable` | `RetryReplay` once (fresh session), also with `gate_not_reached` (the only retry on the same provider then), then as `Transient` |
+| `ContextOverflow` | `CompactAndRetry` once (forces `compact:{n+1}`, replay; with `gate_not_reached` the provider is excluded), then `Reroute`, then `Fail(ContextOverflow)` |
 | `Busy` | `Reroute` with the provider excluded |
 | `VaultSealed` | `WaitForUnseal` |
 | `Refusal`, `InvalidRequest` | `Fail(Refused)` |
@@ -1621,8 +1630,10 @@ rows.
 An attempt is **live** in this process, whatever its registry entry says, while any of these holds: its `execute_turn`
 has not returned; `InflightCalls` or `ActiveCalls` has an entry of its turn; its step 10 is in progress (the attempt
 task of 4.2 runs). `run_turn` first waits until no attempt of `(run, n)` is live (lease lost and regained, or a re-run
-step). Then, when an entry still holds an uncommitted `AttemptEnd` (the task panicked in step 10), it commits that
-`end_turn` instead of steps 1–3; a stop fact that is not committed is written first with `revoke_turn_token` (4.3).
+step). After lease loss or a panic `on_turn_end` runs since the gate closed (4.3), so this wait never waits for a
+sandbox handler that nothing would drain. Then, when an entry still holds an uncommitted `AttemptEnd` (the task panicked
+in step 10), it commits that `end_turn` instead of steps 1–3; a stop fact that is not committed is written first with
+`revoke_turn_token` (4.3).
 
 Steps 1–3 run once for each remaining attempt of `(run, n)` in state `Starting | Running | Paused`; steps 4–6 then look
 at the newest attempt of `(run, n)`, whether it was abandoned here or by the startup reconciler (10.3), which runs the
@@ -1634,27 +1645,35 @@ same steps 1–3 for every open attempt:
    `failed(Interrupted)`; `allowed` → `failed(Interrupted)`; `requested` → `denied(AttemptAbandoned)` and its pending
    approval → `cancelled`; `pending_approval` unchanged. The store appends the repaired rows' spec 08 events (5.2) in
    the same transaction. All repaired rows owe a receipt; `indeterminate` calls push a `call_indeterminate`
-   notification. After the commit: the 6.1 revocation calls (`attempt_ended(turn_id)`).
+   notification. When the attempt's `stop_violation` is set (4.3), the same transaction also does what the harness of
+   the dead process may not have done (spec 05 §4.6 rule 3), idempotently: the provider goes to `uncertified` with
+   `last_error_class = lockdown_violation`, which also schedules its self-test (spec 05 §4.10), and
+   `provider.lockdown_violation` (`phase = unknown`, code `unknown`, because neither is stored),
+   `provider.status_changed` when the state changed, and the owner notification `provider_lockdown_failed` are written.
+   An attempt is abandoned once, so they are written once; a provider that already is `uncertified` for a violation
+   stays as it is. After the commit: the 6.1 revocation calls (`attempt_ended(turn_id)`).
 2. `BudgetStore::settle_orphans(OrphanScope::Attempt { turn_id }, now)` for that abandoned attempt only (spec 07
    §12.3): it charges the attempt's open reservation at its reserved amount (brief §10). Auxiliary reservations of the
    run are not touched here.
 3. `RunLifecycle::on_turn_end(attempt_ref)` for the abandoned attempt: spec 06 §12.1's revoke, close tunnels,
-   drain-or-terminate, then release of the sandbox locks (4.2 step 10). No handler of the abandoned attempt runs in this
-   process by then.
+   drain-or-terminate, then release of the sandbox locks (4.2 step 10); idempotent, so it also runs where 4.3 already ran it. No handler of
+   the abandoned attempt runs in this process by then.
 4. Orphaned provider processes from a previous daemon process are stopped by spec 05's boot reaper, which signals a
    process group only after matching the recorded boot id, process start time and executable path. The runtime never
    signals a stored pid itself. The orphan's token is revoked (step 1, before the MCP listener starts) and the MCP
    port is new after a restart, so it cannot reach daromadar tools.
 4a. If the newest attempt of `(run, n)` is `finished` and its outcome is not `not_started` (it ended, but the
    `turn:{n}` step result was not committed), re-run the 4.2 step 10 post-commit calls for it (idempotent:
-   `AttemptRegistry` removal, `attempt_ended`, `on_turn_end`), then return its stored `turns.step_result` decoded as
-   `TurnStep`, with `recovered = true`. Do not run 4.2 steps 2-10: no budget check, routing, `put_turn_input`,
-   `begin_turn`, `try_reserve` or spawn. A finished attempt with a NULL `step_result` and an outcome other than
-   `not_started` is an integrity error (`RuntimeError::StepResultMissing`, section 20, mapped like
+   `attempt_ended`, `on_turn_end`; the registry entry left as 6.1 says), then return its stored `turns.step_result`
+   decoded as `TurnStep`, with `recovered = true`. Do not run 4.2 steps 2-10: no budget check, routing,
+   `put_turn_input`, `begin_turn`, `try_reserve` or spawn. A finished attempt with a NULL `step_result` and an outcome
+   other than `not_started` is an integrity error (`RuntimeError::StepResultMissing`, section 20, mapped like
    `RuntimeError::Integrity`) → `Abort(IntegrityCheckFailed)`.
 4b. If the newest attempt is abandoned with a stop fact (4.3): return `ProviderError { LockdownViolation }` when
    `stop_violation` is set, else `ProviderError { Refusal }`, with `refusal_seen = stop_refusal`, `approval_deadlines`,
-   `also_asked` and `needs_unseal` from the ledger (4.4) and `recovered = true`. Nothing is spawned.
+   `also_asked` and `needs_unseal` from the ledger (4.4) and `recovered = true`. Nothing is spawned. The provider
+   status, self-test, audit event and notification of a violation were written with the abandonment (step 1), also when
+   the startup reconciler did it.
 5. If the newest attempt has a `pause_reason` (it had already paused): the turn step returns that attempt's outcome
    (`PausedForApproval` / `AskedUser` / `needs_unseal`) with `recovered = true` and spawns nothing.
 6. Otherwise (no finished attempt, no stop fact and no paused attempt) attempt k+1 starts with a "receipts so far" block
@@ -2139,7 +2158,8 @@ ship `allow_unattended = false` for all three subscription providers (spec 05, B
    6.1's rule. The signal never waits for the revocation's commit. If `request_cancel` itself fails, nothing is
    closed and the caller gets the store error: the run is not cancelled. The attempt row itself ends through `end_turn`
    at 4.2 step 10 once the provider stops.
-2. Signal the live attempt (if any): `ProviderHarness::interrupt(turn, Graceful)` (4.3); it latches for a turn that
+2. Signal the live attempt (if any): `ProviderHarness::interrupt(turn, Graceful)` (4.3; before the init gate passed the
+   harness uses the `Kill` ladder, spec 05 §4.7); it latches for a turn that
    is still queued or starting, which then ends without a spawn or without a prompt (spec 05 §4.4). In-flight `executing`
    handlers are not aborted; their results are recorded: the dispatcher task keeps running, and zaamin keeps
    awaiting an `exec:{id}` closure after the cancel request and records its returned value (spec 01 §5.1 step 3: a
@@ -2190,9 +2210,9 @@ from `RunService::resume`. Tool calls are checked by policy step 2 (hard budget 
   the state change that causes them (or `record_question` for questions), fanned out over SSE by spec 09. Kinds this
   crate writes: `approval_requested`, `question`, `notify_user`, `run_completed`, `run_failed`, `run_cancelled`,
   `run_waiting_quota`, `run_waiting_unseal`, `call_indeterminate`, `schedule_tick_skipped`,
-  `provider_auth_required`, `breaker_open`, `audit_alert` (control MAC invalid or skill content mismatch, 17.6). `run_cancelled` and
-  `breaker_open` are requested additions to spec 13's `notifications.kind` CHECK. Notifications caused by model
-  calls carry `trust`/`source_taint` (8.1).
+  `provider_auth_required`, `provider_lockdown_failed` (4.2 step 10, 10.1 step 1), `breaker_open`, `audit_alert`
+  (control MAC invalid or skill content mismatch, 17.6). `run_cancelled` and `breaker_open` are requested additions to
+  spec 13's `notifications.kind` CHECK. Notifications caused by model calls carry `trust`/`source_taint` (8.1).
 - Commit hints: after every committed store change the runtime calls `CommitObserver::committed(hint)`, a port
   implemented by the daemon, which maps each hint onto spec 09's `BusEvent` (the console's bus; this crate cannot
   name console types). Hints carry ids only:
@@ -2237,9 +2257,9 @@ pub struct AttemptRef { pub workspace_id: WorkspaceId, pub run_id: RunId, pub tu
 The daemon implements `RunLifecycle` over spec 06's `SandboxLifecycle` (implemented by `SandboxManager`), mapping
 `AttemptRef` to spec 06's `RunHolder { run_id, op: HolderOp::Turn { turn_id, attempt } }` and `on_exec_end(run,
 call_id)` to `SandboxLifecycle::on_exec_end(&RunHolder { run_id, op: HolderOp::Exec { call_id } })`; this crate never
-names a sandbox type (A8). Called at 4.2 step 10, 10.1 steps 3 and 4a, 7.5 (`on_exec_end`), the status steps that
-park a run (3.2), `finish:{n}` and section 16. A release always follows the drain, so a handler that outlives its
-attempt never shares a sandbox with the next holder. Sandbox locks
+names a sandbox type (A8). Called at 4.2 step 10, when the gate closed after lease loss or a panic (4.3), 10.1 steps 3
+and 4a, 7.5 (`on_exec_end`), the status steps that park a run (3.2), `finish:{n}` and section 16. A release always
+follows the drain, so a handler that outlives its attempt never shares a sandbox with the next holder. Sandbox locks
 themselves are an in-process keyed mutex in the sandbox layer (spec 06 §12.1), not zaamin locks: zaamin locks are
 workflow-context operations and cannot be taken from inside a step closure (spec 01 §5.5). They are lost on restart,
 which is safe because the boot reaper removes every container.
@@ -2435,7 +2455,7 @@ What the runtime requires of spec 13's methods:
 | pause | `TurnStore::set_turn_paused(turn, PauseReason, now, emit)`, and the pause inside `park_call_for_approval` / `record_question` | from `starting` or `running` to `paused` (spec 13 §7.2); first reason wins; returns the stored reason to every caller |
 | 4.2 steps 7, 10 | `TurnStore::end_turn(turn, AttemptEnd, emit)` | `AttemptEnd` is spec 13 §12's struct (outcome, outcome_detail, usage, vendor_session, end_kind, model, exit_code, ttft_ms, latency_ms, compacted, cost_estimate_usd_micros, now, prompt_sent, run_vendor_session, step_result); this spec does not redefine it (4.1; spec 05's `TurnEnd` is never a store input); outcome, usage, vendor session, token revoked, stores `step_result` (returned by 10.1 step 4a), writes `runs.vendor_session` from `run_vendor_session` when `Some`, receipts owed for (d) of 11.5 (by `outcome` and `end_kind`); `turns_used + 1` when the outcome is not `not_started`, nor `interrupted` with `prompt_sent = false`, and no other attempt of the same `(run_id, turn_no)` is already counted (under the run lock: `NOT EXISTS` another `finished` attempt of that `turn_no` with outcome `<> 'not_started'`), so each `turn_no` counts once whichever attempt finishes it and a replayed `end_turn` changes nothing (4.1); `abandon_turn` never counts; `NotStarted` from `starting` writes `usage_source = 'unavailable'`, is not counted in `turns_used` and takes no `llm_turns` outbox row |
 | 4.3, 16 | `TurnStore::revoke_turn_token(turn, stop_facts, now)` | every stop of every provider (`api:*` too), right after its first signal and retried until it commits: lease loss, the live attempt of a cancelled run, any gate close; idempotent, also on an ended attempt; `stop_violation` and `stop_refusal` are ORed, never cleared |
-| 10.1, 10.3 | `TurnStore::abandon_turn(turn, now, emit)`, once per open attempt | attempt `abandoned`, token revoked, the 10.1 step 1 ledger repair and approval cancels in ONE transaction; returns `AbandonReport` |
+| 10.1, 10.3 | `TurnStore::abandon_turn(turn, now, emit)`, once per open attempt | attempt `abandoned`, token revoked, the 10.1 step 1 ledger repair and approval cancels in ONE transaction, and with `stop_violation` the provider's `uncertified`, its audit events and the owner notification in the same one; returns `AbandonReport` |
 | 10.3 | `RunStore::list_runs`, `TurnStore::list_turns` | open attempts left by the previous process |
 | 11.5 | `TranscriptStore::put_turn_input(run, turn_no, message, receipts, emit)` | unique per `(run, turn_no)`; marks `receipt_turn_no` in the same transaction; replay returns the first row |
 | 11.6 | `TranscriptStore::put_summary(run, covers, message, emit)` | unique per covered range; replay returns the existing row |
@@ -2489,7 +2509,8 @@ by the cancel have `promise_resolved_at_ms` set and are absent from both `*_unre
 `cron_schedule_cancel_disables_engine_schedule` (the `zaamin_schedule_id` stored by `mark_schedule_registered` is
 the id section 15's `cancel` disables).
 
-`MemControlStore { inner: std::sync::Mutex<MemState>, clock: Arc<dyn Clock>, audit: MemAuditLog }`: never held across
+`MemControlStore { inner: std::sync::Mutex<MemState>, clock: Arc<dyn Clock>, audit: MemAuditLog, providers:
+Arc<MemProviderStateStore> }` (`abandon_turn` writes the provider row, 10.1 step 1): never held across
 `.await`; BTreeMaps per table; uniqueness checks identical to spec 13's constraints; audit append inside the same lock
 so "state change and audit event" are atomic.
 
@@ -2623,8 +2644,11 @@ Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaa
   `closed_before_prompt_releases_reservation` (cancel during the slot wait; `prompt_sent = false`, `Interrupted`, no
   `uncertified`), `turn_finished_gate_values` (each `init_gate`, `Err`, `NotStarted`),
   `error_result_before_init_retries_replay` (`SessionUnavailable` → `RetryReplay`, `AuthRequired` → `Reroute`),
-  `missing_init_evidence_is_no_violation` (`Timeout` → `Reroute` with the provider excluded and no retry,
-  `ToolTransportFailed` → `Backoff`, `AuthRequired` → `Reroute`; `stop_violation` not set, gate value `not_reached`),
+  `missing_init_evidence_is_no_violation` (`Timeout` and `ToolTransportFailed` → `Reroute` with the provider excluded
+  and no retry, `AuthRequired` → `Reroute`; `stop_violation` not set, gate value `not_reached`),
+  `no_same_provider_retry_before_init_passed` (every class of the 9.1 row with `prompt_sent` and `NotReached` →
+  `Reroute` excluded; with `Passed`, `NotApplicable` or `prompt_sent = false` → `Backoff`; `SessionUnavailable` →
+  `RetryReplay` once, then `Reroute`),
   `waiting_call_held_then_dispatched_once` and `waiting_call_times_out_unavailable_no_row` (simulated time; parse, bind
   and store fakes panic if called while held), `waiting_call_ends_on_close_and_on_cancel`,
   `closed_gate_refuses_before_parse`, `gate_closed_at_each_check` (one case per row of the 6.2 gate table, dispatcher
@@ -2776,17 +2800,21 @@ Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaa
   future is dropped or the `executing` CAS fails), `inflight_entered_before_executing_cas` (fake store asserts the entry
   exists when the `Executing` transition arrives), `cancel_during_dispatcher_effect_records_done` (C21 in-process:
   cancel during an MCP-path Effect held past a reconciler pass; the row ends `done`, no `tool_call.indeterminate`, no
-  `call_indeterminate`), `lease_lost_drains_inflight_calls_of_attempt`, `lease_lost_waits_for_execute_turn_return`,
-  `dying_process_stays_live_for_sweep_and_recovery` (revocation committed, `execute_turn` still in its ladder: in `live`,
-  10.1 starts no attempt k+1), `end_turn_unavailable_with_running_effect` (`end_turn` fails once while an Effect handler
-  runs: retried in place, the row ends `done`, no attempt k+1), `lease_loss_waits_for_handlers_after_execute_turn`
-  (re-claimed after `execute_turn` returned: no `abandon_turn` before `InflightCalls` and `ActiveCalls` are empty),
-  `refusal_survives_end_turn_unavailable` and `stop_facts_survive_restart` (10.1 step 4b before step 5; each flag alone
-  and both, in either order: both give `LockdownViolation` with `refusal_seen`; with and without a parked call; a fact
-  after the revocation commit),
-  `reconciler_expires_stale_egress_cards`, `followup_with_deleted_parent_starts_without_parent`,
-  `undelivered_cancel_delivered_by_reconciler` (C24 in-process; `Ok`, `AlreadyTerminal` and `RunNotFound` mark it
-  delivered, other errors leave it), `missing_engine_start_skips_cancelled_run`, `orphan_repair_only_listed_ids` (C25),
+  `call_indeterminate`), `lease_lost_drains_inflight_calls_of_attempt` (`on_turn_end` is called when the gate closed,
+  before the re-run step waits and without an `end_turn`; also after a panic of the task),
+  `lease_lost_waits_for_execute_turn_return`, `dying_process_stays_live_for_sweep_and_recovery` (revocation committed,
+  `execute_turn` still in its ladder: in `live`, 10.1 starts no attempt k+1), `end_turn_unavailable_with_running_effect`
+  (`end_turn` fails once while an Effect handler runs: retried in place, the row ends `done`, no attempt k+1),
+  `lease_loss_waits_for_handlers_after_execute_turn` (re-claimed after `execute_turn` returned: no `abandon_turn` before
+  `InflightCalls` and `ActiveCalls` are empty), `refusal_survives_end_turn_unavailable` and `stop_facts_survive_restart`
+  (10.1 step 4b before step 5; each flag alone and both, in either order: both give `LockdownViolation` with
+  `refusal_seen`; with and without a parked call; a fact after the revocation commit; a violation makes the provider
+  `uncertified` with one event and one notification in the abandon transaction, also when the startup reconciler
+  abandons and the run never continues), `registry_entry_outlives_step_10_and_7` (present after the post-commit calls,
+  gone after the task ended), `reconciler_expires_stale_egress_cards`,
+  `followup_with_deleted_parent_starts_without_parent`, `undelivered_cancel_delivered_by_reconciler` (C24 in-process;
+  `Ok`, `AlreadyTerminal` and `RunNotFound` mark it delivered, other errors leave it),
+  `missing_engine_start_skips_cancelled_run`, `orphan_repair_only_listed_ids` (C25),
   `post_turn_exec_has_own_holder_and_releases_locks` (fake `RunLifecycle`: `on_exec_end(run, call_id)` after the
   terminal transition, after a failed CAS, and in `exec_unknown:{id}` / `exec:{id}:r1`),
   `cancel_with_executing_workspace_handler_drains_before_lock_handover` (fake `RunLifecycle` records that the drain
@@ -3119,7 +3147,8 @@ and the `live` submodule `real_cli_paused_turn`.
   connection reuse), so every decision carries its own run, source and method.
 - D-64 Post-turn executions hold their own sandbox holder (`HolderOp::Exec { call_id }`) released by
   `RunLifecycle::on_exec_end`; `on_turn_end` / `on_run_terminal` drain or terminate still-running handlers before the
-  locks are handed over (spec 06 §12.1), and a revoked handler keeps no network authority.
+  locks are handed over (spec 06 §12.1), and a revoked handler keeps no network authority. After lease loss
+  `on_turn_end` runs when the gate closed, because `end_turn` may never come and 10.1 waits for the handlers (4.3).
 - D-65 Cron tick admission is one journaled step `admit:{tick}` whose store call decides and inserts the run under the
   schedule row lock; `end_at_ms` is stored, MAC'd and enforced (also re-checked by `verify:{k}`); `overlap = queue` is
   FIFO by tick time over `schedule_ticks`, polled every `schedule.queue_poll` with at most `schedule.max_queued`
@@ -3175,7 +3204,8 @@ and the `live` submodule `real_cli_paused_turn`.
 - D-78 No outcome is lost with one database error: `AttemptEnd` stays in the registry entry and step 10 retries in
   place. A refusal and a violation are also two
   sticky flags, `turns.stop_refusal` and `turns.stop_violation`, written with the revocation and read before the pause
-  reason (4.3, 10.1 step 4b); one column for both would lose one of them. `refusal_seen` fails the run as `Refused`
+  reason (4.3, 10.1 step 4b); one column for both would lose one of them. The
+  provider side of a violation is settled with the abandonment (10.1 step 1). `refusal_seen` fails the run as `Refused`
   whatever the class; the violation still decides the kill, `uncertified` and the audit event (4.4).
 - D-79 `ask_user` stays a Read and takes the `executing` marker, is never aborted once started, and `record_question`
   commits the question and the row's `done` together, so no recovery path has a case of its own (8.1).
@@ -3188,7 +3218,8 @@ and the `live` submodule `real_cli_paused_turn`.
 - D-83 A handler with a committed `executing` marker is never aborted by a cancel, a disconnect or a gate close,
   whatever its class: an owner-approved Read has spent its once-grant (6.2).
 - D-84 Missing evidence ends an attempt as `Timeout`, `ToolTransportFailed` or `AuthRequired`; only affirmative evidence
-  is a violation (4.2 step 8, spec 05 §5.5). Token expiry and shutdown close the gate before the MCP server stops
+  is a violation (4.2 step 8, spec 05 §5.5). No error with `gate_not_reached` is retried on the same provider, but for
+  one `RetryReplay` (9.1). Token expiry and shutdown close the gate before the MCP server stops
   answering; at shutdown the runtime closes every gate itself, because `interrupt` does not reach an attempt before
   `execute_turn`. During the drain no attempt, `exec:{id}` claim or auxiliary call starts: zaamin would drop a late
   Effect as `indeterminate` (4.2 step 6, 4.3, 6.1).

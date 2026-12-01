@@ -643,8 +643,9 @@ version moves the provider to `uncertified` (§10) and triggers §4.10.
 7. Run the provider's protocol (§5–§7): write input, gate, read stream until the terminal event. The order of input
    and gate is the provider's (Claude reports its tools only after the input, §5.5). `gate.state()` is checked once more
    right before the prompt is written (closed-gate rule below).
-8. Close stdin; wait for exit ≤ 10 s; else the interrupt ladder (§4.7) with `Kill` (which closes the attempt's gate
-   first, §4.6a). The receipt's `end` stays what the terminal event said.
+8. Close stdin; wait for exit ≤ 10 s, but before the init gate passed no longer than the startup limit (§4.8); else the
+   interrupt ladder (§4.7) with `Kill` (which closes the attempt's gate first, §4.6a). The receipt's `end` stays what
+   the terminal event said.
 9. Build the receipt; release the profile lock and then the slot, both only after the child has been reaped (step 8
    wait or §4.7 `Kill` returned); remove generated files (token-bearing files first).
 
@@ -716,9 +717,9 @@ same for all; every path closes the attempt's gate (§4.6a) before it signals:
    that reached the vendor: what the stream reported is counted, unknown usage charges the reservation (§9.2, spec 12
    §4.2 step 10).
 3. `provider_status` → `uncertified` with `last_error_class = lockdown_violation` (audited separately as
-   `provider.status_changed`); one audit event `provider.lockdown_violation` (string and payload owned by spec 08
-   §4.2: `turn_id`, `provider_id`, `provider_version`, `phase`, `prompt_sent:bool`, `violations[]`) with
-   `phase = init_gate` when the init evidence failed (violation codes of §5.5 / §7.5: `unexpected_tool:<name>`,
+   `provider.status_changed`), at once; one audit event `provider.lockdown_violation` (string and payload owned by spec
+   08 §4.2: `turn_id`, `provider_id`, `provider_version`, `phase`, `prompt_sent:bool`, `violations[]`) with `phase =
+   init_gate` when the init evidence failed (violation codes of §5.5 / §7.5: `unexpected_tool:<name>`,
    `mcp_server_missing` (only beside another code), `mcp_server_error` (likewise, unless it names a foreign server),
    `extra_skill`, `extra_plugin`, `api_key_source_mismatch`,
    `baseline_mismatch`; model output before init (§5.5 rule 1), a second differing init (rule 3), version, cwd,
@@ -726,7 +727,11 @@ same for all; every path closes the attempt's gate (§4.6a) before it signals:
    `baseline_mismatch` unless a more specific code applies), or `phase = mid_stream` when a native or foreign tool,
    any tool in a tool-less Claude turn, or a non-allowlisted codex item or agy step type, was observed in the stream
    (`unexpected_tool:<name>` for a tool, `native_item:<type>` for a codex item or agy step type; names and types only,
-   never arguments); owner notification.
+   never arguments); owner notification. The event and the notification are written once, in the transaction that ends
+   the attempt: `end_turn`, with phase and codes from the `detail` of the `ProviderError`; or, when the daemon died or
+   the attempt was abandoned after `turns.stop_violation` was committed, `abandon_turn`, with `phase = unknown` and the
+   code `unknown`, because neither is stored. That transaction also applies the status change above, which the dead
+   process may not have written (spec 12 §10.1 step 1).
 4. The router fails over (§12.3). The provider stays out of routing until a self-test passes (§4.10).
 
 A `LockdownViolation` outranks every other end of the attempt (§4.7). Spec 12 §4.4 ranks it first too, above pending
@@ -766,7 +771,8 @@ This crate has two duties:
    after it, with retry (spec 12 §4.3, §6.1), and also closes the gate itself at run cancel, lease loss and
    shutdown, before it calls `interrupt(..)`, and at token expiry (below). The harness waits for that call: until it
    comes, a process that ends under a gate that somebody else closed is `Interrupted`. Only when it finds the gate
-   closed, no kind latched and `deadline_ms` passed does it start its deadline stop (§4.8). An API harness closes the
+   closed, no kind latched and `deadline_ms` passed does it start its deadline stop (§4.8); the startup limit still ends
+   the process (§4.8). An API harness closes the
    gate before it drops the response stream of a cancelled or timed-out turn (§8.1).
 
 During the pause grace the gate stays open: the model may still end its turn normally, and a call it makes is answered
@@ -803,6 +809,11 @@ is refused. A handler that had already started is governed by spec 16 §8.2, not
 Both keys are in `routing.toml [defaults]` (§11). This ladder is the only one: spec 12 calls
 `interrupt(turn, Graceful | Kill)` and has no ladder or grace keys of its own.
 
+Before init only `Kill`. From the prompt until the init gate passed (a provider with `reports_tool_inventory`), every
+stop uses the `Kill` ladder: owner cancel, `interrupt(.., Graceful)` and a refusal marker too. So the prompt runs
+without a passed gate for at most `startup_timeout + kill_grace` (default 25 s + 5 s = 30 s) while the daemon runs
+(§4.8, spec 14 R-01).
+
 Claude: "If you stop a `claude -p` run with SIGTERM ... Claude Code exits with code 143. Claude Code leaves the turn
 that was in progress unfinished and records no result for it. To end the turn instead, send SIGINT" [research:
 claude Q3b]. Measured in step P, 2026-11-30, one run each, during a running tools/call: SIGINT gave a `result` with
@@ -810,7 +821,8 @@ claude Q3b]. Measured in step P, 2026-11-30, one run each, during a running tool
 result, exit 143 about 0.6 s later, and one repeat of the running call (F3, §4.6a). Neither signal made the client
 send `notifications/cancelled` (F5); nothing in daromadar relies on that notification after a stop. Codex and agy
 signal behaviour: **Probe:** P-CX-08, P-AG-12. `Graceful` is used for owner cancel, the
-pause grace (§4.9), deadline and idle expiry and a refusal marker (§5.6); `Kill` for lockdown violations, the startup
+pause grace (§4.9), deadline and idle expiry and a refusal marker (§5.6), after the init gate passed; `Kill` for every
+stop before that, for lockdown violations, the startup
 limit and an init without a connected `daromadar` (§5.5 rule 2), a stream `ProtocolError` (§4.5), the closed-gate rule
 and a dropped `execute_turn` (§4.4), lease loss and daemon shutdown.
 
@@ -852,10 +864,14 @@ without a terminal event → `ProcessFailed`.
 - Idle: no stdout line AND no in-flight dispatch for this turn (from `TurnSignal`, §4.9) for
   `defaults.idle_timeout` (default `"5m"`) → `Graceful` interrupt, `Timeout`.
 - Startup (every provider with `reports_tool_inventory`: claude, agy): no `system/init` (agy: `init`) within
-  `defaults.startup_timeout` (default `"30s"`) after the prompt was written, whatever other lines arrived → gate closed,
+  `defaults.startup_timeout` (default `"25s"`) after the prompt was written, whatever other lines arrived → gate closed,
   `Kill` ladder (SIGTERM), `Timeout`. It is no violation and the provider stays certified: a slow disk or a lost network
-  gives no evidence. In step P init came 50 to 120 ms after the prompt (F1); the limit leaves room for a slow start. It
-  bounds the time in which the prompt runs without a passed gate (spec 14 R-01). The injected timer is monotonic and
+  gives no evidence. In step P init came 50 to 120 ms after the prompt (F1); the limit leaves room for a slow start.
+  With the `kill_grace` of the ladder it bounds the time in which the prompt runs without a passed gate: at most
+  `startup_timeout + kill_grace` = 30 s (spec 14 R-01) while the daemon runs, machine sleep not counted. A process
+  orphaned by a daemon crash is stopped by the next start's boot reaper (§4.4), with its token revoked. The timer runs until the init gate passed or the process is
+  gone. A closed gate, an error result (§5.5 rule 5) or a logged-out init (rule 2) does not stop it: if no ladder has
+  begun by then, `Kill` begins, and the end stays the one of the earlier cause. The injected timer is monotonic and
   stands still while the machine sleeps. When it fires, the harness first reads and parses everything already readable
   on stdout (a biased select, reader first); only then is the init missing, so a daemon that was late does not blame the
   vendor. The gate never opened, so no tools/call ran and nothing was accepted.
@@ -933,10 +949,16 @@ the update brought back shows up with the canary prompt and not with the owner's
 amount of subscription quota and is skipped for providers whose status is `exhausted`.
 
 Triggers: first enrollment (`providers login`), version or SHA-256 change, a lockdown violation, and
-`daromadar providers self-test <name>`. Policy `on_version_change = "self_test" | "disable"` (routing.toml, default
-`self_test`): every self-test is audited as `provider.self_test` (`kind` = `static|canary`, `passed:bool`,
-`version`, `binary_sha256`, `failures[]` codes; spec 08 §4.6); on pass the new version becomes certified, which is
-audited as `provider.version_certified` in the same transaction as the `certified_*` / `init_baseline` update
+`daromadar providers self-test <name>`. The status row is the durable schedule after a violation: a canary is due
+while the `provider` row is `uncertified` with `last_error_class = lockdown_violation`, unless `last_selftest_report`
+has `mode = canary` and `last_selftest_at_ms` is not earlier than the row's `observed_at_ms` (a canary writes both with
+the same time when it fails). A `Static` run does not end it, and a canary that was skipped or cut off writes nothing.
+A `Static` run after a failed canary replaces its report and so makes one more canary due. Other events keep the two
+status columns (§10.3). This is checked after each violation, at boot after the startup reconciler (spec 12 §10.3) and
+every `providers.version_check_interval`, so a crash loses no canary. Policy `on_version_change = "self_test" | "disable"`
+(routing.toml, default `self_test`): every self-test is audited as `provider.self_test` (`kind` = `static|canary`,
+`passed:bool`, `version`, `binary_sha256`, `failures[]` codes; spec 08 §4.6); on pass the new version becomes certified,
+which is audited as `provider.version_certified` in the same transaction as the `certified_*` / `init_baseline` update
 (notification); on fail the provider stays `uncertified`. A detected version or SHA-256 change is audited as
 spec 08's `provider.version_changed` (`old_version?`, `new_version`, `binary_sha256`). For claude and agy the gate in
 every turn compares `init` against `init_baseline`, so a passed canary is required before the new baseline is
@@ -1119,20 +1141,22 @@ first. The rules are then:
    gate is `Closed`, §4.6a's closed-gate paragraph applies instead.
 4. For a stop that began before init, whether the harness signalled (§4.7) or the runtime closed the gate (§4.6a):
    `assistant` and `result` lines are not accepted as text and are no violation under rule 1, and rule 2's last row does
-   not apply. The usage they report is still counted, and the stream watch still applies: a foreign `tool_use` is a
-   violation. A late init opens nothing. It is checked under the closed-gate paragraph of §4.6a, so it can still be a
-   violation, but not for what our own stop caused. A stop that began after init follows §4.7; its second init, rule 3.
+   not apply (the startup timer still starts the `Kill` ladder, §4.8). The usage they report is still counted, and the
+   stream watch still applies: a foreign `tool_use` is a violation. A late init opens nothing. It is checked under the
+   closed-gate paragraph of §4.6a, so it can still be a violation, but not for what our own stop caused. A stop that
+   began after init follows §4.7; its second init, rule 3.
 5. An error `result` before init (`is_error`, or a subtype other than `success`), and an exit by itself before init, are
    no model output. They close the gate. Nothing is stored or streamed, the text of the result included, and no signal
-   is sent unless the process does not exit (§4.4 step 8). The end is the class of the error by §5.6 and the stderr
-   classifier (§4.5): `SessionUnavailable` for a `--resume` whose session is missing (§4.11), `AuthRequired` for a
-   logged-out profile, otherwise `ProcessFailed` unless §5.6 names another class. `init_gate = NotReached`; the prompt
-   was written, so this is an `Ok(TurnReceipt)`. What Claude prints in these cases, and whether init comes first, was
-   not measured in step P. It is an open question of P-CL-10 (§17).
+   is sent unless the process does not exit (§4.4 step 8, at the startup limit at the latest). The end is the class of
+   the error by §5.6 and the stderr classifier (§4.5): `SessionUnavailable` for a `--resume` whose session is missing
+   (§4.11), `AuthRequired` for a logged-out profile, otherwise `ProcessFailed` unless §5.6 names another class.
+   `init_gate = NotReached`; the prompt was written, so this is an `Ok(TurnReceipt)`. What Claude prints in these cases,
+   and whether init comes first, was not measured in step P. It is an open question of P-CL-10 (§17).
 
 The accepted risk is spec 14 R-01: if a Claude update brought back a built-in tool, the vendor would already have the
-prompt, and that tool could act with the owner's user rights until the SIGTERM that follows a failed init, or for at
-most `defaults.startup_timeout` when init does not come. A gate before the prompt would be
+prompt, and that tool could act with the owner's user rights until the kill that follows a failed init has ended the
+process. Every stop before a passed init is the `Kill` ladder (§4.7), so this lasts at most `defaults.startup_timeout +
+defaults.kill_grace` = 30 s after the prompt while the daemon runs (§4.8), also when init does not come. A gate before the prompt would be
 better, and this spec adopts one if a certified version offers it; P-CL-02 (PC-2, the `initialize` control request) is
 where that is found out.
 
@@ -1175,15 +1199,15 @@ violation with `phase = mid_stream`, `EndConversation` and `StructuredOutput` in
 
 Refusal rule (step P, 2026-11-30, F7: after a vendor safety classifier stopped a reply, the CLI emitted
 `system/model_refusal_fallback`, a `system/informational` event and an injected user message, and a fallback model
-then answered, wrongly). On either marker the harness closes the gate, starts the `Graceful` ladder (SIGINT) and fixes
-`end = ProviderError{Refusal}`, even if a `success` result follows. Nothing after the marker is accepted: no
-`AssistantMessage`, no `final_text`; a foreign `tool_use` after it is still a §4.6 violation. `refusal_seen = true`,
-whatever the end (§4.7), and `ended_cleanly = false`.
-There is no failover (§12.3): the router does not shop a refused request around, and the vendor's own fallback must
-not do it either. Usage of all models in `modelUsage` is counted (§9.2; rule 3 there when no result came). Handlers
-that already started settle normally (spec 16 §8.2). The run fails as `Refused` and has no further turn: spec 12 §4.4
-ranks the refusal directly after a lockdown violation, above pending approvals and questions, and closes those by its
-rule for a run that ends failed. Nothing of them is executed, also when the stop itself parked the call.
+then answered, wrongly). On either marker the harness closes the gate, starts the `Graceful` ladder (SIGINT; before the
+init gate passed the `Kill` ladder, §4.7) and fixes `end = ProviderError{Refusal}`, even if a `success` result follows.
+Nothing after the marker is accepted: no `AssistantMessage`, no `final_text`; a foreign `tool_use` after it is still a
+§4.6 violation. `refusal_seen = true`, whatever the end (§4.7), and `ended_cleanly = false`. There is no failover
+(§12.3): the router does not shop a refused request around, and the vendor's own fallback must not do it either. Usage
+of all models in `modelUsage` is counted (§9.2; rule 3 there when no result came). Handlers that already started settle
+normally (spec 16 §8.2). The run fails as `Refused` and has no further turn: spec 12 §4.4 ranks the refusal directly
+after a lockdown violation, above pending approvals and questions, and closes those by its rule for a run that ends
+failed. Nothing of them is executed, also when the stop itself parked the call.
 
 A turn that this daemon stopped takes its end from §4.7's stop mapping, and the following rules apply to the rest.
 `result` subtype → end: `success` and not `is_error` → `Completed`; `error_max_turns`, `error_max_budget_usd`,
@@ -1922,7 +1946,11 @@ moment when none of those rows still blocks it.
 | Uncertified | – | – | – | – | – | – | Uncertified | Uncertified | Available | Uncertified | Disabled / – |
 | Disabled | – | – | – | – | – | – | – | – | – | – | – / Uncertified until self-test |
 
-Only a passed self-test ends `Uncertified`; no login or auth event does. The login state of a provider is
+Only a passed self-test ends `Uncertified`, for a CLI provider a passed canary; no login or auth event does. While the
+`provider` row is `uncertified` with `last_error_class = lockdown_violation`, every event except another lockdown
+violation or a finished canary leaves its `last_error_class` and `observed_at_ms` unchanged (auth failures, `ConfigDrift`,
+`VersionUncertified`, a `Static` run and config off/on included), so the canary stays due (§4.10). `apply` and
+`MemProviderStateStore` both do this. The login state of a provider is
 `provider_profiles.login_status` (§4.10), whatever its row says: an auth failure of a CLI provider also sets it to
 `logged_out` (`keyring_locked` for `KeyringLocked`), and a login or a status refresh (§14.4; one also follows a turn
 that ends well while the field says otherwise) sets what the vendor reports. §12.2
@@ -1964,7 +1992,8 @@ unknown_reset_cooldown = "15m"
 max_unknown_reset_cooldown = "4h"
 turn_timeout = "30m"                 # the turn deadline (§4.8) and the base of the MCP token expiry; spec 12 has no turn.max_wall
 idle_timeout = "5m"
-startup_timeout = "30s"              # §4.8 prompt written -> init, for providers that report a tool inventory
+startup_timeout = "25s"              # §4.8 prompt written -> init, for providers that report a tool inventory;
+                                     # with kill_grace: at most 30 s without a passed gate (spec 14 R-01)
 pause_grace = "30s"                  # §4.9; spec 12 has no end-turn grace key
 interrupt_grace = "10s"              # §4.7 SIGINT -> next step
 kill_grace = "5s"                    # §4.7 SIGTERM -> SIGKILL
@@ -2189,12 +2218,12 @@ Ties do not exist (chain order). A busy provider (all slots taken, or its profil
 |---|---|---|
 | `Completed` / `StoppedByTool` | turn ok | normal continuation (sticky) |
 | `QuotaExhausted{t}` | RL rejected / quota error | re-route immediately (exhausted provider is now skipped) |
-| `ProviderError{Timeout}` with `init_gate = NotReached` (no init came, §4.8) | transient error | no retry on the same provider for this turn, because each would run the prompt without a passed gate again (spec 14 R-01): add to `exclude` and re-route at once |
-| `ProviderError{Transient, Overloaded, ProcessFailed, Timeout (any other), ProtocolError, ToolTransportFailed, Unknown}` | transient error | retry same provider ≤ `max_transient_retries` with the backoff of §10.3, then add to `exclude` and re-route |
+| `ProviderError{Transient, Overloaded, ProcessFailed, Timeout, ProtocolError, ToolTransportFailed, Unknown}` with `prompt_sent` and `init_gate = NotReached` (the gate never passed, §5.5) | transient error | no retry on the same provider for this turn, because each would run the prompt without a passed gate again (spec 14 R-01): add to `exclude` and re-route at once |
+| `ProviderError{Transient, Overloaded, ProcessFailed, Timeout, ProtocolError, ToolTransportFailed, Unknown}`, otherwise | transient error | retry same provider ≤ `max_transient_retries` with the backoff of §10.3, then add to `exclude` and re-route |
 | `ProviderError{AuthRequired, KeyringLocked}` | auth failure | re-route; notify owner to log in |
 | `ProviderError{LockdownViolation, ConfigDrift, VersionUncertified}` | gate/self-test fail | re-route; self-test scheduled (a `LockdownViolation` outranks pending approvals of the attempt, spec 12 §4.4) |
-| `ProviderError{SessionUnavailable}` | none | retry same provider once with `Replay`, then as transient |
-| `ProviderError{ContextOverflow}` | none | runtime compacts its transcript (spec 12), retry same provider with `Replay` once, then re-route |
+| `ProviderError{SessionUnavailable}` | none | retry same provider once with `Replay`, also with `init_gate = NotReached` (the only retry allowed then), then as transient |
+| `ProviderError{ContextOverflow}` | none | runtime compacts its transcript (spec 12), retry same provider with `Replay` once (with `prompt_sent` and `init_gate = NotReached`: not the same provider, re-route at once), then re-route |
 | `ProviderError{Refusal}`, or `refusal_seen` with any end (§5.6) | none (a violation: its own row) | no failover; no further turn, the run fails as `Refused` (spec 12 §4.4, §13), also with pending approvals or a question. Includes a turn in which the vendor switched to a fallback model after a refusal |
 | `ProviderError{InvalidRequest}` | none | no failover; the run fails, unless the attempt has pending approvals or a question, which still pause it (spec 12 §4.4) |
 | `ProviderError{Busy}` | none | re-route with the provider excluded |
@@ -2508,7 +2537,7 @@ only these:
 | event_type | emitted when | status in spec 08 |
 |---|---|---|
 | `turn.started`, `turn.finished` | written by the runtime from the request and the receipt (spec 12) | §4.2 |
-| `provider.lockdown_violation` | init evidence fails, is missing, comes twice with different content, or model output comes before it (§5.5 rule 1) (`phase = init_gate`, §5.5, §7.5) or a native, foreign or non-allowlisted tool/item/step is observed in the stream (`phase = mid_stream`, §4.6, §6.5, §7.5) | §4.2 |
+| `provider.lockdown_violation` | init evidence fails, comes twice with different content, or model output comes before it (§5.5 rule 1) (`phase = init_gate`, §5.5, §7.5) or a native, foreign or non-allowlisted tool/item/step is observed in the stream (`phase = mid_stream`, §4.6, §6.5, §7.5), or recovery finds `turns.stop_violation` on an attempt it abandons (`phase = unknown`, §4.6) | §4.2 |
 | `provider.failover` | the router picks a different provider for the same turn (§12.3): `run_id`, `turn_no`, `from_provider`, `to_provider`, `reason` | §4.2 |
 | `session.resume_failed` | written by the runtime when a `Resume` turn ends `ProviderError{SessionUnavailable}` (§4.11, spec 12 §13) | §4.2 |
 | `provider.status_changed` | every §10.3 transition; `from`/`to` are §10.1 state strings | §4.6; `to` values follow §10.1 |
@@ -2681,7 +2710,10 @@ Fast tier (`cargo nextest run -p daromadar-providers --lib`; no network, no real
   `permission_mode` is not `request-review` fails the gate.
 - Claude prompt-first gate (module `redteam`, `sec_lock_13_*`, with the dispatcher half in spec 12):
   `claude_init_missing` ends as `Timeout` at exactly `startup_timeout` after the prompt, also when other lines arrive
-  (gate closed, SIGTERM, no `uncertified`); `claude_init_daromadar_failed` (missing, not connected, its own
+  (gate closed, SIGTERM, SIGKILL after `kill_grace`, no `uncertified`; default sum 30 s); `stops_before_init_use_kill`
+  (owner cancel, `interrupt(Graceful)`, refusal marker, also after a logged-out init: SIGTERM, no SIGINT, gone within
+  `kill_grace`); `error_result_before_init_lingering_process` and a closed gate without `interrupt` (`Kill` at the
+  startup limit, the end unchanged); `claude_init_daromadar_failed` (missing, not connected, its own
   `mcp_server_errors`, expected tools absent) is `ToolTransportFailed`, and each with an extra tool or a wrong checked
   value is a violation, and so is each checked field absent or of a wrong type (`claude_init_field_absent_or_mistyped`);
   `claude_init_logged_out` (`apiKeySource: "none"` against another baseline; assistant line and error result, success
@@ -2755,7 +2787,9 @@ tool-less init with a tool or an MCP server.
   process is started (`ScriptedSpawner` records zero spawns), `execute_turn` returns `Err` with detail
   `vault_use_denied:audit_unavailable`, and no spawn without the variable or with another auth mode follows.
 - Quota state machine: every cell of §10.3; `uncertified_survives_auth_failure_and_login` (violation, then an auth
-  failure of another turn, then a login: not routed until a self-test passed; `login_status` follows the auth events);
+  failure of another turn, a `ConfigDrift`, a failed and a passed `Static` run, config off and on, then a login: not
+  routed until a canary passed, and after each event the canary is still due (while disabled: after config on),
+  also with a new store reader; `login_status` follows the auth events);
   lazy expiry of Exhausted and Backoff; a Backoff row read as Available keeps `consecutive_failures`; unknown-reset
   cooldown doubling and cap; reset after success.
 - Router: table-driven cases for every `SkipReason`; sticky ordering; attended vs unattended reserve; `WaitUntil` =
@@ -2979,7 +3013,7 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     recorded in `child.pid`; otherwise it deletes the file without signalling. New `ProcessInspector` trait with
     `OsProcessInspector` in `system.rs` (probe P-SYS-01 for the macOS command formats).
 27. Audit events use spec 08's strings and payloads only (§16 table, spec 08 §4.2 and §4.6): every lockdown failure
-    is one `provider.lockdown_violation` with `phase = init_gate | mid_stream` (no `turn.init_gate_failed`, no
+    is one `provider.lockdown_violation` with `phase = init_gate | mid_stream | unknown` (no `turn.init_gate_failed`, no
     `provider.native_tool_attempt`); version or binary changes are `provider.version_changed`, certification is
     `provider.version_certified`, login changes are `provider.login_changed` (no `provider.binary_changed` /
     `provider.auth_changed`); `provider.self_test` carries `kind` and `passed`.
@@ -3059,7 +3093,8 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
 51. Claude's prompt is written before the init gate (step P, 2026-11-30, F1: no output until the first user message in
     14 of 14 sessions). Owner decision 2026-12-01 ("Reword, gate the calls"), recorded with its accepted risk in spec
     14: until `system/init` passed, no tools/call is executed and no model output is accepted (§5.5). The startup
-    limit is the new key `defaults.startup_timeout` (`"30s"`), counted from the prompt, also for agy (§4.8, §7.5).
+    limit is the new key `defaults.startup_timeout` (`"25s"`), counted from the prompt, also for agy (§4.8, §7.5); every
+    stop before a passed init is `Kill` (§4.7), so the bound with `kill_grace` is 30 s.
     Violations of these rules use spec 08's existing code `baseline_mismatch`. An error result or an exit before init is
     an error and not a violation, because a failed resume or a logged-out profile may look like that (§5.5 rule 5). No
     throwaway first message.
@@ -3084,11 +3119,11 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
 58. A second init is compared field by field only while the gate is `Open` (§5.5 rule 3): after our stop the client gets
     401 and re-discovers (F3), so the differences are ours. The startup timer reads stdout first (§4.8).
 59. The vendor process outlives a dropped or panicked `execute_turn` only in a task that kills and reaps it (§4.4).
-60. A lockdown violation needs affirmative evidence (§4.6, §5.5 rule 2). A missing init is `Timeout` (not retried on
-    that provider for the turn, §12.3), a lost `daromadar`
-    connection `ToolTransportFailed`, a logged-out init `AuthRequired`: the same closed gate and, but for the last, the
-    same kill, without decertifying a binary that showed nothing wrong. Token expiry and shutdown close the gate before
-    the MCP server stops answering (§4.6a).
+60. A lockdown violation needs affirmative evidence (§4.6, §5.5 rule 2). A missing init is `Timeout`, a lost `daromadar`
+    connection `ToolTransportFailed`, a logged-out init `AuthRequired`; no error after the prompt and before a passed
+    init is retried on that provider for the turn, but for one `Replay` after `SessionUnavailable` (§12.3): the same
+    closed gate and, but for the last, the same kill, without decertifying a binary that showed nothing wrong. Token
+    expiry and shutdown close the gate before the MCP server stops answering (§4.6a).
 61. `Uncertified` survives auth events; only a passed self-test ends it (§10.3).
 
 ## Changes from the Gemini draft

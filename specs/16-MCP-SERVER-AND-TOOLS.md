@@ -399,7 +399,7 @@ only after `begin_turn`, so accepting `starting` widens nothing).
 |---|---|---|---|---|---|---|---|
 | (none) | → Active (hash + expiry on the row) | — | — | — | — | — | — |
 | Active | n/a (one mint per row) | Active (request served) | → Closed (in memory; the row is still open); the runtime calls `attempt_ended(turn_id)` at once | → Ended; after the commit the runtime calls `AttemptRevocations::attempt_ended(turn_id)` → cache entry removed, in-flight calls of this attempt get `TokenRevoked` (§8) | → Ended; after the commit the runtime calls `AttemptRevocations::run_ended(run_id)` → every cache entry and in-flight call of the run revoked | the next verify asks `lookup`, which closes the gate of the live attempt before it answers → Closed, then Expired (401). The client never sees a 401 under an open gate | the reconciler calls `TurnStore::abandon_turn` for every open attempt before the MCP listener starts → Ended |
-| Closed | — | 401, whatever the row says and also while the store is unreachable | no-op | → Ended; the runtime drops the `AttemptRegistry` entry only when this commit (or `revoke_turn_token`'s) succeeded and `execute_turn` returned | → Ended | stays 401 | as Active |
+| Closed | — | 401, whatever the row says and also while the store is unreachable | no-op | → Ended; the runtime drops the `AttemptRegistry` entry only when this commit (or `revoke_turn_token`'s) succeeded and the attempt task ended, after `execute_turn` returned (spec 12 §6.1) | → Ended | stays 401 | as Active |
 | Ended / Expired | — | 401 | no-op | no-op | no-op | — | stays 401 |
 
 Closed is the in-memory half of a revocation. The gate closes before the first stop signal, and no database write

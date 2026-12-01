@@ -285,7 +285,9 @@ context window), then runs the turn:
    about itself (for Claude, the `system/init` event with the tool list and MCP server status). Claude sends that
    event only after it got the prompt, so the prompt is written first. Until the check passed, daromadar runs no tool
    call and accepts no model output: an early tool call waits a few seconds for the check, then is refused. If no such
-   event comes within 30 seconds (a setting), the process is stopped and the turn counts as timed out.
+   event comes within 25 seconds (a setting), the process is stopped and the turn counts as timed out. The stop itself
+   takes at most 5 seconds more, so while the daemon runs the prompt never runs without a passed check for more than
+   30 seconds. A process left behind by a daemon crash is stopped at the next start.
    Anything unexpected stops the turn (section 8).
 6. **Supervise.** The runtime records the model's text and usage as the stream arrives. The turn ends when the model
    ends it, when it pauses for an approval or a question, or on a timeout or error. Before daromadar signals the
@@ -589,7 +591,7 @@ accepted explicitly (the window in R-01, R-17 for `agy`, and R-20).
 
 | id | risk in plain words | what limits it |
 |---|---|---|
-| R-01 | The vendor CLI runs as your user on the host. The lockdown is application-level (flags, gate, stream checks), not a kernel sandbox; a lockdown regression or a CLI exploit could reach your files. Claude reports its tools only after it got the prompt, so a built-in tool that an update brought back could act until the kill that follows a failed check, or for at most 30 seconds when the check never comes (owner decision of 2026-12-01). | init gate, empty per-turn directory, dedicated profile, self-test on a version change that daromadar noticed before the turn, a canary-file probe |
+| R-01 | The vendor CLI runs as your user on the host. The lockdown is application-level (flags, gate, stream checks), not a kernel sandbox; a lockdown regression or a CLI exploit could reach your files. Claude reports its tools only after it got the prompt, so a built-in tool that an update brought back could act until the kill that follows a failed check has ended the process, or for at most 30 seconds (25 seconds to the limit and 5 for the kill) while the daemon runs when the check never comes; after a daemon crash, until the next start stops the process (owner decision of 2026-12-01). | init gate, empty per-turn directory, dedicated profile, self-test on a version change that daromadar noticed before the turn, a canary-file probe |
 | R-02 | `codex exec` reports no tool inventory, and some of its tools cannot be removed by flag; its read-only sandbox can still read the disk. | full override list, read-only sandbox, a fail-closed allowlist on its event stream, probes |
 | R-03 | `agy` may load your global Antigravity MCP and hook configuration. | hook denies other servers; `daromadar doctor` (planned, available from milestone M7) warns; probes |
 | R-04, R-05 | Scripts on a website where a password was filled can read it, and a logged-in session can act anywhere on that site. | exact-origin pins, frame and form checks, one-operation check-and-fill, per-site browser profiles |

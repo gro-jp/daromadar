@@ -2808,7 +2808,13 @@ pub trait TurnStore: Send + Sync {
     /// Recovery (spec 12 §10.1 steps 1 + 3): state abandoned, token revoked, ledger repair in one transaction:
     /// executing+effect → indeterminate; executing+idempotent_write → failed(interrupted_idempotent);
     /// allowed → failed(interrupted); requested → denied(attempt_abandoned) and its pending approval → cancelled;
-    /// executing+read → failed(interrupted); pending_approval unchanged; repaired rows owe receipts.
+    /// executing+read → failed(interrupted); pending_approval unchanged; repaired rows owe receipts. When the row's
+    /// `stop_violation` is set (read under the run lock), the same transaction applies spec 05 §10.3's gate failure to
+    /// the provider's `provider` row (`uncertified`, `last_error_class = lockdown_violation`; a row that already is so
+    /// is unchanged, `disabled` stays), which also makes the self-test due (spec 05 §4.10), and appends
+    /// `provider.lockdown_violation` (phase and codes `unknown`) and the owner notification
+    /// `provider_lockdown_failed`. If the state changed, also `provider.status_changed`, the outbox row of spec 05
+    /// §10.3 and NOTIFY provider, with the locked-row code of `ProviderStateStore::apply`. An attempt already abandoned or finished: nothing written.
     async fn abandon_turn(&self, turn: TurnId, now: EpochMs, emit: Emit) -> StoreResult<AbandonReport>;
 }
 
@@ -3191,7 +3197,8 @@ impl<T> ControlStore for T where T: TenancyStore + RunStore + TurnStore + Transc
 `MemControlStore` (in `daromadar-runtime`, one `std::sync::Mutex<State>`, never held across `.await`) implements every
 trait (including the three spec 07 supertraits, delegating to spec 07's mem semantics) with the same transition
 tables, the same dedupe keys and the same `Emit` atomicity, uses its injected `Clock` as the store clock, and keeps its
-audit chain through `daromadar_audit::MemAuditLog` so chain hashes match the PG implementation byte for byte.
+audit chain through `daromadar_audit::MemAuditLog` so chain hashes match the PG implementation byte for byte. It is
+built with the `MemProviderStateStore` (spec 05 §3.3) that its `abandon_turn` writes to, under the same lock.
 
 Vendor session (spec 12 §13, owner decision B16). `runs.vendor_session` is the canonical JSON of spec 05's
 `VendorSessionRef` (including its usage snapshot) and has exactly one writer: `end_turn`, from
@@ -3247,7 +3254,7 @@ skill approval / enablement from the caller's input).
 | `set_turn_paused` | turns | turns (`starting` or `running` → `paused`, `pause_reason` if unset, `paused_at_ms`) | run lock; first reason wins; idempotent |
 | `revoke_turn_token` | turns | turns.mcp_token_revoked_at_ms (also without a token hash), `stop_violation`, `stop_refusal` | run lock; idempotent; the flags are ORed, so a second call may add one; `finished` / `abandoned` → nothing written |
 | `end_turn` | turns, runs, tool_calls | turns (`finished`, outcome, usage, timings, vendor_session_id, end_kind, `step_result`, token revoked; `step_result` absent for an outcome other than `not_started` → `Constraint`), runs (`vendor_session` = canonical JSON of `run_vendor_session`, NULL when None, for every outcome except `not_started`; `turns_used` + 1 when the outcome is not `not_started`, nor `interrupted` with `prompt_sent = false`, and `NOT EXISTS (SELECT 1 FROM daromadar.turns WHERE run_id = $run AND turn_no = $n AND turn_id <> $turn AND state = 'finished' AND outcome <> 'not_started')`, so each turn_no counts once however many attempts crashed; `usage_incomplete`), tool_calls (receipts owed, rule (d) by `outcome` or `end_kind`), outbox `llm_turns` | run lock (the `NOT EXISTS` runs under it; `MemControlStore` applies the same rule); attempt already `finished` → returns the stored record unchanged, including its `step_result`, writes nothing; input `AttemptEnd` (§12); `NotStarted` only from `starting`: `usage_source = 'unavailable'`, runs counters and `runs.vendor_session` unchanged, no `llm_turns` row |
-| `abandon_turn` | turns, tool_calls, approvals | turns (`abandoned`, token revoked), tool_calls (§7.1 recovery edges, receipts owed), approvals (pending of `requested` calls → cancelled), notifications (`call_indeterminate`), outbox `tool_calls` | run lock |
+| `abandon_turn` | turns, tool_calls, approvals | turns (`abandoned`, token revoked), tool_calls (§7.1 recovery edges, receipts owed), approvals (pending of `requested` calls → cancelled), notifications (`call_indeterminate`), outbox `tool_calls`; with `stop_violation` set also provider_status (the `provider` row → `uncertified`), notifications (`provider_lockdown_failed`), audit `provider.lockdown_violation` and, on a state change, `provider.status_changed`, the spec 05 §10.3 outbox row and NOTIFY provider (the locked-row code of `ProviderStateStore::apply`) | run lock, then §9.1 order (`provider_status` last, all chains in ascending order); an attempt that is already `abandoned` or `finished` → nothing written |
 | `append_messages` | runs | runs.last_message_seq, messages | run lock gives gapless seq; NOTIFY message |
 | `put_turn_input` | messages (unique turn_input) | messages (`turn_input`), tool_calls.receipt_turn_no | run lock; conflict → `Existing`, receipts untouched |
 | `put_summary` | messages (unique summary) | messages (`summary`) | run lock; conflict → `Existing` |
@@ -3397,6 +3404,10 @@ Fast tier (`cargo nextest run --workspace --lib`, no database):
   `revoke_turn_token`, while `Allowed` / `Executing` stay refused), `revoke_turn_token_without_token` (api attempt:
   `Ok`, then `insert_call` and the in-turn admitting CASes → `attempt_ended`), `stop_facts_sticky` (each added after the
   revocation, both in either order, never cleared, also not by a later call with neither flag),
+  `abandon_after_stop_violation_decertifies` (each state of the `provider` row: `uncertified` and one
+  `provider.lockdown_violation` and one `provider_lockdown_failed` in the abandon transaction, all or nothing; a second
+  `abandon_turn` writes nothing; an already `uncertified` row gives no second `provider.status_changed` and no outbox row for it; with only
+  `stop_refusal`, or neither, none of it),
   `record_question_ends_call` (question, message, pause and `executing → done` in one transaction, or none of them; a
   replay returns `Existing` and writes nothing; a row that is not `executing` → `StaleState { entity: "call" }`),
   `record_question_closed_on_terminal_run`,
@@ -3878,8 +3889,9 @@ Integration tier (`tests/pg_*.rs` in `daromadar-store-pg`, gated by `DAROMADAR_I
   unchanged; `revoke_turn_token` now follows the first signal of every stop and is retried. It is called for `api:*`
   attempts too, so the CHECK that tied `mcp_token_revoked_at_ms` to a token hash is gone: the column means "attempt
   closed to admission". `turns.stop_violation` and `turns.stop_refusal` keep a
-  violation and a refusal across a crash, both if both happened (spec 12 D-78). `executing →
-  failed(interrupted)` for a proven non-start uses an edge and a `fail_kind` that already existed.
+  violation and a refusal across a crash, both if both happened (spec 12 D-78). `abandon_turn` settles the provider side
+  of a `stop_violation` in its own transaction, because the process that saw it may have died before it wrote the
+  status. `executing → failed(interrupted)` for a proven non-start uses an edge and a `fail_kind` that already existed.
 - `CallTransition::Denied` / `Done` / `Failed` carry `receipt`, and `end_turn` applies receipt rule (d) by `outcome` or
   `end_kind` (spec 12 D-74).
 - `insert_call` refuses an attempt that is finished, abandoned or revoked (spec 12 D-70), so no row appears after the
