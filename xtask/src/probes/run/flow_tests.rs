@@ -128,6 +128,7 @@ impl Env {
             data_dir,
             cli_bin,
             cli_version: "2.1.332 (Claude Code)".into(),
+            model: None,
             host: HostEnv {
                 os: Os::MacOs,
                 home,
@@ -1051,6 +1052,29 @@ fn an_init_only_variant_writes_no_stdin_and_stops_the_group() {
     let c = &run.captures[0];
     assert_eq!(c.timings.prompt_written_ms, None);
     assert_eq!(c.exit.unwrap().signal, Some(15));
+}
+
+/// `--model` of the spawned CLI is the run's.
+fn model_on_the_command_line(model: Option<&str>) {
+    let mut env = Env::new("model");
+    env.ctx.model = model.map(str::to_owned);
+    let mut spawner = FakeSpawner::new(vec![turn_child("s")]);
+    let server = FakeServer::new();
+    run_one(&env, "PC-12", &mut spawner, &server, &BTreeMap::new()).unwrap();
+    let record = spawner.snapshot();
+    let args = &record.spawned[0].args;
+    let at = args.iter().position(|a| a == "--model");
+    assert_eq!(at.map(|at| args[at + 1].as_str()), model);
+}
+
+#[test]
+fn the_model_of_the_run_is_on_the_command_line() {
+    model_on_the_command_line(Some("claude-sonnet-5-5"));
+}
+
+#[test]
+fn without_a_model_of_the_run_the_vendor_chooses() {
+    model_on_the_command_line(None);
 }
 
 #[test]

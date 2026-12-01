@@ -211,9 +211,26 @@ pub struct RunArgs {
     /// The CLI binary to drive (default: `claude` on `PATH`).
     #[arg(long, value_name = "FILE")]
     pub cli_bin: Option<PathBuf>,
+    /// The model every turn names with `--model` (default: the vendor's, which a plan may limit).
+    #[arg(long, value_name = "MODEL", value_parser = parse_model)]
+    pub model: Option<String>,
     /// Print the argv, environment and files each variant would use; spawn, write and count nothing.
     #[arg(long)]
     pub dry_run: bool,
+}
+
+/// Accepts a model name for `--model`: up to 64 ASCII letters, digits, `.`, `_` or `-`, not starting with `-`, so that
+/// it cannot become another option of the CLI.
+fn parse_model(text: &str) -> Result<String, String> {
+    let ok = (1..=64).contains(&text.len())
+        && !text.starts_with('-')
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    ok.then(|| text.to_owned()).ok_or_else(|| {
+        "a model name is 1 to 64 letters, digits, `.`, `_` or `-`, and does not start with `-`"
+            .to_owned()
+    })
 }
 
 /// `(path, size, mtime, sha256, --version)` of the CLI binary (spec 05 §4.3; P-CL-12).
@@ -242,6 +259,8 @@ pub struct RunContext {
     pub cli_bin: PathBuf,
     /// `<cli> --version` output, trimmed.
     pub cli_version: String,
+    /// `--model` of every turn; `None` = the vendor's default.
+    pub model: Option<String>,
     /// Host values for the recipe environment.
     pub host: HostEnv,
     /// Milestone label for the ledger.
@@ -734,7 +753,7 @@ pub fn recipe_input(
             bearer: bearer.to_owned(),
             client_timeout_ms: DEFAULT_CLIENT_TIMEOUT_MS,
         }),
-        model: None,
+        model: ctx.model.clone(),
         session,
         system_prompt: PROBE_SYSTEM_PROMPT.to_owned(),
         flags,
@@ -3569,6 +3588,7 @@ pub fn run_in(inv: &Invocation, args: RunArgs) -> anyhow::Result<Vec<(ProbeRun, 
         data_dir: data_dir.clone(),
         cli_bin,
         cli_version: String::new(),
+        model: args.model,
         host,
         milestone: args.milestone.clone(),
         max_turns: args.max_turns,
@@ -3771,6 +3791,25 @@ mod tests {
         let get = env(&[("DAROMADAR_DATA_DIR", "rel")]);
         assert!(resolve_data_dir(Os::MacOs, &get).is_err());
         assert!(resolve_data_dir(Os::MacOs, &env(&[])).is_err());
+    }
+
+    #[test]
+    fn a_model_name_cannot_become_an_option() {
+        for good in ["sonnet", "claude-sonnet-5-5", "a_b.c", &"a".repeat(64)] {
+            assert_eq!(parse_model(good).unwrap(), good);
+        }
+        for bad in [
+            "",
+            "-p",
+            "--safe-mode",
+            "a b",
+            "a=b",
+            "a/b",
+            "é",
+            &"a".repeat(65),
+        ] {
+            assert!(parse_model(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

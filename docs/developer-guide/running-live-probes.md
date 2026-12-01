@@ -127,15 +127,15 @@ does not look into the profile directory. Read the output and check:
 - the first word of each `argv:` line is the `claude` you expect. By default it is the first `claude` on your `PATH`;
   `--cli-bin <file>` names another one. A path that is missing or not executable is an error. Nothing else is tried.
 - `CLAUDE_CONFIG_DIR` is the dedicated profile.
-- the last line reads `16 turn(s) to reserve`.
+- the last line reads `19 turn(s) to reserve`.
 
 Tokens are shown as `REDACTED`.
 
 ## Step 3: run
 
 ```bash
-cargo xtask probes run C --milestone P      # at most 16 turns, several minutes
-cargo xtask probes run M --milestone P      # reads group C's captures, so run it second; one turn
+cargo xtask probes run C --milestone P      # at most 19 turns, about 20 minutes
+cargo xtask probes run M --milestone P      # reads group C's captures, so run it second; at most 5 turns
 ```
 
 One probe alone, or a few:
@@ -145,6 +145,9 @@ cargo xtask probes run --only PC-1 --milestone P
 cargo xtask probes run --only PC-6 --only PC-7 --milestone P     # PC-7 resumes PC-6's session
 cargo xtask probes run --only PC-7 --milestone P                 # the session of an earlier PC-6 run
 ```
+
+If your plan's limit for the default model is used up, every turn ends in a limit error. `--model <model>` (for example
+`--model claude-sonnet-5-5`) names another one for all turns of the run. Run PC-6, PC-7 and P-CL-10 with the same model.
 
 PC-7 and P-CL-10 need a PC-6 run with a session id and a result. They take the newest one that ended well; a run that
 failed, was stopped or left an empty directory does not hide an earlier good one. If there is none, the command refuses

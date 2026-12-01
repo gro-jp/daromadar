@@ -68,6 +68,7 @@ cargo xtask probes server                    # the probe MCP server alone, in th
 | `--max-turns <n>` | 40 | cap for that label; a selection that would pass it exits 1 and spawns nothing |
 | `--data-dir <dir>` | `DAROMADAR_DATA_DIR`, `DAROMADAR_HOME`, else the OS default (spec 00 §11.6) | profiles are read by the CLI from `<data>/providers/<cli>/`; turn directories are `<data>/run/probe-<id>-<timestamp>/`. Refused: `..`, a symlink at the profile, run or ledger directory, anything that leads into `~/.claude`, `~/.codex` or `~/.gemini` (the entries of the profile that the CLI writes too), and anything that cannot be resolved |
 | `--cli-bin <file>` | `claude` on `PATH` | the binary to drive; a missing or non-executable file is an error, never a reason to look on `PATH` |
+| `--model <model>` | the vendor's default | passed as `--model` to every turn, for a plan whose default model is used up. The recording's `argv.json` and `system/init` name it |
 | `--dry-run` | off | print only: nothing is spawned, written or counted, and the profile directory is not read; the last line has the turns used so far, from the ledger |
 
 Files a run writes, all 0600 in 0700 directories. Those under `target/` are git-ignored; `<data>` is the data directory:
