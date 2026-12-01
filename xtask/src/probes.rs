@@ -386,6 +386,7 @@ mod tests {
             max_turns: DEFAULT_MAX_TURNS,
             data_dir: None,
             cli_bin: None,
+            model: None,
             dry_run: true,
         });
         let err = run(ProbesArgs { action }).unwrap_err();

@@ -112,7 +112,7 @@ xtask subcommands:
 | `test-budget [--max-ms] [--total-s]` | §5.2 | M0 | `verify` |
 | `verify [--ci] [--full] [--release]` | §7 | M0 (`--release`: M2) | owner, CI |
 | `fixtures {scrub\|check}` | §9 | M0 | `verify --full` |
-| `probes {list [--check]\|server [--log <file>] [--token-file <file>] [--port <n>] [--allowed-origin <origin>]…\|run [<group>] [--only <id>]… [--milestone <id>] [--max-turns <n>] [--data-dir <dir>] [--cli-bin <file>] [--dry-run]}` | §3.2 | M0 (list), P (server, run) | `verify --full` (`list --check`) |
+| `probes {list [--check]\|server [--log <file>] [--token-file <file>] [--port <n>] [--allowed-origin <origin>]…\|run [<group>] [--only <id>]… [--milestone <id>] [--max-turns <n>] [--data-dir <dir>] [--cli-bin <file>] [--model <model>] [--dry-run]}` | §3.2 | M0 (list), P (server, run) | `verify --full` (`list --check`) |
 | `it-setup`, `it-clean` | integration databases and roles (§5.3, §5.4); with `DAROMADAR_IT_MODELS_DIR` set, `it-setup` also downloads the missing files of nuqta-embed's pinned manifests into that directory and verifies every file's size and SHA-256 (exit 1 on any mismatch, nothing left as `.partial`; spec 00 row 33's `models` module); `it-clean` never deletes the models directory | M0 (roles), M1 (databases), M3 (`m3-nuqta-core`: models) | `verify --full`, CI |
 | `next-version` | the next release tag from the existing `v<x>.<y>.<z>` tags (spec 00 §4.1; §8.2 step 1) | M0 | release workflow |
 | `tag-version <tag>` | prints the version of a canonical release tag; exit 1 and no output for any other tag (spec 00 §4.1; §8.2 step 1) | M0 | release workflow |
@@ -193,13 +193,14 @@ Tooling (in xtask, M0/P):
   server has open, an existing file that is not called `*.jsonl` and does not begin like a log, the name of a vendor
   state or login file, a path in `<data>/providers`, and two of the three paths that name one file.
 - `cargo xtask probes run [<group>] [--only <id>]… [--milestone <id>] [--max-turns <n>] [--data-dir <dir>]
-  [--cli-bin <file>] [--dry-run]` (a group, `--only`, or both): builds the per-turn directory and configs exactly
+  [--cli-bin <file>] [--model <model>] [--dry-run]` (a group, `--only`, or both): builds the per-turn directory and configs exactly
   as spec 05 prescribes, spawns the CLI with an explicit scrubbed environment, sends the probe prompt, captures
   stdout, stderr, exit code and the server log into `target/probes/raw/<id>/<timestamp>/`, and evaluates the
   automatic checks. The same runner is the vendor-CLI conformance check re-run after every CLI update (spec 05
   startup self-test). `--dry-run` prints every argv, environment and file plus the total turn count, with the turns
   used so far; it spawns nothing, writes nothing and does not read the profile directory. `--cli-bin` names the
   binary; if it is missing or not executable the run fails, and the `claude` on `PATH` is never used in its place.
+  `--model` is passed to every turn (spec 05 §5.1); without it the vendor's default model answers.
   Before anything is spawned the run refuses a data directory with `..`, a symlink in
   `<data>/providers/claude/config`, `<data>/run` or `<data>/probes` (the ledger and its locks included), a path that
   is, is inside or contains the owner's real `~/.claude`, `~/.codex` or `~/.gemini` (compared by device and inode,
@@ -2390,6 +2391,12 @@ Integration tier:
     - A `result` before init ends the wait for init, and after an error result no prompt is written. P-CL-13 leaves out
       a capture whose CLI exited before stdin was closed.
     - PR-16-01b keeps its start without a prompt: the request log answers it, and did on 2026-11-30.
+
+58. `probes run --model <model>` (2026-12-01). In the run of that day the weekly limit of the default model was used up,
+    so six of eight turns ended with a limit error before a model answered. Asked about the repeat of PC-12, PM-2 and
+    PR-16-11 (5 turns), the owner answered "Yes, Sonnet 5.5 (Recommended)". These probes ask about the CLI and the MCP
+    connection. The argv of the recording and `system/init` name the model, and a name that could be read as another
+    option is refused.
 
 ## Changes from the Gemini draft
 

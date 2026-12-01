@@ -1002,7 +1002,7 @@ each subcommand's milestone and the order inside `verify`.
 | `ci-images --check` | CI image pins current | spec 11 |
 | `schema-snapshot` | `daromadar` schema snapshot for migration review | spec 13 |
 | `fixtures {scrub\|check}` | fixture scrubbing and freshness | spec 11 §9 |
-| `probes {list [--check]\|server [--log <file>] [--token-file <file>] [--port <n>] [--allowed-origin <origin>]…\|run [<group>] [--only <id>]… [--milestone <id>] [--max-turns <n>] [--data-dir <dir>] [--cli-bin <file>] [--dry-run]}` | live-probe registry (build step P); `run` refuses past the per-milestone turn cap (default 40, resolution B15); `run --dry-run` spawns nothing | spec 11 §3.1, §3.2 |
+| `probes {list [--check]\|server [--log <file>] [--token-file <file>] [--port <n>] [--allowed-origin <origin>]…\|run [<group>] [--only <id>]… [--milestone <id>] [--max-turns <n>] [--data-dir <dir>] [--cli-bin <file>] [--model <model>] [--dry-run]}` | live-probe registry (build step P); `run` refuses past the per-milestone turn cap (default 40, resolution B15); `run --dry-run` spawns nothing | spec 11 §3.1, §3.2 |
 | `it-setup`, `it-clean` | integration databases and roles; with `DAROMADAR_IT_MODELS_DIR` set, the pinned embedding-model cache (download, then size and SHA-256 check; row 33) | spec 11 §5.3 |
 | `next-version` | prints the next release tag from the existing tags (§4.1) | §4.1, spec 11 §8 |
 | `tag-version <tag>` | prints the version of a canonical release tag, exit 1 for any other tag (§4.1) | §4.1, spec 11 §8 |

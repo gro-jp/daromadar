@@ -76,6 +76,7 @@ impl World {
             max_turns: DEFAULT_MAX_TURNS,
             data_dir: Some(self.data.clone()),
             cli_bin: Some(cli_bin),
+            model: None,
             dry_run: false,
         }
     }
@@ -759,6 +760,7 @@ mod slow {
                 max_turns: DEFAULT_MAX_TURNS,
                 data_dir: Some(home.join("data")),
                 cli_bin: Some(base.join("bin/claude")),
+                model: None,
                 dry_run: false,
             },
         );
@@ -862,6 +864,7 @@ mod slow {
                 max_turns: DEFAULT_MAX_TURNS,
                 data_dir: Some(home.join("data")),
                 cli_bin: Some(base.join("bin/claude")),
+                model: None,
                 dry_run: false,
             },
         );
