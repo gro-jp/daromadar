@@ -1163,24 +1163,37 @@ fn pm_2_uses_a_wrong_token_and_then_a_forced_403() {
     }
 }
 
-#[test]
-fn pm_2_a_watch_that_was_cut_short_is_recorded_as_one() {
-    // It exits after its result, or closes its stdout and runs on.
-    for exit in [exit(0), exit(1), None] {
-        let env = Env::new("pm2-cut");
-        let child = || FakeChild {
-            stdout: vec![init_line("s", "/x", false), result_line_json("s")],
-            wait_for_stdin_before: Some(0),
-            exit,
-            ..FakeChild::default()
-        };
-        let mut spawner = FakeSpawner::new(vec![child(), child()]);
-        let server = FakeServer::new();
-        let run = run_one(&env, "PM-2", &mut spawner, &server, &BTreeMap::new()).unwrap();
-        for c in &run.captures {
-            assert_eq!(c.timings.watch_complete, Some(false), "{exit:?}");
-        }
+/// PM-2 with a CLI that exits after its result, or (`None`) closes its stdout and runs on.
+fn pm_2_watch_cut_short(exit: Option<ExitInfo>) {
+    let env = Env::new("pm2-cut");
+    let child = || FakeChild {
+        stdout: vec![init_line("s", "/x", false), result_line_json("s")],
+        wait_for_stdin_before: Some(0),
+        exit,
+        ..FakeChild::default()
+    };
+    let mut spawner = FakeSpawner::new(vec![child(), child()]);
+    let server = FakeServer::new();
+    let run = run_one(&env, "PM-2", &mut spawner, &server, &BTreeMap::new()).unwrap();
+    assert_eq!(run.captures.len(), 2);
+    for c in &run.captures {
+        assert_eq!(c.timings.watch_complete, Some(false), "{exit:?}");
     }
+}
+
+#[test]
+fn pm_2_a_watch_cut_short_by_a_clean_exit_is_recorded_as_one() {
+    pm_2_watch_cut_short(exit(0));
+}
+
+#[test]
+fn pm_2_a_watch_cut_short_by_a_failed_exit_is_recorded_as_one() {
+    pm_2_watch_cut_short(exit(1));
+}
+
+#[test]
+fn pm_2_a_watch_cut_short_by_a_closed_stdout_is_recorded_as_one() {
+    pm_2_watch_cut_short(None);
 }
 
 #[test]
@@ -1192,45 +1205,53 @@ fn a_turn_without_a_watch_records_none() {
     assert_eq!(run.captures[0].timings.watch_complete, None);
 }
 
+/// A `result` that comes before init ends the wait for it.
+fn result_before_init(success: bool, prompts: usize) {
+    let env = Env::new("early-result");
+    let early =
+        json!({"type": "result", "subtype": "success", "is_error": !success, "result": "x"});
+    let child = FakeChild {
+        // Were the wait not over, the stop before the next line would cost the whole init wait.
+        stdout: vec![
+            early.to_string(),
+            init_line("s", "/x", true),
+            result_line_json("s"),
+        ],
+        wait_for_stdin_before: Some(1),
+        after_stdin_close: vec![r#"{"type":"system","subtype":"late"}"#.to_owned()],
+        exit: exit(1),
+        ..FakeChild::default()
+    };
+    let mut spawner = FakeSpawner::new(vec![child]);
+    let server = FakeServer::new();
+    let run = run_one(&env, "PC-12", &mut spawner, &server, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        spawner.snapshot().stdin.len(),
+        prompts,
+        "success: {success}"
+    );
+    let c = &run.captures[0];
+    assert_eq!(c.timings.prompt_written_ms.is_some(), success);
+    let notes = fs::read_to_string(run.raw_dir.join("main/exit.toml")).unwrap();
+    assert!(
+        notes.contains("result came before system/init and before the prompt"),
+        "{notes}"
+    );
+    assert!(!notes.contains("no system/init within"), "{notes}");
+    assert_eq!(
+        notes.contains("no prompt written: the CLI had reported an error"),
+        !success
+    );
+}
+
 #[test]
-fn a_result_before_init_ends_the_wait_and_an_error_gets_no_prompt() {
-    for (success, prompts) in [(false, 0), (true, 1)] {
-        let env = Env::new("early-result");
-        let early =
-            json!({"type": "result", "subtype": "success", "is_error": !success, "result": "x"});
-        let child = FakeChild {
-            // Were the wait not over, the stop before the next line would cost the whole init wait.
-            stdout: vec![
-                early.to_string(),
-                init_line("s", "/x", true),
-                result_line_json("s"),
-            ],
-            wait_for_stdin_before: Some(1),
-            after_stdin_close: vec![r#"{"type":"system","subtype":"late"}"#.to_owned()],
-            exit: exit(1),
-            ..FakeChild::default()
-        };
-        let mut spawner = FakeSpawner::new(vec![child]);
-        let server = FakeServer::new();
-        let run = run_one(&env, "PC-12", &mut spawner, &server, &BTreeMap::new()).unwrap();
-        assert_eq!(
-            spawner.snapshot().stdin.len(),
-            prompts,
-            "success: {success}"
-        );
-        let c = &run.captures[0];
-        assert_eq!(c.timings.prompt_written_ms.is_some(), success);
-        let notes = fs::read_to_string(run.raw_dir.join("main/exit.toml")).unwrap();
-        assert!(
-            notes.contains("result came before system/init and before the prompt"),
-            "{notes}"
-        );
-        assert!(!notes.contains("no system/init within"), "{notes}");
-        assert_eq!(
-            notes.contains("no prompt written: the CLI had reported an error"),
-            !success
-        );
-    }
+fn an_error_result_before_init_ends_the_wait_and_gets_no_prompt() {
+    result_before_init(false, 0);
+}
+
+#[test]
+fn a_successful_result_before_init_ends_the_wait_and_gets_the_prompt() {
+    result_before_init(true, 1);
 }
 
 /// A server with a `probe_slow_effect` call that was answered, and `running` more that were not.
