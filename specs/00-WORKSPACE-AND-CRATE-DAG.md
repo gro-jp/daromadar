@@ -1354,7 +1354,7 @@ recorded here in the M0 review.
 | qdrant-client | 1.20 | Apache-2.0 | — | needs tonic ^0.14.6 and prost ^0.14.3, no protoc [research: deps Q1-other-majors]; **Probe:** default features / TLS roots |
 | chacha20poly1305 | 0.11 | Apache-2.0 OR MIT | 1.85 | aead ^0.6 [research: deps Q1-rustcrypto] |
 | argon2 | 0.6 | MIT OR Apache-2.0 | 1.85 | password-hash ^0.6 |
-| sha2 | 0.11 | MIT OR Apache-2.0 | 1.88 | 0.11.2 |
+| sha2 | 0.11 | MIT OR Apache-2.0 | 1.88 | 0.11.3 (0.11.2 was yanked on 2026-11-30) |
 | hkdf / hmac | 0.13 / 0.13 | MIT OR Apache-2.0 | 1.85 | digest ^0.11.2 |
 | rand (transitive only) | 0.10 (≥ 0.10.1) | MIT OR Apache-2.0 | 1.85 | RUSTSEC-2026-0097 fixed ≥ 0.10.1 / ≥ 0.8.6 |
 | getrandom | 0.4 | MIT OR Apache-2.0 | 1.85 | 0.4.3 |
