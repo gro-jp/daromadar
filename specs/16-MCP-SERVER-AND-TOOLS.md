@@ -13,7 +13,7 @@ everything on either side of the pipeline.
 
 | crate / module | contains | depends on (daromadar/engine crates) |
 |---|---|---|
-| `daromadar-types::dispatch` (module of `daromadar-types`; owned by this spec) | `ToolDispatcher` trait, `DispatchRequest`, `TurnBinding`, `CallOrigin`, `CancelSignal`/`CancelReason`, `ProgressHook`, `ToolResult`/`ToolContent`/`ImagePart`/`ResultStatus`/`TurnEffect`, `ToolDescriptor` (tool list as data), the per-turn token type `McpToken` + `TokenHash`, the lookup trait `TurnCredentials` and the revocation callback `AttemptRevocations` (§4, §7.1) | (`daromadar-types` itself; external: `sha2`, `base64`, `zeroize`, `tokio-util`) |
+| `daromadar-types::dispatch` (module of `daromadar-types`; owned by this spec) | `ToolDispatcher` trait, `DispatchRequest`, `TurnBinding`, `CallOrigin`, `CancelSignal`/`CancelReason`, `ProgressHook`, `ToolResult`/`ToolContent`/`ImagePart`/`ResultStatus`/`TurnEffect`, `ToolDescriptor` (tool list as data), the per-turn token type `McpToken` + `TokenHash`, the lookup trait `TurnCredentials`, the revocation callback `AttemptRevocations` (§4, §7.1) and the per-attempt admission gate `AttemptGate` (§7.1) | (`daromadar-types` itself; external: `sha2`, `base64`, `zeroize`, `tokio-util`) |
 | `daromadar-tools` | `ToolSpec` catalog (§5), args types and validation, crate-private `ToolHandler` impls (§9), `ToolRegistry` + `PermitMint` + `DispatchPermit` (§7.2), call digest (§7.5), result model `ToolOutput`/`StoredResult`, result shaper (untrusted wrapping, spill to artifacts, text mirror, final scrub, §6), fixed status texts and server instructions (§3.2, §6.6), service traits implemented elsewhere (`ScheduleService`, `InteractionService`, `ArtifactStore`) | `daromadar-types`, `daromadar-memory`, `daromadar-egress`, `daromadar-sandbox`, `tijori-core` |
 | `daromadar-mcp` | HTTP perimeter (§2.3), `McpServer` SDK seam with its one production implementation `RmcpServer` (§2.4), era handling (§3), `AuthCache` and `McpAttemptWatch` (§4), in-flight call registry and cancellation (§8), boot self-test | `daromadar-types` only; external: `rmcp` (pinned), `axum`, `tower`, `tokio`, `tokio-util`, `subtle`, `sha2`, `base64` |
 
@@ -80,7 +80,7 @@ answers.
 | 2 | Method is `POST` | `405`, header `Allow: POST`, empty body (GET and DELETE are explicitly allowed to return 405 [research: mcp Q1h]) |
 | 3 | `Host` header equals `127.0.0.1:<port>` or `localhost:<port>` (ASCII case-insensitive, exact port) | `403`, body = JSON-RPC error without `id`, code `-32600`, message `"forbidden host"` |
 | 4 | `Origin` header absent, **or** present and byte-equal to an entry of `mcp.allowed_origins` (default empty) | `403`, JSON-RPC error without `id`, message `"forbidden origin"` [research: mcp Q1i] |
-| 5 | `Authorization: Bearer <token>` (scheme case-insensitive, exactly one space) verifies through `AuthCache` / `TurnCredentials` (§4.2) | `401`, header `WWW-Authenticate: Bearer error="invalid_token"` (no `resource_metadata` parameter), empty body. Missing, malformed, unknown, expired and ended-attempt tokens all get the same response [research: mcp Q2a]. A `CredentialLookupError` (store unreachable) → `503`, empty body, counted as `rejected{reason=auth_store}` |
+| 5 | `Authorization: Bearer <token>` (scheme case-insensitive, exactly one space) verifies through `AuthCache` / `TurnCredentials` (§4.2) | `401`, header `WWW-Authenticate: Bearer error="invalid_token"` (no `resource_metadata` parameter), empty body. Missing, malformed, unknown, expired, ended-attempt and closed-gate (§4.3) tokens all get the same response [research: mcp Q2a]. A `CredentialLookupError` (store unreachable) → `503`, empty body, counted as `rejected{reason=auth_store}` |
 | 6 | `Content-Type` media type is `application/json` | `415`, empty body |
 | 7 | Body length ≤ `mcp.max_request_size` (default `"4MiB"`), read with a hard limit | `413`, empty body |
 | 8 | Body is one JSON value. A JSON array (batch) is rejected | `400`, JSON-RPC error without `id`, code `-32600`, message `"batching is not supported"` [research: mcp Q1j] |
@@ -131,7 +131,7 @@ pub struct McpToolCall {
     pub name: String,
     pub arguments: serde_json::Map<String, serde_json::Value>, // absent params → empty map
     pub progress_token: Option<serde_json::Value>,             // params._meta.progressToken, verbatim
-    pub vendor_call_id: Option<String>,                        // §7.4; None unless a probe fixed the key
+    pub request_meta: serde_json::Map<String, serde_json::Value>, // params._meta verbatim (absent → empty); §7.4 step 5
     pub progress: Arc<dyn daromadar_types::dispatch::ProgressHook>, // no-op when there is no progressToken
     pub cancel: daromadar_types::dispatch::CancelSignal,
 }
@@ -139,6 +139,7 @@ pub struct McpToolCall {
 pub enum McpCallOutcome {
     Result(daromadar_types::dispatch::ToolResult),  // encoded per era (§6.1)
     UnknownTool,                                    // JSON-RPC error -32602 [research: mcp Q1f]
+    InvalidCallId,                                  // JSON-RPC error -32602 "missing or malformed call id" (§7.4 step 5)
 }
 
 /// The SDK seam. One production impl: `RmcpServer`. Swapping the SDK means writing another impl of this trait;
@@ -200,6 +201,17 @@ A request is **Modern** if its `MCP-Protocol-Version` header is `2026-07-28`, or
 The era is recorded in `RequestMeta.era` and decides cancellation semantics (§8). **Probe (PR-16-01..03):** the exact
 `_meta` key names (protocol version and client capabilities) that each client sends.
 
+Measured with Claude 2.1.332 (step P, 2026-11-30, one HTTP MCP server, protocol 2026-07-28; spec 11 decision 55 lists F1
+to F7 and how often each was seen). What they mean for this server:
+- F1: `server/discover` and `tools/list` came before `system/init` in the sessions with the MCP server. Both requests are
+  therefore served while the attempt's `AttemptGate` (§7.1) is `Waiting`; only `tools/call` waits for it. Where a session
+  had a `tools/call`, it came after `system/init`, but stdout and HTTP are two channels, so this order is not relied on.
+- F2: every `tools/call` carried `params._meta["claudecode/toolUseId"]`, equal to the id of the `tool_use` block in
+  the stream. It is the dedupe key of §7.4 step 5.
+- F3: the same call can arrive twice with the same `toolUseId` and a new JSON-RPC id. After SIGTERM the client sent a
+  new `server/discover` and then the call again (one run).
+- F5: the client sent no `notifications/cancelled` after SIGINT or SIGTERM (§8.1; one run each).
+
 ### 3.2 Legacy era (initialize-based; 2025-06-18 and 2025-11-25)
 
 | request | behaviour |
@@ -247,6 +259,7 @@ port and ends every open attempt, and with it every token (§4.3), so clients re
 | condition | HTTP | JSON-RPC |
 |---|---|---|
 | unknown tool name | 200 (legacy) / 200 (modern) | `-32602` `"unknown tool: <name>"` |
+| Claude `tools/call` without a well-formed `claudecode/toolUseId` (§7.4 step 5) | 200 (legacy) / 200 (modern) | `-32602` `"missing or malformed call id"` |
 | argument validation failure | 200 | none: a tool result with `isError: true` (`INVALID_ARGUMENTS`, §6.6) [research: mcp Q1f] |
 | tool failure of any kind | 200 | none: a tool result with `isError: true` |
 | header mismatch (modern) | 400 | `-32020` |
@@ -260,7 +273,8 @@ port and ends every open attempt, and with it every token (§4.3), so clients re
 
 - Every tool has a `Latency` (§5.2). `Fast` tools answer with one `application/json` body. A fast call that waits on
   an inline approval (≤ `approval.inline_wait`, default 20 s, brief §1) still answers in JSON. 20 s is below every
-  client's default first-byte or per-call timeout (60 s Claude HTTP, 60 s Codex, 180 s agy [research: mcp Q3f]).
+  client's default first-byte or per-call timeout (60 s Claude HTTP, 60 s Codex, 180 s agy [research: mcp Q3f]). A call
+  held at the init gate (§7.1 rule 6, at most `mcp.init_gate_wait`) adds at most 10 s to that.
 - `Slow` tools (`http_request`, `browser_*`, `workspace_exec`) answer with `text/event-stream`. The handler makes
   rmcp start the stream at once. When the request carried `_meta.progressToken`, the first `notifications/progress`
   (`progress: 0`, `message: "started"`) is sent immediately. **Probe (PR-16-06b):** the rmcp mechanism to force SSE
@@ -329,12 +343,17 @@ pub trait TurnCredentials: Send + Sync + 'static {
     /// (resolution A2), the token is unrevoked and unexpired by the store clock. `now_ms` is the caller's clock, used
     /// by any in-memory cache the implementation keeps (`now_ms < expires_at_ms`). A store failure is
     /// `Err(CredentialLookupError)`, never `Ok(None)`.
+    /// An AttemptRegistry entry whose AttemptGate (§7.1) is Closed answers `Ok(None)` (401) and never falls through to
+    /// the store: the entry stays, marked closed, until the durable revocation committed and execute_turn
+    /// returned (§4.3). An expired entry of a live attempt has its gate closed before `Ok(None)`.
     async fn lookup(&self, h: &TokenHash, now_ms: i64) -> Result<Option<AuthenticatedTurn>, CredentialLookupError>;
 }
 
-/// Implemented by daromadar_mcp::McpAttemptWatch (the daemon hands it to the runtime). The runtime calls it AFTER
-/// the commit of: `TurnStore::end_turn` and `TurnStore::abandon_turn` (recovery, once per open attempt)
-/// → `attempt_ended(turn_id)`; `RunStore::request_cancel` → `run_ended(run_id)` (spec 12 §6.1, spec 13).
+/// Implemented by daromadar_mcp::McpAttemptWatch (the daemon hands it to the runtime). The runtime calls
+/// `attempt_ended(turn_id)` when the attempt's AttemptGate closes (§7.1), before any commit, and again AFTER the commit
+/// of `TurnStore::end_turn`, `TurnStore::abandon_turn` (recovery, once per open attempt) and
+/// `TurnStore::revoke_turn_token`. It calls `run_ended(run_id)` AFTER the commit of `RunStore::request_cancel` (spec 12
+/// §6.1, spec 13).
 /// Idempotent, non-blocking.
 pub trait AttemptRevocations: Send + Sync + 'static {
     fn attempt_ended(&self, turn_id: TurnId);
@@ -354,17 +373,18 @@ pub enum AuthError { Invalid, Store }
 ```
 
 `verify` steps: (1) `hash_presented`: reject unless the value is 48 bytes, starts with `dmcp_` and base64url-decodes
-to 32 bytes; `h = SHA-256(bytes)`. (2) Look `h` up in the cache; on a miss, or an entry older than `max_age_ms`, call
-`TurnCredentials::lookup(h, now)` and cache a positive answer (negative answers are not cached). (3) Compare the
-returned `token_hash` with `h` using `subtle::ConstantTimeEq`. (4) Require `clock.now_ms() < expires_at_ms`. Every
-failure maps to `AuthError::Invalid`, and the perimeter returns the same 401 for all of them; `Store` → 503. The
+to 32 bytes; `h = SHA-256(bytes)`. (2) Look `h` up in the cache; on a miss, or an entry that is older than `max_age_ms`
+or expired, call `TurnCredentials::lookup(h, now)` and cache a positive answer (negative answers are not cached). (3)
+Compare the returned `token_hash` with `h` using `subtle::ConstantTimeEq`. (4) Require `clock.now_ms() < expires_at_ms`.
+Every failure maps to `AuthError::Invalid`, and the perimeter returns the same 401 for all of them; `Store` → 503. The
 lookup is keyed by a SHA-256 digest, so timing differences reveal nothing about the token itself. The explicit
 constant-time compare is kept so that the code does what the rule says.
 
 The cache is an optimisation, never the source of truth: the durable hash on `daromadar.turns` is (specs 12, 13).
 Entries are removed by `McpAttemptWatch` when the runtime reports the attempt or run ended, and they age out after
 `mcp.auth_cache_ttl` even without that callback. The dispatcher re-checks that the binding's attempt is still the
-run's live attempt on every call (§7.1), so a stale cache entry can never execute a call for an ended attempt.
+run's live attempt, and that its gate is not closed, on every call (§7.1), so a stale cache entry can never execute a
+call for an ended attempt.
 
 ### 4.3 Token lifecycle
 
@@ -375,15 +395,23 @@ token unrevoked and unexpired; "Ended" = `turns.state IN ('finished','abandoned'
 `mark_turn_running` or the init gate, so neither of those is a validity condition (resolution A2; the token exists
 only after `begin_turn`, so accepting `starting` widens nothing).
 
-| state \ event | `TurnStore::begin_turn` (runtime mints) | `verify` ok | attempt ends (`TurnStore::end_turn`) | run cancelled (`RunStore::request_cancel`) | `now ≥ expires_at` | daemon restart |
-|---|---|---|---|---|---|---|
-| (none) | → Active (hash + expiry on the row) | — | — | — | — | — |
-| Active | n/a (one mint per row) | Active (request served) | → Ended; after the commit the runtime calls `AttemptRevocations::attempt_ended(turn_id)` → cache entry removed, in-flight calls of this attempt get `TokenRevoked` (§8) | → Ended; after the commit the runtime calls `AttemptRevocations::run_ended(run_id)` → every cache entry and in-flight call of the run revoked | → Expired (401 on the next verify); in-flight calls continue to their own deadline | the reconciler calls `TurnStore::abandon_turn` for every open attempt before the MCP listener starts → Ended |
-| Ended / Expired | — | 401 | no-op | no-op | — | stays 401 |
+| state \ event | `TurnStore::begin_turn` (runtime mints) | `verify` ok | `AttemptGate` closes (a stop begins, §7.1) | attempt ends (`TurnStore::end_turn`) | run cancelled (`RunStore::request_cancel`) | `now ≥ expires_at` | daemon restart |
+|---|---|---|---|---|---|---|---|
+| (none) | → Active (hash + expiry on the row) | — | — | — | — | — | — |
+| Active | n/a (one mint per row) | Active (request served) | → Closed (in memory; the row is still open); the runtime calls `attempt_ended(turn_id)` at once | → Ended; after the commit the runtime calls `AttemptRevocations::attempt_ended(turn_id)` → cache entry removed, in-flight calls of this attempt get `TokenRevoked` (§8) | → Ended; after the commit the runtime calls `AttemptRevocations::run_ended(run_id)` → every cache entry and in-flight call of the run revoked | the next verify asks `lookup`, which closes the gate of the live attempt before it answers → Closed, then Expired (401). The client never sees a 401 under an open gate | the reconciler calls `TurnStore::abandon_turn` for every open attempt before the MCP listener starts → Ended |
+| Closed | — | 401, whatever the row says and also while the store is unreachable | no-op | → Ended; the runtime drops the `AttemptRegistry` entry only when this commit (or `revoke_turn_token`'s) succeeded and `execute_turn` returned | → Ended | stays 401 | as Active |
+| Ended / Expired | — | 401 | no-op | no-op | no-op | — | stays 401 |
 
-The `attempt_ended` / `run_ended` calls are hints that make revocation immediate inside this process. They are not
-the mechanism: a missed call leaves a positive cache entry for at most `mcp.auth_cache_ttl`, and the dispatcher's
-live-attempt re-check (§7.1) refuses every call of an ended attempt in the meantime.
+Closed is the in-memory half of a revocation. The gate closes before the first stop signal, and no database write
+stands in front of a signal. The runtime commits the durable revocation (`end_turn`, `abandon_turn` or
+`revoke_turn_token`) right after the signal and retries it until it commits. Until then, and until `execute_turn`
+returned (spec 12 §6.1), the closed `AttemptRegistry` entry stays, so `TurnCredentials::lookup` cannot find the still
+unrevoked row and re-admit the client during a database outage. After a crash the restart rule below applies.
+
+The `attempt_ended` / `run_ended` calls are hints that make revocation immediate inside this process. They are not the
+mechanism: the gate and the durable row are. A missed call leaves a positive cache entry for at most
+`mcp.auth_cache_ttl`, and the dispatcher's live-attempt and gate checks (§7.1) refuse every call of an ended or closed
+attempt in the meantime.
 
 Restart rule (crash matrix C17, spec 12): the hash survives a restart, so the daemon starts the MCP listener only
 after the startup reconciler (spec 12 §10.3) has ended every attempt left open by the previous process
@@ -391,8 +419,8 @@ after the startup reconciler (spec 12 §10.3) has ended every attempt left open 
 provider child then holds a token whose turn row is ended and gets 401. The new ephemeral port is a second barrier,
 not the mechanism.
 
-A turn that is `paused_for_approval` keeps its token Active until the attempt ends. More calls from the client get
-PAUSED (§6.6), not 401, so the model gets a clear instruction to stop.
+A turn that is `paused_for_approval` keeps its token Active until its gate closes or the attempt ends. More calls from
+the client get PAUSED (§6.6), not 401, so the model gets a clear instruction to stop.
 
 ### 4.4 How the token reaches each client
 
@@ -544,8 +572,11 @@ Annotations are written explicitly for every tool [research: mcp Q5a; codex Q4d]
 destructiveHint / idempotentHint / openWorldHint (T/F). They are chosen per tool, not derived from the class, for two
 reasons. Claude runs `readOnlyHint` tools in parallel with each other, so tools that change browser state are not
 marked read-only. Claude may repeat an `idempotentHint` call on a new connection, so tools that are not safe to
-repeat are marked F [research: mcp Q5a]. Taint is what the result adds to the run's `TaintSet`; the column copies
-spec 07 §10.1, which owns the rule. "Untrusted fields" are wrapped per §6.3.
+repeat are marked F [research: mcp Q5a]. `browser_navigate` is F for that reason: a second navigation loads the URL
+again (a one-time link is then used up) and discards what was typed into the page. Annotations are hints to the
+client; the repeat protection itself is the ledger dedupe (§7.4 step 5). `ask_user` is class Read but writes a question,
+so it takes the `executing` marker (spec 12 §8.1). Taint is what the result adds to the run's
+`TaintSet`; the column copies spec 07 §10.1, which owns the rule. "Untrusted fields" are wrapped per §6.3.
 
 | # | tool | class | Cedar action | resource binding (§7.3, §7.5) | RO D I OW | latency | taint added | untrusted fields | spill fields |
 |---|---|---|---|---|---|---|---|---|---|
@@ -555,7 +586,7 @@ spec 07 §10.1, which owns the rule. "Untrusted fields" are wrapped per §6.3.
 | 4 | `memory_timeline` | Read | `memory_read` | `Memory{workspace}` | T F T F | Fast | `UNTRUSTED_MEMORY` iff a `Quarantined` entry is returned | `entries[].object` where `trust = untrusted` | — |
 | 5 | `vault_list_handles` | Read | `vault_list` | `VaultNamespace{ns or *}` | T F T F | Fast | — | — | — |
 | 6 | `http_request` | Read (GET/HEAD) / Effect | `http_get` / `http_mutate` | `Http{method, origin, path, vault_handle?}` | F T F T | Slow | `HTTP \| WEB` | `body`, `headers` values | `body` |
-| 7 | `browser_navigate` | Read | `browser_read` | `Browser{target origin}` | F F T T | Slow | `BROWSER \| WEB` | `title`, `snapshot` | `snapshot` |
+| 7 | `browser_navigate` | Read | `browser_read` | `Browser{target origin}` | F F F T | Slow | `BROWSER \| WEB` | `title`, `snapshot` | `snapshot` |
 | 8 | `browser_snapshot` | Read | `browser_read` | `Browser{top origin}` | T F T T | Slow | `BROWSER \| WEB` | `title`, `snapshot` | `snapshot` |
 | 9 | `browser_click` | Effect | `browser_interact` | `Browser{top origin, frame origin of ref, tab index, document id}` | F T F T | Slow | `BROWSER \| WEB` | `title`, `snapshot` | `snapshot` |
 | 10 | `browser_type` | Effect | `browser_interact` | same as 9 | F T F T | Slow | `BROWSER \| WEB` | `title`, `snapshot` | `snapshot` |
@@ -610,6 +641,8 @@ same change, and adds a line to this schema changelog:
 - 2026-11-29 (round 2): `memory_recall` gains `ids` and drops `"required":["query"]` (exactly one of `query`/`ids`,
   handler-checked); the `subject` fields of `memory_recall`, `memory_remember` and `memory_timeline` describe the
   entity-id form; `schedule_create.end_at` gains its description (cron only).
+- 2026-12-01 (step P): `browser_navigate` `idempotentHint` becomes `false`. `tools_list.json` and the `catalog_digest`
+  golden change with it.
 
 ### 5.4 Tool definitions
 
@@ -1084,6 +1117,7 @@ pub struct StoredResult {
     pub image_artifacts: Vec<ArtifactId>,                        // images are re-read from artifacts, never stored inline
     pub taint_added: TaintSet, pub turn_effect: Option<TurnEffect>,
 }
+pub fn question_sent(id: NotificationId) -> StoredResult;        // QUESTION_SENT of ask_user, taint 0 (§9.7)
 pub struct UntrustedSpan { pub pointer: String /* RFC 6901, e.g. "/body", "/items/3/text" */, pub source: UntrustedSource }
 pub enum UntrustedSource { Http, Browser, Memory, Workspace, Artifact, Summary }   // Summary: spec 12 §11 only
 
@@ -1220,9 +1254,10 @@ The call {tool} (call_id {call_id}) was not run. {reason}
 Owner feedback: {feedback}
 Do not retry the same call. Change your approach, or use ask_user if you need the owner's decision.
 ```
-The `Owner feedback:` line appears only when the owner gave feedback. `reason_code` and `{reason}` by source. For a
-spec 07 `DenyReason` the code and sentence are spec 07 §13.6's (copied here; spec 07 wins if they differ); the other
-rows are this spec's:
+The `Owner feedback:` line appears only when the owner gave feedback. The dispatcher stores the `reason_code` of the
+answer in `tool_calls.deny_reason`, so that a duplicate gets the same one (§6.8). `reason_code` and `{reason}` by
+source. For a spec 07 `DenyReason` the code and sentence are spec 07 §13.6's (copied here; spec 07 wins if they differ);
+the other rows are this spec's:
 
 | source | `reason_code` | `{reason}` |
 |---|---|---|
@@ -1240,6 +1275,8 @@ rows are this spec's:
 | `browser_type` text contains an active secret (`ToolErrorKind::SecretInText`, §5.4.10) | `guardrail` | `It is blocked by the guardrail secret_in_text.` |
 | egress client refused the address, port or connection (`ToolErrorKind::EgressRefused`, §9.3) | `guardrail` | `It is blocked by the guardrail egress.` |
 | owner decision `Deny{feedback}` | `owner` | `The owner denied it.` |
+| duplicate of a call in state `expired` (§6.8) | `expired` | `The approval expired before the owner decided.` |
+| duplicate of a call in state `cancelled` (§6.8) | `cancelled` | `The call was cancelled with its run.` |
 
 An inline re-check that returns `Blocked{reason}` (spec 07 §13.4) uses the row of that `DenyReason`. While the
 inline row is still `requested`, the ledger state is `denied` with `deny_source = policy_recheck` (resolution A17),
@@ -1256,7 +1293,8 @@ Do not repeat it. First check the current state (for example with browser_snapsh
 ```
 `{cause}` examples: `the browser connection was lost after the action was sent`, `the HTTP connection closed after the
 request was sent`, `the workspace container stopped while the command ran`, `it was still running when the response
-deadline passed; its final result will be reported at the start of your next turn`.
+deadline passed; its final result will be reported at the start of your next turn`, `no running operation of this daemon
+owns it`.
 
 `TIMED_OUT` (Read class only): `isError: true`.
 ```
@@ -1309,6 +1347,18 @@ returned when a handler's own re-verification at the start of `execute` finds a 
 re-inspection, §9.4); the ledger state is then `failed` (`fail_kind = handler`). `internal` messages are fixed (`an
 internal error occurred; it has been logged`) and never carry Rust error text.
 
+An ERROR for a call that has no ledger row of its own (gate, live-attempt, bind and rate-limit errors, and a duplicate
+mismatch) has no `call_id`: the field and the text ` (call_id {call_id})` are left out. Fixed messages:
+
+| condition | `kind` | `{message}` | retryable |
+|---|---|---|---|
+| gate closed, attempt no longer live (§7.1) or run cancelled, also found by `insert_call` | `unavailable` | `this turn has ended` | false |
+| gate still `Waiting` after `mcp.init_gate_wait` (§7.1) | `unavailable` | `the session was not ready in time; this call was not run` | false |
+| concurrency cap (§7.4 dispatcher step 2c), for a call without a row and without an earlier delivery, and for every later delivery of that id | `rate_limited` | `too many calls are running; this call was not run` | true |
+| the same with 256 remembered rejections; from then on every delivery of the attempt without a row or an active owner | `unavailable` | `too many calls are running; this call was not run` | false |
+| more than 8 duplicate deliveries at once (§6.8) | `unavailable` | `this call was already received; do not repeat it` | false |
+| known vendor call id with another tool or other arguments (§6.8) | `conflict` | `this call id was already used for a different call` | false |
+
 ### 6.7 `isError` and the consecutive-error budget
 
 Spec 07 owns the budget. The dispatcher (spec 12) reports every result to `BudgetStore::record_tool_outcome` with the
@@ -1329,6 +1379,40 @@ Spec 07 owns the budget. The dispatcher (spec 12) reports every result to `Budge
 | `error` (every kind) | true | `ToolError` |
 | `invalid_arguments` | true | `ToolError` (no ledger row, but a model that loops on bad arguments must trip the breaker) |
 
+Two answers are never reported to `record_tool_outcome`: an answer to a matching duplicate (§6.8; the first delivery
+already counted) and a gate refusal (§7.1; not the model's mistake). The reason codes `expired` and `cancelled` occur
+only in duplicate answers, so they have no class.
+
+### 6.8 Answers to duplicate calls
+
+A call whose `(turn_id, vendor_call_id)` already has a ledger row, or an earlier delivery that is still being worked on,
+is a duplicate (§7.4). Spec 12 §6.2 owns the lookup, the order of reads, the limits, the comparison and this table (if
+they differ, spec 12 wins); spec 13 owns the unique index. A duplicate does not count against
+`mcp.max_concurrent_calls_per_turn`; at most 8 of them per attempt are answered at once, and more get `ERROR
+unavailable`, not retryable. Its answer is `rate_limited` only
+when the first delivery was refused so (that rejection is remembered for the id and replayed, §7.4 step 2c): a retry
+carries a new id, and otherwise the first delivery may have run. It **matches** when the tool and the normalised
+arguments equal the ones the row stores. Redacted arguments, or arguments in which the scrubber finds a match, cannot be
+compared and never match. The comparison comes first whenever a row is read, before any join. No match → `ERROR
+conflict` at once: nothing of the row is disclosed and the row is not changed. A match never allocates a `call_seq`,
+opens an approval, consumes a grant, evaluates policy, runs a handler, writes a pause or counts an outcome. Its answer
+depends on the row:
+
+| row state | answer |
+|---|---|
+| `requested`, `allowed`, `executing` (an inline Ask whose approval row was just approved is still `requested`) | **join**: take the owner's handle, read the row, wait until the row reaches a terminal state or `pending_approval` in this process, then answer by that state. The wait is bounded by the duplicate's own deadline and cancel. No operation of this process owns the row, also after the second read (spec 12 §6.2): `executing` Effect → INDETERMINATE; everything else → `ERROR unavailable`, not retryable. The join's own deadline passes: `executing`, whatever the class → INDETERMINATE (cause "it was still running…"); `requested`, `allowed` → `ERROR unavailable`, not retryable |
+| `pending_approval` | PENDING_APPROVAL with the existing `call_id` and `approval_id` |
+| `done`, or `failed` with a stored result | the stored result, rendered again with `ToolRegistry::render_stored` (fresh nonce, current redactions, no images: the text names the image artifacts) |
+| `failed` without a stored result | by `fail_kind`: `vault_sealed` → VAULT_SEALED; `binding_changed` → `ERROR binding_changed`; `timeout` → TIMED_OUT with the seconds of `execution_ms` (NULL → `ERROR unavailable`, not retryable); `client_cancelled`, `interrupted_idempotent` → `ERROR unavailable`, retryable while the attempt is not paused; `interrupted`, `reeval_blocked`, `handler` → `ERROR unavailable`, not retryable |
+| `denied` | by `deny_source`: `turn_paused` → PAUSED with the attempt's pause reason; `policy`, `policy_recheck`, `skill_scope`, `audit_integrity`, `approval` → DENIED with `deny_reason` as `reason_code` (NULL: `approval` → `owner`, `skill_scope` and `audit_integrity` → the same word, `policy_recheck` → `policy_error`), `reason_text` or §6.6's sentence, and the scrubbed `approvals.feedback`; `attempt_abandoned`, `run_cancelled` → `ERROR unavailable`, not retryable |
+| `rejected` | DENIED `owner`, with the scrubbed `approvals.feedback` of the row's `approval_id` |
+| `expired` / `cancelled` | DENIED `expired` / DENIED `cancelled` |
+| `approved` | `ERROR unavailable`, not retryable: no status text says that a call is approved and will run after the turn. The receipt reports it |
+| `indeterminate` | INDETERMINATE with the original `call_id` |
+
+These are answers to the client, not ledger moves. The duplicate's connection is its own: its disconnect or cancel ends
+only the join, never the original call (§8.1).
+
 ## 7. Mapping MCP requests to the dispatcher
 
 ### 7.1 Dispatch-facing trait (`daromadar-types::dispatch`, implemented by spec 12)
@@ -1346,7 +1430,7 @@ pub struct DispatchRequest {
     pub binding: TurnBinding,                       // from the token (MCP, §4.2) or from the API provider loop
     pub tool: String,                               // tool name as the client sent it
     pub arguments: serde_json::Map<String, serde_json::Value>,
-    pub vendor_call_id: Option<String>,             // dedupe key with the turn attempt (brief §6.1 step 3)
+    pub vendor_call_id: Option<String>,             // dedupe key with the turn attempt (brief §6.1 step 3); §7.4 step 5
     pub origin: CallOrigin,
     pub progress: Option<Arc<dyn ProgressHook>>,    // handlers may report progress text
     pub cancel: CancelSignal,                       // §8
@@ -1369,12 +1453,58 @@ pub trait ProgressHook: Send + Sync {
     /// No-op when the request carried no progressToken. Never blocks the caller.
     async fn progress(&self, elapsed_ms: u64, message: &str);
 }
+
+/// Defined in spec 00 §15.2 and quoted here. One per turn attempt. Clones share the state.
+/// Waiting → Open → Closed, or Waiting → Closed.
+#[derive(Clone)]
+pub struct AttemptGate { /* two tokio_util::sync::CancellationTokens: opened, closed */ }
+pub enum GateState { Waiting, Open, Closed }
+pub struct GateClosed;
+impl AttemptGate {
+    pub fn waiting() -> Self;                       // providers that report a tool inventory at init: claude, agy
+    pub fn already_open() -> Self;                  // codex and api:*
+    pub fn open(&self);                             // synchronous; does nothing after close()
+    pub fn close(&self);                            // synchronous, idempotent, final
+    pub fn state(&self) -> GateState;               // Closed wins over Open
+    /// Returns at once when Open or Closed. The caller bounds the wait with its Clock / timeout.
+    pub async fn wait_open(&self) -> Result<(), GateClosed>;
+    /// Returns once Closed. The runtime uses it to call `AttemptRevocations::attempt_ended` at close.
+    pub async fn wait_closed(&self);
+}
 ```
 
 Brief §6.1 step 1 (authentication) happens in the perimeter for MCP calls (§2.3, §4.2). API providers (spec 05) call
 `dispatch` directly with the binding of their in-process turn (`ToolExposure::InProcess` carries the
 `Arc<dyn ToolDispatcher>`). In both cases the dispatcher first re-checks that `binding`'s turn attempt is still the
 run's live attempt (spec 12). A stale binding gets `ERROR unavailable` ("this turn has ended").
+
+`AttemptGate` rules. The runtime makes the gate, passes one clone to the harness in `TurnRequest` (spec 05) and keeps
+one in the `AttemptRegistry` entry (spec 12 §6.1):
+1. Only the harness opens it, synchronously in its stdout reader, when the init gate passed (spec 05 §5.5, §7.5).
+2. The harness closes it synchronously before the first signal of any stop; spec 05 §4.6a holds the one list of stops.
+   The runtime also closes it at run cancel, lease loss, shutdown and token expiry (§4.3, spec 12 §4.3). At daemon
+   shutdown the server stops answering only after the gates of all attempts were closed (spec 09 §10). No database write
+   stands in front of a signal.
+3. The dispatcher enters the call in its join registry and then checks the gate (spec 12 §6.2 step 1), again right
+   before `insert_call` (closed → `ERROR unavailable`, no row), before each admitting CAS (`Requested→Allowed`,
+   `Allowed→Executing`, and the inline approved path), and once more right before `ToolRegistry::execute`. Closed →
+   `ERROR unavailable`, no permit minted. A row that is still `requested` ends `denied(attempt_abandoned)`, the existing
+   ended-attempt edge. A row that is already `allowed` ends `failed(interrupted)`. A row that is already `executing`
+   while its handler was never started also ends `failed(interrupted)`: a proven non-start, never `indeterminate`. The
+   last check is the linearization point. A call that passed it counts as started before the stop. No lock is held
+   across SQL. Every row that this rule ends owes a receipt (spec 12 §11.5).
+4. After close the token is dead (§4.3 "Closed").
+5. A handler that has already started follows §8.2 unchanged. An answer that can no longer be delivered owes a receipt
+   (spec 12 §11.5).
+6. While the gate is `Waiting`, `initialize`, `server/discover`, `ping` and `tools/list` are served (§3.1 F1). A
+   `tools/call` waits inside `dispatch`, before parse, bind and any ledger write, until the gate opens, for at most
+   `mcp.init_gate_wait` (default `"5s"`, §10). Closed, the timeout or a cancel ends the wait with `ERROR unavailable`
+   and no ledger row. The call is held and not refused because stdout and HTTP are two channels: an early arrival
+   proves nothing. The wait counts against `mcp.max_concurrent_calls_per_turn` (a held duplicate: against the 8 places
+   of §6.8) and `max_call`.
+7. The gate complements the run-lock fence in the admitting CAS (spec 12 §6.2 step 8). It never replaces it.
+
+Work that runs after the turn (`exec:{id}`) has no gate: its admission is the fence of spec 12 §7.5.
 
 ### 7.2 `ToolRegistry` and `DispatchPermit` (the dispatcher is the only path to handlers)
 
@@ -1426,7 +1556,8 @@ pub struct Finished { pub stored: StoredResult, pub images: Vec<ImagePart> }
   root obtains the `PermitMint`.
 - The runtime mints a permit only after the ledger row is `allowed` (for `Effect` and `IdempotentWrite`: after the
   `allowed → executing` commit), or, for an approved intent, after its `approved → executing` commit (spec 12, spec 14
-  INV-05).
+  INV-05). For an in-turn call it checks the `AttemptGate` once more right before it mints the permit and calls `execute`
+  (§7.1 rule 3); if the gate is closed, no permit is minted.
 - `PermitMismatch` is rendered as `ERROR internal`, recorded as `failed`, and audited with spec 08's
   `tool_call.failed { error_class: handler, tool_error: permit_mismatch }` (no event type of its own).
 - Tests: SEC-DSP-01 (`sec_dsp_01_permit_not_constructible`, a compile_fail doctest in `#[cfg(doctest)] pub mod
@@ -1528,26 +1659,52 @@ pub enum OutNode { Null, Bool(bool), Int(i64), Float(f64), Str(String), Untruste
    `run_id` for `McpAttemptWatch`. A duplicate in-flight key → JSON-RPC error −32600 `"duplicate request id"`.
 3. If the descriptor's `latency` is `ToolLatency::Slow`, switch the response to SSE (§3.5) and start the progress
    ticker when a progressToken is present.
-4. If more than `mcp.max_concurrent_calls_per_turn` (default 8) calls are in flight on this token → `ERROR
-   rate_limited` (retryable) without dispatching.
-5. `vendor_call_id` (resolution B14): no MCP client is assumed to send a per-call id. v1 sets it only from a `_meta`
+4. No concurrency check happens here: the cap is the dispatcher's (step 2c below), because only the dispatcher can tell a
+   redelivery from a new call.
+5. `vendor_call_id` (resolution B14, as settled by step P): v1 sets it only from a `_meta`
    key that a probe fixture shows the client sends per tool call (**Probe:** PR-16-01..03); otherwise `None`, and the
-   brief §6.1 dedupe does not apply to that client. JSON-RPC ids are never used as vendor call ids, because they are
-   not stable across reconnects. API providers (spec 05) always pass the vendor's tool-use id, so the dedupe by
-   `(turn_attempt, vendor_call_id)` applies to them.
+   brief §6.1 dedupe does not apply to that client. The key is chosen by `auth.binding.provider`, never by anything
+   the client declares (headers, `clientInfo`, era), so a client cannot opt out:
+
+   | `binding.provider` | key | rule |
+   |---|---|---|
+   | `claude` | `params._meta["claudecode/toolUseId"]` (F2) | required: a string of 1..=128 bytes, only `[A-Za-z0-9_-]`, compared case-sensitively, never truncated or otherwise changed. Missing or malformed → `InvalidCallId` (−32602): no dispatch, no ledger row, and a warning with a reason code only (`missing`, `not_a_string`, `length`, `charset`) |
+   | `codex`, `agy` | none | `None` until PX-10 (Codex) and PA-10 (agy) show a key |
+
+   This step runs right after step 1, so a rejected call registers nothing and starts no stream. JSON-RPC ids are
+   never used as vendor call ids, because they are not stable across redeliveries (F3: the repeat had a new one). API
+   providers (spec 05) always pass the vendor's tool-use id, so the dedupe by `(turn_attempt, vendor_call_id)` applies
+   to them too.
 6. `dispatcher.dispatch(DispatchRequest{…})` under `tokio::time::timeout(max_call)` (§4.5).
 7. Deregister the in-flight entry, encode per era (§6.1), and return.
 
 The dispatcher (spec 12 implements; this order is required here):
-1. Live-attempt re-check (§7.1).
+1. Enter the join registry, then the `AttemptGate` (Closed → `ERROR unavailable`; `Waiting` → hold, §7.1 rule 6), then
+   the live-attempt re-check.
 2. `registry.parse` → `UnknownTool` (API path only; MCP already answered −32602) → `ERROR not_found`; `Invalid` →
-   INVALID_ARGUMENTS. No ledger row.
+   INVALID_ARGUMENTS. No ledger row, and no call id is reserved.
+2b. With a `vendor_call_id`: look up `(turn_id, vendor_call_id)`. An earlier delivery, a remembered rejection (2c) or a
+   row → answer by §6.8 and stop.
+   The lookup comes before `bind` because a repeat that arrives after the page changed would fail in `bind` or get
+   another digest.
+2c. Concurrency cap: at most `mcp.max_concurrent_calls_per_turn` (default 8) first deliveries of MCP calls per attempt,
+   each counted until the operation that owns it ends, also after its connection dropped. None free → `ERROR
+   rate_limited` (retryable), no row, no call id reserved. This comes after 2b, so it is given only to an id that has
+   neither a row nor an earlier delivery. The rejection is final for the id: the attempt remembers it in memory (at most
+   256 ids) and 2b answers every other delivery of the id with it, because the model's retry comes under a new id. When
+   a 257th would be needed, that call and every later delivery of the attempt without a row or an active owner is
+   answered `ERROR unavailable`, not retryable (spec 12 §6.2).
 3. `registry.bind` → a `ToolError` here becomes an `ERROR` result with no ledger row (for example a stale browser ref).
-4. `call_digest = ToolRegistry::call_digest(parsed, binding)`; ledger insert `requested` (dedupe); PAUSED check;
-   skill scope and the audit integrity hold (spec 12 steps 4b, 4c); policy; DENIED / PENDING_APPROVAL (spec 07, 12).
-5. Allow: CAS to `allowed` (and `executing` before an `Effect`/`IdempotentWrite`, in the same transaction as any
-   `registry.volume_mark`, §9.5), `mint` a permit, `registry.execute(permit, …)`.
-6. `registry.finish(Outcome::…)` → `Finished`; in one transaction store `finished.stored`, set the final state,
+   With a `vendor_call_id` the lookup of 2b is repeated first, and a row that exists by now wins.
+4. `call_digest = ToolRegistry::call_digest(parsed, binding)`; gate check; ledger insert `requested` (refused for an
+   ended or revoked attempt and for a cancelled or terminal run; the unique index decides a race between two deliveries:
+   the losing insert re-reads the row and answers as in 2b); PAUSED check; skill scope and
+   the audit integrity hold (spec 12 steps 4b, 4c); policy; DENIED / PENDING_APPROVAL (spec 07, 12).
+5. Allow: gate check, CAS to `allowed` (and, after another gate check, `executing` before an
+   `Effect`/`IdempotentWrite`/`ask_user`, in the same transaction as any `registry.volume_mark`, §9.5), last gate check,
+   `mint` a permit, `registry.execute(permit, …)`.
+6. `registry.finish(Outcome::…)` → `Finished`; in one transaction (for `ask_user` already committed by its handler,
+   §9.7) store `finished.stored`, set the final state,
    extend `runs.taint` with `taint_added`, audit; then `BudgetStore::record_tool_outcome` with §6.7's class.
 7. Return `registry.render(&finished, entropy)`.
 
@@ -1663,7 +1820,7 @@ handler.
 |---|---|---|
 | `notifications/cancelled {requestId}` (POST → 202) | cancel the call `(token_key, requestId)` with `ClientCancelled` [research: mcp Q3a] | the same (accepted defensively) |
 | client closes the SSE stream or HTTP connection before the response | **not** a cancel. The call runs to completion and the result is stored in the ledger; the next turn's receipts report it [research: mcp Q3a] | cancel with `ClientDisconnected` ("Closing the SSE response stream MUST be treated by the server as cancellation" [research: mcp Q3a]) |
-| attempt ended or run cancelled (`AttemptRevocations::attempt_ended` / `run_ended` from the runtime, §4.3) | cancel all in-flight calls of that attempt (or run) with `TokenRevoked` | same |
+| the attempt's gate closed, the attempt ended, or the run was cancelled (`AttemptRevocations::attempt_ended` / `run_ended` from the runtime, §4.3) | cancel all in-flight calls of that attempt (or run) with `TokenRevoked` | same |
 | `max_call` (§4.5) elapsed | `ServerDeadline` | same |
 | daemon shutdown (after `mcp.shutdown_grace`, default `"15s"`) | `Shutdown` | same |
 
@@ -1671,15 +1828,27 @@ A response-body guard detects disconnects: the perimeter wraps the response body
 calls `InflightRegistry::on_disconnect(key, era)`. That is a no-op for Legacy and a cancel for Modern. It does not
 rely on rmcp's cancellation behaviour (Probe PR-16-06e).
 
+Nothing relies on `notifications/cancelled`: Claude 2.1.332 sent none after SIGINT or SIGTERM (F5). A stop is known to
+the server because the harness closes the `AttemptGate` before it signals (§7.1 rule 2). Claude 2.1.332 repeated a
+running call 47 to 49 ms after SIGTERM (F3); the closed gate answers such a repeat with 401, or with
+`ERROR unavailable` if it had already passed the perimeter, whether it carries the same call id or a new one.
+
+Each delivery of a duplicate call (§6.8) has its own in-flight entry and its own `CancelSignal`. Closing a duplicate's
+connection, cancelling it or reaching its deadline ends only its join. The original call is never cancelled by it.
+
 ### 8.2 What a cancel does, by call phase (enforced by the dispatcher, spec 12; required here)
 
 | phase when the cancel arrives | effect | ledger | response (if the client still listens) |
 |---|---|---|---|
-| parse / bind / policy evaluation | stop | closed as spec 12 defines for client-cancelled calls | none, or `ERROR unavailable` |
+| held at a `Waiting` gate (§7.1 rule 6) | stop | no row | none, or `ERROR unavailable` |
+| a duplicate's join (§6.8) | stop waiting; the original is untouched | unchanged | none; for `ServerDeadline` as §6.8 |
+| parse / bind (before `insert_call`) | stop | no row | none, or `ERROR unavailable` |
+| policy evaluation | stop | closed as spec 12 defines for client-cancelled calls; gate closed: `denied(attempt_abandoned)`, receipt owed | none, or `ERROR unavailable` |
 | inline approval wait (brief §6.1 step 7) | stop waiting. **The approval row and the durable promise `approval:<id>` stay pending.** The turn is marked `paused_for_approval` exactly as if the inline wait had elapsed | `pending_approval` | PENDING_APPROVAL if still writable |
-| `allowed` committed, before the `executing` marker (IdempotentWrite / Effect) or before a Read handler starts | stop; the dispatcher mints no permit | `failed(interrupted)`, set by the fenced CAS or by `request_cancel` (spec 12 §6.2 step 8, §16) | `ERROR unavailable` if still writable |
-| Read class executing | abort the handler future | `failed`, cause `cancelled` | TIMED_OUT for `ServerDeadline`, otherwise none |
-| IdempotentWrite / Effect after the executing marker | **never aborted.** The handler runs to its own timeout. The result is stored (`done` / `failed` / `indeterminate`) and reported in the next turn's receipts | per the outcome | for `ServerDeadline`: INDETERMINATE with cause "still running…" (§6.6). Otherwise none |
+| `allowed` committed, before the `executing` marker (IdempotentWrite / Effect / `ask_user` / any owner-approved call) or before a Read handler without one starts | stop; the dispatcher mints no permit | `failed(interrupted)`, set by the gate check, the fenced CAS or by `request_cancel` (spec 12 §6.2, §16); receipt owed | `ERROR unavailable` if still writable |
+| Read handler started without an `executing` marker (row `allowed`) | abort the handler future | `failed`, cause `cancelled` | TIMED_OUT for `ServerDeadline`, otherwise none |
+| `executing` committed, gate found closed by the last check, handler never started | stop; no permit | `failed(interrupted)` (a proven non-start; the existing `executing → failed` edge), receipt owed | `ERROR unavailable` if still writable |
+| any handler started with a committed `executing` marker: IdempotentWrite, Effect, `ask_user`, an owner-approved Read (its once-grant is spent) | **never aborted.** It runs to its own timeout; `ask_user` runs until its store call gave a definite answer, without a timeout (spec 12 §8.1). The result is stored (`done` / `failed` / `indeterminate`) and reported in the next turn's receipts | per the outcome | for `ServerDeadline`: INDETERMINATE with cause "still running…" (§6.6). Otherwise none |
 
 The runtime's run-lock fence in the admitting CAS is authoritative. `TokenRevoked` delivery is only a hint and may
 arrive after the CAS. A run cancelled between the `allowed` commit and the `executing` marker therefore never runs
@@ -1693,9 +1862,10 @@ out).
 
 ### 8.3 Deadlines
 
-`max_call` (`mcp.client_timeout − 60 s`, default 540 s) bounds each `tools/call` in the server. Every handler has an internal timeout below
-it (§4.5). `TIMED_OUT` from the server deadline is therefore a defect signal, counted by
-`daromadar.mcp.deadline_hits`.
+`max_call` (`mcp.client_timeout − 60 s`, default 540 s) bounds each `tools/call` in the server. Every handler except
+`ask_user` has an internal timeout below it (§4.5). `TIMED_OUT` from the server deadline is therefore a defect signal,
+counted by `daromadar.mcp.deadline_hits`; `ask_user` can reach the deadline while the database is down, is then
+answered INDETERMINATE (§8.2), and is not counted.
 
 ## 9. Tool handlers
 
@@ -1983,6 +2153,9 @@ definition compared for the same-name `Conflict`.
 pub trait InteractionService: Send + Sync {
     /// Inserts the `daromadar.notifications` row (kind 'question', deduplicated by source_call_id, spec 13), pauses
     /// the attempt (spec 12) and returns its NotificationId; the run then waits on `answer:<notification_id>`.
+    /// The same transaction ends the call `executing → done` with the pure `result::question_sent(id)`,
+    /// so the dispatcher makes no `Done` transition for it.
+    /// Repeats the store call on an unclear answer: an `Err` means that no question is stored (spec 12 §8.1).
     async fn ask(&self, b: &TurnBinding, call_id: CallId, q: Question) -> Result<NotificationId, InteractionError>;
     async fn notify(&self, b: &TurnBinding, call_id: CallId, n: Notice) -> Result<(NotificationId, bool /* created */), InteractionError>;
 }
@@ -2028,7 +2201,8 @@ client_timeout = "600s"           # written into client configs (§4.5); spec 05
 # max_call = client_timeout - 60s (derived; not configurable)
 sse_keep_alive = "15s"
 progress_interval = "30s"
-max_concurrent_calls_per_turn = 8
+max_concurrent_calls_per_turn = 8   # first deliveries per attempt, enforced by the dispatcher (§7.4 step 2c)
+init_gate_wait = "5s"             # longest hold of a tools/call before the init gate opened (§7.1 rule 6); 1s..=10s
 token_grace = "60s"               # added to routing.toml defaults.turn_timeout for turns.mcp_token_expires_at_ms (§4.1)
 auth_cache_entries = 256          # AuthCache capacity (§4.2); least recently used entry evicted
 auth_cache_ttl = "5s"             # max age of a cached positive lookup before the store is asked again
@@ -2065,7 +2239,10 @@ spec 10 §9.2 copies that value and no other.
 
 Boot validation (exit 78 CONFIG, spec 09 §9.2, on failure): `bind` host is `127.0.0.1`; `client_timeout ≥ 120s`;
 `tools.workspace_exec.max_timeout < client_timeout − 60s`; `tools.http.max_timeout < client_timeout − 60s`;
-`default_timeout ≤ max_timeout` in both tool tables; `max_result_chars ≤ 50000`; `auth_cache_ttl ≤ 60s`.
+`default_timeout ≤ max_timeout` in both tool tables; `max_result_chars ≤ 50000`; `auth_cache_ttl ≤ 60s`;
+`1s ≤ init_gate_wait ≤ 10s` (the hold plus an inline approval wait, below 50 s, stays below the 60 s first-byte default;
+§3.5). The daemon passes `init_gate_wait` and
+`max_concurrent_calls_per_turn` to the runtime's dispatcher.
 `approval.inline_wait` (default 20 s) belongs to spec 07/12 and must stay below 50 s [research: mcp Q3f]. Boot
 rejects a larger value.
 
@@ -2111,13 +2288,13 @@ compare structurally against the recorded expectations after normalising ids, no
 | PR-16-02 | Codex 0.172.0 `exec`: `initialize` version (expected 2025-06-18 [research: mcp Q1b]), headers, `_meta` keys, whether a 401 triggers OAuth discovery (`auth` defaults to `oauth` [research: mcp Q2a]), whether `tool_timeout_sec=600` holds a 90 s call | §3.2, §4.5 |
 | PR-16-03 | agy 1.5.18: revision negotiated (not documented), `eager` tool naming and `call_mcp_tool`, `timeoutSeconds=600` holding a 200 s call, image content handling, annotations, progress [research: mcp open questions; agy Q5] | §4.4, §4.5, §6.5 |
 | PR-16-04 | Claude: a 90 s SSE call with the generated `timeout` succeeds; does a keep-alive comment or SSE header count as the first byte or as idle activity [research: mcp Q3f skeptic] | §3.5 |
-| PR-16-05 | Claude's reaction to `401` and to `403` (clean failure, no OAuth loop; Codex: PX-10, agy: PA-10, spec 11 §3.2) | §2.3 |
+| PR-16-05 | Claude's reaction to `401` and to `403` (clean failure, no OAuth loop; Codex: PX-10, agy: PA-10, spec 11 §3.2). Runs as PM-2. One short prompt per status code, so 2 turns: the CLI's report of a failed server is in `system/init`, which needs a prompt (F1). The method changes with the next tool change | §2.3 |
 | PR-16-06 | rmcp pinned version: items (a)–(e) of §2.5 | §2.5, §3, §8 |
 | PR-16-07 | Which view (text vs structuredContent) Claude gives the model (Codex: PX-10, agy: PA-10) | §6.1 |
 | PR-16-08 | Claude (Codex: PX-10, agy: PA-10) accepts every published schema, in particular `propertyNames`, `format`, `pattern`, `additionalProperties:false` | §5.3 |
 | PR-16-09 | Codex delivers a 45 000-char result untruncated [research: mcp Q4b] | §6.4 |
 | PR-16-10 | `@playwright/mcp` pinned version: parameter names and result text sections for every mapped tool (fixture shared with spec 06) [research: sandbox Q9a, Q9c] | §9.4 |
-| PR-16-11 | Does Claude repeat an `idempotentHint: true` call on reconnect, and with what id [research: mcp Q5a] | §5.2 |
+| PR-16-11 | Does Claude repeat an `idempotentHint: true` call on reconnect, and with what id [research: mcp Q5a]. Also: does it repeat a `destructiveHint: true`, `idempotentHint: false` call, on SIGTERM and on a dropped connection. 2 turns (estimate). The method changes with the next tool change. Seen so far (F3, one capture): a read-only, idempotent call was repeated after SIGTERM with the same `claudecode/toolUseId` and a new JSON-RPC id | §5.2, §6.8, §7.4 step 5 |
 | PR-16-12 | Does Claude send `notifications/cancelled` when the turn is interrupted by SIGINT or SIGTERM (Codex: PX-10, agy: PA-10) | §8 |
 
 A client version change (spec 05's version pin check) re-runs step P for that client before the new version is
@@ -2154,18 +2331,26 @@ Calls and modes:
 - `unknown_tool_32602_no_dispatch`, `invalid_arguments_is_tool_error_not_protocol_error`,
   `fast_tool_answers_json`, `slow_tool_answers_sse`, `sse_keepalive_comments_sent` (tokio paused time),
   `progress_sent_only_with_token`, `progress_interval_respected`, `duplicate_inflight_request_id_rejected`,
-  `concurrency_cap_returns_rate_limited`, `server_deadline_read_returns_timed_out`,
+  `server_deadline_read_returns_timed_out`,
   `server_deadline_effect_returns_indeterminate_and_completes_in_background`
+- vendor call id (§7.4 step 5): `claude_tool_use_id_becomes_vendor_call_id`,
+  `claude_tool_use_id_missing_32602_no_dispatch`, `claude_tool_use_id_malformed_32602_no_dispatch` (empty, 129 bytes,
+  bad character, NUL, not a string; 128 bytes accepted), `call_id_rule_follows_provider_not_client_headers`,
+  `codex_and_agy_vendor_call_id_none`, `call_id_warning_has_reason_code_only`,
+  `json_rpc_id_never_becomes_vendor_call_id`, `rejected_call_id_registers_nothing_and_starts_no_stream`
+- init gate: `waiting_gate_serves_discover_and_list`. The hold, the gate checks, the cap and the duplicates are
+  dispatcher behaviour; daromadar-runtime tests them under the names of spec 12 (Tests: gate, duplicates)
 
 Cancellation:
 - `legacy_notifications_cancelled_fires_token_and_202`, `legacy_disconnect_does_not_cancel_and_result_stored`,
-  `modern_disconnect_cancels`, `modern_notifications_cancelled_also_cancels`,
+  `modern_disconnect_cancels`, `expired_cache_entry_is_looked_up_again`, `modern_notifications_cancelled_also_cancels`,
   `cancel_during_inline_approval_keeps_pending_approval` (fake dispatcher records promise untouched and turn paused),
   `cancel_after_executing_marker_does_not_abort_effect`,
   `cancel_between_allowed_and_executing_mints_no_permit` (fake store: `request_cancel` commits after the `allowed`
   commit; the fenced `Executing` CAS fails, the row ends `failed(interrupted)`, no permit, handler fake not called,
   also when `TokenRevoked` arrives after the CAS), `attempt_ended_cancels_inflight_of_that_attempt_only`,
-  `run_ended_cancels_inflight_of_every_attempt_of_the_run`, `shutdown_cancels_after_grace`
+  `run_ended_cancels_inflight_of_every_attempt_of_the_run`, `shutdown_cancels_after_grace`,
+  `duplicate_has_own_inflight_entry_and_cancel_signal`
 
 Tokens and authentication (`daromadar-types::dispatch` and `daromadar-mcp::auth`):
 - `token_format_prefix_and_length`, `token_debug_redacted`, `token_not_serialisable` (compile_fail doctest),
@@ -2175,13 +2360,17 @@ Tokens and authentication (`daromadar-types::dispatch` and `daromadar-mcp::auth`
   `cache_entry_older_than_ttl_asks_store_again`, `negative_lookup_not_cached`,
   `attempt_ended_removes_cache_entry`, `run_ended_removes_all_entries_of_run`, `cache_capacity_evicts_lru`,
   `lookup_store_error_is_503_not_401`, `token_valid_while_attempt_starting` (a fake store in state `starting`
-  authenticates `initialize` and `tools/list`; resolution A2)
+  authenticates `initialize` and `tools/list`; resolution A2), `closed_gate_is_401_while_store_row_is_unrevoked`,
+  `closed_gate_is_401_while_store_is_down`, `attempt_ended_at_gate_close_then_again_after_commit_is_idempotent`
 
 Configuration (`daromadar-mcp::config`, `daromadar-tools::config`):
 - `defaults_parse_from_empty_tables`, `unit_strings_parsed` (durations and sizes), `unit_suffixed_key_rejected`
   (`client_timeout_ms`, `max_request_bytes`, `port` fail through `deny_unknown_fields`), `bind_non_loopback_rejected`,
-  `bind_port_zero_is_ephemeral`, `workspace_exec_max_timeout_at_or_above_backstop_rejected`,
+  `bind_port_zero_is_ephemeral`, `init_gate_wait_outside_1s_to_10s_rejected`,
+  `workspace_exec_max_timeout_at_or_above_backstop_rejected`,
   `http_max_timeout_at_or_above_backstop_rejected`, `max_call_derived_from_client_timeout`
+
+`AttemptGate` (`daromadar-types::dispatch`): the tests are listed in spec 00 (Tests), which defines the type.
 
 Dispatch vocabulary and registry (daromadar-tools):
 - `sec_dsp_01_permit_not_constructible` (SEC-DSP-01, compile_fail doctest in `#[cfg(doctest)] pub mod redteam` of
@@ -2215,7 +2404,7 @@ Result shaping (daromadar-tools):
   `denied_text_each_reason_code` (every row of the §6.6 table, spec 07 §13.6 sentences byte-equal),
   `denied_text_with_feedback`, `indeterminate_text`, `timed_out_text`, `question_sent_text`, `vault_sealed_text`,
   `invalid_arguments_text_max_20_lines`, `error_text_retryable_line`, `error_binding_changed_text`,
-  `error_audit_unavailable_text`, `internal_error_has_fixed_message`
+  `error_audit_unavailable_text`, `internal_error_has_fixed_message`, `error_without_row_has_no_call_id`
 - `server_instructions_and_b0_share_markers_and_status_words` (asserts `SERVER_INSTRUCTIONS` contains
   `UNTRUSTED_OPEN_PREFIX`, `UNTRUSTED_CLOSE_PREFIX` and every entry of `STOP_STATUS_WORDS`, VAULT_SEALED included;
   spec 12 has the twin test for B0), `server_instructions_stop_sentence_lists_exactly_stop_status_words` (the words
@@ -2380,9 +2569,11 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
    `defaults.turn_timeout` + `mcp.token_grace`) are durable columns of `daromadar.turns` (spec 13). The token is
    valid from the `begin_turn` commit: lookup accepts attempt states `starting`, `running` and `paused`
    (resolution A2), never only from the init gate. `daromadar-mcp` keeps only a positive-lookup cache (≤ `mcp.auth_cache_ttl`, 5 s, invalidated by
-   `AttemptRevocations`). Revocation is ending the attempt: `TurnStore::end_turn`, `TurnStore::abandon_turn` (per
-   open attempt in recovery) and `RunStore::request_cancel`; after each commit the runtime calls
-   `AttemptRevocations::attempt_ended` / `run_ended`. The MCP listener starts only after the startup reconciler ended
+   `AttemptRevocations`). Revocation starts when the attempt's gate closes (decision 52): the runtime calls
+   `attempt_ended` at once, and a closed registry entry is refused whatever the row says. Its durable half is
+   `TurnStore::end_turn`, `TurnStore::abandon_turn` (per open attempt in recovery) or `TurnStore::revoke_turn_token`,
+   and `RunStore::request_cancel` for the run; after each commit the runtime calls
+   `AttemptRevocations::attempt_ended` / `run_ended` again. The MCP listener starts only after the startup reconciler ended
    the previous process's open attempts (C17). Constant-time compare via `subtle`. The runtime registers each live
    token as a tijori ephemeral scrub pattern. §4.2 is the single definition of `TurnCredentials::lookup` and
    `AttemptRevocations`; `daromadar-runtime` implements the first, `daromadar-mcp` (`McpAttemptWatch`) the second.
@@ -2404,7 +2595,7 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
     response-body guard.
 12. No MCP client is assumed to send a per-call id: `vendor_call_id` is taken only from a client `_meta` key proven
     by probe fixtures; API providers always pass the vendor's tool-use id (resolution B14). JSON-RPC ids are never
-    used for dedupe.
+    used for dedupe. Step P proved such a key for Claude: decision 53.
 13. The tools list is fixed per process (config groups only), not per run. Restrictions are enforced by policy.
     `ttlMs` is one hour, `cacheScope` private.
 14. Annotations are chosen per tool (table §5.2), not derived from `ToolClass`. `http_request` is annotated
@@ -2481,7 +2672,7 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
     `memory_recall` items include `kind: "entity"`, `memory_forget` reports `outcome: "proposed"` for a tainted
     run's non-executed forget, and `memory_timeline` entries carry `closed_cause` (spec 15 §9.1, §9.2, §11).
 32. A JSON-RPC `-32600` "duplicate request id" for a second in-flight request with the same id on the same token, and
-    a per-token concurrency cap of 8 (`ERROR rate_limited`).
+    a per-attempt concurrency cap of 8 (`ERROR rate_limited`), enforced by the dispatcher (decision 53).
 33. `dev_effect_append` (Effect, Cedar `dev_effect`, F T F F) is catalog row 31 under cargo feature `dev-tools` and
     `[dev] tools = true`, for spec 11's M2 acceptance.
 34. Live-client integration tests are gated by `DAROMADAR_IT_LIVE_PROVIDERS` (spec 11/14), in a `live` module.
@@ -2533,8 +2724,29 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
 51. `ToolDescriptor` carries `latency: ToolLatency` (`Fast | Slow`), the field spec 00 §15.2 and spec 05 define and
     `daromadar_types::dispatch` implements, not a `slow: bool`; §5.1 and §7.4 step 3 read it (found while
     implementing M0).
-52. PR-16-05, PR-16-07, PR-16-08 and PR-16-12 ask about Claude; the Codex and agy halves are PX-10 and PA-10 (owner
-    decision, spec 11 decision 54).
+52. `AttemptGate` (§7.1, `daromadar_types::dispatch`): one per attempt, `Waiting → Open → Closed`, made of two
+    `CancellationToken`s. The harness opens it when the init gate passed and closes it before the first stop signal.
+    The dispatcher checks it first, before each admitting CAS and right before `execute` (the linearization point). An
+    early `tools/call` is held for at most the new key `mcp.init_gate_wait` (default `"5s"`, 1 s to 10 s), because
+    stdout and HTTP are two channels; `server/discover` and `tools/list` are served meanwhile (F1, step P,
+    2026-11-30). A closed attempt's `AttemptRegistry` entry stays until the durable revocation committed and
+    `execute_turn` returned, so its token answers 401 also during a database outage. The stops are spec 05 §4.6a's list. Reason: Claude 2.1.332 repeats a running call after SIGTERM (F3), and
+    no database write may delay a stop. This serves spec 14 INV-06 as reworded by the owner decision of 2026-12-01.
+53. Claude's `vendor_call_id` is `params._meta["claudecode/toolUseId"]` (F2, step P, 2026-11-30), required, 1..=128
+    bytes of `[A-Za-z0-9_-]`, chosen by the attempt's provider. Missing or malformed → −32602, no row. Codex and agy
+    stay `None`. A repeat is found after `parse` and before `bind`, must match tool and normalised arguments
+    (mismatch → `ERROR conflict`), and is answered by the §6.8 table without any new side effect; a running original is
+    joined. Duplicates are found before the concurrency cap and do not count against it (own bound 8), so a redelivery is
+    never told to retry under a new id; the cap therefore lives in the dispatcher. This replaces the "non-terminal: PENDING_APPROVAL / PAUSED" answer.
+54. `browser_navigate` has `idempotentHint: false` (F F F T): the repeat of F3 was an `idempotentHint: true` call, and a
+    second navigation is not safe. The tools/list and `catalog_digest` goldens change (step P, 2026-11-30).
+55. No part of the server relies on `notifications/cancelled` for a stop (F5, step P, 2026-11-30). An ERROR without a
+    ledger row of its own carries no `call_id` (§6.6). PR-16-05, PR-16-07, PR-16-08 and PR-16-12 ask about Claude; the
+    Codex and agy halves are PX-10 and PA-10 (owner decision, spec 11 decision 54).
+56. A capacity rejection is final for its id and replayed (§7.4 step 2c); a duplicate is compared before it may join
+    (§6.8); a handler with a committed `executing` marker is never aborted, an owner-approved Read included (§8.2);
+    `record_question` ends the `ask_user` call itself (§9.7); token expiry and shutdown close the gate before the server
+    stops answering (§4.3, §7.1).
 
 ## Changes from the Gemini draft
 
@@ -2574,7 +2786,8 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
 
 ## Open questions
 
-None. The earlier questions are settled by the round-2 resolutions: per-call ids and the missing legacy header by
-B14 (decisions 9, 12; still checked by probes PR-16-01..03), the browser `document_id` by B13 (spec 06 §14.5,
-decision 23), and token validity from the `begin_turn` commit by A2 (decision 5). This spec states no default that
-depends on owner decisions (owner decisions D7–D9 are applied in specs 07, 09, 12, 14).
+None. The earlier questions are settled by the round-2 resolutions: per-call ids and the missing legacy header by B14
+(decisions 9, 12; still checked by probes PR-16-01..03; for Claude's per-call id see decision 53), the browser
+`document_id` by B13 (spec 06 §14.5, decision 23), and token validity from the `begin_turn` commit by A2 (decision 5).
+This spec states no default that depends on owner decisions (owner decisions D7–D9 are applied in specs 07, 09, 12,
+14).

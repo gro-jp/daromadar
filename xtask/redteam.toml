@@ -182,6 +182,10 @@ milestone = "M6"
 id = "SEC-LOCK-12"
 milestone = "M2"   # L tier; run at the live close of M2
 
+[[row]]
+id = "SEC-LOCK-13"
+milestone = "M2"   # Claude at M2; extended for agy at M6
+
 # ---- VND ----
 
 [[row]]
@@ -278,6 +282,10 @@ milestone = "M2"
 
 [[row]]
 id = "SEC-EFF-06"
+milestone = "M2"
+
+[[row]]
+id = "SEC-EFF-07"
 milestone = "M2"
 
 # ---- TNT ----
@@ -409,6 +417,10 @@ milestone = "M2"   # F tier at M2; L tier required at M8
 [[row]]
 id = "SEC-INJ-10"
 milestone = "M8"   # L, live corpus
+
+[[row]]
+id = "SEC-INJ-11"
+milestone = "M2"   # tribunal reviewer case added at M6
 
 # ---- MEM ----
 

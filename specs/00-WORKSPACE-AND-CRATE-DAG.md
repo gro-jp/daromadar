@@ -127,7 +127,7 @@ use; general-purpose crates (`serde`, `serde_json`, `thiserror`, `tracing`, `asy
 | 14 | `tijori-pg` | adapter | `VaultStore` on PostgreSQL | `tijori-core` | `sqlx` |
 | 15 | `tijori-redb` | adapter | `VaultStore` on redb | `tijori-core` | `redb` |
 | 16 | `tijori-cli` | binary | standalone `tijori` CLI over redb or pg; binary target `[[bin]] name = "tijori" path = "src/main.rs"` (`autobins = false`, §4; `CARGO_BIN_EXE_tijori`); `system::OsKeychain`; enables `tijori-core` features `age`, `fs` and `reveal` (the only crate allowed to enable `reveal`, R8(d)); logic (clap `Cli`, command handlers, `system` module) in `src/lib.rs`, `src/main.rs` thin | `tijori-core`, `tijori-redb`, `tijori-pg` | `clap`, `rpassword`, `keyring`, `rustls`, `tokio`, `toml` |
-| 17 | `daromadar-types` | pure | ids (brief §4 list plus every further id newtype other specs name, e.g. `SandboxId`, `NotificationId`, `ScheduleId`, `ReservationId`), `TraceContext`, `Clock`/`IdGen`/`Entropy` (traits; the `system` module has `SystemClock`, `UuidV7Gen` and `env::ProcessEnv` but no `OsEntropy`, which needs `getrandom` and lives in `daromadar-daemon`'s `system` module, row 31, §11.2), `TrustLevel`, `TaintSet` (§15.1), `ToolClass`, `TriggerOrigin`, `ProviderId`, `canon` (§10), `ErrorKind`, `paths` (§11.6), `config` value parsers (spec 10), `dispatch` (§15.2), `usage` (§15.3), `netblocks` (§15.4), `control_mac` (§15.5: `ControlTable`, `MacStatus`, the one trait `ControlMacKey`), `RunAttemptRef` in `ids` (§15.6) | — | `sha2`, `base64` (`hash_presented`), `tokio-util` (`CancellationToken` only), `zeroize` (`McpToken`) |
+| 17 | `daromadar-types` | pure | ids (brief §4 list plus every further id newtype other specs name, e.g. `SandboxId`, `NotificationId`, `ScheduleId`, `ReservationId`), `TraceContext`, `Clock`/`IdGen`/`Entropy` (traits; the `system` module has `SystemClock`, `UuidV7Gen` and `env::ProcessEnv` but no `OsEntropy`, which needs `getrandom` and lives in `daromadar-daemon`'s `system` module, row 31, §11.2), `TrustLevel`, `TaintSet` (§15.1), `ToolClass`, `TriggerOrigin`, `ProviderId`, `canon` (§10), `ErrorKind`, `paths` (§11.6), `config` value parsers (spec 10), `dispatch` (§15.2), `usage` (§15.3), `netblocks` (§15.4), `control_mac` (§15.5: `ControlTable`, `MacStatus`, the one trait `ControlMacKey`), `RunAttemptRef` in `ids` (§15.6) | — | `sha2`, `base64` (`hash_presented`), `tokio-util` (`CancellationToken` only: `CancelSignal`, `AttemptGate`), `zeroize` (`McpToken`) |
 | 18 | `daromadar-audit` | pure | audit event model, hash chain, Ed25519 checkpoints, verifier, `AuditLog` + mem impl | `daromadar-types` | `sha2`, `ed25519-dalek` (Ed25519, spec 08 §1; same crate as tijori-core), `zeroize`, `hex`, `base64`, `parking_lot`; no `ring` |
 | 19 | `daromadar-otel` | lib | tracing/OTLP setup, `Telemetry` trait, GenAI attribute constants, ClickHouse DDL, outbox exporter, analytics queries | `daromadar-types` | `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-otlp`, `opentelemetry-appender-tracing`, `tracing-subscriber`, `tracing-opentelemetry`, `reqwest` |
 | 20 | `daromadar-policy` | pure | Cedar schema + evaluator, presets → Cedar, obligations, grants, taint step-up, budgets; `GrantStore`, `BudgetStore`, `PolicyVersionStore` traits + mem impls; verifies control MACs through `Arc<dyn ControlMacKey>` (§15.5) | `daromadar-types` | `cedar-policy`, `arc-swap`, `sha2`, `toml`, `url`, `async-trait` (spec 07 §1; no `hmac`, no `tokio`) |
@@ -138,7 +138,7 @@ use; general-purpose crates (`serde`, `serde_json`, `thiserror`, `tracing`, `asy
 | 25 | `daromadar-tools` | lib | tool catalog (schemas, annotations, `ToolClass`, Cedar action), `ToolRegistry` + `PermitMint` (spec 14 INV-05), handlers, result shaper; `ScheduleService`, `InteractionService`, `ArtifactStore` service traits; re-exports `daromadar_types::dispatch` and the tijori scrubber types the runtime needs (R6) | `daromadar-types`, `daromadar-memory`, `daromadar-egress`, `daromadar-sandbox`, `tijori-core` | `image` (png, jpeg; spec 16 §6.5), `jiff`, `url`, `zeroize` |
 | 26 | `daromadar-mcp` | lib | MCP server on loopback Streamable HTTP; perimeter auth (`AuthCache` over an injected `Arc<dyn TurnCredentials>`), protocol eras, `McpAttemptWatch` (implements `AttemptRevocations`: drops cache entries and cancels in-flight calls with `TokenRevoked`), in-flight call registry, maps calls to `Arc<dyn ToolDispatcher>`; serves `tools/list` from a `Vec<ToolDescriptor>` handed over by the daemon | `daromadar-types` | `rmcp` (server), `axum`, `tower`, `tokio` (net), `tokio-util`, `subtle`, `sha2`, `base64`, `zeroize` |
 | 27 | `daromadar-providers` | lib | `ProviderHarness`, Claude/Codex/Antigravity CLI adapters, raw-API adapters over an injected `ModelHttpClient`, router, quotas; `ProviderStateStore` trait | `daromadar-types` | `tokio` (process, via system module), `rustix` (process), `sha2`, `url`, `toml` |
-| 28 | `daromadar-runtime` | lib | `agent_run` workflows, turns, call ledger, approvals, context assembly, transcript, skills, tribunal, schedules, `ControlStore` + mem impl; implements `ToolDispatcher` (the brief §6.1 pipeline), `TurnCredentials` (per-attempt token lookup over `ControlStore`, spec 16 §4.2), `ConnectAuthorizer` (module `egress_auth`; also the `http_request` connect check, spec 06 decision 27), `ScheduleService`, `InteractionService`; defines the `RunLifecycle` port (spec 12 §17.3, implemented by the daemon over `SandboxManager`); calls `AttemptRevocations` after every attempt-ending or run-cancelling commit; the `CrashPoints` seam (§3.4) | `daromadar-types`, `daromadar-audit`, `daromadar-otel`, `daromadar-policy`, `daromadar-memory`, `daromadar-tools`, `daromadar-providers`, `daromadar-egress`, `zaamin-core` (never `daromadar-sandbox` or `tijori-core`: R6) | `toml`, `sha2`, `base64` |
+| 28 | `daromadar-runtime` | lib | `agent_run` workflows, turns, call ledger, approvals, context assembly, transcript, skills, tribunal, schedules, `ControlStore` + mem impl; implements `ToolDispatcher` (the brief §6.1 pipeline), `TurnCredentials` (per-attempt token lookup over `ControlStore`, spec 16 §4.2), `ConnectAuthorizer` (module `egress_auth`; also the `http_request` connect check, spec 06 decision 27), `ScheduleService`, `InteractionService`; defines the `RunLifecycle` port (spec 12 §17.3, implemented by the daemon over `SandboxManager`); calls `AttemptRevocations` when an attempt's gate closes and after every attempt-ending or run-cancelling commit; the `CrashPoints` seam (§3.4) | `daromadar-types`, `daromadar-audit`, `daromadar-otel`, `daromadar-policy`, `daromadar-memory`, `daromadar-tools`, `daromadar-providers`, `daromadar-egress`, `zaamin-core` (never `daromadar-sandbox` or `tijori-core`: R6) | `toml`, `sha2`, `base64` |
 | 29 | `daromadar-store-pg` | adapter | PostgreSQL `ControlStore`, `AuditLog`, `NoteStore`, `LexicalIndex`, `IndexJobStore`, `GrantStore`, `BudgetStore`, `PolicyVersionStore`, `ProviderStateStore`, telemetry outbox; `daromadar` schema migrations | `daromadar-types`, `daromadar-runtime`, `daromadar-audit`, `daromadar-memory`, `daromadar-otel`, `daromadar-policy`, `daromadar-providers` | `sqlx` |
 | 30 | `daromadar-console` | lib | Axum + Maud + HTMX 2 + SSE console and `/api/v1`; its own service traits (spec 09 §6, implemented by `daromadar-daemon`); `wire` module (DTOs + SSE decoder) shared with the CLI; fakes in module `test_util` under feature `test-util` (spec 09 §1) | `daromadar-types` | `axum`, `maud` (`axum` feature), `tower`, `tower-http`, `tokio` (net, sync, time), `sha2`, `base64`, `zeroize` |
 | 31 | `daromadar-daemon` | root | composition root for `daromadar serve`: config, wiring (the only `ToolRegistry::new` call, R12), self-tests, supervision, signals; `system::OsKeychain`; `system::OsEntropy` (the production `daromadar_types::Entropy`, §11.2); `system` sets `RLIMIT_CORE` to 0 at `serve` start (spec 10 §7); egress → `ModelHttpClient` adapter (calls `HttpClient::execute_streaming` with `EgressPurpose::Provider`, building spec 06's `RunHolder` from `ModelHttpRequest.run: Option<RunAttemptRef>`, §15.6); implements `EgressSink` (over `OutboxWriter` + `AuditLog`, spec 06 §6.8) and `ControlMacKey` (HMAC-SHA256 under tijori `derive_subkey("daromadar.control-mac/v1")`, §15.5); `RunLifecycle` over `SandboxManager`'s `SandboxLifecycle`; `SandboxTrustStore` over spec 13's `VolumeTrustStore` and `RunStore` (spec 06 §12.2; mapping and tests moved from spec 12 §17.4); `offline` module for the CLI's offline commands; enables `tijori-core/fs`; default-off feature `age` = `["tijori-core/age"]` (backup/restore encryption, resolution B10); never `tijori-core/reveal` (R8(d)) | every crate except `daromadar-cli`, `daromadar-relay`, `tijori-cli`, `xtask` | `tokio` (full), `rustls`, `keyring`, `toml`, `rustix` (`process`; `setrlimit`), `hmac`, `sha2` (control MAC), `getrandom` (`system::OsEntropy` only) |
@@ -149,11 +149,11 @@ Where shared vocabulary lives (decision, so that specs 05/07/08/12/13/16 import 
 - `daromadar-types`: ids, `TrustLevel`, `TaintSet`, `ToolClass`, `TriggerOrigin`, `ProviderId`; the dispatch-facing
   vocabulary `daromadar_types::dispatch` (`ToolDispatcher`, `DispatchRequest`, `TurnBinding`, `McpToken`,
   `TokenHash`, `AuthenticatedTurn`, `TurnCredentials`, `AttemptRevocations`, `ToolResult`, `ImagePart`,
-  `TurnEffect`, `ToolDescriptor`, `CallOrigin`, `CancelSignal`, §15.2; spec 16 §4.2 owns it); the normalised
-  usage type `daromadar_types::usage` (§15.3); the blocked-address table `daromadar_types::netblocks` (§15.4); the
-  control-row MAC port `daromadar_types::control_mac` (§15.5; `ControlMacKey`, used by `daromadar-policy`,
-  `daromadar-runtime` and `daromadar-store-pg`, implemented by `daromadar-daemon`); the turn-attempt reference
-  `RunAttemptRef` (§15.6, used by spec 05's `ModelHttpRequest.run`).
+  `TurnEffect`, `ToolDescriptor`, `CallOrigin`, `CancelSignal`, `AttemptGate`, `GateState`, `GateClosed`, §15.2;
+  spec 16 §4.2 owns it); the normalised usage type `daromadar_types::usage` (§15.3); the blocked-address table
+  `daromadar_types::netblocks` (§15.4); the control-row MAC port `daromadar_types::control_mac` (§15.5; `ControlMacKey`,
+  used by `daromadar-policy`, `daromadar-runtime` and `daromadar-store-pg`, implemented by `daromadar-daemon`); the
+  turn-attempt reference `RunAttemptRef` (§15.6, used by spec 05's `ModelHttpRequest.run`).
   `daromadar-types` is the only workspace crate that `daromadar-providers`, `daromadar-mcp`, `daromadar-tools` and
   `daromadar-runtime` may all depend on, so the dispatcher trait must live here.
 - `daromadar-policy`: `Verdict`, `Obligation`, `ObligationKind`, `Decision`, and the `GrantStore` / `BudgetStore` /
@@ -187,7 +187,9 @@ Cycles are broken with ports (traits owned by the lower crate, implemented highe
   through the `dispatcher: Arc<dyn ToolDispatcher>` field of `ToolExposure::InProcess { tools, catalog_digest,
   dispatcher, binding }` (spec 05 §2), by the raw-API providers), `TurnCredentials` (implemented in runtime over `ControlStore::turn_by_mcp_token`, called by the `daromadar-mcp` perimeter) and
   `AttemptRevocations` (implemented by `daromadar_mcp::McpAttemptWatch`, which the daemon hands to the runtime as
-  `Arc<dyn AttemptRevocations>`; called by the runtime after each attempt-ending or run-cancelling commit).
+  `Arc<dyn AttemptRevocations>`; called by the runtime when an attempt's gate closes and after each attempt-ending or
+  run-cancelling commit). The module also holds the plain type `AttemptGate` (§15.2), which the runtime makes and
+  `daromadar-providers` opens and closes: the only way a harness's stop reaches the dispatcher without a crate edge.
 - `daromadar-types::control_mac` defines `ControlMacKey` (implemented by `daromadar-daemon` over tijori
   `derive_subkey`, §15.5), so `daromadar-policy`, `daromadar-runtime` and `daromadar-store-pg` share one MAC port
   without depending on `tijori-core` (R6 keeps it out of the runtime).
@@ -1512,8 +1514,9 @@ impl core::ops::BitOrAssign for TaintSet { /* union */ }
 
 ### 15.2 Dispatch vocabulary (`daromadar_types::dispatch`)
 
-Spec 16 §4.2 and §7.1 own this module's definitions; this section fixes the names, the module path and who implements
-what. `ToolDispatcher` is implemented once by `daromadar-runtime` (brief §6.1, spec 12 §6) and called by
+Spec 16 §4.2 and §7.1 own this module's definitions (`AttemptGate` is defined here); this section fixes the names, the
+module path and who implements what. `ToolDispatcher` is implemented once by `daromadar-runtime` (brief §6.1, spec 12
+§6) and called by
 `daromadar-mcp` (spec 16 §7) and by the raw-API providers through the `dispatcher` field of
 `ToolExposure::InProcess { tools, catalog_digest, dispatcher: Arc<dyn ToolDispatcher>, binding }` (spec 05 §2,
 §3.4). `TurnCredentials` is implemented once by `daromadar-runtime` and called by the `daromadar-mcp` perimeter;
@@ -1531,7 +1534,10 @@ pub struct DispatchRequest {
     pub binding: TurnBinding,                         // from the MCP token, or the API provider's in-process turn
     pub tool: String,                                 // catalog name; the dispatcher resolves its ToolSpec
     pub arguments: serde_json::Map<String, serde_json::Value>,
-    pub vendor_call_id: Option<String>,               // dedupe key with the turn attempt (brief §6.1 step 3)
+    /// Dedupe key with the turn attempt (brief §6.1 step 3), set by the caller from the attempt's provider, never
+    /// from a client header: api:* the vendor's tool-use id; claude `_meta["claudecode/toolUseId"]`, required
+    /// (spec 16 §7.4 step 5); codex and agy None until a probe shows a key. A JSON-RPC id is never used.
+    pub vendor_call_id: Option<String>,
     pub origin: CallOrigin,
     pub progress: Option<Arc<dyn ProgressHook>>,
     pub cancel: CancelSignal,
@@ -1556,16 +1562,21 @@ pub struct CredentialLookupError;                                       // store
 
 #[async_trait::async_trait]
 pub trait TurnCredentials: Send + Sync + 'static {
-    /// Implemented by daromadar-runtime over ControlStore::turn_by_mcp_token (spec 13). Some only when the turns row
-    /// has this hash, its state is 'starting', 'running' or 'paused' (resolution A2), mcp_token_revoked_at_ms is
-    /// NULL and the token is unexpired by the store clock (a cache compares now_ms < expires_at_ms). A store failure
-    /// is Err, never Ok(None). Called by daromadar-mcp's AuthCache.
+    /// Implemented by daromadar-runtime: its AttemptRegistry first, then ControlStore::turn_by_mcp_token (spec 13). A
+    /// registry entry whose AttemptGate is Closed is Ok(None) and never falls through to the store (the entry stays
+    /// until the durable revocation committed and execute_turn returned, spec 12 §6.1). Otherwise Some only when the
+    /// turns row has this hash, its state is 'starting', 'running' or 'paused' (resolution A2), mcp_token_revoked_at_ms is
+    /// NULL and the token is unexpired by the store clock (a cache compares now_ms < expires_at_ms; an
+    /// expired registry entry has its gate closed before Ok(None)). A store failure is Err, never Ok(None).
+    /// Called by daromadar-mcp's AuthCache.
     async fn lookup(&self, h: &TokenHash, now_ms: i64) -> Result<Option<AuthenticatedTurn>, CredentialLookupError>;
 }
 
-/// Implemented by daromadar_mcp::McpAttemptWatch (handed to the runtime by the daemon). The runtime calls it AFTER
-/// the commit that ends an attempt (end_turn, abandon_turn, interrupt_open_turns) or cancels a run (request_cancel).
-/// Idempotent, non-blocking: removes AuthCache entries and cancels in-flight calls with CancelReason::TokenRevoked.
+/// Implemented by daromadar_mcp::McpAttemptWatch (handed to the runtime by the daemon). The runtime calls
+/// attempt_ended when the attempt's AttemptGate closes, and again AFTER the commit that ends an attempt (end_turn,
+/// abandon_turn) or revokes its token (revoke_turn_token); it calls run_ended AFTER the commit that cancels a run
+/// (request_cancel). Idempotent, non-blocking: removes AuthCache entries and cancels in-flight calls with
+/// CancelReason::TokenRevoked.
 pub trait AttemptRevocations: Send + Sync + 'static {
     fn attempt_ended(&self, turn_id: TurnId);
     fn run_ended(&self, run_id: RunId);
@@ -1576,6 +1587,29 @@ pub struct CancelSignal {
     pub reason: Arc<std::sync::OnceLock<CancelReason>>,
 }
 pub enum CancelReason { ClientCancelled, ClientDisconnected, TokenRevoked, ServerDeadline, Shutdown }
+
+/// Whether tool calls of one turn attempt are admitted: Waiting → Open → Closed. Cloneable; every clone is the same
+/// gate. Closed wins over Open and is final. Made of two CancellationTokens (`opened`, `closed`), so it needs no lock,
+/// and open/close/state are synchronous and callable from any thread.
+#[derive(Clone, Debug)]
+pub struct AttemptGate { opened: tokio_util::sync::CancellationToken, closed: tokio_util::sync::CancellationToken }
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GateState { Waiting, Open, Closed }
+#[derive(Copy, Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the turn attempt's gate is closed")]
+pub struct GateClosed;
+impl AttemptGate {
+    pub fn waiting() -> AttemptGate;
+    pub fn already_open() -> AttemptGate;
+    pub fn open(&self);                               // no effect after close(); idempotent
+    pub fn close(&self);                              // from Waiting or Open; idempotent
+    pub fn state(&self) -> GateState;                 // reads `closed` first
+    /// Ok once Open, Err once Closed. No time limit of its own: the caller wraps it in its timeout
+    /// (`mcp.init_gate_wait`, spec 16) and cancel. Cancel safe. `closed.run_until_cancelled(opened.cancelled())`,
+    /// then state() decides, because that helper prefers the inner future when both tokens fire.
+    pub async fn wait_open(&self) -> Result<(), GateClosed>;
+    pub async fn wait_closed(&self);                  // returns once Closed; cancel safe
+}
 
 /// What daromadar-mcp needs for initialize / tools/list, as data. Built by the daemon from
 /// daromadar_tools::ToolCatalog and handed to daromadar-mcp at construction (R12: mcp never sees ToolSpec).
@@ -1601,6 +1635,24 @@ a shortcut. The token exists from `begin_turn` on, so it is accepted while the a
 which the first request gets 401). The dispatcher re-checks that `binding` is the run's live attempt on every call
 (spec 12 §6). Handler execution behind the
 dispatcher goes through `daromadar_tools::ToolRegistry::execute` with a `DispatchPermit` (spec 14 INV-05, R12).
+
+`AttemptGate` rules (spec 14 INV-06, INV-09; one gate per turn attempt):
+- The runtime makes it, passes it to the harness in `TurnRequest` (spec 05 §2) and keeps a clone in the attempt's
+  `AttemptRegistry` entry (spec 12 §6.1). It is not part of `TurnBinding` or `DispatchRequest`: the dispatcher reads
+  it from the registry by `binding.turn_id`. It starts `waiting()` for providers whose capabilities report a tool
+  inventory at init (claude, agy) and `already_open()` for codex and `api:*`.
+- Only the harness opens it, synchronously in its stdout reader, when the init gate passed (spec 05 §5.5, §7.5).
+- The harness closes it synchronously before the first signal of any stop (the list is spec 05 §4.6a's); the runtime
+  closes it at run cancel, lease loss, shutdown and token expiry too. A harness that finds it closed while the turn is
+  queued or starting sends no prompt (spec 05 §4.4; `wait_closed`, `state`). No database write stands between the close
+  and the signal. The runtime observes the close with `wait_closed`, calls `AttemptRevocations::attempt_ended` and
+  persists the revocation, with retry. Between the close and that call a warm perimeter cache can still let a request
+  in; the dispatcher refuses it.
+- The dispatcher checks it first, before each admitting CAS, and once right before `ToolRegistry::execute` (spec 12
+  §6.2). That last check is the linearization point. While it is `Waiting`, a `tools/call` waits for at most
+  `mcp.init_gate_wait` before parse, bind and ledger.
+- It complements the run-lock fence of the admitting CAS and does not replace it. It is memory only: after a restart
+  the startup reconciler's revocation does its work (spec 12 §10.3).
 
 ### 15.3 Normalised usage (`daromadar_types::usage`)
 
@@ -1796,6 +1848,14 @@ them):
 - `usage`: `value.is_none() == (source == Unavailable)` enforced by the constructor; derived uncached input never
   underflows (saturating, flagged `Derived`).
 - `RunAttemptRef`: `Copy`, equality and hash over all three fields.
+- `dispatch::AttemptGate`: `waiting()` and `already_open()` start in their state; `open()` then `close()` is `Closed`;
+  `close()` then `open()` stays `Closed`; both calls are idempotent; a clone sees the change
+  (`attempt_gate_initial_states`, `attempt_gate_closed_wins_over_open`, `attempt_gate_clones_share_state`); `wait_open`
+  returns `Ok` at once when open, wakes on `open()`, returns `GateClosed` at once when closed and wakes with it on
+  `close()`, also when `open()` and `close()` both happen before the waiter runs
+  (`attempt_gate_wait_open_reports_close`); `wait_closed` wakes on `close()` only
+  (`attempt_gate_wait_closed_wakes_on_close_only`). Polled by hand or on a current-thread runtime; no sleeps. This is
+  the one list of `AttemptGate` tests; spec 16 refers to it.
 
 Slow tier: none in this spec.
 
@@ -1861,7 +1921,8 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   the daemon over `SandboxManager`, resolution A8); `ControlMacKey` (types; implemented by the daemon, used by
   policy, runtime and store-pg); `TurnCredentials` (types; implemented by `daromadar-runtime`, called by
   `daromadar-mcp`) and `AttemptRevocations` (types; implemented by `daromadar_mcp::McpAttemptWatch`, called by
-  `daromadar-runtime` after each attempt-ending or run-cancelling commit); `Embedder` in `nuqta-core`. Spec 16 §4.2
+  `daromadar-runtime` when an attempt's gate closes and after each attempt-ending or run-cancelling commit);
+  `Embedder` in `nuqta-core`. Spec 16 §4.2
   is the single definition of the token types and both credential traits.
 - `SandboxLocks` is an in-process FIFO lock map inside `daromadar-sandbox` (spec 06 §12.1), not a port and not
   zaamin keyed locks (spec 01 §5.5 has no in-step or external lock API).
@@ -2077,6 +2138,11 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   `xtask/src/probes/server*` and the runner that starts it use them. The `deny.toml` wrappers of `rmcp` and `axum`
   (§3.3, §6) add `xtask`, so a stray direct edge from any other crate still fails `cargo deny`. xtask stays outside
   the closure rules (§9.1), so R2 is unaffected.
+- `AttemptGate` (step P, 2026-11-30, F1 and F3 of spec 11 decision 55; spec 14 decisions 53, 54) is a plain type in
+  `daromadar_types::dispatch`, not a port: the harness and the dispatcher must share one synchronous switch, and
+  `daromadar-types` is the only crate both `daromadar-providers` and `daromadar-runtime` see. A queued event
+  (`ProviderEventSink`) could not close admission before a signal. It uses `tokio-util`'s `CancellationToken`, which
+  row 17 already allows, so no dependency is added. It carries no timer; `wait_open` is bounded by its caller.
 
 ## Changes from the Gemini draft
 

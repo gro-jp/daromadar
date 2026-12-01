@@ -1448,19 +1448,19 @@ are in spec 10; the exit codes below are the ones spec 10 §7.3 relies on (§9.2
 | 6 | PostgreSQL advisory lock for the daromadar database (one `serve` per database, brief §1) | exit 6 |
 | 7 | compare each schema's applied migration version with the binary's. Ahead (`SchemaTooNew`) → exit 78. Behind with `db.migrate_on_start = "check"` (default, spec 10 §9.2 and §7.3): log "run `daromadar db migrate`" and exit 78, so `serve` never runs owner-role DDL unless the owner opts in. Behind with `"auto"` (opt-in): pre-migration dump if `backup.pre_migration`, then the `db migrate` orchestrator as `daromadar_owner` (spec 10 §7.3 and §11.1, spec 13 §3.4) | exit 78 (too new; behind under `check`; under `auto`: owner credentials missing or the migration pass failed); exit 75 when the migration lock times out under `auto` (`LockTimeout`, restarted) |
 | 8 | vault starts sealed (keychain auto-unseal only if opted in, spec 04) | sealed is not an error |
-| 9 | build services; start the MCP server on an ephemeral loopback port (spec 16) | exit 1 |
+| 9 | build services; run the startup reconciliation of spec 12 §10.3 (it ends every attempt, token, reservation and orphaned call that the previous process left); only then start the MCP server on an ephemeral loopback port (spec 16) | exit 1; exit 75 when the reconciliation cannot reach the database |
 | 10 | startup self-tests: spec 10 §8.2 (`Required` and `Degrades` checks), provider self-tests (spec 05), sandbox preflight (spec 06) | a `Required` failure exits with spec 10 §7.3's code; otherwise mark the provider / feature unavailable; health `degraded` |
 | 11 | bind the console listener `console.listen` | exit 6 "port in use" |
 | 12 | ensure an active local API token + file (§3.7) | exit 1 |
 | 13 | write `<data>/daemon.json` (0600): `{pid, version, api_version, console_url, mcp_port, boot_id, started_at_ms}` | exit 1 |
-| 14 | start workers: zaamin worker + recovery of in-flight runs (spec 12), cron, telemetry outbox exporter, audit checkpointer | |
+| 14 | start workers: zaamin worker (it claims the in-flight runs; step 9 already reconciled them), the periodic reconciler (spec 12 §10.3), cron, telemetry outbox exporter, audit checkpointer | |
 | 15 | health `ok` or `degraded`; systemd `READY=1` (spec 10 §7.2); log `ready console_url=… mcp_port=…` | |
 
 `/api/v1/health` answers `starting` from step 11 until step 15.
 
 | signal | action |
 |---|---|
-| SIGINT / SIGTERM | health `stopping`; `POST /api/v1/runs` → 503; SSE streams get `shutdown`; stop claiming new work; wait for in-flight turns up to `daemon.shutdown_grace` (default `"30s"`, spec 10 §9.2); then terminate vendor subprocesses (SIGTERM, SIGKILL after 5 s). Interrupted turns re-run as a new attempt after restart, with receipts (brief §6.2). Release leases, flush outbox/OTel (bounded 5 s), remove `daemon.json`, release locks, exit 0 |
+| SIGINT / SIGTERM | health `stopping`; `POST /api/v1/runs` → 503; SSE streams get `shutdown`; start no new attempt, `exec:{id}` claim or auxiliary model call (spec 12 §4.2 step 6); wait for in-flight turns up to `daemon.shutdown_grace` (default `"30s"`, spec 10 §9.2) while the MCP server and the zaamin worker go on, so that the turns keep their tools and their leases; then the runtime closes the gate of every attempt left, and of any that still appears, and calls `interrupt(Kill)` (spec 12 §4.3): vendor subprocess terminated (SIGTERM, SIGKILL after 5 s). Only then, at the same time, stop the MCP server (`mcp.shutdown_grace`) and fire the zaamin worker's shutdown signal: it stops claiming, waits `zaamin.shutdown_grace`, drops what is left and releases the leases. Interrupted turns re-run as a new attempt after restart, with receipts (brief §6.2). Flush outbox/OTel (bounded 5 s), remove `daemon.json`, release locks, exit 0 |
 | second SIGINT / SIGTERM | exit 130 immediately. Leases expire on their own and the recovery path handles the rest |
 | SIGHUP | reload `policy.toml` + `routing.toml` (same validation as `policy reload`; a failed reload keeps the active version and logs the errors; while the vault is sealed a changed policy is not activated, spec 07 `ReloadError::VaultSealed`, and the log says "unseal the vault to activate a policy"); reopen log files. `daromadar config reload` does the same through the API |
 
@@ -1739,7 +1739,8 @@ inputs and assert sequences, never durations.
     `"check"` → 78 with the `daromadar db migrate` hint and the migrator never called; behind with `"auto"` →
     migrator called once, then ready; `"auto"` with a failing migration pass or missing owner credentials → 78;
     `"auto"` with `LockTimeout` → 75; DB never up → 75 after
-    `db.startup_wait` (simulated clock); SIGTERM path emits `shutdown` on open streams and removes `daemon.json`.
+    `db.startup_wait` (simulated clock); SIGTERM path emits `shutdown` on open streams and removes `daemon.json`;
+    `startup_reconciliation_before_mcp_listener` (a fake reconciler that fails keeps the port closed).
 49. `config_unit_strings`: `[console]` defaults round-trip; `session_idle = "12h"` → 43 200 000 ms;
     `reauth_window = "5m"` → 300 000 ms; `max_body_size = "1MiB"` → 1 048 576; `session_idle_ms = 43200000` →
     unknown-key error.
@@ -1992,6 +1993,10 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
     stdin-to-stdout decision through `daromadar_providers::agy::hook::decide`, reached through a re-export in
     `daromadar-daemon` so the CLI gains no direct edge to `daromadar-providers`. It always exits 0 and is outside the
     §9.2 table. Bad input yields the deny line. Its agy behaviour is **Probe** P-AG-07 / PA-5.
+55. `serve` reconciles before it starts the MCP listener (§10 step 9), so no token of the previous process is ever
+    served. On shutdown the turns drain for `daemon.shutdown_grace` before the MCP server and zaamin stop: a lost lease
+    would kill turns that still have time, and an MCP server that stopped first would look to the vendor client like a
+    failed server (spec 05 §4.6a).
 
 ## Changes from the Gemini draft
 

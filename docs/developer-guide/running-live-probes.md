@@ -50,16 +50,22 @@ turns count against your plan's limits.
 | group C (19 probes) | 16 |
 | group M (13 probes) | 1 |
 
+`system/init` needs a prompt: in 14 of 14 sessions of the first run (2026-11-30) `claude` 2.1.332 printed nothing before
+it got its first message. The runner still starts PC-3, PC-12, PM-2 and PR-16-01b without one, so they end without
+`system/init`. Judge them by hand from what the recording holds, or leave them `pending`. Spec 11 §3.2 (decision 55)
+gives PC-3 and PC-12 one short turn each, PM-2 two, and PR-16-11 two of its own (SIGTERM during a destructive call, and
+a dropped connection). The runner and the turn counts above follow with the next change of the tool.
+
 Every turn is counted in `<data>/probes/turns.toml` under a milestone label (`--milestone`, default `P`). `<data>` is
 daromadar's data directory (step 1), so the count stays with the profile whose quota it counts: every worktree uses
 the same one, and `cargo clean` does not reset it. The count is written **before** the CLI starts, so a crash counts
 too much and never too little. If the count plus the selected probes would pass `--max-turns` (default 40 per label),
 the command exits with status 1 and starts nothing. Only you raise the cap, on the command line. Some probes reserve a
-turn they do not use (P-CL-07, P-CL-13, usually the second one of PC-2), so the real number of turns is at most the
-reserved one. `--milestone` accepts only real labels (`P`, `M0` to `M8`, or a branch that the registry names), because
-every label has a count of its own. Two runs cannot go on at the same time, not even from two worktrees: the second
-one is refused. A run with another data directory (a rehearsal) is refused too while one of the same worktree goes on,
-because the captures of both are in `target/probes/`.
+turn they do not use (P-CL-07, P-CL-13, with today's tool PC-3, usually the second one of PC-2), so the real number of
+turns is at most the reserved one. `--milestone` accepts only real labels (`P`, `M0` to `M8`, or a branch that the
+registry names), because every label has a count of its own. Two runs cannot go on at the same time, not even from two
+worktrees: the second one is refused. A run with another data directory (a rehearsal) is refused too while one of the
+same worktree goes on, because the captures of both are in `target/probes/`.
 
 Earlier versions counted in `target/probes/turns.toml` of the repository. If that file still exists, `probes run`
 refuses, also with `--dry-run`, because its turns would be forgotten. Move it:
@@ -164,7 +170,7 @@ Do not use the same profile in another `claude` while a run is in progress. The 
 Each probe prints one line, for example:
 
 ```text
-PC-12 pass --no-chrome accepted with the full recipe (init arrived)
+PC-13 needs-human --effort low accepted; no init or result field shows the applied effort; only low was exercised
 ```
 
 | verdict | meaning |
@@ -312,6 +318,10 @@ Things a verdict does not cover:
 - PC-8: a 25 s call shows that a call above the inline wait completes. It does not show that the per-server `timeout` is
   honoured, because the default timer is 60 s.
 - PC-13: only `--effort low` is run.
+- PC-14: with `--json-schema` a tool-less turn lists the tool `StructuredOutput`, so a `fail` is expected. Claude never
+  gets the flag (spec 05 §13).
+- PR-16-11: the recordings show repeats of read-only calls only. A destructive call and a dropped connection are not
+  tested until the tool changes.
 - PM-1, PM-2 (which also stands for PR-16-05), PR-16-07, PR-16-08 and PR-16-12 ask about Claude only. The same questions
   about Codex and Antigravity are the entries PX-10 and PA-10, which wait for those groups (before M6).
 - PR-16-02, PR-16-03 and PR-16-09 stay `needs-human` until the Codex and Antigravity captures exist.

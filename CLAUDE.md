@@ -89,7 +89,8 @@ Each rule names the spec that owns it. If the spec and this file ever differ, th
    - INV-02: secrets never appear in errors, spans, logs, audit payloads, telemetry rows or artifacts.
    - INV-03: a secret is released only through a typed sink to its pinned origin.
    - INV-05: every side effect passes the one `ToolDispatcher`; policy runs first and fails closed.
-   - INV-06: a provider turn runs only with daromadar's MCP tools; the init gate aborts it otherwise.
+   - INV-06: a provider turn runs only with daromadar's MCP tools; the init gate aborts it otherwise. Claude gets the
+     prompt before its init, so until the gate passed no tool call runs and no model output is accepted (R-01).
    - INV-07: vendor credentials are never read, copied or stored; vendor binaries are never modified.
    - INV-08: an approval binds one call (its call id and call digest), comes only from the owner, and executes once;
      an AllowOnce grant never authorises a sibling call with identical arguments.

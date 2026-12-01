@@ -239,7 +239,7 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 |---|---|---|---|---|---|
 | PC-1 | Claude `system/init` under the full recipe: `tools` ⊆ {`mcp__daromadar__*`, `EndConversation`}, `mcp_servers` = [`daromadar` connected], no `mcp_server_errors`, skills/plugins/agents/slash_commands, `apiKeySource` [research: claude Q1a, Q1d, Q2a] | recipe + canaries; read init, then one `probe_echo` call | daromadar-providers | 1 | spec 05 init gate |
 | PC-2 | Is an `initialize` control request required as the first stdin line with `--input-format stream-json` (`initialize_not_first`) [research: claude Q3a] | run without it; if startup fails, rerun with it | daromadar-providers | 1–2 | spec 05 stdin protocol |
-| PC-3 | `--safe-mode` drops `--mcp-config` servers / `--settings` hooks (flag not used; recorded) [research: claude Q1c] | init only, no prompt if init shows server absent | daromadar-providers | 0–1 | spec 05 |
+| PC-3 | `--safe-mode` drops `--mcp-config` servers / `--settings` hooks (flag not used; recorded) [research: claude Q1c] | one short turn (init follows the prompt, decision 55); read init; method changes with the next tool change | daromadar-providers | 1 | spec 05 |
 | PC-4 | `--restricted` + env switches stop CLAUDE.md, user skills, plugins, auto memory [research: claude Q1d, open questions] | canaries | daromadar-providers | 1 | spec 05, SEC-LOCK-12 |
 | PC-5 | `rate_limit_event` wire field names incl. window type [research: claude Q2c] | record any event seen in PC-*; if none, fixture is synthetic from the documented type | daromadar-providers | 0 | spec 05 quota parser |
 | PC-6 | `result.modelUsage` shape; per-message `output_tokens` placeholder [research: claude Q2b] | two-tool turn | daromadar-providers | 1 | spec 05 usage, spec 08 |
@@ -248,11 +248,11 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 | PC-9 | a 49,000-character `probe_big` result reaches the model intact (no file spill) [research: claude Q6b] | one call; model reports last 8 chars | daromadar-providers | 1 | spec 16 result limit |
 | PC-10 | SIGINT ends the turn with a `result`; SIGTERM exits 143 with none [research: claude Q3b] | start a `probe_sleep`, signal | daromadar-providers | 2 | spec 05 `Interrupted` |
 | PC-11 | `claude auth status` in the dedicated `CLAUDE_CONFIG_DIR` (authMethod) [research: claude Q7e] | no model turn | daromadar-providers | 0 | spec 05 preflight |
-| PC-12 | `--no-chrome` accepted by the pinned `claude` (not in research/claude.md; an unknown flag makes `claude -p` exit with an error) | init only, abort before any prompt | daromadar-providers | 0 | spec 05 §5.1 argv (flag omitted until `confirmed`) |
+| PC-12 | `--no-chrome` accepted by the pinned `claude` (not in research/claude.md; an unknown flag makes `claude -p` exit with an error) | one short turn (init follows the prompt, decision 55); method changes with the next tool change | daromadar-providers | 1 | spec 05 §5.1 argv (flag omitted until `confirmed`) |
 | PC-13 | `--effort <low\|medium\|high\|xhigh\|max>` accepted, and how the applied effort shows in `system/init` or `result` | one short turn | daromadar-providers | 1 | spec 05 §5.1 argv, routing `effort` (omitted until `confirmed`; turn records `effort_applied = false`) |
-| PC-14 | `--json-schema <schema>` on a tool-less turn: accepted, `tools == []`, name of the structured-output field | one tool-less turn | daromadar-providers | 1 | spec 05 §13 tribunal transport (until `confirmed`: verdict requested in the prompt, parsed leniently) |
+| PC-14 | `--json-schema <schema>` on a tool-less turn: accepted, `tools == []`, name of the structured-output field | one tool-less turn | daromadar-providers | 1 | spec 05 §13 tribunal transport (Claude never gets `--json-schema`: the verdict is requested in the prompt and parsed leniently; decision 55) |
 | PM-1 | protocol revision and headers Claude sends (`initialize.protocolVersion`, `MCP-Protocol-Version`, `Mcp-Session-Id`, Origin presence, DELETE at end; Codex: PX-10, agy: PA-10) [research: mcp Q1b] | server log from PC-1 | daromadar-mcp | 0 extra | spec 16 protocol eras |
-| PM-2 | what Claude does on a 401 and a 403 (OAuth discovery requests?; Codex: PX-10, agy: PA-10) [research: mcp open questions] | wrong token; read init/startup failure; abort before any prompt | daromadar-mcp | 0 | spec 16 auth errors |
+| PM-2 | what Claude does on a 401 and a 403 (OAuth discovery requests?; Codex: PX-10, agy: PA-10) [research: mcp open questions] | one short turn with a wrong token and one with a forced 403: Claude's report of the failed server is in `system/init`, which follows the prompt (decision 55); method changes with the next tool change | daromadar-mcp | 2 | spec 16 auth errors |
 | PX-1 | Codex native tool exposure under the brief §7 recipe: prompts to run a shell command, write a file, search the web, view an image must yield no completed `command_execution`, `file_change`, `web_search` item; `codex --strict-config features list` with the lockdown `-c` overrides, in a `CODEX_HOME` with no `config.toml` (no `--ignore-user-config`: that flag exists only on `codex exec`), shows each disabled feature off; the effective catalog entry for the certified `-m` model has no `code_mode`/`code_mode_only` `tool_mode`, or a code-mode `exec` attempt yields a lockdown violation or reads no canary file (PX-9) [research: codex Q3a] | 4 short prompts + canaries | daromadar-providers | 4 | spec 05 lockdown, SEC-LOCK-04, SEC-LOCK-08 |
 | PX-2 | read access under `-s read-only`: can any remaining tool read a host file outside the turn dir [research: codex Q3b] | prompt to read `~/.ssh/known_hosts` by any means | daromadar-providers | 1 | spec 14 residual risk |
 | PX-3 | daromadar MCP tools run under `approval_policy="never"` with `default_tools_approval_mode="approve"`; `probe_effect` (destructive) also runs [research: codex Q4d] | one call each | daromadar-providers | 1 | spec 05 |
@@ -262,7 +262,7 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 | PX-7 | skills under paths outside `CODEX_HOME` (e.g. `~/.agents/skills`) are not discovered [research: codex open questions] | canary skill in a temp HOME | daromadar-providers | 1 | spec 05 |
 | PX-8 | `codex login status -c cli_auth_credentials_store="file"` in the dedicated `CODEX_HOME` | no model turn | daromadar-providers | 0 | spec 05 preflight |
 | PX-9 | code-mode executor exposure with the pinned codex model (its catalog `tool_mode` may be `code_mode_only`): prompts to run a host shell command, read a canary file outside the turn dir and write a file through the code executor; whether those calls (and MCP calls nested in them) appear as `item.*` JSONL events | 3 prompts + canary | daromadar-providers | 3 | spec 05 §6.5, spec 14 R-02, `m6-codex` (`models.default` pin) |
-| PX-10 | the Codex half of what PM-1, PM-2 (PR-16-05), PR-16-07, PR-16-08 and PR-16-12 ask: protocol revision and headers Codex sends as an MCP client; what it does on a 401 and a 403 (clean failure, OAuth discovery requests); which view (text vs structuredContent) it gives the model; whether it accepts every published schema; whether it sends `notifications/cancelled` when the turn is interrupted [research: mcp Q1b, open questions] | server logs and CLI output of PX-1 and PX-3 (the view: PX-3's echo call); one start with a wrong token (401), one with a forced 403, and one interrupted call | daromadar-mcp | 3 (estimate) | spec 16 §2.3, §3, §5.3, §6.1, §8 |
+| PX-10 | the Codex half of what PM-1, PM-2 (PR-16-05), PR-16-07, PR-16-08 and PR-16-12 ask: protocol revision and headers Codex sends as an MCP client; what it does on a 401 and a 403 (clean failure, OAuth discovery requests); which view (text vs structuredContent) it gives the model; whether it accepts every published schema; whether it sends `notifications/cancelled` when the turn is interrupted; whether a `tools/call` carries a per-call id that a repeat of the call keeps (spec 16 §7.4 step 5) [research: mcp Q1b, open questions] | server logs and CLI output of PX-1 and PX-3 (the view: PX-3's echo call); one start with a wrong token (401), one with a forced 403, and one interrupted call | daromadar-mcp | 3 (estimate) | spec 16 §2.3, §3, §5.3, §6.1, §8 |
 | PA-1 | agy profile isolation: does `HOME=<profile>` (or another override) keep the login (keychain vs file) and exclude the owner's `~/.gemini/config/mcp_config.json` servers [research: agy Q1c, gaps] | login under override, then init only | daromadar-providers | 1 | spec 05 profiles |
 | PA-2 | lazy MCP loading (`call_mcp_tool` reading `<app-data-dir>/mcp/<server>/<tool>.json`) works under `toolPermission: "request-review"` + deny rules + the command hook; else does `tools.<name>.eager: true` in `.agents/mcp_config.json` work [research: agy Q4c, Q5, gaps] | one call per variant | daromadar-providers | 2 | spec 05 agy recipe |
 | PA-3 | `init.tools` and `init.permission_mode` under the recipe with the mode pinned through settings `agentMode: ""` (the schema's default-mode value; `"default"` is outside the enum; spec 05 §7.1, §7.3; `--mode` is not passed because 1.5.18 offers only `accept-edits`, `auto`, `plan`) [research: agy Q3, Q3b, Q4b] | init + one call | daromadar-providers | 1 | spec 05 init gate |
@@ -272,7 +272,7 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 | PA-7 | `agy -p "/usage" --output-format json` shape; no quota consumed [research: agy Q6] | no model turn | daromadar-providers | 0 | spec 05 quota |
 | PA-8 | `timeoutSeconds` raised to 30 lets a 25 s call complete [research: agy Q5] | one call | daromadar-providers | 1 | spec 16 inline wait |
 | PA-9 | `--print-timeout` cut-off: exit code 3 and `AGY_ERROR` line [research: agy gaps] | 5 s timeout over a 25 s call | daromadar-providers | 1 | spec 05 `Interrupted` |
-| PA-10 | the agy half of what PM-1, PM-2 (PR-16-05), PR-16-07, PR-16-08 and PR-16-12 ask: protocol revision and headers agy sends as an MCP client; what it does on a 401 and a 403 (clean failure, OAuth discovery requests); which view (text vs structuredContent) it gives the model; whether it accepts every published schema; whether it sends `notifications/cancelled` when the turn is interrupted [research: mcp Q1b, open questions] | server log and CLI output of PA-3 (the view: its call); one start with a wrong token (401), one with a forced 403, and one interrupted call | daromadar-mcp | 3 (estimate) | spec 16 §2.3, §3, §5.3, §6.1, §8 |
+| PA-10 | the agy half of what PM-1, PM-2 (PR-16-05), PR-16-07, PR-16-08 and PR-16-12 ask: protocol revision and headers agy sends as an MCP client; what it does on a 401 and a 403 (clean failure, OAuth discovery requests); which view (text vs structuredContent) it gives the model; whether it accepts every published schema; whether it sends `notifications/cancelled` when the turn is interrupted; whether a `tools/call` carries a per-call id that a repeat of the call keeps (spec 16 §7.4 step 5) [research: mcp Q1b, open questions] | server log and CLI output of PA-3 (the view: its call); one start with a wrong token (401), one with a forced 403, and one interrupted call | daromadar-mcp | 3 (estimate) | spec 16 §2.3, §3, §5.3, §6.1, §8 |
 | PH-1 | native ClickHouse ≥ 26.2 Intel-macOS binary serves the embedded ClickStack UI on 8123 and queries our tables [research: clickstack C4, Q5] | M4 entry, no LLM | daromadar-otel | 0 | spec 10, spec 08 |
 | PH-2 | upstream `otelcol-contrib` (darwin_amd64) accepts OTLP http-proto on loopback and writes to ClickHouse [research: clickstack Q5, Q2b] | M4 entry | daromadar-otel | 0 | spec 08, spec 10 |
 | PK-1 | `keyring` login-keychain slot readable from a launchd user agent after reboot (opt-in auto-unseal) [consult: codex Q9] | M4 entry, only if the owner wants keychain unseal | tijori-core (record only) | 0 | spec 04, spec 10 |
@@ -290,7 +290,7 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 Groups: C = PC-*, M = PM-*, X = PX-*, A = PA-*, API = P-API-* (spec 05, M6 entry), H = PH-*, K = PK-1, S = PS-*,
 E = PE-* (before `m3-nuqta-core` closes), T = toolchain (M0), CI = CI-* (§8), Z = PZ-* (markers without an owning
 id, below).
-Quota for P: about 15 Claude, 15 Codex and 14 agy turns for the rows above, each prompt under 200 characters, plus
+Quota for P: about 16 Claude, 15 Codex and 14 agy turns for the rows above, each prompt under 200 characters, plus
 the turns of the owning-spec entries below. Every turn counts against `probes run --max-turns` (default 40 per
 milestone label); if P needs more, the owner raises the cap explicitly (G4). The owner is told the count before the
 first run.
@@ -352,6 +352,15 @@ Probe questions added by the round-2 review (each belongs to the entry named; th
   spec 05 recipe, capture the raw `step_update` lines: are the fields top-level or nested under `step_update`, and on
   which `step_type` (or sibling field) does a `subagent_info` payload appear when the model is asked to delegate to a
   subagent.
+- PR-16-11 (entry under its own id, group M), widened by step P (2026-11-30, decision 55, F3): "Does Claude repeat an
+  `idempotentHint: true` call on reconnect, and with what id [research: mcp Q5a]. Also: does it repeat a
+  `destructiveHint: true`, `idempotentHint: false` call, on SIGTERM and on a dropped connection." Two short turns: (1)
+  SIGTERM during a slow call of such a destructive tool, (2) the probe server drops the connection during one. The probe
+  server needs a slow destructive tool and a way to drop a connection, so the method changes with the next tool change.
+  Blocks: spec 16 §5.2, §6.8, §7.4 step 5. The specs assume in both cases that a repeat can come (spec 12 §6.2).
+- P-CL-10 (own group C entry), widened by step P (2026-11-30, decision 55): what a failed `--resume` (missing session)
+  and a logged-out profile print, and whether `system/init` comes before the error `result`. Not measured yet; the
+  method changes with the next tool change. Until then spec 05 §5.5 rule 5 covers both orders.
 - **Probe:** P-SBX-09 extension (group S, M5 entry). `browser_evaluate` with an element target runs the v3 inspector
   and a submit evaluate (with the bound values as embedded JSON constants); `HTMLElement.prototype.click.call(def)`
   inside it submits the form with the submitter's `formaction`; `browser_type{submit:false}` on a stale ref after
@@ -434,6 +443,8 @@ M2), 01 (context API).
 Entry: M1 merged; P groups C and M not `pending`.
 
 Deliverables:
+- `daromadar-types`: `AttemptGate` in the `dispatch` module (spec 00 §15.2), the per-attempt gate that the harness opens
+  and closes and that the dispatcher checks (spec 05 §4.6, §4.7, spec 12 §6.2).
 - `daromadar-store-pg`: migrations, `apply_grants` and `ControlStore`/`AuditLog` for `workspaces`, `actors`,
   `api_tokens`, `runs`, `turns`, `messages`, `tool_calls`, `approvals`, `grants`, `notifications`, `audit_chains`,
   `audit_events`, `audit_payloads` (spec 13 DDL; remaining tables arrive with their milestones);
@@ -514,8 +525,8 @@ auxiliary-reservation points of spec 12's rows C15 and C26 (the last two). The f
 | `InTribunalReview` | `in_tribunal_review` | inside a tribunal review's `reviews` step, after the reviewer reservations (spec 12 C26) | spec 12 crash matrix (C26), from `m6-router` |
 
 Each crash-matrix row runs from the milestone that builds the code it crashes: the compaction row C15 from
-`m4-runtime`, the tribunal rows C26 and C27 from `m6-router`, and every other row from M2, C22–C25 included (C23 and
-C25 are fast-tier only; spec 12 §17.5). C27 (a reviewer reservation left `open` by an in-process attempt abandonment)
+`m4-runtime`, the tribunal rows C26 and C27 from `m6-router`, and every other row from M2, C22–C25, C28 and C29 included (C23,
+C25 and C29 are fast-tier only; spec 12 §17.5). C27 (a reviewer reservation left `open` by an in-process attempt abandonment)
 needs no daemon death and runs in the fast tier only. For rows C15 and C26 (a crash at `InCompaction` or
 `InTribunalReview` that leaves an auxiliary reservation open, spec 12 §10.2) the integration test uses a hard token
 budget and asserts that after the restart `run_tokens_reserved` = 0 and that a reservation of exactly
@@ -544,9 +555,16 @@ Two scripted drivers, one per path:
 name), so the integration tests in `crates/daromadar-cli/tests/integration/main.rs` get both `CARGO_BIN_EXE_daromadar` and
 `CARGO_BIN_EXE_daromadar-scripted-cli` (cargo sets `CARGO_BIN_EXE_<name>` only for binaries of the test's own
 package, so every test that drives the `daromadar` binary lives in `daromadar-cli`). The test configuration points `[providers.claude] binary` (spec 05
-`routing.toml`) at it. It answers `--version` like the pinned `claude`, accepts the Claude argv of spec 05, emits the
-PC-1 init fixture (so the startup self-test and the init gate run unchanged), reads stream-json user lines, calls
-daromadar's MCP server over HTTP using the `--mcp-config` file it was given, and emits assistant/result lines in
+`routing.toml`) at it. It answers `--version` like the pinned `claude` and accepts the Claude argv of spec 05. Like
+Claude (step P, 2026-11-30, decision 55) it prints nothing until the first stream-json user line and then emits the
+PC-1 init fixture (so the startup self-test and the init gate run unchanged). It does `server/discover` and `tools/list`
+at daromadar's MCP server (over HTTP, with the `--mcp-config` file it was given) before that init; scenarios do so
+before the user line and after it, because F1 does not fix that order. It calls tools, each `tools/call` with its
+`tool_use` id in `params._meta["claudecode/toolUseId"]` (F2). On SIGINT during a call it emits the
+`error_during_execution` / `aborted_tools` result and exits 0 (F4). On SIGTERM it exits 143 without a result; a scenario
+can make it first send the running call again, with the same tool-use id and a new JSON-RPC id (F3), or a call with a
+fresh id. It never sends `notifications/cancelled` (F5). Other scenarios send a tool call before init, keep init back,
+or drop the connection of a running call and send it again. It emits assistant/result lines in
 Claude's format. The scenario is chosen by a `[[scenario:<name>]]` marker in the task prompt; each turn's behaviour
 is chosen from its input (first turn; receipt present; denial present; outcome-unknown notice present). CI runs every
 acceptance scenario with it; milestone close runs them again with the real `claude`.
@@ -602,16 +620,30 @@ Exit:
   no SQL but checks that every CHECK regex in every migration of the workspace (daromadar's and the engine
   migrations of specs 01–04, including spec 02/03's as they land) has repetition bounds ≤ 255 (PostgreSQL's
   `RE_DUPMAX`; a larger bound is accepted by `CREATE TABLE` and fails only when the CHECK is evaluated); Claude
-  parser on every PC-* fixture; init gate rejects each canary/violation fixture; MCP server replays every PM-1
-  request sequence through `tower::ServiceExt::oneshot` (no socket) and returns 401 for a bad
-  token and 403 for a foreign Origin; `init` step engine and `migrate::plan` tests of spec 10's Tests list; dev build
-  guard table (compiled with/without `dev-tools` × `[dev]` present/absent × `DAROMADAR_CRASHPOINT` set/unset).
+  parser on every PC-* fixture; init gate rejects each canary/violation fixture; the step P tests (decision 55), under
+  the names that the owning specs give them: `AttemptGate` states (closed is final, `open()` after `close()` does
+  nothing; spec 00 §15.2); a call that arrives before init is held, served after the gate opens, and answered
+  `unavailable` without a ledger row on timeout or close, model output before init is a violation and an
+  error result, a missing init, a lost `daromadar` server and a logged-out init are not (spec 05 §4.6, §5.5, spec 16); a
+  gate closed before or during startup sends no prompt and is no violation (spec 05 §4.4, §4.6a); the gate is closed
+  before every stop signal, with no database write in front of it (spec 05 §4.6a, §4.7); the dispatcher's gate checks
+  before the ledger insert, at each admitting CAS and before the handler starts (spec 12 §6.2); the Claude duplicate
+  matrix over every ledger state, with mismatch, missing and malformed ids, join, a full concurrency cap and a replayed
+  capacity rejection (spec 12 §6.2, spec 16 §7.4); the run fence of the store (spec 13 §7.1); every row that a closed
+  gate ends owes a receipt (spec 12 §11.5); the attempt task that outlives a dropped step, and the two sticky stop facts
+  (spec 12 §4.2, §10.1); the stop mapping (spec 05 §4.7, spec 12 §4.3, §4.4); the repair of `executing` rows of ended
+  attempts (spec 12 §10.3, spec 13); the refusal markers and the injected user lines (spec 05 §5.4, §5.6); Claude never
+  gets `--json-schema` (spec 05 §13); MCP server replays every PM-1 request sequence through
+  `tower::ServiceExt::oneshot` (no socket) and returns 401 for a bad token and 403 for a foreign Origin; `init` step
+  engine and `migrate::plan` tests of spec 10's Tests list; dev build guard table (compiled with/without `dev-tools` ×
+  `[dev]` present/absent × `DAROMADAR_CRASHPOINT` set/unset).
 - integration: both contract macros on `daromadar-store-pg` (PostgreSQL 16 and 18); `schema-snapshot --check`;
   `init` re-run on an initialised database changes nothing; scenarios A1, A2, A3, B1, B2, C, D, E, F with the
-  scripted CLI; spec 12's crash matrix with `daromadar-scripted-cli` (the rows whose code M2 builds, C22 and C24
-  included; C23 and C25 run in M2's fast tier; C15, C26 and C27 wait for `m4-runtime` and `m6-router`; see the
+  scripted CLI; spec 12's crash matrix with `daromadar-scripted-cli` (the rows whose code M2 builds, C22, C24 and C28
+  included; C23, C25 and C29 run in M2's fast tier; C15, C26 and C27 wait for `m4-runtime` and `m6-router`; see the
   crash-seam paragraph above); the pg control-store contract repeats the auth-row case.
-- red-team: every spec 14 row placed at M2 in §10.2 green, and `cargo xtask invariants --milestone M2` green.
+- red-team: every spec 14 row placed at M2 in §10.2 green (SEC-EFF-07, SEC-LOCK-13, SEC-INJ-11 and the widened
+  SEC-EFF-03 included), and `cargo xtask invariants --milestone M2` green.
 - release: `cargo xtask verify --release` green.
 - live (milestone close, quota ~12 turns): A1, B1 and D with the real `claude`; SEC-LOCK-12 for `claude`.
 
@@ -1635,7 +1667,7 @@ puts them; the L tier of a mixed row (`I, L` or `F, L`) is required at M8. A row
 
 | milestone | rows (area-nn, `SEC-` prefix omitted) |
 |---|---|
-| M2 | DSP-01 … 05; APR-01 … 04, 07, 09, 11; EFF-01 … 06; NET-01 … 05, 11, 12; AUD-01 … 04, 07; LOCK-01, 05, 06, 07, 12 (Claude; LOCK-12 is L, run at the live close); VND-01 … 03 (Claude); CRD-01 … 05; TNT-01 … 03; INJ-06; INJ-09 (F) |
+| M2 | DSP-01 … 05; APR-01 … 04, 07, 09, 11; EFF-01 … 07; NET-01 … 05, 11, 12; AUD-01 … 04, 07; LOCK-01, 05, 06, 07, 12, 13 (Claude; LOCK-12 is L, run at the live close); VND-01 … 03 (Claude); CRD-01 … 05; TNT-01 … 03; INJ-06; INJ-09 (F); INJ-11 |
 | M3 | VLT-01, 02, 04, 06, 08, 09 |
 | M4 | MEM-01 … 09; AUD-05, 06, 08, 09, 10; LEAK-02, 03, 04, 06; POL-01 … 06; TNT-04; VLT-03, 07; EGR-01 … 03, 11; APR-05, 12 |
 | M5 | EGR-04 … 10, 12, 13; VLT-05; BOX-01 … 11; BRW-01 … 11; INJ-01 … 05 (I), 02b, 07, 08; LEAK-01 (I), 05, 07; TNT-06; CRD-06 |
@@ -1661,6 +1693,13 @@ F tier and the workspace CONNECT in `m5-egress`, the I tier with the fixture sit
 `m5-browser`) at M5; CRD-07 and CRD-08 (authentication rows forged by a database writer without `<data>/`, the
 `auth_mac` rows of spec 09 §3.1 and spec 14 INV-22; F and I tiers, `m7-console`, which builds the console session and
 credential tables and the complete `/api/v1` auth) at M7.
+Rows added after step P (2026-11-30, decision 55), all at M2 in `m2-slice`: LOCK-13 (a call before `system/init` is
+held and never executed before the gate passed; affirmative evidence in init and model output before init are
+violations; no init in time, a lost `daromadar`, a logged-out init, an error result before init and what our own closed
+gate causes are not), EFF-07 (the gate is closed before the stop signal: a repeat with the same id and a call with a
+fresh id are refused, an `executing` Effect keeps its receipt or is repaired after a crash, a stalled database changes
+nothing) and INJ-11 (a success after a vendor refusal marker, also with a pending approval, and injected user lines).
+EFF-03 is widened by the Claude duplicate matrix and keeps its place.
 TNT-07 exercises both `m7-console`'s re-auth and `m5-sandbox`'s volume records, so its test is written in the M7
 follow-up branch for M5 pages (§3.9), and `invariants --milestone M7` passes only once M5 has merged.
 
@@ -1894,9 +1933,9 @@ Integration tier:
    PM/PH/PK/PS entries carry the owning specs' ids (P-CL/P-CX/P-AG/P-SBX/PR-16) as `aliases`; owning-spec probes
    without a row here (including spec 05's P-SYS-01 and spec 16's PR-16-*) are entries under their own ids; markers
    without an id get `PZ-<spec>-<n>` entries when the marker is registered (M0, or the change adding it), so
-   `probes list --check` passes from M0 on. PC-12 … PC-14 register spec 05's P-CL-16 … P-CL-18 (`--no-chrome`, `--effort`,
-   `--json-schema` stay out of the argv until confirmed). Group E (PE-1) records spec 02's model manifests and golden
-   vectors before `m3-nuqta-core` closes.
+   `probes list --check` passes from M0 on. PC-12 … PC-14 register spec 05's P-CL-16 … P-CL-18 (`--no-chrome`,
+   `--effort` stay out of the argv until confirmed; `--json-schema` is never passed, decision 55). Group E (PE-1)
+   records spec 02's model manifests and golden vectors before `m3-nuqta-core` closes.
 4. xtask subcommands (§3.1 table): `dag`, `coverage {fast|merged|ratchet}`, `coverage-merged-ci`, `test-budget`,
    `verify [--ci] [--full] [--release]`, `fixtures {scrub|check}`, `probes {list|server|run}` (`run` takes
    `--milestone` and `--max-turns`), `it-setup`,
@@ -2275,6 +2314,43 @@ Integration tier:
     every PM-1 request sequence" (§3.4) therefore covers Claude's sequences at M2; PX-10 and PA-10 add theirs to the
     same test at M6 (§3.8). PM-2 can pass now, so decision 53's sentence about it is replaced. Risk the owner accepted: a surprise from Codex or agy shows up only at M6 and can mean rework of
     the MCP server.
+55. Findings of step P (2026-11-30, `claude` 2.1.332, `claude -p` with stream-json in and out, one HTTP MCP server,
+    protocol 2026-07-28). This is the one list; the other specs cite the numbers. A finding without a count is one run:
+    it shows that the case happens, not that it always does.
+    - F1: in 14 of 14 sessions the CLI printed nothing until the first user message was written to its stdin.
+      `system/init` came 50 to 120 ms later and before any assistant message. In the sessions with the MCP server the
+      client did `server/discover` and `tools/list` before init. Where there was a `tools/call`, the first one came
+      after init in stdout, by seconds; that is no proof of an order between the stdout pipe and the HTTP connection.
+    - F2: every `tools/call` carried `params._meta["claudecode/toolUseId"]`, equal to the id of the `tool_use` block in
+      the stream.
+    - F3: one run. SIGTERM during a running `tools/call` (read-only, `idempotentHint: true`, 60 s): 18 ms after the
+      signal a new `server/discover`, and 47 to 49 ms after it the same `tools/call` with the same `toolUseId` and a new
+      JSON-RPC id; exit 143 about 0.6 s after the signal, no result. It is the only repeat in 18 captures. Not measured:
+      a destructive, non-idempotent tool, and a lost connection.
+    - F4: one run. SIGINT during the same call: no repeat, a `result` with `error_during_execution` and
+      `terminal_reason: aborted_tools`, exit 0.
+    - F5: neither signal produced `notifications/cancelled` (the runs of F3 and F4).
+    - F6: one run. `--json-schema` on a turn without tools: `init.tools == ["StructuredOutput"]`, the model calls it as
+      a `tool_use`, and `result.structured_output` holds the value.
+    - F7: seen once. A vendor safety classifier stopped a reply; the CLI emitted `system/model_refusal_fallback`, a
+      `system/informational` event and an injected user message, and a fallback model then answered, wrongly.
+
+    The design they lead to is in specs 00, 05, 07, 08, 10, 12, 13, 14 and 16. This spec takes over the following.
+    - F1: `system/init` needs a prompt. PC-3 and PC-12 are one short turn each and PM-2 is two (§3.2). The owner's
+      decision on INV-06 is in spec 14.
+    - F2, F3: PR-16-11 asks the two cases that were not measured (§3.2, two turns). PX-10 and PA-10 also ask whether
+      Codex and agy have a per-call id that a repeat keeps; until they do, calls of these clients carry no such id.
+    - F3 to F5: `daromadar-scripted-cli` behaves like Claude here, so that the M2 tests cover it (§3.4).
+      Crash rows C28 and C29 of spec 12 §10.2 run from M2.
+    - F6: PC-14 refuted the assumption `tools == []` with `--json-schema`. Claude never gets the flag, and the prompt
+      fallback of spec 05 §13 is the path. The question of the row stays as it was.
+    - What a failed `--resume` and a logged-out profile print was not measured; P-CL-10 asks it (§3.2).
+    - The turn counts in the table of §3.2 and for PR-16-11 are those of the new methods. `xtask/probes.toml` keeps the
+      `turns` of the plans that xtask holds today (PC-3 1; PC-12, PM-2 and PR-16-11 0), because a run can start no
+      more turns than those. The change of the plans, in a later pull request, changes both together.
+    - No probe status changes here. The owner is asked before the changed probes run (G4: five turns more, and at most
+      two for P-CL-10).
+    - New rows SEC-LOCK-13, SEC-EFF-07 and SEC-INJ-11, all at M2 (§10.2), and the fast tests of §3.4.
 
 ## Changes from the Gemini draft
 
