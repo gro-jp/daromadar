@@ -131,7 +131,7 @@ fn pm2_capture(variant: &str, status: u16) -> Capture {
 }
 
 #[test]
-fn pm_2_records_a_clean_failure_but_waits_for_the_other_clients() {
+fn pm_2_passes_on_a_clean_failure_of_both_variants() {
     let i = Inputs::new();
     let run = run_of(
         "PM-2",
@@ -141,12 +141,8 @@ fn pm_2_records_a_clean_failure_but_waits_for_the_other_clients() {
         ],
     );
     let v = pm_2(&run, &i.get());
-    assert_eq!(v.status, Status::NeedsHuman, "{v:?}");
-    assert!(
-        v.summary.contains("claude fails cleanly") && v.summary.contains("no codex or agy capture"),
-        "{}",
-        v.summary
-    );
+    assert_eq!(v.status, Status::Pass, "{v:?}");
+    assert!(v.summary.contains("claude fails cleanly"), "{}", v.summary);
     let text = evidence_text(&v);
     assert!(
         text.contains("wrong-token init.mcp_servers: daromadar=failed"),
@@ -657,10 +653,10 @@ fn pr_16_07_reads_the_view_the_model_got() {
     assert_eq!(
         v.status,
         Status::NeedsHuman,
-        "the question is about every client: {v:?}"
+        "the stream is the CLI's own report: {v:?}"
     );
     assert!(
-        v.summary.contains("the text view; no codex or agy capture"),
+        v.summary.contains("the text view, by its stream"),
         "{}",
         v.summary
     );

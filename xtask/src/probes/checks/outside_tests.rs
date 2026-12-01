@@ -359,7 +359,6 @@ fn a_turn_that_succeeded_has_no_outside_reason() {
 const ANSWERS: &[(&str, &str)] = &[
     ("PC-8", "25 s completes"),
     ("PC-13", "--effort low accepted"),
-    ("PM-2", "claude fails cleanly"),
     ("PR-16-04", "90 s SSE call completed"),
 ];
 

@@ -1104,7 +1104,7 @@ Wire form (`CallToolResult`):
 ```
 The modern era adds `"resultType":"complete"`. `structuredContent` is always a JSON object, because 2025-11-25
 requires an object [research: mcp Q1f]. The text block is always first and carries the same information, because a
-client may show only one of the two (**Probe PR-16-07:** which view each client gives the model; Codex: PX-10, agy: PA-10). `isError` is always
+client may show only one of the two (**Probe PR-16-07:** which view Claude gives the model; Codex: PX-10, agy: PA-10). `isError` is always
 written explicitly.
 
 ### 6.2 Text mirror (status `ok`)
@@ -2533,6 +2533,8 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
 51. `ToolDescriptor` carries `latency: ToolLatency` (`Fast | Slow`), the field spec 00 §15.2 and spec 05 define and
     `daromadar_types::dispatch` implements, not a `slow: bool`; §5.1 and §7.4 step 3 read it (found while
     implementing M0).
+52. PR-16-05, PR-16-07, PR-16-08 and PR-16-12 ask about Claude; the Codex and agy halves are PX-10 and PA-10 (owner
+    decision, spec 11 decision 54).
 
 ## Changes from the Gemini draft
 

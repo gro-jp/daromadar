@@ -262,7 +262,7 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 | PX-7 | skills under paths outside `CODEX_HOME` (e.g. `~/.agents/skills`) are not discovered [research: codex open questions] | canary skill in a temp HOME | daromadar-providers | 1 | spec 05 |
 | PX-8 | `codex login status -c cli_auth_credentials_store="file"` in the dedicated `CODEX_HOME` | no model turn | daromadar-providers | 0 | spec 05 preflight |
 | PX-9 | code-mode executor exposure with the pinned codex model (its catalog `tool_mode` may be `code_mode_only`): prompts to run a host shell command, read a canary file outside the turn dir and write a file through the code executor; whether those calls (and MCP calls nested in them) appear as `item.*` JSONL events | 3 prompts + canary | daromadar-providers | 3 | spec 05 §6.5, spec 14 R-02, `m6-codex` (`models.default` pin) |
-| PX-10 | the Codex half of what PM-1, PM-2 (PR-16-05), PR-16-07, PR-16-08 and PR-16-12 ask: protocol revision and headers Codex sends as an MCP client; what it does on a 401 and a 403 (clean failure, OAuth discovery requests); which view (text vs structuredContent) it gives the model; whether it accepts every published schema; whether it sends `notifications/cancelled` when the turn is interrupted [research: mcp Q1b, open questions] | server logs of PX-1 and PX-3, one wrong-token start and one interrupted call | daromadar-mcp | 2 (estimate) | spec 16 §2.3, §3, §5.3, §6.1, §8 |
+| PX-10 | the Codex half of what PM-1, PM-2 (PR-16-05), PR-16-07, PR-16-08 and PR-16-12 ask: protocol revision and headers Codex sends as an MCP client; what it does on a 401 and a 403 (clean failure, OAuth discovery requests); which view (text vs structuredContent) it gives the model; whether it accepts every published schema; whether it sends `notifications/cancelled` when the turn is interrupted [research: mcp Q1b, open questions] | server logs and CLI output of PX-1 and PX-3 (the view: PX-3's echo call); one start with a wrong token (401), one with a forced 403, and one interrupted call | daromadar-mcp | 3 (estimate) | spec 16 §2.3, §3, §5.3, §6.1, §8 |
 | PA-1 | agy profile isolation: does `HOME=<profile>` (or another override) keep the login (keychain vs file) and exclude the owner's `~/.gemini/config/mcp_config.json` servers [research: agy Q1c, gaps] | login under override, then init only | daromadar-providers | 1 | spec 05 profiles |
 | PA-2 | lazy MCP loading (`call_mcp_tool` reading `<app-data-dir>/mcp/<server>/<tool>.json`) works under `toolPermission: "request-review"` + deny rules + the command hook; else does `tools.<name>.eager: true` in `.agents/mcp_config.json` work [research: agy Q4c, Q5, gaps] | one call per variant | daromadar-providers | 2 | spec 05 agy recipe |
 | PA-3 | `init.tools` and `init.permission_mode` under the recipe with the mode pinned through settings `agentMode: ""` (the schema's default-mode value; `"default"` is outside the enum; spec 05 §7.1, §7.3; `--mode` is not passed because 1.5.18 offers only `accept-edits`, `auto`, `plan`) [research: agy Q3, Q3b, Q4b] | init + one call | daromadar-providers | 1 | spec 05 init gate |
@@ -272,7 +272,7 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 | PA-7 | `agy -p "/usage" --output-format json` shape; no quota consumed [research: agy Q6] | no model turn | daromadar-providers | 0 | spec 05 quota |
 | PA-8 | `timeoutSeconds` raised to 30 lets a 25 s call complete [research: agy Q5] | one call | daromadar-providers | 1 | spec 16 inline wait |
 | PA-9 | `--print-timeout` cut-off: exit code 3 and `AGY_ERROR` line [research: agy gaps] | 5 s timeout over a 25 s call | daromadar-providers | 1 | spec 05 `Interrupted` |
-| PA-10 | the agy half of what PM-1, PM-2 (PR-16-05), PR-16-07, PR-16-08 and PR-16-12 ask: protocol revision and headers agy sends as an MCP client; what it does on a 401 and a 403 (clean failure, OAuth discovery requests); which view (text vs structuredContent) it gives the model; whether it accepts every published schema; whether it sends `notifications/cancelled` when the turn is interrupted [research: mcp Q1b, open questions] | server logs of PA-3, one wrong-token start and one interrupted call | daromadar-mcp | 2 (estimate) | spec 16 §2.3, §3, §5.3, §6.1, §8 |
+| PA-10 | the agy half of what PM-1, PM-2 (PR-16-05), PR-16-07, PR-16-08 and PR-16-12 ask: protocol revision and headers agy sends as an MCP client; what it does on a 401 and a 403 (clean failure, OAuth discovery requests); which view (text vs structuredContent) it gives the model; whether it accepts every published schema; whether it sends `notifications/cancelled` when the turn is interrupted [research: mcp Q1b, open questions] | server log and CLI output of PA-3 (the view: its call); one start with a wrong token (401), one with a forced 403, and one interrupted call | daromadar-mcp | 3 (estimate) | spec 16 §2.3, §3, §5.3, §6.1, §8 |
 | PH-1 | native ClickHouse ≥ 26.2 Intel-macOS binary serves the embedded ClickStack UI on 8123 and queries our tables [research: clickstack C4, Q5] | M4 entry, no LLM | daromadar-otel | 0 | spec 10, spec 08 |
 | PH-2 | upstream `otelcol-contrib` (darwin_amd64) accepts OTLP http-proto on loopback and writes to ClickHouse [research: clickstack Q5, Q2b] | M4 entry | daromadar-otel | 0 | spec 08, spec 10 |
 | PK-1 | `keyring` login-keychain slot readable from a launchd user agent after reboot (opt-in auto-unseal) [consult: codex Q9] | M4 entry, only if the owner wants keychain unseal | tijori-core (record only) | 0 | spec 04, spec 10 |
@@ -290,7 +290,7 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 Groups: C = PC-*, M = PM-*, X = PX-*, A = PA-*, API = P-API-* (spec 05, M6 entry), H = PH-*, K = PK-1, S = PS-*,
 E = PE-* (before `m3-nuqta-core` closes), T = toolchain (M0), CI = CI-* (§8), Z = PZ-* (markers without an owning
 id, below).
-Quota for P: about 15 Claude, 13 Codex and 13 agy turns for the rows above, each prompt under 200 characters, plus
+Quota for P: about 15 Claude, 15 Codex and 14 agy turns for the rows above, each prompt under 200 characters, plus
 the turns of the owning-spec entries below. Every turn counts against `probes run --max-turns` (default 40 per
 milestone label); if P needs more, the owner raises the cap explicitly (G4). The owner is told the count before the
 first run.
@@ -739,7 +739,7 @@ Entry: M2 merged (M4 recommended, for budgets); P groups X, A and API not `pendi
 | `m6-router` | `routing.toml` (template: `allow_unattended = false` for `claude`, `codex`, `agy`), `provider_profiles`, `provider_status`, router with `reserve_utilization`, failover on `QuotaExhausted`, `waiting_quota` durable sleep, API providers `api:anthropic` and `api:openai-compatible` (in-process tool loop through `ToolDispatcher`), tribunal workflow; CLI `providers list\|status\|login\|self-test\|terms\|hold`, `config reload` (spec 05, names and flags in spec 09) |
 
 Exit:
-- fast: parsers on every PX-*/PA-* fixture; init/lockdown gates reject each violation fixture (a completed Codex
+- fast: parsers on every PX-*/PA-* fixture; MCP server replays every PX-10 and PA-10 request sequence as in §3.4; init/lockdown gates reject each violation fixture (a completed Codex
   `command_execution` item, an agy init listing a non-daromadar tool, a soft-deny notice); router table (role →
   chain, `enabled`, `allow_unattended`, `auth`); all providers exhausted → sleep until the earliest `resets_at_ms`
   on `SimulatedClock`; cross-provider failover input contains the daromadar transcript and no vendor session reference;
@@ -2229,7 +2229,7 @@ Integration tier:
       such a child may have started a turn. The rerun never follows a timeout.
     - A verdict passes only on evidence that the probed fact, and nothing else, can produce. PC-3 (no `--settings` hook
       is exercised), PC-8 (25 s completes with or without the `timeout` field: the default timer is 60 s), PC-13 (only
-      `low` is run), PM-2 and PR-16-07 (Claude only) therefore end in `needs-human` with the answer in the summary. An
+      `low` is run), and PR-16-07 (the stream is the CLI's own report) therefore end in `needs-human` with the answer in the summary (PM-2 too, until decision 54). An
       authentication, quota, overload or other API error is never a `fail` of the probed fact.
     - PC-7's raw directory also holds `claude_resume_cumulative_usage.jsonl` (PC-6's stream, then PC-7's), so the fixture
       that specs 05, 08, 12 and 13 name comes out of one scrub.
@@ -2273,7 +2273,7 @@ Integration tier:
     "Split all four (Recommended)". Rule: these five entries ask about Claude and stay conditions of M2. The Codex half
     of all five is the entry PX-10 and the agy half is PA-10, both conditions of M6. The M2 exit test "MCP server replays
     every PM-1 request sequence" (§3.4) therefore covers Claude's sequences at M2; PX-10 and PA-10 add theirs to the
-    same test at M6. Risk the owner accepted: a surprise from Codex or agy shows up only at M6 and can mean rework of
+    same test at M6 (§3.8). PM-2 can pass now, so decision 53's sentence about it is replaced. Risk the owner accepted: a surprise from Codex or agy shows up only at M6 and can mean rework of
     the MCP server.
 
 ## Changes from the Gemini draft

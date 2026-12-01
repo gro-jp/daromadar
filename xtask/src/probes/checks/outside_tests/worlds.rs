@@ -702,7 +702,7 @@ pub(super) fn group_m() -> Vec<Case> {
         fails("PM-1", "Origin", over_pc1("PM-1", origin)),
         right(
             "PM-2",
-            NeedsHuman,
+            Pass,
             pm2_pair(pm2("wrong-token", 401), pm2("forbidden", 403)),
         ),
         fails(
