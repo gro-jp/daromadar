@@ -135,6 +135,7 @@ pub const EVALUATORS: &[(&str, Evaluator)] = &[
     ("P-CL-10", claude::p_cl_10),
     ("P-CL-12", claude::p_cl_12),
     ("P-CL-13", claude::p_cl_13),
+    ("P-CL-19", claude::p_cl_19),
     ("P-SYS-01", claude::p_sys_01),
     ("PM-1", mcp::pm_1),
     ("PM-2", mcp::pm_2),
@@ -260,7 +261,6 @@ mod tests {
                     v.method,
                     Method::Turn { .. }
                         | Method::InitOnly
-                        | Method::InitThenTurnIfServerConnected { .. }
                         | Method::SignalDuringTool { .. }
                         | Method::Resume { .. }
                 )

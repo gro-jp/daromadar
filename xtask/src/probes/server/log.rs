@@ -130,6 +130,10 @@ pub struct LogEntry {
     /// (`body` is then `null`; the perimeter answered 413 unless an earlier check failed).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub oversize: bool,
+    /// `s2c` only: nothing was answered; at this time the server closed the connection of the request while its
+    /// call ran ([`super::ServerControls::drop_call`]). Such an entry has no `status` and no body.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dropped: bool,
 }
 
 /// The append-only log file shared by the server's request handlers.
@@ -596,6 +600,7 @@ mod tests {
             sse: None,
             head_ms: None,
             oversize: false,
+            dropped: false,
         };
         let line = serde_json::to_string(&entry).unwrap();
         assert!(
@@ -621,6 +626,7 @@ mod tests {
             sse: None,
             head_ms: None,
             oversize: false,
+            dropped: false,
         }
     }
 

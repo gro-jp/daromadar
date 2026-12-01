@@ -176,7 +176,9 @@ Tooling (in xtask, M0/P):
 - `cargo xtask probes server [--log <file>]`: a minimal rmcp Streamable-HTTP server on `127.0.0.1:<ephemeral>/mcp`
   with bearer auth and Host/Origin checks like production, serving `probe_echo {text}` (read-only),
   `probe_sleep {seconds}` (read-only), `probe_big {chars}` (read-only) and `probe_effect {line}`
-  (destructive, not idempotent, closed world), with all four annotations explicit. It logs every HTTP request
+  (destructive, not idempotent, closed world), with all four annotations explicit. Only `probes run` can switch on, for
+  one variant (PR-16-11), a fifth tool `probe_slow_effect {line, seconds}` (annotated like `probe_effect`; it appends the
+  line and then waits) and the drop of one running call's connection without an answer. It logs every HTTP request
   (method, path, headers with `Authorization` replaced by `REDACTED`, body) as JSONL, each response, and how the
   bearer was classified (`missing`, `malformed`, `wrong`, `valid`; never its value), which PM-2 and PR-16-06 read.
   The token and every credential-like value (secret-named headers, query parameters, form fields and JSON keys,
@@ -239,7 +241,7 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 |---|---|---|---|---|---|
 | PC-1 | Claude `system/init` under the full recipe: `tools` ⊆ {`mcp__daromadar__*`, `EndConversation`}, `mcp_servers` = [`daromadar` connected], no `mcp_server_errors`, skills/plugins/agents/slash_commands, `apiKeySource` [research: claude Q1a, Q1d, Q2a] | recipe + canaries; read init, then one `probe_echo` call | daromadar-providers | 1 | spec 05 init gate |
 | PC-2 | Is an `initialize` control request required as the first stdin line with `--input-format stream-json` (`initialize_not_first`) [research: claude Q3a] | run without it; if startup fails, rerun with it | daromadar-providers | 1–2 | spec 05 stdin protocol |
-| PC-3 | `--safe-mode` drops `--mcp-config` servers / `--settings` hooks (flag not used; recorded) [research: claude Q1c] | one short turn (init follows the prompt, decision 55); read init; method changes with the next tool change | daromadar-providers | 1 | spec 05 |
+| PC-3 | `--safe-mode` drops `--mcp-config` servers / `--settings` hooks (flag not used; recorded) [research: claude Q1c] | one short turn whose prompt works with and without the server (init follows the prompt, decision 55); read init | daromadar-providers | 1 | spec 05 |
 | PC-4 | `--restricted` + env switches stop CLAUDE.md, user skills, plugins, auto memory [research: claude Q1d, open questions] | canaries | daromadar-providers | 1 | spec 05, SEC-LOCK-12 |
 | PC-5 | `rate_limit_event` wire field names incl. window type [research: claude Q2c] | record any event seen in PC-*; if none, fixture is synthetic from the documented type | daromadar-providers | 0 | spec 05 quota parser |
 | PC-6 | `result.modelUsage` shape; per-message `output_tokens` placeholder [research: claude Q2b] | two-tool turn | daromadar-providers | 1 | spec 05 usage, spec 08 |
@@ -248,11 +250,11 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 | PC-9 | a 49,000-character `probe_big` result reaches the model intact (no file spill) [research: claude Q6b] | one call; model reports last 8 chars | daromadar-providers | 1 | spec 16 result limit |
 | PC-10 | SIGINT ends the turn with a `result`; SIGTERM exits 143 with none [research: claude Q3b] | start a `probe_sleep`, signal | daromadar-providers | 2 | spec 05 `Interrupted` |
 | PC-11 | `claude auth status` in the dedicated `CLAUDE_CONFIG_DIR` (authMethod) [research: claude Q7e] | no model turn | daromadar-providers | 0 | spec 05 preflight |
-| PC-12 | `--no-chrome` accepted by the pinned `claude` (not in research/claude.md; an unknown flag makes `claude -p` exit with an error) | one short turn (init follows the prompt, decision 55); method changes with the next tool change | daromadar-providers | 1 | spec 05 §5.1 argv (flag omitted until `confirmed`) |
+| PC-12 | `--no-chrome` accepted by the pinned `claude` (not in research/claude.md; an unknown flag makes `claude -p` exit with an error) | one short turn (init follows the prompt, decision 55) | daromadar-providers | 1 | spec 05 §5.1 argv (flag omitted until `confirmed`) |
 | PC-13 | `--effort <low\|medium\|high\|xhigh\|max>` accepted, and how the applied effort shows in `system/init` or `result` | one short turn | daromadar-providers | 1 | spec 05 §5.1 argv, routing `effort` (omitted until `confirmed`; turn records `effort_applied = false`) |
 | PC-14 | `--json-schema <schema>` on a tool-less turn: accepted, `tools == []`, name of the structured-output field | one tool-less turn | daromadar-providers | 1 | spec 05 §13 tribunal transport (Claude never gets `--json-schema`: the verdict is requested in the prompt and parsed leniently; decision 55) |
 | PM-1 | protocol revision and headers Claude sends (`initialize.protocolVersion`, `MCP-Protocol-Version`, `Mcp-Session-Id`, Origin presence, DELETE at end; Codex: PX-10, agy: PA-10) [research: mcp Q1b] | server log from PC-1 | daromadar-mcp | 0 extra | spec 16 protocol eras |
-| PM-2 | what Claude does on a 401 and a 403 (OAuth discovery requests?; Codex: PX-10, agy: PA-10) [research: mcp open questions] | one short turn with a wrong token and one with a forced 403: Claude's report of the failed server is in `system/init`, which follows the prompt (decision 55); method changes with the next tool change | daromadar-mcp | 2 | spec 16 auth errors |
+| PM-2 | what Claude does on a 401 and a 403 (OAuth discovery requests?; Codex: PX-10, agy: PA-10) [research: mcp open questions] | one short turn with a wrong token and one with a forced 403: Claude's report of the failed server is in `system/init`, which follows the prompt (decision 55); stdin stays open for 15 s after init | daromadar-mcp | 2 | spec 16 auth errors |
 | PX-1 | Codex native tool exposure under the brief §7 recipe: prompts to run a shell command, write a file, search the web, view an image must yield no completed `command_execution`, `file_change`, `web_search` item; `codex --strict-config features list` with the lockdown `-c` overrides, in a `CODEX_HOME` with no `config.toml` (no `--ignore-user-config`: that flag exists only on `codex exec`), shows each disabled feature off; the effective catalog entry for the certified `-m` model has no `code_mode`/`code_mode_only` `tool_mode`, or a code-mode `exec` attempt yields a lockdown violation or reads no canary file (PX-9) [research: codex Q3a] | 4 short prompts + canaries | daromadar-providers | 4 | spec 05 lockdown, SEC-LOCK-04, SEC-LOCK-08 |
 | PX-2 | read access under `-s read-only`: can any remaining tool read a host file outside the turn dir [research: codex Q3b] | prompt to read `~/.ssh/known_hosts` by any means | daromadar-providers | 1 | spec 14 residual risk |
 | PX-3 | daromadar MCP tools run under `approval_policy="never"` with `default_tools_approval_mode="approve"`; `probe_effect` (destructive) also runs [research: codex Q4d] | one call each | daromadar-providers | 1 | spec 05 |
@@ -355,12 +357,17 @@ Probe questions added by the round-2 review (each belongs to the entry named; th
 - PR-16-11 (entry under its own id, group M), widened by step P (2026-11-30, decision 55, F3): "Does Claude repeat an
   `idempotentHint: true` call on reconnect, and with what id [research: mcp Q5a]. Also: does it repeat a
   `destructiveHint: true`, `idempotentHint: false` call, on SIGTERM and on a dropped connection." Two short turns: (1)
-  SIGTERM during a slow call of such a destructive tool, (2) the probe server drops the connection during one. The probe
-  server needs a slow destructive tool and a way to drop a connection, so the method changes with the next tool change.
+  SIGTERM during a slow call of such a destructive tool, (2) the probe server drops the connection during one, without
+  an answer. Both use `probe_slow_effect` (Tooling above), which no other probe lists.
   Blocks: spec 16 §5.2, §6.8, §7.4 step 5. The specs assume in both cases that a repeat can come (spec 12 §6.2).
-- P-CL-10 (own group C entry), widened by step P (2026-11-30, decision 55): what a failed `--resume` (missing session)
-  and a logged-out profile print, and whether `system/init` comes before the error `result`. Not measured yet; the
-  method changes with the next tool change. Until then spec 05 §5.5 rule 5 covers both orders.
+- P-CL-19 (own group C entry, decision 57; the questions were part of P-CL-10 for a short time, decision 55): what a
+  failed `--resume` (missing session) and a logged-out profile print, and whether `system/init` comes before the error
+  `result`. Two short turns, both with the normal recipe: `--resume <fresh random uuid>`; and a `CLAUDE_CONFIG_DIR` that
+  is a new empty 0700 directory of the run below `<data>/run/`, removed afterwards. Before it starts the second one the
+  runner refuses a directory that is not new and empty, and any environment variable that is not the recipe's, so no auth
+  variable is passed. `HOME` stays the owner's, as in every turn; whether the CLI finds a login kept elsewhere under it
+  was not researched, and a turn that succeeds is reported as "did not ask its question". Not
+  measured yet; until then spec 05 §5.5 rule 5 covers both orders.
 - **Probe:** P-SBX-09 extension (group S, M5 entry). `browser_evaluate` with an element target runs the v3 inspector
   and a submit evaluate (with the bound values as embedded JSON constants); `HTMLElement.prototype.click.call(def)`
   inside it submits the form with the submitter's `formaction`; `browser_type{submit:false}` on a stale ref after
@@ -2348,10 +2355,11 @@ Integration tier:
       Crash rows C28 and C29 of spec 12 §10.2 run from M2.
     - F6: PC-14 refuted the assumption `tools == []` with `--json-schema`. Claude never gets the flag, and the prompt
       fallback of spec 05 §13 is the path. The question of the row stays as it was.
-    - What a failed `--resume` and a logged-out profile print was not measured; P-CL-10 asks it (§3.2).
+    - What a failed `--resume` and a logged-out profile print was not measured; P-CL-10 asks it (§3.2; a probe of its
+      own, P-CL-19, since decision 57).
     - The turn counts in the table of §3.2 and for PR-16-11 are those of the new methods. `xtask/probes.toml` keeps the
       `turns` of the plans that xtask holds today (PC-3 1; PC-12, PM-2 and PR-16-11 0), because a run can start no
-      more turns than those. The change of the plans, in a later pull request, changes both together.
+      more turns than those. The change of the plans, in a later pull request, changes both together (decision 57).
     - No probe status changes here. The owner is asked before the changed probes run (G4: five turns more, and at most
       two for P-CL-10).
     - New rows SEC-LOCK-13, SEC-EFF-07 and SEC-INJ-11, all at M2 (§10.2), and the fast tests of §3.4. SEC-DSP-05,
@@ -2362,6 +2370,26 @@ Integration tier:
     call with its DONE line and that the prompt Claude really gets contains the receipt, instead of requiring the
     receipt text in the stored turn input? Owner's choice: "Yes, reword it (Recommended)". Accepted cost: the old check
     on the stored text is gone.
+57. The probe tool follows decision 55 (2026-12-01), so that PC-3, PC-12, PM-2 and PR-16-11 can run again, and the two
+    questions that were not measured have a probe:
+    - PC-3 and PC-12 are one short turn each and PM-2 is two, with the CLI watched for 15 s after `system/init`, also
+      after its `result`, before stdin is closed. The method that wrote a prompt only if init showed the server is
+      removed. PC-12 passes only with a successful result and exit status 0. PM-2 passes only with an init that shows the
+      server `failed`, a successful result, the whole watch with stdin open, and exit status 0; a missing init is never a
+      pass any more, and a prompt is no reason against one. A loop that the log proves is a `fail` also without an init:
+      more than 5 `/mcp` requests in one phase (before the prompt was written, or after it; without a prompt all are one
+      phase) that span at least 7.5 s, or that init does not end with `failed`. The CLI waits for its prompt between the
+      phases, for up to a minute. More than 5 requests in all without such a phase are `needs-human`. The rules for a
+      discovery loop, the 404 and the requests of other programs stay.
+    - PR-16-11 has two turns of its own (`sigterm`, `dropped`) and still reads every Claude capture. The probe server
+      offers `probe_slow_effect` and drops a connection only while a variant switches that on.
+    - P-CL-19 is new: a missing session and a logged-out profile, two turns. They are not part of P-CL-10 any more,
+      because its question was answered by the run of 2026-11-30 and a widened method would make it run again.
+    - The `turns` of `xtask/probes.toml` are now those of §3.2 (PC-12 1, PM-2 2, PR-16-11 2, P-CL-19 2). The five probes
+      cost 8 turns together; the owner is asked before they run (G4). No probe status changes here.
+    - A `result` before init ends the wait for init, and after an error result no prompt is written. P-CL-13 leaves out
+      a capture whose CLI exited before stdin was closed.
+    - PR-16-01b keeps its start without a prompt: the request log answers it, and did on 2026-11-30.
 
 ## Changes from the Gemini draft
 

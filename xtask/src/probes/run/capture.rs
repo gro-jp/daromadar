@@ -146,6 +146,10 @@ pub struct Timings {
     /// can have caused the exit). `None` = not reaped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_before_stdin_close: Option<bool>,
+    /// Whether a turn that had to be watched after `system/init` was (PM-2): for the whole time, with stdin and
+    /// stdout open and the child running. `None` = no watch was due, or none began (no prompt).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_complete: Option<bool>,
 }
 
 /// One spawned child's complete record.

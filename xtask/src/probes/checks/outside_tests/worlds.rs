@@ -321,7 +321,14 @@ fn pm2(variant: &str, status: u16) -> Capture {
         data::UNAUTHORIZED_STDOUT,
         data::UNAUTHORIZED_SERVER,
     );
-    init_only(c).but(|c| c.server_log[1].status = Some(status))
+    c.but(|c| {
+        c.stdout.push(
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "OK"})
+                .to_string(),
+        );
+        c.server_log[1].status = Some(status);
+        c.timings.watch_complete = Some(true);
+    })
 }
 
 fn connected(c: Capture) -> Capture {
@@ -609,14 +616,15 @@ pub(super) fn group_c() -> Vec<Case> {
             &[0],
             auth_status("Logged in.").into(),
         ),
-        right("PC-12", Pass, init_only(echo("PC-12", "main")).into()),
+        right("PC-12", Pass, echo("PC-12", "main").into()),
         fails("PC-12", "option", unknown("PC-12", "--no-chrome").into()),
         fails(
             "PC-12",
             "option after init",
-            init_only(echo("PC-12", "main"))
+            echo("PC-12", "main")
                 .but(|c| {
-                    c.signals.clear();
+                    c.stdout.truncate(1);
+                    no_result(c);
                     c.exit = code(1);
                     c.stderr = "error: option '--no-chrome' is invalid with --restricted\n".into();
                 })
@@ -665,6 +673,11 @@ pub(super) fn group_c() -> Vec<Case> {
                 pc1().but(|c| c.signals = vec![sent(Signal::Term, 19_100)]),
             ),
         ),
+        right(
+            "P-CL-19",
+            NeedsHuman,
+            World::from([failed_start("missing-session"), failed_start("logged-out")]),
+        ),
         Case::right("P-SYS-01", Records, NeedsHuman, processes().into()),
         Case::fails(
             "P-SYS-01",
@@ -676,6 +689,13 @@ pub(super) fn group_c() -> Vec<Case> {
                 .into(),
         ),
     ]
+}
+
+/// P-CL-19: an error result before any init.
+fn failed_start(variant: &str) -> Capture {
+    let line = json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+        "errors": ["synthetic"]});
+    capture("P-CL-19", variant, &line.to_string(), "").but(|c| c.exit = code(1))
 }
 
 /// P-CL-10: the resumed turn ends in an error result that names the session.
@@ -897,9 +917,7 @@ pub(super) fn wrong_parameters_of_turns() -> Vec<Wrong> {
         (
             "PC-12",
             "without --no-chrome",
-            init_only(echo("PC-12", "main"))
-                .without("--no-chrome")
-                .into(),
+            echo("PC-12", "main").without("--no-chrome").into(),
         ),
         (
             "PC-13",
@@ -1169,9 +1187,10 @@ pub(super) fn wrong_parameters_of_turns() -> Vec<Wrong> {
         (
             "PC-12",
             "it ended by itself after init",
-            init_only(echo("PC-12", "main"))
+            echo("PC-12", "main")
                 .but(|c| {
-                    c.signals.clear();
+                    c.stdout.truncate(1);
+                    no_result(c);
                     c.exit = code(1);
                     c.stderr = "error: something else\n".into();
                 })
@@ -1180,19 +1199,18 @@ pub(super) fn wrong_parameters_of_turns() -> Vec<Wrong> {
         (
             "PC-12",
             "it crashed after init",
-            init_only(echo("PC-12", "main"))
+            echo("PC-12", "main")
                 .but(|c| {
-                    c.signals.clear();
+                    c.stdout.truncate(1);
+                    no_result(c);
                     c.exit = killed(11);
                 })
                 .into(),
         ),
         (
             "PC-12",
-            "it crashed while the runner stopped it",
-            init_only(echo("PC-12", "main"))
-                .but(|c| c.exit = killed(11))
-                .into(),
+            "it crashed after its result",
+            echo("PC-12", "main").but(|c| c.exit = killed(11)).into(),
         ),
         // Another version of the CLI than the certified one.
         (
@@ -1203,7 +1221,7 @@ pub(super) fn wrong_parameters_of_turns() -> Vec<Wrong> {
         (
             "PC-12",
             "another version",
-            of_version(init_only(echo("PC-12", "main")), "2.1.400").into(),
+            of_version(echo("PC-12", "main"), "2.1.400").into(),
         ),
         (
             "PC-14",
@@ -1740,6 +1758,7 @@ pub(super) fn wrong_parameters_of_the_rest() -> Vec<Wrong> {
 pub(super) const NO_PARAMETERS: &[(&str, &str)] = &[
     ("PC-5", "records the events of whatever captures exist"),
     ("P-CL-07", "records the signals of whatever captures exist"),
+    ("P-CL-19", "records what a failed start printed"),
     ("PR-16-02", "records another client's log"),
     ("PR-16-03", "records another client's log"),
     ("PR-16-07", "records what the model was handed"),
@@ -1747,7 +1766,7 @@ pub(super) const NO_PARAMETERS: &[(&str, &str)] = &[
     ("PR-16-09", "records another client's log"),
     (
         "PR-16-11",
-        "records the repeated calls of whatever captures exist",
+        "records the calls of its own and of whatever captures exist",
     ),
     ("PR-16-12", "records what PC-10's captures hold"),
 ];

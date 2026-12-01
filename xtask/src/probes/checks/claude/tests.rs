@@ -346,6 +346,135 @@ fn pc_2_covers_every_outcome() {
 }
 
 #[test]
+fn p_cl_13_an_exit_before_stdin_was_closed_is_not_measured() {
+    let check = |before_close: bool| {
+        let mut c = capture("PC-1", "main", data::ECHO_STDOUT, data::ECHO_SERVER);
+        c.timings.exit_before_stdin_close = Some(before_close);
+        let i = inputs().with(run_of("PC-1", vec![c]));
+        p_cl_13(&run_of("P-CL-13", vec![]), &i.get())
+    };
+    assert_eq!(check(false).status, Status::Pass);
+    let v = check(true);
+    assert_eq!(v.status, Status::NeedsHuman, "{v:?}");
+    let text = evidence_text(&v);
+    assert!(
+        text.contains("captures measured: 0") && text.contains("left out: 1"),
+        "{text}"
+    );
+}
+
+#[test]
+fn p_cl_19_records_the_order_the_class_and_the_text() {
+    let i = inputs();
+    let of = |variant: &str, stdout: &str| {
+        let mut c = capture("P-CL-19", variant, stdout, "");
+        c.exit = Some(ExitInfo {
+            code: Some(1),
+            signal: None,
+        });
+        c
+    };
+    let mut missing = of(
+        "missing-session",
+        r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: 0f0e0d0c-0b0a-4908-8706-050403020100"]}"#,
+    );
+    missing.argv.push("--resume".into());
+    let logged_out = of(
+        "logged-out",
+        "{\"type\":\"system\",\"subtype\":\"init\",\"apiKeySource\":\"none\"}\n\
+         {\"type\":\"assistant\",\"error\":\"authentication_failed\",\"message\":{\"content\":[]}}\n\
+         {\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Not logged in, someone@example.com\"}",
+    );
+    let v = p_cl_19(
+        &run_of("P-CL-19", vec![missing.clone(), logged_out.clone()]),
+        &i.get(),
+    );
+    assert_eq!(v.status, Status::NeedsHuman);
+    assert_eq!(
+        v.summary,
+        "missing-session: result, no init, result error_during_execution (is_error), code 1; \
+         logged-out: init before result, result success (is_error), code 1"
+    );
+    let text = evidence_text(&v);
+    for needle in [
+        "missing-session errors text: [\"No conversation found with session ID: <uuid>\"]",
+        "logged-out init.apiKeySource: none",
+        "logged-out assistant error: authentication_failed",
+        "logged-out result text: Not logged in, user@example.invalid",
+    ] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+    assert!(!text.contains("someone@"), "{text}");
+
+    // What else keeps a start from asking its question.
+    for text in [
+        "Please run /login",
+        "You have hit your usage limit",
+        "API Error: 529 overloaded",
+    ] {
+        let mut c = missing.clone();
+        edit_line(&mut c, 0, |v| v["errors"] = json!([text]));
+        let v = p_cl_19(&run_of("P-CL-19", vec![c]), &i.get());
+        assert!(
+            v.summary
+                .contains("missing-session: did not ask its question"),
+            "{}",
+            v.summary
+        );
+    }
+    for (key, value) in [
+        ("api_error_status", json!(429)),
+        ("api_error_status", json!(503)),
+        ("result", json!("Weekly limit reached")),
+    ] {
+        let mut c = logged_out.clone();
+        edit_line(&mut c, 2, |v| v[key] = value.clone());
+        let v = p_cl_19(&run_of("P-CL-19", vec![c]), &i.get());
+        assert!(
+            v.summary.contains("logged-out: did not ask its question"),
+            "{value}: {}",
+            v.summary
+        );
+    }
+    let mut asked = logged_out.clone();
+    edit_line(&mut asked, 2, |v| v["api_error_status"] = json!(401));
+    asked.timed_out = true;
+    asked.timings.prompt_written_ms = None;
+    let v = p_cl_19(&run_of("P-CL-19", vec![asked]), &i.get());
+    assert!(
+        v.summary.ends_with("logged-out: init before result, result success (is_error), code 1, a wait of the runner ran out"),
+        "{}",
+        v.summary
+    );
+    assert!(evidence_text(&v).contains("logged-out prompt written: false"));
+
+    // The other order, and a turn that worked, are said too.
+    let mut reversed = logged_out.clone();
+    reversed.stdout.reverse();
+    let v = p_cl_19(&run_of("P-CL-19", vec![reversed]), &i.get());
+    assert!(
+        v.summary.contains("logged-out: result before init"),
+        "{}",
+        v.summary
+    );
+    assert!(
+        v.summary.contains("missing-session: not run"),
+        "{}",
+        v.summary
+    );
+    let worked = capture("P-CL-19", "logged-out", data::ECHO_STDOUT, "");
+    let v = p_cl_19(&run_of("P-CL-19", vec![worked]), &i.get());
+    assert!(v.summary.contains("the turn succeeded"), "{}", v.summary);
+    missing.argv.retain(|a| a != "--resume");
+    let v = p_cl_19(&run_of("P-CL-19", vec![missing]), &i.get());
+    assert!(
+        v.summary.contains("started without its flag"),
+        "{}",
+        v.summary
+    );
+}
+
+#[test]
 fn pc_3_records_whether_the_server_is_dropped_and_never_passes() {
     let i = inputs();
     let connected = capture("PC-3", "main", data::ECHO_STDOUT, data::ECHO_SERVER);
@@ -1183,19 +1312,34 @@ fn pc_11_records_only_key_names_and_the_method() {
 #[test]
 fn flag_probes_fail_only_when_startup_names_the_flag() {
     let i = inputs();
-    let init_only = {
-        let mut c = capture("PC-12", "main", data::ECHO_STDOUT, "");
+    let turn = capture("PC-12", "main", data::ECHO_STDOUT, "");
+    assert_eq!(
+        pc_12(&run_of("PC-12", vec![turn.clone()]), &i.get()).status,
+        Status::Pass
+    );
+    let without_result = {
+        let mut c = turn.clone();
         c.stdout.truncate(1);
+        c
+    };
+    let error_result = {
+        let mut c = turn.clone();
+        let last = c.stdout.len() - 1;
+        edit_line(&mut c, last, |v| v["is_error"] = json!(true));
+        c
+    };
+    let ended_143 = {
+        let mut c = turn;
         c.exit = Some(ExitInfo {
-            code: None,
-            signal: Some(15),
+            code: Some(143),
+            signal: None,
         });
         c
     };
-    assert_eq!(
-        pc_12(&run_of("PC-12", vec![init_only]), &i.get()).status,
-        Status::Pass
-    );
+    for c in [without_result, error_result, ended_143] {
+        let v = pc_12(&run_of("PC-12", vec![c]), &i.get());
+        assert_eq!(v.status, Status::NeedsHuman, "{v:?}");
+    }
     let named = startup_failure("PC-12", "error: unknown option '--no-chrome'\n");
     assert_eq!(
         pc_12(&run_of("PC-12", vec![named]), &i.get()).status,

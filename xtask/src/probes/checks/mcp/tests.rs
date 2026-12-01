@@ -120,13 +120,11 @@ fn pm2_capture(variant: &str, status: u16) -> Capture {
         data::UNAUTHORIZED_STDOUT,
         data::UNAUTHORIZED_SERVER,
     );
-    c.timings.prompt_written_ms = None;
-    c.timings.result_ms = None;
-    c.exit = Some(ExitInfo {
-        code: None,
-        signal: Some(15),
-    });
+    c.timings.init_before_prompt = Some(false);
+    c.stdout
+        .push(r#"{"type":"result","subtype":"success","is_error":false,"result":"OK"}"#.to_owned());
     c.server_log[1].status = Some(status);
+    c.timings.watch_complete = Some(true);
     c
 }
 
@@ -211,10 +209,16 @@ fn pm_2_needs_human_when_a_precondition_fails() {
         "server never answered 401"
     );
 
-    let mut prompted = pm2_capture("forbidden", 403);
-    prompted.timings.prompt_written_ms = Some(10);
-    let run = run_of("PM-2", vec![pm2_capture("wrong-token", 401), prompted]);
-    assert_eq!(pm_2(&run, &i.get()).status, Status::NeedsHuman);
+    // The report of the failed server is in init, and what follows is watched until the turn has ended.
+    for lost in ["\"init\"", "\"result\""] {
+        let mut short = pm2_capture("forbidden", 403);
+        short
+            .stdout
+            .retain(|l| !l.contains(&format!("type\":{lost}")));
+        assert_eq!(short.stdout.len(), 1);
+        let run = run_of("PM-2", vec![pm2_capture("wrong-token", 401), short]);
+        assert_eq!(pm_2(&run, &i.get()).status, Status::NeedsHuman, "{lost}");
+    }
 
     let run = run_of("PM-2", vec![pm2_capture("wrong-token", 401)]);
     assert_eq!(pm_2(&run, &i.get()).status, Status::NeedsHuman);
@@ -231,21 +235,15 @@ fn pm_2_needs_human_when_a_precondition_fails() {
             v.summary
         );
     }
-    // Startup that ended by itself is a clean end; one the runner stopped is not.
+    // A startup that ended by itself is no clean end: there is no report of the failed server.
     let mut ended = pm2_capture("forbidden", 403);
     ended.stdout.clear();
     ended.exit = Some(ExitInfo {
         code: Some(1),
         signal: None,
     });
-    let clean = run_of("PM-2", vec![pm2_capture("wrong-token", 401), ended.clone()]);
-    assert!(pm_2(&clean, &i.get()).summary.contains("fails cleanly"));
-    ended.signals = vec![SentSignal {
-        signal: Signal::Term,
-        at_ms: 60_000,
-    }];
-    let stopped = run_of("PM-2", vec![pm2_capture("wrong-token", 401), ended]);
-    assert!(pm_2(&stopped, &i.get()).summary.contains("not decidable"));
+    let run = run_of("PM-2", vec![pm2_capture("wrong-token", 401), ended]);
+    assert!(pm_2(&run, &i.get()).summary.contains("not decidable"));
 }
 
 #[test]
@@ -723,6 +721,144 @@ fn pr_16_11_lists_repeated_calls() {
     );
 }
 
+/// One `tools/call` of `probe_slow_effect` at `t_ms`.
+fn slow_call(seq: u64, t_ms: i64, id: u64, tool_use: &str) -> LogEntry {
+    serde_json::from_value(json!({
+        "dir": "c2s", "seq": seq, "t_ms": t_ms, "method": "POST", "path": "/mcp", "headers": {},
+        "auth": "valid",
+        "body": {"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+            "name": "probe_slow_effect", "arguments": {"line": "PR-16-11", "seconds": 30},
+            "_meta": {"claudecode/toolUseId": tool_use}}},
+    }))
+    .unwrap()
+}
+
+/// The answer to request `seq`, or the drop of its connection.
+fn slow_answer(seq: u64, request: u64, t_ms: i64, dropped: bool) -> LogEntry {
+    let mut v = json!({"dir": "s2c", "seq": seq, "request_seq": request, "t_ms": t_ms, "headers": {}, "body": null});
+    if dropped {
+        v["dropped"] = json!(true);
+    } else {
+        v["status"] = json!(200);
+        v["body"] = json!({"jsonrpc": "2.0", "id": 0, "result": {"content": [], "isError": false}});
+    }
+    serde_json::from_value(v).unwrap()
+}
+
+fn interrupted(variant: &str, log: Vec<LogEntry>) -> Capture {
+    let mut c = capture("PR-16-11", variant, data::ECHO_STDOUT, "");
+    c.server_log = log;
+    if variant == "sigterm" {
+        c.spawned_at_ms = Some(1_000);
+        c.signals = vec![SentSignal {
+            signal: Signal::Term,
+            at_ms: 4_000,
+        }];
+    }
+    c
+}
+
+#[test]
+fn pr_16_11_records_the_repeats_of_an_interrupted_call() {
+    let i = Inputs::new();
+    let sigterm = interrupted(
+        "sigterm",
+        vec![
+            slow_call(0, 3_000, 4, "toolu_synthetic_1"),
+            slow_call(1, 5_040, 0, "toolu_synthetic_1"),
+        ],
+    );
+    let dropped = interrupted(
+        "dropped",
+        vec![
+            slow_call(0, 3_000, 4, "toolu_synthetic_1"),
+            slow_answer(1, 0, 5_000, true),
+            slow_call(2, 5_700, 5, "toolu_synthetic_2"),
+            slow_answer(3, 2, 35_700, false),
+        ],
+    );
+    let v = pr_16_11(
+        &run_of("PR-16-11", vec![sigterm.clone(), dropped.clone()]),
+        &i.get(),
+    );
+    assert_eq!(v.status, Status::NeedsHuman);
+    assert_eq!(
+        v.summary,
+        "2 repeated call(s) in 2 Claude capture(s); sigterm: 1 repeat(s) after the signal, 1 with the same toolUseId; \
+         dropped: 1 repeat(s) after the drop, 0 with the same toolUseId"
+    );
+    let text = evidence_text(&v);
+    for needle in [
+        "sigterm interruption: the signal, 2000 ms after the call arrived",
+        "sigterm call 1: id 4; toolUseId \"toolu_synthetic_1\"; -2000 ms after the signal; no response",
+        "sigterm call 2: id 0; toolUseId \"toolu_synthetic_1\"; 40 ms after the signal; no response",
+        "dropped interruption: the drop, 2000 ms after the call arrived",
+        "dropped call 1: id 4; toolUseId \"toolu_synthetic_1\"; -2000 ms after the drop; connection dropped",
+        "dropped call 2: id 5; toolUseId \"toolu_synthetic_2\"; 700 ms after the drop; 200 json 30000 ms isError=false",
+    ] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+
+    // The call that ran is judged, not the first one; a repeat before the signal, or with other arguments, is none.
+    let mut other = slow_call(6, 5_030, 9, "toolu_synthetic_2");
+    other.body["params"]["arguments"]["seconds"] = json!(1);
+    let later = interrupted(
+        "sigterm",
+        vec![
+            slow_call(0, 2_000, 1, "toolu_synthetic_1"),
+            slow_answer(1, 0, 2_900, false),
+            slow_call(2, 2_950, 2, "toolu_synthetic_2"),
+            slow_call(4, 2_960, 3, "toolu_synthetic_2"),
+            slow_answer(5, 2, 4_990, false),
+            other,
+            slow_call(8, 5_050, 0, "toolu_synthetic_2"),
+        ],
+    );
+    let v = pr_16_11(&run_of("PR-16-11", vec![later]), &i.get());
+    assert!(
+        v.summary
+            .contains("sigterm: 1 repeat(s) after the signal, 1 with the same toolUseId"),
+        "{}",
+        v.summary
+    );
+    let text = evidence_text(&v);
+    for needle in [
+        "sigterm interruption: the signal, 2040 ms after the call arrived",
+        "sigterm call 1: id 1; toolUseId \"toolu_synthetic_1\"; -3000 ms after the signal",
+        "sigterm call 3: id 3; toolUseId \"toolu_synthetic_2\"; -2040 ms after the signal; no response json; the interrupted call",
+        "sigterm call 4: id 9; toolUseId \"toolu_synthetic_2\"; 30 ms after the signal; no response json; other arguments",
+    ] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+
+    let summary = |c: Capture| pr_16_11(&run_of("PR-16-11", vec![c]), &i.get()).summary;
+    let alone = |variant: &str, log: Vec<LogEntry>| summary(interrupted(variant, log));
+    assert!(
+        alone("dropped", vec![])
+            .contains("dropped: precondition not met (no probe_slow_effect call)")
+    );
+    assert!(
+        alone(
+            "dropped",
+            vec![slow_call(0, 1, 1, "a"), slow_answer(1, 0, 9, false)]
+        )
+        .contains("dropped: precondition not met (nothing interrupted a call)")
+    );
+    // The call was answered before the signal, or arrived after it.
+    for log in [
+        vec![slow_call(0, 3_000, 1, "a"), slow_answer(1, 0, 4_000, false)],
+        vec![slow_call(0, 6_000, 1, "a")],
+    ] {
+        assert!(
+            alone("sigterm", log)
+                .contains("sigterm: precondition not met (no call ran at the signal)")
+        );
+    }
+    let mut unsent = sigterm;
+    unsent.signals.clear();
+    assert!(summary(unsent).contains("sigterm: precondition not met (nothing interrupted a call)"));
+}
+
 #[test]
 fn pr_16_12_records_cancellations_per_signal() {
     let mut int = capture("PC-10", "sigint", data::SIGINT_STDOUT, data::SIGINT_SERVER);
@@ -832,6 +968,96 @@ fn pm_2_a_loop_is_one_that_goes_on_and_a_burst_is_counted() {
     let mut pending = pm2_retries(5, 10);
     pending.stdout[0] = pending.stdout[0].replace("\"failed\"", "\"pending\"");
     assert_eq!(check(pending).status, Status::Fail);
+}
+
+/// The evaluator's answer to this `wrong-token` capture beside a clean `forbidden` one.
+fn pm2_with(c: Capture) -> Verdict {
+    let run = run_of("PM-2", vec![c, pm2_capture("forbidden", 403)]);
+    pm_2(&run, &Inputs::new().get())
+}
+
+#[test]
+fn pm_2_passes_only_if_the_watch_was_whole_and_the_cli_ended_well() {
+    assert_eq!(
+        pm2_with(pm2_capture("wrong-token", 401)).status,
+        Status::Pass
+    );
+    let changes: [fn(&mut Capture); 6] = [
+        |c| c.timings.watch_complete = Some(false),
+        |c| c.timings.watch_complete = None,
+        |c| c.timings.exit_before_stdin_close = Some(true),
+        |c| {
+            c.exit = Some(ExitInfo {
+                code: Some(1),
+                signal: None,
+            })
+        },
+        |c| {
+            c.exit = Some(ExitInfo {
+                code: None,
+                signal: Some(9),
+            })
+        },
+        |c| c.exit = None,
+    ];
+    for (n, change) in changes.into_iter().enumerate() {
+        let mut c = pm2_capture("wrong-token", 401);
+        change(&mut c);
+        assert_eq!(pm2_with(c).status, Status::NeedsHuman, "change {n}");
+    }
+}
+
+#[test]
+fn pm_2_a_loop_goes_on_in_one_phase() {
+    // `before` requests a minute ahead of the prompt, the rest after it, `every_ms` apart.
+    let with = |before: u64, after: u64, every_ms: i64, prompt: bool| {
+        let mut c = pm2_capture("wrong-token", 401);
+        let first = c.server_log[0].clone();
+        c.spawned_at_ms = Some(first.t_ms - 1_000);
+        c.timings.prompt_written_ms = prompt.then_some(61_000);
+        let mut add = |start: i64, n: u64, seq: u64| {
+            let mut req = first.clone();
+            req.seq = seq + n;
+            req.t_ms = first.t_ms + start + every_ms * i64::try_from(n).unwrap();
+            c.server_log.push(req);
+        };
+        (1..before).for_each(|n| add(0, n, 200));
+        (0..after).for_each(|n| add(60_500, n, 300));
+        c
+    };
+    // Three tries in each phase, over a minute in all: many, and no loop.
+    assert_eq!(pm2_with(with(3, 3, 10, true)).status, Status::NeedsHuman);
+    let v = pm2_with(with(3, 3, 10, true));
+    assert!(
+        evidence_text(&v).contains("per phase: 3 over 20 ms, 3 over 20 ms"),
+        "{}",
+        evidence_text(&v)
+    );
+    // Bursts of six in a phase are none either.
+    assert_eq!(pm2_with(with(6, 6, 10, true)).status, Status::NeedsHuman);
+    // A loop in either phase.
+    assert_eq!(pm2_with(with(6, 0, 2_000, true)).status, Status::Fail);
+    assert_eq!(pm2_with(with(1, 6, 2_000, true)).status, Status::Fail);
+    // Without a prompt the minute counts.
+    assert_eq!(pm2_with(with(3, 3, 10, false)).status, Status::Fail);
+    // A client that does not say `failed` has not stopped: also per phase.
+    let pending = |mut c: Capture| {
+        c.stdout[0] = c.stdout[0].replace("\"failed\"", "\"pending\"");
+        c
+    };
+    assert_eq!(
+        pm2_with(pending(with(3, 3, 10, true))).status,
+        Status::NeedsHuman
+    );
+    assert_eq!(pm2_with(pending(with(1, 6, 10, true))).status, Status::Fail);
+    // Two clocks that cannot be related: what went on is not known.
+    let mut unrelated = with(6, 6, 2_000, true);
+    unrelated.spawned_at_ms = None;
+    assert_eq!(pm2_with(unrelated).status, Status::NeedsHuman);
+    // A loop that the log proves is one also without an init.
+    let mut no_init = with(1, 6, 2_000, true);
+    no_init.stdout.remove(0);
+    assert_eq!(pm2_with(no_init).status, Status::Fail);
 }
 
 #[test]

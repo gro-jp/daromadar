@@ -5,7 +5,8 @@
 //! size, batch, notifications) and in its rmcp configuration (spec 16 §2.5: stateless,
 //! `json_response`, allowed hosts, Origin enforcement), but serves only four probe tools
 //! ([`tools`]): `probe_echo`, `probe_sleep`, `probe_big`, `probe_effect`, each with all four
-//! annotations explicit.
+//! annotations explicit. PR-16-11's variants switch on a fifth, `probe_slow_effect`, and one of them
+//! makes the server drop the connection of a running call ([`ServerControls`]).
 //!
 //! Every HTTP exchange is appended to a JSONL request log ([`log`]): the request (method, path,
 //! headers with `Authorization` replaced by `REDACTED`, body) and the response (status, headers,
@@ -229,6 +230,21 @@ pub struct ServerControls {
     /// ([`log::SseMechanism`]) and the log shows which one and whether a stream came out
     /// ([`log::LogEntry::sse`], `head_ms`, `stream`).
     pub sse_tools: Vec<String>,
+    /// Offer [`tools::PROBE_SLOW_EFFECT`] besides the four normal tools (PR-16-11).
+    pub slow_effect: bool,
+    /// Close the TCP connection of one `tools/call` without an answer, while the call runs (PR-16-11). The
+    /// first matching call that still runs when its drop is due uses it up, so a repeat is answered like any other
+    /// call.
+    pub drop_call: Option<DropCall>,
+}
+
+/// Which `tools/call` loses its connection, and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DropCall {
+    /// The tool.
+    pub tool: &'static str,
+    /// Milliseconds after the request was logged. A call that is answered earlier keeps its connection.
+    pub after_ms: u64,
 }
 
 /// The bound endpoint (spec 16 §2.1 `McpEndpoint`).

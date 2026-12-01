@@ -22,7 +22,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use super::evidence::{Report, compact, enum_like, exit_text, id_like_key, other_version, scrub};
+use super::evidence::{
+    Report, clip, compact, enum_like, exit_text, id_like_key, other_version, scrub,
+};
 use super::mcp::{
     CallOutcome, call_outcome, cancellations, initializes, server_answered_well, tool_calls,
 };
@@ -882,7 +884,7 @@ pub fn pc_2(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
 ///
 /// Assumption (research: claude Q1c, inference): safe mode drops the `--mcp-config` server and the
 /// `--settings` hooks. Fail: `daromadar` is connected in `system/init`, however the turn that then ran ended
-/// (whether `probe_echo` worked is recorded). NeedsHuman otherwise, with one of three answers: the server was
+/// (whether `probe_echo` worked, and the result, are recorded). NeedsHuman otherwise, with one of three answers: the server was
 /// dropped (`mcp_servers` is present without a `daromadar` entry and no request reached the probe server), the
 /// server is listed with another status (research: claude Q6a, a `pending` server can connect later) or sent
 /// requests, or no `system/init`. Never Pass: the recipe's settings file has no hook, so the hook half of the
@@ -910,6 +912,7 @@ pub fn pc_3(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     let requests = c.server_log.len();
     let log_src = r.src(c, files::SERVER, None);
     r.add("probe server log entries", requests.to_string(), log_src);
+    record_result(&mut r, c, &s);
     if daromadar_connected(&init.value) {
         let echo_ok = tool_calls(&c.server_log, PROBE_ECHO)
             .iter()
@@ -2148,25 +2151,13 @@ pub fn pc_11(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     }
 }
 
-/// Whether an init-only run ended as the runner ends it: with status 0, or by SIGTERM.
-fn ended_cleanly(c: &Capture) -> bool {
-    let term = Signal::Term.number();
-    let killed = c.signals.iter().any(|s| s.signal == Signal::Kill);
-    c.exit.is_some_and(|e| {
-        matches!(e.code, Some(0 | 143))
-            || e.signal == Some(term)
-            || (killed && e.signal == Some(Signal::Kill.number()))
-    })
-}
-
 /// PC-12 (P-CL-16): `--no-chrome` is accepted with the full recipe.
 ///
-/// Pass (spec 05 §17 P-CL-16: "exit status, no error result"): `system/init` arrived within the wait, no result
-/// reports an error, the CLI names no outside reason, and it ended with status 0 or by the runner's SIGTERM
-/// (status 143 or signal 15). Fail: startup failed naming the flag, also after init. NeedsHuman: no init for
-/// another reason, an init that came only while the runner was stopping the CLI, an error result, an outside
-/// reason, another exit status or a crash, or a run without the flag.
-/// Evidence: `init.tools` (the flag's effect), exit code.
+/// Pass (spec 05 §17 P-CL-16: "exit status, no error result"): `system/init` arrived, the turn ended in a
+/// successful result and no result reports an error, and the CLI ended with status 0. Fail: startup failed naming
+/// the flag, also after init. NeedsHuman: no init for another reason, an error result or no result, a wait of the
+/// runner that ran out, an outside reason, another exit status or a crash, or a run without the flag.
+/// Evidence: `init.tools` (the flag's effect), the result, exit code.
 pub fn pc_12(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     let r = Report::of(run, inputs);
     let Some(c) = main_capture(run) else {
@@ -2187,6 +2178,7 @@ pub fn pc_12(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         src,
     );
     r.add_exit(c);
+    record_result(&mut r, c, &s);
     let error_result = s.results().iter().any(|x| !result_success(&x.value));
     if let Some(why) = outside_reason(c, &s) {
         r.finish(
@@ -2199,7 +2191,7 @@ pub fn pc_12(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
             if error_result {
                 "--no-chrome: init arrived, but an error result followed"
             } else {
-                "--no-chrome: init arrived only after the runner's wait"
+                "--no-chrome: init arrived, but a wait of the runner ran out"
             },
         )
     } else if option_error(c).is_some_and(|line| line.contains("--no-chrome")) {
@@ -2211,7 +2203,7 @@ pub fn pc_12(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
                 exit_text(c)
             ),
         )
-    } else if !ended_cleanly(c) {
+    } else if c.exit.and_then(|e| e.code) != Some(0) {
         r.add_stderr_head(c);
         r.finish(
             Status::NeedsHuman,
@@ -2220,10 +2212,15 @@ pub fn pc_12(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
                 exit_text(c)
             ),
         )
+    } else if !turn_succeeded(&s) {
+        r.finish(
+            Status::NeedsHuman,
+            "--no-chrome: init arrived, but the turn has no result",
+        )
     } else {
         r.finish(
             Status::Pass,
-            "--no-chrome accepted with the full recipe (init arrived)",
+            "--no-chrome accepted with the full recipe (init arrived, the turn succeeded)",
         )
     }
 }
@@ -2678,7 +2675,7 @@ fn version_number(text: &str) -> Option<&str> {
 /// [`EXIT_AFTER_STDIN_CLOSE_MS`]; Fail when one took longer, was never reaped, or had to be
 /// signalled after the close. Only whole captures of the certified version and of a turn that succeeded are
 /// measured: how long a CLI takes
-/// to end after a login, plan-limit or API error, and how it ended when the runner or a signal from elsewhere
+/// to end after a login, plan-limit or API error, an exit before stdin was closed, and how it ended when the runner or a signal from elsewhere
 /// stopped it, is not the question. NeedsHuman: no such capture. Evidence: the largest gap, how many were left out.
 pub fn p_cl_13(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     let mut r = Report::of(run, inputs);
@@ -2690,7 +2687,10 @@ pub fn p_cl_13(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         let another_signal = c.exit.is_some_and(|e| e.signal.is_some()) && c.signals.is_empty();
         let succeeded = turn_succeeded(&Stream::parse(&c.stdout));
         let other_version = other_version(c, inputs.certified_version).is_some();
-        if !c.incomplete.is_empty() || !succeeded || another_signal || other_version {
+        // It did not wait for the closing of stdin.
+        let before_close = c.timings.exit_before_stdin_close == Some(true) && c.signals.is_empty();
+        if !c.incomplete.is_empty() || !succeeded || another_signal || other_version || before_close
+        {
             left_out += 1;
             continue;
         }
@@ -2724,7 +2724,7 @@ pub fn p_cl_13(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     }
     r.add("captures measured", gaps.len().to_string(), "");
     r.add(
-        "captures without a successful turn of the certified version, left out",
+        "captures without a successful turn of the certified version that stdin's closing ended, left out",
         left_out.to_string(),
         "",
     );
@@ -2752,6 +2752,176 @@ pub fn p_cl_13(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
             ),
         )
     }
+}
+
+/// Which of `system/init` and the first `result` came first on stdout.
+fn init_and_result_order(s: &Stream) -> &'static str {
+    match (s.init(), s.first_result()) {
+        (Some(init), Some(result)) if init.line < result.line => "init before result",
+        (Some(_), Some(_)) => "result before init",
+        (Some(_), None) => "init, no result",
+        (None, Some(_)) => "result, no init",
+        (None, None) => "neither init nor result",
+    }
+}
+
+/// Records what one variant of P-CL-19 printed; returns its part of the summary.
+fn failed_start_facts(r: &mut Report, c: &Capture) -> String {
+    let s = Stream::parse(&c.stdout);
+    let name = c.variant.clone();
+    let out = r.src(c, files::STDOUT, None);
+    let order = init_and_result_order(&s);
+    r.add(&format!("{name} order"), order, out.clone());
+    let before_prompt = c
+        .timings
+        .init_before_prompt
+        .map_or_else(|| "no init".to_owned(), |b| b.to_string());
+    let src = r.exit_src(c);
+    r.add(
+        &format!("{name} init before the prompt"),
+        before_prompt,
+        src,
+    );
+    if let Some(init) = s.init() {
+        let source = match stream::str_of(&init.value, "apiKeySource") {
+            "" => "absent",
+            text if enum_like(text) => text,
+            _ => "not an enum value",
+        };
+        let src = r.stdout_src(c, init.line);
+        r.add(&format!("{name} init.apiKeySource"), source, src);
+    }
+    let mut class = "none".to_owned();
+    if let Some(result) = s.first_result() {
+        class = result_class(&result.value);
+        let status = result
+            .value
+            .get("api_error_status")
+            .filter(|v| !v.is_null())
+            .map_or_else(String::new, |v| {
+                format!(", api_error_status {}", compact(v))
+            });
+        let src = r.stdout_src(c, result.line);
+        r.add(
+            &format!("{name} result"),
+            format!("{class}{status}"),
+            src.clone(),
+        );
+        for key in ["result", "errors"] {
+            let text = match result.value.get(key) {
+                None | Some(Value::Null) => continue,
+                Some(Value::String(text)) => text.clone(),
+                Some(other) => compact(other),
+            };
+            r.add(&format!("{name} {key} text"), text_head(&text), src.clone());
+        }
+    }
+    for m in s.messages.iter().filter(|m| m.kind == Kind::Assistant) {
+        let error = stream::str_of(&m.value, "error");
+        if enum_like(error) {
+            let src = r.stdout_src(c, m.line);
+            r.add(&format!("{name} assistant error"), error, src);
+        }
+    }
+    if let Some(line) = other_lines(c, &s).map(str::trim).find(|l| !l.is_empty()) {
+        r.add(&format!("{name} non-JSON stdout"), text_head(line), out);
+    }
+    r.add_exit(c);
+    r.add_stderr_head(c);
+    let src = r.exit_src(c);
+    r.add(
+        &format!("{name} prompt written"),
+        c.timings.prompt_written_ms.is_some().to_string(),
+        src,
+    );
+    let not_asked = if turn_succeeded(&s) {
+        Some("the turn succeeded".to_owned())
+    } else if name == "logged-out" {
+        limit_or_outage(c, &s)
+    } else {
+        outside_reason(c, &s)
+    };
+    let waited = if c.timed_out {
+        ", a wait of the runner ran out"
+    } else {
+        ""
+    };
+    if let Some(why) = not_asked {
+        let src = r.exit_src(c);
+        r.add(&format!("{name} outside reason"), &why, src);
+        return format!("{name}: did not ask its question ({why}){waited}");
+    }
+    format!("{name}: {order}, result {class}, {}{waited}", exit_text(c))
+}
+
+/// Why a start without a login says nothing about a missing login: a plan limit, a 429 or a 5xx. (Any other API error
+/// or login message is what the variant is there to record.)
+fn limit_or_outage(c: &Capture, s: &Stream) -> Option<String> {
+    const WORDS: &[&str] = &[
+        "usage limit",
+        "session limit",
+        "weekly limit",
+        "rate limit",
+        "rate_limit",
+        "quota",
+        "overloaded",
+        "internal server error",
+        "service unavailable",
+    ];
+    let says = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        WORDS.iter().any(|word| lower.contains(word))
+    };
+    let of_message = |m: &stream::Message| match &m.kind {
+        Kind::Result => {
+            let status = m.value.get("api_error_status").and_then(Value::as_i64);
+            matches!(status, Some(429 | 500..=599))
+                || ["result", "errors"]
+                    .iter()
+                    .filter_map(|key| m.value.get(*key))
+                    .any(|v| says(&compact(v)))
+        }
+        Kind::Assistant => says(stream::str_of(&m.value, "error")),
+        Kind::RateLimitEvent => {
+            let status = m
+                .value
+                .pointer("/rate_limit_info/status")
+                .or_else(|| m.value.get("status"));
+            status.and_then(Value::as_str) == Some("rejected")
+        }
+        _ => false,
+    };
+    let hit = s.messages.iter().any(of_message) || says(&c.stderr) || other_lines(c, s).any(says);
+    hit.then(|| "a plan limit, rate limit or API outage".to_owned())
+}
+
+/// The scrubbed head of a text that the CLI printed.
+fn text_head(text: &str) -> String {
+    clip(&scrub(text.trim()), 200)
+}
+
+/// P-CL-19: what a `--resume` of a session that does not exist and a logged-out profile print, and whether
+/// `system/init` comes before the error `result` (spec 05 §5.5 rule 5).
+///
+/// Always NeedsHuman: it records facts. Per variant (`missing-session`, `logged-out`): which of `system/init` and the
+/// first `result` came first, whether init came before the prompt, `apiKeySource`, the class of the result
+/// (`subtype`, `is_error`, `api_error_status`, an assistant `error`), the head of its text and of the other output
+/// (scrubbed), whether a prompt was written, the exit status, and whether a wait of the runner ran out. A variant "did
+/// not ask its question" when its turn succeeded (the CLI then started a session, or found a login), when
+/// `missing-session` names an outside reason ([`outside_reason`]), or when `logged-out` met a plan limit, a 429 or a 5xx.
+pub fn p_cl_19(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
+    let mut r = Report::of(run, inputs);
+    let mut parts = Vec::new();
+    for (variant, flag) in [("missing-session", Some("--resume")), ("logged-out", None)] {
+        match run.variant(variant) {
+            None => parts.push(format!("{variant}: not run")),
+            Some(c) if flag.is_some_and(|flag| !was_given(c, flag)) => {
+                parts.push(format!("{variant}: started without its flag"));
+            }
+            Some(c) => parts.push(failed_start_facts(&mut r, c)),
+        }
+    }
+    r.finish(Status::NeedsHuman, parts.join("; "))
 }
 
 /// A command output with every digit written as `9` after scrubbing, so dates, pids and boot

@@ -11,14 +11,17 @@
 //! records the outcome and [`super`]'s evaluators judge it.
 
 use crate::probes::run::spawn::Signal;
+use crate::probes::server::DropCall;
 use crate::probes::server::perimeter::Rejection;
+use crate::probes::server::tools::PROBE_SLOW_EFFECT;
 
 /// What one variant does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     /// Spawn under the recipe, wait for `system/init` (up to the init wait; if it does not come,
     /// write the prompt anyway and record that init came after the first stdin line, P-CL-01),
-    /// write `prompt`, read until the first `result`, close stdin, wait for exit.
+    /// write `prompt`, read until the first `result`, keep stdin open until
+    /// [`Variant::observe_after_init_ms`] have passed since `system/init`, close stdin, wait for exit.
     Turn {
         /// The user text (< 200 characters).
         prompt: &'static str,
@@ -27,14 +30,7 @@ pub enum Method {
     /// [`Variant::observe_after_init_ms`], then SIGTERM the group without writing any stdin line: no
     /// model turn.
     InitOnly,
-    /// PC-3: like [`Method::InitOnly`], but if `system/init` shows the `daromadar` server
-    /// connected, continue as [`Method::Turn`] with `prompt` (spec 11: "no prompt if init shows
-    /// server absent").
-    InitThenTurnIfServerConnected {
-        /// The user text.
-        prompt: &'static str,
-    },
-    /// PC-10: a [`Method::Turn`] whose prompt starts a `probe_sleep`; once the server log shows
+    /// PC-10, PR-16-11: a [`Method::Turn`] whose prompt starts a slow call; once the server log shows
     /// that `tools/call`, wait `delay_ms`, send `signal` to the group, then read until exit
     /// (no ladder: the outcome of the one signal is the fact recorded).
     SignalDuringTool {
@@ -87,6 +83,25 @@ pub enum Bearer {
     Valid,
     /// A different, well-formed `dmcp_` token (PM-2).
     Wrong,
+}
+
+/// Which vendor session a [`Method::Turn`] starts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// A new session: `--session-id <uuid>`.
+    New,
+    /// `--resume <uuid>` with a fresh random UUID: a session that never existed (P-CL-19).
+    ResumeUnknown,
+}
+
+/// Which profile (`CLAUDE_CONFIG_DIR`) the child gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    /// The dedicated one, `<data>/providers/claude/config`.
+    Dedicated,
+    /// A new empty directory of this run, removed afterwards (P-CL-19). `HOME` stays the owner's, as in every turn;
+    /// whether the CLI finds a login elsewhere below it was not researched.
+    Empty,
 }
 
 /// Recipe switches of a variant (a `const` mirror of `recipes::ProbeFlags`).
@@ -145,9 +160,19 @@ pub struct Variant {
     pub server_forced: Option<Rejection>,
     /// Tools the server answers over SSE during this variant (PR-16-04).
     pub sse_tools: &'static [&'static str],
-    /// How long a [`Method::InitOnly`] child is watched after `system/init` before it is stopped
-    /// (PM-2: a retry or OAuth loop may start only then).
+    /// How long a [`Method::InitOnly`] child is watched after `system/init` before it is stopped, or a
+    /// [`Method::Turn`] child before its stdin is closed, also after its `result` (PM-2: a retry or OAuth
+    /// loop may start only then).
     pub observe_after_init_ms: u64,
+    /// Offer [`PROBE_SLOW_EFFECT`] too (PR-16-11). Off everywhere else: the other probes and the goldens
+    /// depend on the four normal tools.
+    pub slow_effect: bool,
+    /// Drop the connection of one `tools/call` while it runs (PR-16-11).
+    pub drop_call: Option<DropCall>,
+    /// The vendor session a [`Method::Turn`] starts with.
+    pub start: Start,
+    /// The profile the child gets.
+    pub profile: Profile,
 }
 
 /// The defaults every variant starts from.
@@ -163,6 +188,10 @@ pub const BASE: Variant = Variant {
     server_forced: None,
     sse_tools: &[],
     observe_after_init_ms: 0,
+    slow_effect: false,
+    drop_call: None,
+    start: Start::New,
+    profile: Profile::Dedicated,
 };
 
 /// One probe's plan.
@@ -188,6 +217,16 @@ pub const COMPARES_TOTALS: &[&str] = &["PC-7"];
 
 /// The schema PC-14 passes with `--json-schema`.
 pub const PC14_SCHEMA: &str = r#"{"type":"object","properties":{"answer":{"type":"string","enum":["yes","no"]}},"required":["answer"],"additionalProperties":false}"#;
+
+/// PC-3's prompt: an answer comes whether or not `--safe-mode` left the server there.
+pub const PROMPT_PC3: &str = "If you have a probe_echo tool, call it once with text \"PC-3\" and reply with its result. If you do not have it, reply with the single word NONE.";
+
+/// PR-16-11's prompt. The model is told not to repeat the call, so a repeat is the client's; its tool-use id
+/// tells the two apart all the same.
+pub const PROMPT_PR_16_11: &str = "Call probe_slow_effect exactly once with line \"PR-16-11\" and seconds 30. Whatever happens, do not call it again. Then reply with the word DONE.";
+
+/// How long PR-16-11's call has run when the signal is sent, or the connection dropped.
+pub const PR_16_11_DELAY_MS: u64 = 2_000;
 
 /// How long PM-2 watches the CLI after `system/init`.
 pub const PM2_OBSERVE_MS: u64 = 15_000;
@@ -235,7 +274,8 @@ const fn derived(id: &'static str, depends_on: &'static [&'static str]) -> Probe
     }
 }
 
-/// Every Claude capture a cross-cutting derived probe scans.
+/// Every Claude capture a cross-cutting probe scans. (PR-16-11, which scans them too, has captures of its own:
+/// those it reads as its own run.)
 const ALL_CLAUDE: &[&str] = &[
     "PC-1",
     "PC-2",
@@ -250,6 +290,7 @@ const ALL_CLAUDE: &[&str] = &[
     "PC-13",
     "PC-14",
     "P-CL-10",
+    "P-CL-19",
     "PM-2",
     "PR-16-01b",
     "PR-16-04",
@@ -286,14 +327,11 @@ pub const PLANS: &[ProbePlan] = &[
     ProbePlan {
         id: "PC-3",
         variants: &[Variant {
-            method: Method::InitThenTurnIfServerConnected {
-                prompt: "Call the probe_echo tool once with text \"PC-3\". Then reply with its result.",
-            },
             flags: Flags {
                 safe_mode: true,
                 ..NO_FLAGS
             },
-            ..BASE
+            ..turn(PROMPT_PC3)
         }],
         canaries: false,
         depends_on: &[],
@@ -388,7 +426,7 @@ pub const PLANS: &[ProbePlan] = &[
                 no_chrome: true,
                 ..NO_FLAGS
             },
-            ..init_only()
+            ..turn(PROMPT_OK)
         }],
         canaries: false,
         depends_on: &[],
@@ -444,6 +482,23 @@ pub const PLANS: &[ProbePlan] = &[
     },
     derived("P-CL-13", ALL_CLAUDE),
     ProbePlan {
+        id: "P-CL-19",
+        variants: &[
+            Variant {
+                name: "missing-session",
+                start: Start::ResumeUnknown,
+                ..turn(PROMPT_OK)
+            },
+            Variant {
+                name: "logged-out",
+                profile: Profile::Empty,
+                ..turn(PROMPT_OK)
+            },
+        ],
+        canaries: false,
+        depends_on: &[],
+    },
+    ProbePlan {
         id: "P-SYS-01",
         variants: &[Variant {
             method: Method::ProcessFormats,
@@ -461,13 +516,13 @@ pub const PLANS: &[ProbePlan] = &[
                 name: "wrong-token",
                 bearer: Bearer::Wrong,
                 observe_after_init_ms: PM2_OBSERVE_MS,
-                ..init_only()
+                ..turn(PROMPT_OK)
             },
             Variant {
                 name: "forbidden",
                 server_forced: Some(Rejection::ForbiddenOrigin),
                 observe_after_init_ms: PM2_OBSERVE_MS,
-                ..init_only()
+                ..turn(PROMPT_OK)
             },
         ],
         canaries: false,
@@ -506,7 +561,33 @@ pub const PLANS: &[ProbePlan] = &[
     derived("PR-16-07", &["PC-1", "PC-6"]),
     derived("PR-16-08", &["PC-1"]),
     derived("PR-16-09", &["PX-3"]),
-    derived("PR-16-11", ALL_CLAUDE),
+    ProbePlan {
+        id: "PR-16-11",
+        variants: &[
+            Variant {
+                name: "sigterm",
+                method: Method::SignalDuringTool {
+                    prompt: PROMPT_PR_16_11,
+                    tool: PROBE_SLOW_EFFECT,
+                    signal: Signal::Term,
+                    delay_ms: PR_16_11_DELAY_MS,
+                },
+                slow_effect: true,
+                ..BASE
+            },
+            Variant {
+                name: "dropped",
+                slow_effect: true,
+                drop_call: Some(DropCall {
+                    tool: PROBE_SLOW_EFFECT,
+                    after_ms: PR_16_11_DELAY_MS,
+                }),
+                ..turn(PROMPT_PR_16_11)
+            },
+        ],
+        canaries: false,
+        depends_on: ALL_CLAUDE,
+    },
     derived("PR-16-12", &["PC-10"]),
 ];
 
@@ -519,7 +600,6 @@ pub fn plan(id: &str) -> Option<&'static ProbePlan> {
 pub const fn prompt_of(variant: &Variant) -> Option<&'static str> {
     match variant.method {
         Method::Turn { prompt }
-        | Method::InitThenTurnIfServerConnected { prompt }
         | Method::SignalDuringTool { prompt, .. }
         | Method::Resume { prompt, .. } => Some(prompt),
         Method::InitOnly

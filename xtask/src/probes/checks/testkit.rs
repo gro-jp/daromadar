@@ -110,6 +110,7 @@ pub(crate) fn capture(probe: &str, variant: &str, stdout: &str, server: &str) ->
             stdin_closed_ms: Some(9_001),
             exited_ms: Some(9_200),
             exit_before_stdin_close: Some(false),
+            watch_complete: None,
         },
         spawned_at_ms: Some(1_000_000),
         server_log: log(server),

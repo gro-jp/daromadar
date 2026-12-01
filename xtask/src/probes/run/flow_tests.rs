@@ -140,6 +140,7 @@ impl Env {
             max_turns: 40,
             dry_run: false,
             clock: fixed_clock,
+            pause: |_| (),
             entropy: counter_entropy,
             binary_start: None,
             interrupt: Interrupt::default(),
@@ -1037,7 +1038,7 @@ fn an_init_only_variant_writes_no_stdin_and_stops_the_group() {
     let mut spawner = FakeSpawner::new(vec![child]);
     let run = run_one(
         &env,
-        "PC-12",
+        "PR-16-01b",
         &mut spawner,
         &FakeServer::new(),
         &BTreeMap::new(),
@@ -1046,10 +1047,24 @@ fn an_init_only_variant_writes_no_stdin_and_stops_the_group() {
     let record = spawner.snapshot();
     assert!(record.stdin.is_empty(), "no model turn");
     assert_eq!(record.signals, [(0, Signal::Term)]);
-    assert!(record.spawned[0].args.iter().any(|a| a == "--no-chrome"));
+    assert_eq!(record.spawned[0].env["MCP_SDK_GENERATION"], "v1");
     let c = &run.captures[0];
     assert_eq!(c.timings.prompt_written_ms, None);
     assert_eq!(c.exit.unwrap().signal, Some(15));
+}
+
+#[test]
+fn pc_12_is_one_short_turn_with_the_flag() {
+    let env = Env::new("pc12");
+    let mut spawner = FakeSpawner::new(vec![turn_child("s")]);
+    let server = FakeServer::new();
+    let run = run_one(&env, "PC-12", &mut spawner, &server, &BTreeMap::new()).unwrap();
+    let record = spawner.snapshot();
+    assert_eq!(record.stdin.len(), 1);
+    assert!(record.stdin[0].1.contains(plan::PROMPT_OK));
+    assert!(record.signals.is_empty());
+    assert!(record.spawned[0].args.iter().any(|a| a == "--no-chrome"));
+    assert!(run.captures[0].timings.result_ms.is_some());
 }
 
 #[test]
@@ -1068,11 +1083,12 @@ fn pm_2_uses_a_wrong_token_and_then_a_forced_403() {
             self.inner.spawn(spec)
         }
     }
-    // stdout stays open after init, as a running CLI's does.
+    // The CLI ends once its stdin is closed, as a real one does.
     let child = || FakeChild {
-        stdout: vec![init_line("s", "/x", false), "not reached".to_owned()],
-        wait_for_signal_before: Some(1),
-        exit: None,
+        stdout: vec![init_line("s", "/x", false), result_line_json("s")],
+        wait_for_stdin_before: Some(0),
+        after_stdin_close: vec![r#"{"type":"system","subtype":"late"}"#.to_owned()],
+        exit: exit(0),
         ..FakeChild::default()
     };
     let mut spawner = Peek {
@@ -1116,50 +1132,481 @@ fn pm_2_uses_a_wrong_token_and_then_a_forced_403() {
             fs::read_to_string(run.raw_dir.join(variant).join("turn-files/mcp.json")).unwrap();
         assert!(copy.contains("Bearer REDACTED"), "{copy}");
     }
-    assert!(spawner.inner.snapshot().stdin.is_empty());
-    // The client is watched for a while after init: a loop may start only then.
+    let record = spawner.inner.snapshot();
+    assert_eq!(
+        record.stdin.len(),
+        2,
+        "one short prompt each: init follows it"
+    );
+    assert!(
+        record
+            .stdin
+            .iter()
+            .all(|(_, l)| l.contains(plan::PROMPT_OK))
+    );
+    assert!(record.signals.is_empty());
+    // The client is watched for a while after init, also after its result: a loop may start only then.
     for variant in ["wrong-token", "forbidden"] {
         let notes = fs::read_to_string(run.raw_dir.join(variant).join("exit.toml")).unwrap();
         assert!(
             notes.contains("observed for 15 s after system/init"),
             "{notes}"
         );
-        assert!(!run.variant(variant).unwrap().timed_out);
+        let c = run.variant(variant).unwrap();
+        assert!(!c.timed_out);
+        assert_eq!(c.timings.watch_complete, Some(true));
+        let read = capture::read_run(&run.raw_dir).unwrap();
+        assert_eq!(read.variant(variant).unwrap().timings, c.timings, "on disk");
+        assert_eq!(c.timings.result_before_stdin_close, Some(true));
+        assert_eq!(c.timings.exit_before_stdin_close, Some(false));
+        assert!(c.stdout.last().unwrap().contains("late"));
+    }
+}
+
+/// PM-2 with a CLI that exits after its result, or (`None`) closes its stdout and runs on.
+fn pm_2_watch_cut_short(exit: Option<ExitInfo>) {
+    let env = Env::new("pm2-cut");
+    let child = || FakeChild {
+        stdout: vec![init_line("s", "/x", false), result_line_json("s")],
+        wait_for_stdin_before: Some(0),
+        exit,
+        ..FakeChild::default()
+    };
+    let mut spawner = FakeSpawner::new(vec![child(), child()]);
+    let server = FakeServer::new();
+    let run = run_one(&env, "PM-2", &mut spawner, &server, &BTreeMap::new()).unwrap();
+    assert_eq!(run.captures.len(), 2);
+    for c in &run.captures {
+        assert_eq!(c.timings.watch_complete, Some(false), "{exit:?}");
     }
 }
 
 #[test]
-fn pc_3_writes_no_prompt_when_the_server_is_absent() {
-    let env = Env::new("pc3");
+fn pm_2_a_watch_cut_short_by_a_clean_exit_is_recorded_as_one() {
+    pm_2_watch_cut_short(exit(0));
+}
+
+#[test]
+fn pm_2_a_watch_cut_short_by_a_failed_exit_is_recorded_as_one() {
+    pm_2_watch_cut_short(exit(1));
+}
+
+#[test]
+fn pm_2_a_watch_cut_short_by_a_closed_stdout_is_recorded_as_one() {
+    pm_2_watch_cut_short(None);
+}
+
+#[test]
+fn a_turn_without_a_watch_records_none() {
+    let env = Env::new("no-watch");
+    let mut spawner = FakeSpawner::new(vec![turn_child("s")]);
+    let server = FakeServer::new();
+    let run = run_one(&env, "PC-12", &mut spawner, &server, &BTreeMap::new()).unwrap();
+    assert_eq!(run.captures[0].timings.watch_complete, None);
+}
+
+/// A `result` that comes before init ends the wait for it.
+fn result_before_init(success: bool, prompts: usize) {
+    let env = Env::new("early-result");
+    let early =
+        json!({"type": "result", "subtype": "success", "is_error": !success, "result": "x"});
     let child = FakeChild {
-        stdout: vec![init_line("s", "/x", false)],
-        exit: None,
+        // Were the wait not over, the stop before the next line would cost the whole init wait.
+        stdout: vec![
+            early.to_string(),
+            init_line("s", "/x", true),
+            result_line_json("s"),
+        ],
+        wait_for_stdin_before: Some(1),
+        after_stdin_close: vec![r#"{"type":"system","subtype":"late"}"#.to_owned()],
+        exit: exit(1),
         ..FakeChild::default()
     };
     let mut spawner = FakeSpawner::new(vec![child]);
-    run_one(
-        &env,
-        "PC-3",
-        &mut spawner,
-        &FakeServer::new(),
-        &BTreeMap::new(),
-    )
-    .unwrap();
-    let record = spawner.snapshot();
-    assert!(record.stdin.is_empty());
-    assert!(record.spawned[0].args.iter().any(|a| a == "--safe-mode"));
+    let server = FakeServer::new();
+    let run = run_one(&env, "PC-12", &mut spawner, &server, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        spawner.snapshot().stdin.len(),
+        prompts,
+        "success: {success}"
+    );
+    let c = &run.captures[0];
+    assert_eq!(c.timings.prompt_written_ms.is_some(), success);
+    let notes = fs::read_to_string(run.raw_dir.join("main/exit.toml")).unwrap();
+    assert!(
+        notes.contains("result came before system/init and before the prompt"),
+        "{notes}"
+    );
+    assert!(!notes.contains("no system/init within"), "{notes}");
+    assert_eq!(
+        notes.contains("no prompt written: the CLI had reported an error"),
+        !success
+    );
+}
 
-    let env = Env::new("pc3-connected");
-    let mut spawner = FakeSpawner::new(vec![turn_child("s")]);
-    run_one(
-        &env,
-        "PC-3",
-        &mut spawner,
+#[test]
+fn an_error_result_before_init_ends_the_wait_and_gets_no_prompt() {
+    result_before_init(false, 0);
+}
+
+#[test]
+fn a_successful_result_before_init_ends_the_wait_and_gets_the_prompt() {
+    result_before_init(true, 1);
+}
+
+/// A server with a `probe_slow_effect` call that was answered, and `running` more that were not.
+fn slow_effect_server(running: u64) -> FakeServer {
+    let server = FakeServer::with_tool_call("probe_slow_effect");
+    let call = server.log.borrow()[0].clone();
+    let answer = LogEntry {
+        dir: Direction::S2c,
+        seq: 1,
+        request_seq: Some(0),
+        status: Some(200),
+        ..call.clone()
+    };
+    server.log.borrow_mut().push(answer);
+    server
+        .log
+        .borrow_mut()
+        .extend((0..running).map(|n| LogEntry {
+            seq: 2 + n,
+            ..call.clone()
+        }));
+    server
+}
+
+#[test]
+fn the_signal_is_for_a_call_that_still_runs() {
+    for (running, signals) in [(0, 0), (1, 1)] {
+        let env = Env::new("signal-running");
+        let term = FakeChild {
+            stdout: vec![
+                init_line("s", "/x", true),
+                TOOL_USE.to_owned(),
+                result_line_json("s"),
+            ],
+            wait_for_stdin_before: Some(1),
+            wait_for_signal_before: (running > 0).then_some(2),
+            exit: exit(0),
+            ..FakeChild::default()
+        };
+        let mut spawner = FakeSpawner::new(vec![term, turn_child("s")]);
+        let server = slow_effect_server(running);
+        run_one(&env, "PR-16-11", &mut spawner, &server, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            spawner.snapshot().signals.len(),
+            signals,
+            "{running} running"
+        );
+    }
+}
+
+/// The removal of the empty profile fails for good: a verdict is still possible.
+#[test]
+fn an_empty_profile_that_cannot_be_removed_is_a_note_and_no_failed_run() {
+    struct Lock(FakeSpawner, Option<PathBuf>);
+    impl Spawner for Lock {
+        fn spawn(&mut self, spec: &SpawnSpec) -> anyhow::Result<Box<dyn ChildSession>> {
+            let dir = PathBuf::from(&spec.env["CLAUDE_CONFIG_DIR"]);
+            if dir.starts_with(spec.cwd.parent().unwrap()) {
+                fs::create_dir(dir.join("locked")).unwrap();
+                fs::write(dir.join("locked/x"), "x").unwrap();
+                fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+                self.1 = Some(dir);
+            }
+            self.0.spawn(spec)
+        }
+    }
+    let env = Env::new("profile-stays");
+    let mut spawner = Lock(
+        FakeSpawner::new(vec![failing_start(), failing_start()]),
+        None,
+    );
+    let run = run_p_cl_19(&env, &mut spawner).unwrap();
+    let dir = spawner.1.unwrap();
+    assert!(dir.exists());
+    let notes = fs::read_to_string(run.raw_dir.join("logged-out/exit.toml")).unwrap();
+    assert!(notes.contains(&dir.display().to_string()), "{notes}");
+    assert!(run.captures.iter().all(|c| c.incomplete.is_empty()));
+    fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn the_removal_of_an_empty_profile_is_tried_again_for_a_while() {
+    let env = Env::new("profile-retry");
+    let dirs = turn_dirs(&env.ctx.data_dir, "probe-P-CL-19-y", 2, 1, "t");
+    ensure_run_dir(&dirs.run_dir).unwrap();
+    let path = empty_profile_dir(&dirs);
+    let locked = path.join("locked");
+    let mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+    let new = || {
+        let profile = EmptyProfile::create(&env.ctx, &dirs).unwrap();
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("x"), "x").unwrap();
+        mode(0o000);
+        profile
+    };
+    let mut profile = new();
+    let mut waits = Vec::new();
+    profile
+        .finish(|wait| {
+            waits.push(wait);
+            if waits.len() == 2 {
+                mode(0o700);
+            }
+        })
+        .unwrap();
+    assert!(!path.exists());
+    assert_eq!(waits, [REMOVE_PAUSE; 2]);
+
+    let mut profile = new();
+    let mut tries = 1;
+    let err = profile.finish(|_| tries += 1).unwrap_err();
+    assert_eq!(tries, REMOVE_TRIES, "bounded");
+    assert!(
+        format!("{err:#}").contains(&path.display().to_string()),
+        "{err:#}"
+    );
+    drop(profile);
+    mode(0o700);
+}
+
+#[test]
+fn pc_3_is_one_short_turn_whether_or_not_the_server_is_there() {
+    for (name, connected) in [("pc3", false), ("pc3-connected", true)] {
+        let env = Env::new(name);
+        let child = FakeChild {
+            stdout: vec![init_line("s", "/x", connected), result_line_json("s")],
+            wait_for_stdin_before: Some(0),
+            exit: exit(0),
+            ..FakeChild::default()
+        };
+        let mut spawner = FakeSpawner::new(vec![child]);
+        let server = FakeServer::new();
+        run_one(&env, "PC-3", &mut spawner, &server, &BTreeMap::new()).unwrap();
+        let record = spawner.snapshot();
+        assert_eq!(record.stdin.len(), 1, "{name}");
+        assert!(record.signals.is_empty(), "{name}");
+        assert!(record.spawned[0].args.iter().any(|a| a == "--safe-mode"));
+    }
+}
+
+#[test]
+fn pr_16_11_switches_its_tool_and_the_drop_on_for_its_variants_only() {
+    let env = Env::new("pr1611");
+    let term = FakeChild {
+        stdout: vec![init_line("s", "/x", true), TOOL_USE.to_owned()],
+        wait_for_stdin_before: Some(1),
+        wait_for_signal_before: Some(2),
+        ..FakeChild::default()
+    };
+    let mut spawner = FakeSpawner::new(vec![term, turn_child("s")]);
+    let server = FakeServer::with_tool_call("probe_slow_effect");
+    let run = run_one(&env, "PR-16-11", &mut spawner, &server, &BTreeMap::new()).unwrap();
+    let record = spawner.snapshot();
+    assert_eq!(record.signals, [(0, Signal::Term)]);
+    assert_eq!(record.stdin.len(), 2);
+    assert_eq!(run.captures[0].signals.len(), 1);
+    let controls = server.controls.borrow();
+    let seen: Vec<(bool, bool)> = controls
+        .iter()
+        .map(|c| (c.slow_effect, c.drop_call.is_some()))
+        .collect();
+    assert_eq!(
+        seen,
+        [(true, false), (false, false), (true, true), (false, false)]
+    );
+    for p in plan::PLANS.iter().filter(|p| p.id != "PR-16-11") {
+        assert!(
+            p.variants
+                .iter()
+                .all(|v| !v.slow_effect && v.drop_call.is_none()),
+            "{}",
+            p.id
+        );
+    }
+}
+
+/// A spawner that looks at the profile directory of each child, and can do something to the one that is spawned.
+struct ProfilePeek {
+    inner: FakeSpawner,
+    /// Per child: `CLAUDE_CONFIG_DIR`, its mode, and how many entries it had.
+    seen: Vec<(PathBuf, u32, usize)>,
+}
+
+impl Spawner for ProfilePeek {
+    fn spawn(&mut self, spec: &SpawnSpec) -> anyhow::Result<Box<dyn ChildSession>> {
+        let dir = PathBuf::from(&spec.env["CLAUDE_CONFIG_DIR"]);
+        let mode = fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
+        self.seen
+            .push((dir.clone(), mode, fs::read_dir(&dir).unwrap().count()));
+        if dir.starts_with(spec.cwd.parent().unwrap()) {
+            // What a CLI would leave there.
+            fs::create_dir(dir.join("projects")).unwrap();
+            fs::write(dir.join("projects/session.jsonl"), "{}").unwrap();
+        }
+        self.inner.spawn(spec)
+    }
+}
+
+/// P-CL-19's children: a CLI that prints its error result at once, and one that cannot log in.
+fn failing_start() -> FakeChild {
+    FakeChild {
+        stdout: vec![
+            json!({"type": "result", "subtype": "error_during_execution", "is_error": true})
+                .to_string(),
+        ],
+        wait_for_stdin_before: Some(0),
+        exit: exit(1),
+        ..FakeChild::default()
+    }
+}
+
+fn run_p_cl_19(env: &Env, spawner: &mut dyn Spawner) -> anyhow::Result<ProbeRun> {
+    run_probe(
+        &env.ctx,
+        registry().resolve("P-CL-19").unwrap(),
+        plan::plan("P-CL-19").unwrap(),
+        spawner,
         &FakeServer::new(),
         &BTreeMap::new(),
     )
-    .unwrap();
-    assert_eq!(spawner.snapshot().stdin.len(), 1);
+}
+
+#[test]
+fn p_cl_19_resumes_a_made_up_session_and_then_starts_in_an_empty_profile() {
+    let env = Env::new("pcl19");
+    let dedicated = claude_config_dir(&env.ctx.data_dir);
+    let mut spawner = ProfilePeek {
+        inner: FakeSpawner::new(vec![failing_start(), failing_start()]),
+        seen: Vec::new(),
+    };
+    let run = run_p_cl_19(&env, &mut spawner).unwrap();
+    let record = spawner.inner.snapshot();
+    assert_eq!(record.stdin.len(), 2, "both write the prompt");
+    assert!(
+        record
+            .stdin
+            .iter()
+            .all(|(_, l)| l.contains(plan::PROMPT_OK))
+    );
+
+    let has = |child: usize, flag: &str| record.spawned[child].args.iter().any(|a| a == flag);
+    assert!(has(0, "--resume") && !has(0, "--session-id"));
+    assert!(has(1, "--session-id") && !has(1, "--resume"));
+    let id = record.spawned[0].args.last().unwrap();
+    assert_eq!((id.len(), id.matches('-').count()), (36, 4), "{id}");
+
+    assert_eq!(spawner.seen[0].0, dedicated);
+    let (empty, mode, entries) = &spawner.seen[1];
+    assert_ne!(*empty, dedicated);
+    assert!(
+        empty.starts_with(env.ctx.data_dir.join("run")),
+        "{}",
+        empty.display()
+    );
+    assert_eq!((*mode, *entries), (0o700, 0));
+    assert!(!empty.exists(), "removed with what was in it");
+    assert!(dedicated.is_dir());
+    assert_eq!(
+        fs::read_dir(&dedicated).unwrap().count(),
+        0,
+        "the dedicated profile is as it was"
+    );
+    // Otherwise the normal recipe: the two environments differ in the profile and the turn directory only.
+    let keys = |child: usize| {
+        record.spawned[child]
+            .env
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(0), keys(1));
+    assert_eq!(run.captures.len(), 2);
+}
+
+#[test]
+fn a_profile_that_is_not_new_and_empty_is_refused_before_the_spawn() {
+    let env = Env::new("profile-checks");
+    let dirs = turn_dirs(&env.ctx.data_dir, "probe-P-CL-19-x", 2, 1, "t");
+    ensure_run_dir(&dirs.run_dir).unwrap();
+    let path = empty_profile_dir(&dirs);
+
+    // Something is there already: a directory, also an empty one, or a symlink.
+    fs::create_dir(&path).unwrap();
+    assert!(EmptyProfile::create(&env.ctx, &dirs).is_err());
+    assert!(path.is_dir(), "what is not ours is not removed");
+    fs::remove_dir(&path).unwrap();
+    let elsewhere = env.base.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    assert!(EmptyProfile::create(&env.ctx, &dirs).is_err());
+    fs::remove_file(&path).unwrap();
+
+    // It is not empty any more.
+    let profile = EmptyProfile::create(&env.ctx, &dirs).unwrap();
+    profile.check().unwrap();
+    fs::write(path.join("settings.json"), "{}").unwrap();
+    let err = profile.check().unwrap_err().to_string();
+    assert!(err.contains("not empty"), "{err}");
+    drop(profile);
+    assert!(
+        !path.exists(),
+        "removed when the variant ends without a spawn"
+    );
+
+    // Others may enter it.
+    let profile = EmptyProfile::create(&env.ctx, &dirs).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let err = profile.check().unwrap_err().to_string();
+    assert!(err.contains("0700"), "{err}");
+    drop(profile);
+
+    // Another directory, or a symlink, took its place.
+    let mut profile = EmptyProfile::create(&env.ctx, &dirs).unwrap();
+    fs::rename(&path, env.base.join("moved")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    assert!(profile.check().is_err());
+    let err = profile.finish(|_| panic!("not tried again")).unwrap_err();
+    assert!(err.to_string().contains("not the directory of this run"));
+    drop(profile);
+    assert!(elsewhere.is_dir(), "a symlink is never followed");
+    assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+}
+
+#[test]
+fn no_variable_besides_the_recipes_reaches_a_logged_out_cli() {
+    let env = Env::new("logged-out-env");
+    let dirs = turn_dirs(&env.ctx.data_dir, "r", 1, 1, "t");
+    let variant = plan::plan("P-CL-19").unwrap().variants[1];
+    let mut host = env.ctx.clone();
+    host.host.os = Os::Linux;
+    host.host.dbus_session_bus_address = Some("unix:path=/x".into());
+    host.host.xdg_runtime_dir = Some("/x".into());
+    for ctx in [&env.ctx, &host] {
+        let session = Session::New {
+            session_id: "s".into(),
+        };
+        let recipe = recipes::claude_full_lockdown(&recipe_input(
+            ctx, &variant, &dirs, 1, "dmcp_x", session,
+        ));
+        check_logged_out_env(&recipe.env).unwrap();
+        for name in NEVER_SET.iter().copied().chain([
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_PROFILE",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "MCP_SDK_GENERATION",
+            "SOMETHING_NEW",
+        ]) {
+            let mut env = recipe.env.clone();
+            env.insert(name.to_owned(), "never-shown".to_owned());
+            let err = check_logged_out_env(&env).unwrap_err().to_string();
+            assert!(err.contains(name) && !err.contains("never-shown"), "{err}");
+        }
+    }
 }
 
 /// A finished PC-6 run whose session is `sess-6`, as the runs a resume reads.
@@ -1452,6 +1899,11 @@ fn dry_run_prints_the_recipe_and_writes_nothing() {
         "no token, not even the placeholder"
     );
     assert!(text.contains("--resume '<session of PC-6>'"), "{text}");
+    assert!(text.contains("--resume '<made-up session-uuid>'"), "{text}");
+    assert!(
+        text.contains("empty-profile-2-1-<turn-id> (0700, new and empty"),
+        "{text}"
+    );
     assert!(text.contains("PC-5 (0 turn(s) reserved)"));
     assert!(text.contains("auth status --json"), "{text}");
     assert!(
@@ -1465,7 +1917,7 @@ fn dry_run_prints_the_recipe_and_writes_nothing() {
     );
     let summary = dry_run_summary(&ordered, "P", 0, DEFAULT_MAX_TURNS);
     assert!(
-        summary.starts_with("dry run: 19 probe(s), 16 turn(s) to reserve under milestone P"),
+        summary.starts_with("dry run: 20 probe(s), 19 turn(s) to reserve under milestone P"),
         "{summary}"
     );
     assert!(

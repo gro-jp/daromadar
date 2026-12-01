@@ -2336,13 +2336,13 @@ compare structurally against the recorded expectations after normalising ids, no
 | PR-16-02 | Codex 0.172.0 `exec`: `initialize` version (expected 2025-06-18 [research: mcp Q1b]), headers, `_meta` keys, whether a 401 triggers OAuth discovery (`auth` defaults to `oauth` [research: mcp Q2a]), whether `tool_timeout_sec=600` holds a 90 s call | §3.2, §4.5 |
 | PR-16-03 | agy 1.5.18: revision negotiated (not documented), `eager` tool naming and `call_mcp_tool`, `timeoutSeconds=600` holding a 200 s call, image content handling, annotations, progress [research: mcp open questions; agy Q5] | §4.4, §4.5, §6.5 |
 | PR-16-04 | Claude: a 90 s SSE call with the generated `timeout` succeeds; does a keep-alive comment or SSE header count as the first byte or as idle activity [research: mcp Q3f skeptic] | §3.5 |
-| PR-16-05 | Claude's reaction to `401` and to `403` (clean failure, no OAuth loop; Codex: PX-10, agy: PA-10, spec 11 §3.2). Runs as PM-2. One short prompt per status code, so 2 turns: the CLI's report of a failed server is in `system/init`, which needs a prompt (F1). The method changes with the next tool change | §2.3 |
+| PR-16-05 | Claude's reaction to `401` and to `403` (clean failure, no OAuth loop; Codex: PX-10, agy: PA-10, spec 11 §3.2). Runs as PM-2. One short prompt per status code, so 2 turns: the CLI's report of a failed server is in `system/init`, which needs a prompt (F1); stdin stays open for 15 s after init, so that a later retry is seen | §2.3 |
 | PR-16-06 | rmcp pinned version: items (a)–(e) of §2.5 | §2.5, §3, §8 |
 | PR-16-07 | Which view (text vs structuredContent) Claude gives the model (Codex: PX-10, agy: PA-10) | §6.1 |
 | PR-16-08 | Claude (Codex: PX-10, agy: PA-10) accepts every published schema, in particular `propertyNames`, `format`, `pattern`, `additionalProperties:false` | §5.3 |
 | PR-16-09 | Codex delivers a 45 000-char result untruncated [research: mcp Q4b] | §6.4 |
 | PR-16-10 | `@playwright/mcp` pinned version: parameter names and result text sections for every mapped tool (fixture shared with spec 06) [research: sandbox Q9a, Q9c] | §9.4 |
-| PR-16-11 | Does Claude repeat an `idempotentHint: true` call on reconnect, and with what id [research: mcp Q5a]. Also: does it repeat a `destructiveHint: true`, `idempotentHint: false` call, on SIGTERM and on a dropped connection. 2 turns (estimate). The method changes with the next tool change. Seen so far (F3, one capture): a read-only, idempotent call was repeated after SIGTERM with the same `claudecode/toolUseId` and a new JSON-RPC id | §5.2, §6.8, §7.4 step 5 |
+| PR-16-11 | Does Claude repeat an `idempotentHint: true` call on reconnect, and with what id [research: mcp Q5a]. Also: does it repeat a `destructiveHint: true`, `idempotentHint: false` call, on SIGTERM and on a dropped connection. 2 turns: SIGTERM during a slow destructive call, and the server drops the connection of one while it runs. Seen so far (F3, one capture): a read-only, idempotent call was repeated after SIGTERM with the same `claudecode/toolUseId` and a new JSON-RPC id | §5.2, §6.8, §7.4 step 5 |
 | PR-16-12 | Does Claude send `notifications/cancelled` when the turn is interrupted by SIGINT or SIGTERM (Codex: PX-10, agy: PA-10) | §8 |
 
 A client version change (spec 05's version pin check) re-runs step P for that client before the new version is
@@ -2810,6 +2810,10 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
 59. `CanaryTokens` (§4.2a): the self-test bearer is an in-memory credential of `daromadar-mcp` with its own principal
     type, so it cannot reach the dispatcher. A `turns` row for it was rejected, because a self-test has no run and no
     workspace.
+60. PR-16-11 has two turns of its own and PR-16-05 (PM-2) gives each status code a prompt (§13, spec 11 decision 57). The
+    slow destructive tool of PR-16-11 belongs to the probe server only and is listed in no other probe, so the four
+    normal probe tools, and what PR-16-08 reads from them, stay as they are. PR-16-01b keeps its start without a prompt:
+    Claude connects to the server before its first message, and the request log answers the question.
 
 ## Changes from the Gemini draft
 

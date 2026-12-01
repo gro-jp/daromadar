@@ -1221,7 +1221,7 @@ first. The rules are then:
    the error by §5.6 and the stderr classifier (§4.5): `SessionUnavailable` for a `--resume` whose session is missing
    (§4.11), `AuthRequired` for a logged-out profile, otherwise `ProcessFailed` unless §5.6 names another class.
    `init_gate = NotReached`; the prompt was written, so this is an `Ok(TurnReceipt)`. What Claude prints in these cases,
-   and whether init comes first, was not measured in step P. It is an open question of P-CL-10 (§17).
+   and whether init comes first, was not measured in step P. It is the question of P-CL-19 (§17).
 
 The accepted risk is spec 14 R-01: if a Claude update brought back a built-in tool, the vendor would already have the
 prompt, and that tool could act with the owner's user rights until the kill that follows a failed init has ended the
@@ -2665,15 +2665,16 @@ P-CX-14 and P-AG-17 are new in this revision.
 | P-CL-07 | Plan limit hit mid-turn without the retry watchdog: immediate error result or wait |
 | P-CL-08 | Per-server `timeout` honoured in a `--mcp-config` file; MCP revision negotiated |
 | P-CL-09 | Seed the profile with a CLAUDE.md, a skill, a plugin, a hook and an MCP server: none load |
-| P-CL-10 | `--resume <id>` from a different cwd; after the original turn dir was deleted. Not measured yet, with the next tool change: what a failed `--resume` (missing session) and a logged-out profile print, and whether `system/init` comes before the error `result` (§5.5 rule 5) |
+| P-CL-10 | `--resume <id>` from a different cwd; after the original turn dir was deleted |
 | P-CL-11 | Tool-less `--json-schema` turn: `tools == []`, structured output field name. Step P refuted `tools == []` (PC-14: `["StructuredOutput"]`); the flag is never passed (§5.1) |
 | P-CL-12 | Does the binary self-update in the background; how a version change shows up |
 | P-CL-13 | Exit promptly after stdin close following `result` |
 | P-CL-14 | `modelUsage.inputTokens` exclusive of cache read/creation counts? |
-| P-CL-15 | `--safe-mode` with `--mcp-config`: does the daromadar server load (documentation only; not used). Init needs a prompt, so this is one short turn; the recipe changes with the next tool change |
-| P-CL-16 | `--no-chrome` accepted by `claude -p` 2.1.332 with the full recipe (exit status, no error result); effect on `system/init.tools`. Init needs a prompt, so this is one short turn; the recipe changes with the next tool change |
+| P-CL-15 | `--safe-mode` with `--mcp-config`: does the daromadar server load (documentation only; not used). Init needs a prompt, so this is one short turn |
+| P-CL-16 | `--no-chrome` accepted by `claude -p` 2.1.332 with the full recipe (exit status, no error result); effect on `system/init.tools`. Init needs a prompt, so this is one short turn |
 | P-CL-17 | `--effort <level>` accepted in `-p` mode; which levels; how it shows in `system/init` or `result` |
 | P-CL-18 | `--json-schema <schema>` accepted in `-p` stream-json mode; field carrying the structured output (with P-CL-11). Accepted, but not used (§5.1, §13) |
+| P-CL-19 | What a failed `--resume` (missing session) and a logged-out profile print: the order of `system/init` and the error `result`, `apiKeySource`, the error class and its text, the exit status (§5.5 rule 5). Two short turns: `--resume` with a random UUID; a new empty `CLAUDE_CONFIG_DIR` and no auth variable. Not measured yet |
 | P-SYS-01 | macOS `sysctl -n kern.boottime`, `ps -o lstart= -p`, `ps -o comm= -p` output formats; Linux `/proc/<pid>/stat` starttime and `/proc/<pid>/exe` for a vendor CLI started through a script wrapper |
 | P-CX-01 | Native tool inventory under the recipe (attempt shell, apply_patch, web search, view_image, file reads); code-mode `exec` attempt: does a cell emit any JSONL item, and can it read a canary file outside the turn dir or open a network connection |
 | P-CX-02 | Read access under `-s read-only` + `sandbox_mode`: can any native path read files outside the turn dir? |
@@ -2730,7 +2731,7 @@ Fast tier (`cargo nextest run -p daromadar-providers --lib`; no network, no real
     `claude_tool_less_structured.jsonl` (the verdict as JSON text; no schema flag), `claude_tool_less_tool_use.jsonl`
     (`StructuredOutput` in `init.tools` and as a `tool_use`), `claude_init_missing.jsonl`,
     `claude_assistant_before_init.jsonl`, `claude_result_before_init.jsonl` (success),
-    `claude_error_result_before_init_{session,auth,other}.jsonl` (synthetic until P-CL-10 is answered),
+    `claude_error_result_before_init_{session,auth,other}.jsonl` (synthetic until P-CL-19 is answered),
     `claude_second_init_differs.jsonl`, `claude_user_tool_result_mixed.jsonl`,
     `claude_sigint_aborted_tools.jsonl`, `claude_refusal_fallback_then_success.jsonl`,
     `claude_injected_user_line.jsonl`, `claude_auth_status_loggedin.json`, `claude_auth_status_loggedout.json`
@@ -3268,6 +3269,12 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     (Recommended)". Limits as in §4.10: a changed binary only, skills, agents and slash commands only, and only the
     differences that the last failed canary of that binary listed; tools, servers and plugins are never accepted.
     Accepted cost: an owner who does not read the list could accept something harmful.
+67. The questions about a missing session and a logged-out profile are P-CL-19, a probe of their own, and P-CL-10 is again
+    the one question it was: its run stays valid (spec 11 decision 57). The logged-out run uses an empty
+    `CLAUDE_CONFIG_DIR` of its own, because logging the dedicated profile out would cost the owner a login, and the login
+    is keyed to that directory (its `.credentials.json` and its macOS keychain entry [research: claude, skeptic gap 1]).
+    `HOME` stays the owner's, as in every turn; a login kept elsewhere under it was not researched, so a turn that
+    succeeds is reported as one that did not ask its question. Daromadar itself reads no credential.
 
 ## Changes from the Gemini draft
 

@@ -17,11 +17,12 @@ use super::log::{AuthSeen, Direction, LogEntry, REDACTED, RequestLog, SseMechani
 use super::perimeter::Rejection;
 use super::pipeline::{Shared, read_body, serve};
 use super::tools::{
-    OPEN_NOTIFICATION, PROBE_BIG, PROBE_ECHO, PROBE_EFFECT, PROBE_SLEEP, Sleeper, TOOLS,
-    probe_big_tail, sleep_or_cancel,
+    OPEN_NOTIFICATION, PROBE_BIG, PROBE_ECHO, PROBE_EFFECT, PROBE_SLEEP, PROBE_SLOW_EFFECT,
+    Sleeper, TOOLS, probe_big_tail, sleep_or_cancel,
 };
 use super::{
-    DISCOVER_TTL_MS, Deps, PROTOCOL_VERSIONS, ProbeToken, ServerConfig, ServerControls, build,
+    DISCOVER_TTL_MS, Deps, DropCall, PROTOCOL_VERSIONS, ProbeToken, ServerConfig, ServerControls,
+    build,
 };
 
 /// The port the perimeter is told it is bound to (no socket is opened).
@@ -587,13 +588,114 @@ fn a_forced_rejection_answers_every_mcp_request() {
     let fx = fixture();
     *fx.shared.controls.write().unwrap() = ServerControls {
         forced_rejection: Some(Rejection::ForbiddenOrigin),
-        sse_tools: Vec::new(),
+        ..ServerControls::default()
     };
     let reply = fx.post(&initialize("2025-11-25"));
     assert_eq!(reply.status, 403);
     assert_eq!(reply.json()["error"]["message"], "forbidden origin");
     *fx.shared.controls.write().unwrap() = ServerControls::default();
     assert_eq!(fx.post(&initialize("2025-11-25")).status, 200);
+}
+
+#[test]
+fn the_slow_effect_is_offered_only_while_its_switch_is_on() {
+    let fx = fixture();
+    let names = || -> Vec<String> {
+        let reply = fx
+            .post(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+            .json();
+        let tools = reply["result"]["tools"].as_array().unwrap().clone();
+        tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let arguments = json!({"line": "slow", "seconds": 30});
+    assert_eq!(names(), super::tools::expected_tools());
+    assert_eq!(
+        fx.call(PROBE_SLOW_EFFECT, &arguments)["error"]["code"],
+        -32602
+    );
+    assert!(!fx.dir.join("server.effects").exists());
+
+    fx.shared.controls.write().unwrap().slow_effect = true;
+    assert_eq!(names().last().unwrap(), PROBE_SLOW_EFFECT);
+    assert_eq!(names().len(), TOOLS.len() + 1);
+    let listed = fx
+        .post(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+        .json();
+    assert_eq!(
+        listed["result"]["tools"][TOOLS.len()]["annotations"],
+        json!({"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false})
+    );
+    let result = fx.call(PROBE_SLOW_EFFECT, &arguments);
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    assert_eq!(*fx.sleeper.calls.lock().unwrap(), [Duration::from_secs(30)]);
+    for bad in [
+        json!({"line": "x"}),
+        json!({"line": "x", "seconds": 601}),
+        json!({"line": "x", "seconds": 1, "z": 1}),
+    ] {
+        assert_eq!(
+            fx.call(PROBE_SLOW_EFFECT, &bad)["result"]["isError"],
+            true,
+            "{bad}"
+        );
+    }
+    let effects = std::fs::read_to_string(fx.dir.join("server.effects")).unwrap();
+    assert_eq!(effects, "slow\n", "one line per accepted call");
+}
+
+#[test]
+fn only_the_first_running_call_is_dropped_and_a_fast_one_keeps_its_answer() {
+    // The tool never ends, the drop comes at once.
+    let fx = fixture_with(Vec::new(), Some(Arc::new(NeverSleeper)));
+    *fx.shared.controls.write().unwrap() = ServerControls {
+        slow_effect: true,
+        drop_call: Some(DropCall {
+            tool: PROBE_SLOW_EFFECT,
+            after_ms: 0,
+        }),
+        ..ServerControls::default()
+    };
+    fx.call(PROBE_ECHO, &json!({"text": "another tool"}));
+    assert!(fx.shared.controls.read().unwrap().drop_call.is_some());
+    let call = json!({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": PROBE_SLOW_EFFECT, "arguments": {"line": "x", "seconds": 30}},
+    });
+    fx.post(&call);
+    assert!(
+        fx.shared.controls.read().unwrap().drop_call.is_none(),
+        "used up"
+    );
+    let log = fx.log();
+    let dropped: Vec<&LogEntry> = log.iter().filter(|e| e.dropped).collect();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!((dropped[0].dir, dropped[0].status), (Direction::S2c, None));
+    assert_eq!(dropped[0].body, Value::Null);
+    let request = log
+        .iter()
+        .find(|e| Some(e.seq) == dropped[0].request_seq)
+        .unwrap();
+    assert_eq!(request.body["params"]["name"], PROBE_SLOW_EFFECT);
+
+    // A call that ends before the drop is answered.
+    let fx = fixture();
+    *fx.shared.controls.write().unwrap() = ServerControls {
+        slow_effect: true,
+        drop_call: Some(DropCall {
+            tool: PROBE_SLOW_EFFECT,
+            after_ms: 60_000,
+        }),
+        ..ServerControls::default()
+    };
+    assert_eq!(fx.post(&call).status, 200);
+    assert!(fx.log().iter().all(|e| !e.dropped));
+    assert!(
+        fx.shared.controls.read().unwrap().drop_call.is_some(),
+        "left to the next call"
+    );
 }
 
 #[test]
@@ -1030,7 +1132,7 @@ mod slow {
         handle
             .set_controls(ServerControls {
                 forced_rejection: Some(Rejection::Unauthorized),
-                sse_tools: Vec::new(),
+                ..ServerControls::default()
             })
             .unwrap();
         assert_eq!(exchange(port, Some(&bearer), &[], &list).0, 401);
@@ -1050,6 +1152,89 @@ mod slow {
             TcpStream::connect(("127.0.0.1", port)).is_err(),
             "listener closed"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Over a real socket: the client sees the connection end without a byte, and its next call is answered.
+    #[test]
+    fn a_dropped_call_ends_its_connection_without_an_answer() {
+        use std::io::{Read as _, Write as _};
+        let dir = crate::verify::exec::scratch_dir("probe-server-drop");
+        let token = ProbeToken::generate().unwrap();
+        let handle = super::super::start(ServerConfig {
+            port: 0,
+            token: token.clone(),
+            allowed_origins: Vec::new(),
+            log_path: dir.join("server.jsonl"),
+            effect_path: dir.join("server.effects"),
+            controls: ServerControls {
+                slow_effect: true,
+                drop_call: Some(DropCall {
+                    tool: PROBE_SLOW_EFFECT,
+                    after_ms: 300,
+                }),
+                ..ServerControls::default()
+            },
+        })
+        .unwrap();
+        let port = handle.endpoint.port;
+        let send = |seconds: u64| -> (String, Duration) {
+            let body = json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {"name": PROBE_SLOW_EFFECT, "arguments": {"line": "drop", "seconds": seconds}},
+            })
+            .to_string();
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let close = if seconds == 0 {
+                "Connection: close\r\n"
+            } else {
+                ""
+            };
+            let head = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: {ACCEPT}\r\n{close}Content-Length: {}\r\n\r\n",
+                token.expose(),
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(body.as_bytes()).unwrap();
+            let started = std::time::Instant::now();
+            let mut got = Vec::new();
+            // A reset is an end too; a timeout is not.
+            if let Err(err) = stream.read_to_end(&mut got) {
+                assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "{err}");
+            }
+            (
+                String::from_utf8_lossy(&got).into_owned(),
+                started.elapsed(),
+            )
+        };
+        let (answer, took) = send(600);
+        assert_eq!(answer, "", "no byte of an answer");
+        assert!(took >= Duration::from_millis(250), "the call ran: {took:?}");
+        let (answer, _) = send(0);
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        // Nothing is left open: the slice of a variant can be cut.
+        let log = handle.finish_log(0).unwrap();
+        let seen: Vec<(Direction, bool, Option<u16>)> =
+            log.iter().map(|e| (e.dir, e.dropped, e.status)).collect();
+        assert_eq!(
+            seen,
+            [
+                (Direction::C2s, false, None),
+                (Direction::S2c, true, None),
+                (Direction::C2s, false, None),
+                (Direction::S2c, false, Some(200)),
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("server.effects")).unwrap(),
+            "drop\ndrop\n",
+            "the dropped call had its effect"
+        );
+        handle.shutdown().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

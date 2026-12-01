@@ -1451,7 +1451,7 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
     refused, because stdout and HTTP are two channels and an early arrival proves nothing. New test SEC-LOCK-13;
     SEC-LOCK-01 changed; agy keeps its own init evidence and uses the same gate and the same rules for a missing, late
     or second init. An error result before init is not a violation, because what a failed resume or a logged-out profile
-    prints was not measured (spec 05 §5.5 rule 5, P-CL-10).
+    prints was not measured (spec 05 §5.5 rule 5, P-CL-19).
 54. Stop order (step P, 2026-11-30, F3, F5): Claude repeats a running call after SIGTERM and sends no
     `notifications/cancelled` on SIGINT or SIGTERM. So each attempt has an in-memory `AttemptGate` (spec 00 §15.2)
     that closes before the first signal; the durable revocation follows with retry, and the closed registry entry

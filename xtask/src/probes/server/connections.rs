@@ -201,6 +201,10 @@ impl axum::serve::Listener for Listener {
 struct UnloggedState {
     bytes: bool,
     waker: Option<Waker>,
+    /// The server hung up ([`Unlogged::close`]): nothing more is read from the connection or written to it.
+    closed: bool,
+    /// The task that waits for something to read.
+    reading: Option<Waker>,
 }
 
 /// The handle with which the pipeline says that a connection's request is logged.
@@ -210,6 +214,25 @@ pub(crate) struct Unlogged(Arc<Mutex<UnloggedState>>);
 impl Unlogged {
     fn lock(&self) -> MutexGuard<'_, UnloggedState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closes the connection without an answer: every read and write of it fails from now on.
+    pub(crate) fn close(&self) {
+        let wakers = {
+            let mut state = self.lock();
+            state.closed = true;
+            [state.reading.take(), state.waker.take()]
+        };
+        wakers.into_iter().flatten().for_each(Waker::wake);
+    }
+
+    /// Whether [`Unlogged::close`] was called; if not, `cx` is woken when it is.
+    fn closed_or_wake(&self, cx: &Context<'_>) -> bool {
+        let mut state = self.lock();
+        if !state.closed {
+            state.reading = Some(cx.waker().clone());
+        }
+        state.closed
     }
 
     /// The request that was read is in the log: the end of the connection may be seen.
@@ -241,6 +264,20 @@ pub(crate) struct Connection {
     end_wait: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
+impl Connection {
+    fn is_closed(&self) -> bool {
+        Unlogged(Arc::clone(&self.unlogged)).lock().closed
+    }
+}
+
+/// What hyper is told about a connection that the server hung up.
+fn hung_up() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::ConnectionAborted,
+        "the probe server hung up",
+    )
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
         self.connections.change(|state| state.open -= 1);
@@ -253,6 +290,9 @@ impl AsyncRead for Connection {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if Unlogged(Arc::clone(&self.unlogged)).closed_or_wake(cx) {
+            return Poll::Ready(Err(hung_up()));
+        }
         let before = buf.filled().len();
         let room = buf.remaining() > 0;
         let read = ready!(Pin::new(&mut self.stream).poll_read(cx, buf));
@@ -284,6 +324,9 @@ impl AsyncWrite for Connection {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        if self.is_closed() {
+            return Poll::Ready(Err(hung_up()));
+        }
         Pin::new(&mut self.stream).poll_write(cx, buf)
     }
 
@@ -300,6 +343,9 @@ impl AsyncWrite for Connection {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
+        if self.is_closed() {
+            return Poll::Ready(Err(hung_up()));
+        }
         Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
     }
 
