@@ -2,9 +2,10 @@
 //! except PR-16-10) and the request-log helpers they share.
 //!
 //! Most M probes spawn nothing: they read the probe server log slices (`server.jsonl`) of the C
-//! captures named in their plan's `depends_on` (PC-1 for Claude; PX-* and PA-* once groups X and A
-//! exist). An M probe whose client has no capture yet (codex, agy before M6) is NeedsHuman with
-//! "no <client> capture".
+//! captures named in their plan's `depends_on`. They ask about Claude, except PR-16-02, PR-16-03 and
+//! PR-16-09, which read a Codex or agy capture and are NeedsHuman with "no <client> capture" until it
+//! exists (before M6). The Codex and agy halves of the other questions are PX-10 and PA-10 (spec 11
+//! decision 54), which have no evaluator here.
 //!
 //! The log helpers read only the fields of [`LogEntry`] (spec 16 §13's fixture shape plus `seq`,
 //! `request_seq`, `status`, `auth`, `stream`). Header values are recorded only for the protocol
@@ -396,12 +397,10 @@ fn record_protocol(r: &mut Report, prefix: &str, c: &Capture) {
     );
 }
 
-/// PM-1's per-client check: no `Origin`, a served revision, and a `tools/call` that succeeded
+/// PM-1's check of one Claude capture: no `Origin`, a served revision, and a `tools/call` that succeeded
 /// without any session id from the server (the server never mints one), in a turn that nothing cut short.
-/// (Only Claude's stream is known to end with a `result`; an outside reason, an error result and a wait that
-/// ran out count for every client.)
-fn pm1_client(r: &mut Report, client: &str, c: &Capture) -> Status {
-    let prefix = format!("{client} {}", c.variant);
+fn pm1_client(r: &mut Report, c: &Capture) -> Status {
+    let prefix = format!("claude {}", c.variant);
     let log = &c.server_log;
     if log.is_empty() {
         let source = r.src(c, crate::probes::run::capture::files::SERVER, None);
@@ -444,10 +443,7 @@ fn pm1_client(r: &mut Report, client: &str, c: &Capture) -> Status {
     let s = Stream::parse(&c.stdout);
     let cut_short = outside_reason(c, &s)
         .or_else(|| c.timed_out.then(|| "the runner's wait ran out".to_owned()))
-        .or_else(|| {
-            let ends_with_a_result = client == "claude" || s.first_result().is_some();
-            (ends_with_a_result && !turn_succeeded(&s)).then(|| "no successful result".to_owned())
-        });
+        .or_else(|| (!turn_succeeded(&s)).then(|| "no successful result".to_owned()));
     if let Some(why) = &cut_short {
         let source = r.exit_src(c);
         r.add(&format!("{prefix} cut short"), why, source);
@@ -469,51 +465,38 @@ fn pm1_client(r: &mut Report, client: &str, c: &Capture) -> Status {
     }
 }
 
-/// PM-1: protocol revision and headers each client sends: `initialize.protocolVersion`,
+/// PM-1: protocol revision and headers Claude sends (Codex and agy: PX-10, PA-10): `initialize.protocolVersion`,
 /// `MCP-Protocol-Version`, `Mcp-Session-Id`, `Origin` presence, DELETE at the end.
 ///
-/// Assumption (spec 16 §2.1, §3): no client sends `Origin` (so perimeter check 4 passes), no client needs a
+/// Assumption (spec 16 §2.1, §3): Claude sends no `Origin` (so perimeter check 4 passes), needs no
 /// session id (the server is stateless and mints none; a `tools/call` succeeds), and the revision the exchange
-/// runs under is one of [`PROTOCOL_VERSIONS`]. Per client: Fail when it sends `Origin` on a request with its
+/// runs under is one of [`PROTOCOL_VERSIONS`]. Fail when it sends `Origin` on a request with its
 /// bearer (however its turn ended), NeedsHuman when only a request without it has one (any program on the
 /// machine can have sent that), Pass when the other two hold and the turn was not cut short, NeedsHuman
-/// otherwise. The verdict is Pass only when the Claude (PC-1), Codex (PX-1) and agy (PA-3) logs all exist and
-/// pass, NeedsHuman while one is missing, Fail when one contradicts. Evidence per client: the five items and
-/// the request sequence.
+/// otherwise, also without a PC-1 capture. Evidence: the five items and the request sequence.
 pub fn pm_1(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     let mut r = Report::of(run, inputs);
-    let mut statuses = Vec::new();
-    let mut missing = Vec::new();
-    for (client, id) in [("claude", "PC-1"), ("codex", "PX-1"), ("agy", "PA-3")] {
-        let captures: Vec<&Capture> = inputs
-            .runs
-            .get(id)
-            .map(|run| run.captures.iter().collect())
-            .unwrap_or_default();
-        if captures.is_empty() {
-            missing.push(format!("no {client} capture ({id})"));
-            statuses.push(Status::NeedsHuman);
-            continue;
-        }
-        for c in &captures {
-            r.rests_on(c);
-        }
-        let client_status = combine(captures.iter().map(|c| pm1_client(&mut r, client, c)));
-        statuses.push(client_status);
+    let captures: Vec<&Capture> = inputs
+        .runs
+        .get("PC-1")
+        .map(|run| run.captures.iter().collect())
+        .unwrap_or_default();
+    if captures.is_empty() {
+        return r.finish(Status::NeedsHuman, "no PC-1 capture: run PC-1 first");
     }
-    let status = combine(statuses);
-    let summary = match status {
-        Status::Pass => "every client: no Origin, no session id needed, served revision".to_owned(),
-        Status::Fail => "a client contradicts spec 16 §2.1/§3 (see evidence)".to_owned(),
-        Status::NeedsHuman if !missing.is_empty() => {
-            format!("recorded what exists; {}", missing.join("; "))
-        }
-        Status::NeedsHuman => "recorded; a client's exchange is incomplete".to_owned(),
-    };
-    if status == Status::Fail {
-        r.refuted(summary)
-    } else {
-        r.finish(status, summary)
+    for c in &captures {
+        r.rests_on(c);
+    }
+    match combine(captures.iter().map(|c| pm1_client(&mut r, c))) {
+        Status::Pass => r.finish(
+            Status::Pass,
+            "Claude: no Origin, no session id needed, served revision",
+        ),
+        Status::Fail => r.refuted("Claude contradicts spec 16 §2.1/§3 (see evidence)"),
+        Status::NeedsHuman => r.finish(
+            Status::NeedsHuman,
+            "recorded; Claude's exchange is incomplete",
+        ),
     }
 }
 
@@ -684,7 +667,7 @@ fn pm2_variant(r: &mut Report, c: &Capture, expected: u16) -> Status {
     }
 }
 
-/// PM-2 (PR-16-05): each client's reaction to 401 and 403; no OAuth discovery loop.
+/// PM-2 (PR-16-05): Claude's reaction to 401 and 403; no OAuth discovery loop.
 ///
 /// Assumption (spec 16 §2.3 check 5, §2.1 "not offered: OAuth metadata"): the client fails
 /// cleanly. Per variant (`wrong-token` → 401, `forbidden` → forced 403): Fail when `system/init`
@@ -698,10 +681,8 @@ fn pm2_variant(r: &mut Report, c: &Capture, expected: u16) -> Status {
 /// reason ([`outside_reason`]: an expired login also ends a CLI before init), or init shows another status than
 /// `failed` (a `pending` server may still retry). A variant is clean when init shows the server `failed`
 /// (the runner keeps watching for [`super::plan::PM2_OBSERVE_MS`] after init, so a loop that starts later
-/// is in the log), or startup ended by itself. The question is about **every** client and this run
-/// covers Claude only, so two clean variants are NeedsHuman with Claude's answer in the summary; the
-/// entry is settled when the Codex and agy captures exist (PR-16-02, PR-16-03). Evidence: request paths
-/// and statuses, the init `mcp_servers` entry, `mcp_server_errors`.
+/// is in the log), or startup ended by itself. Two clean variants pass (Codex
+/// and agy: PX-10, PA-10). Evidence: request paths and statuses, the init `mcp_servers` entry, `mcp_server_errors`.
 pub fn pm_2(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     let mut r = Report::of(run, inputs);
     let mut statuses = Vec::new();
@@ -716,8 +697,8 @@ pub fn pm_2(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     }
     match combine(statuses) {
         Status::Pass => r.finish(
-            Status::NeedsHuman,
-            "claude fails cleanly on 401 and 403 (no OAuth loop, server failed); no codex or agy capture yet",
+            Status::Pass,
+            "claude fails cleanly on 401 and 403 (no OAuth loop, server failed)",
         ),
         Status::Fail => r.refuted("claude connected or looped after 401/403 (see evidence)"),
         Status::NeedsHuman => r.finish(
@@ -1510,15 +1491,15 @@ fn views_in(text: &str) -> BTreeSet<&'static str> {
     out
 }
 
-/// PR-16-07: which view (text or structuredContent) each client gives the model.
+/// PR-16-07: which view (text or structuredContent) Claude gives the model (Codex, agy: PX-10, PA-10).
 ///
 /// From PC-1 and PC-6: `probe_echo` returns text `text-view: <t>` and structuredContent
 /// `{"view":"structured",…}`. The `tool_result` blocks of the stream (what Claude handed the model) and the
 /// model's reply are searched for either view. A call that failed gave the model no view: an error
 /// `tool_result` is left out, and so is the reply of a turn that did not succeed or whose calls all failed.
-/// Always NeedsHuman: the question is about each client, and only Claude's captures exist. The summary holds
-/// Claude's answer ("text" or "structured" when every capture shows exactly the same one view); Codex and agy
-/// are read from the PX-* and PA-* captures.
+/// Always NeedsHuman: the stream holds what the CLI reports of the `tool_result`, not the request it sent to
+/// the model, so the owner reads the evidence. The summary holds the answer ("text" or "structured" when every
+/// capture shows exactly the same one view).
 pub fn pr_16_07(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     let mut r = Report::of(run, inputs);
     let mut answers: BTreeSet<Vec<&'static str>> = BTreeSet::new();
@@ -1565,7 +1546,7 @@ pub fn pr_16_07(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
         Some(view) if seen > 0 => r.finish(
             Status::NeedsHuman,
             format!(
-                "claude gives the model the {} view; no codex or agy capture yet",
+                "claude gives the model the {} view, by its stream; owner confirms",
                 view.join("")
             ),
         ),
@@ -1602,7 +1583,7 @@ fn probe_schema_keywords() -> BTreeSet<String> {
     out
 }
 
-/// PR-16-08: each client accepts every published schema. Partial in P: the probe tools use
+/// PR-16-08: Claude (Codex, agy: PX-10, PA-10) accepts every published schema. Partial in P: the probe tools use
 /// `additionalProperties: false`, `pattern`, `maxLength`, `minimum`/`maximum`; the evidence says
 /// whether all four tools appear in PC-1's `init.tools` with no `mcp_server_errors`. Always
 /// NeedsHuman overall: the real catalog's schemas (`propertyNames`, `format`) exist only from M2.
@@ -1706,7 +1687,7 @@ pub fn pr_16_11(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     )
 }
 
-/// PR-16-12: do clients send `notifications/cancelled` when the turn is interrupted.
+/// PR-16-12: does Claude send `notifications/cancelled` when the turn is interrupted (Codex, agy: PX-10, PA-10).
 ///
 /// From PC-10's two variants: Pass/Fail is not defined by spec 16 §8 (it handles both); always
 /// NeedsHuman with the evidence: per signal, whether `notifications/cancelled` arrived, its

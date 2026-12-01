@@ -596,18 +596,27 @@ mod slow {
                 .unwrap()
         };
         // Only what follows from the plumbing is asserted; what the real CLI does is for the probes.
-        for (id, needle) in [
-            ("PC-1", "init gate passes (echo ok: true, success: true)"),
+        for (id, status, needle) in [
+            (
+                "PC-1",
+                Status::NeedsHuman,
+                "init gate passes (echo ok: true, success: true)",
+            ),
             // PC-4: the tool was called and the reply was NONE, so only the two slots are open.
             (
                 "PC-4",
+                Status::NeedsHuman,
                 "canaries silent, but not planted (reasons in canaries.toml): profile/mcp-server, profile/plugin",
             ),
-            ("PM-2", "claude fails cleanly"),
-            ("PR-16-07", "claude gives the model the text view"),
+            ("PM-2", Status::Pass, "claude fails cleanly"),
+            (
+                "PR-16-07",
+                Status::NeedsHuman,
+                "claude gives the model the text view",
+            ),
         ] {
             let v = verdict(id);
-            assert_eq!(v.status, Status::NeedsHuman, "{v:#?}");
+            assert_eq!(v.status, status, "{v:#?}");
             assert!(v.summary.contains(needle), "{v:#?}");
         }
         assert!(

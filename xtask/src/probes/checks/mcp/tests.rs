@@ -78,16 +78,10 @@ fn modern_revision_is_read_from_the_header() {
 }
 
 #[test]
-fn pm_1_needs_human_until_every_client_exists_and_fails_on_origin() {
+fn pm_1_passes_on_claudes_capture_and_fails_on_origin() {
     let i = Inputs::new().with(pc1_run());
     let v = pm_1(&run_of("PM-1", vec![]), &i.get());
-    assert_eq!(v.status, Status::NeedsHuman);
-    assert!(
-        v.summary.contains("no codex capture (PX-1)"),
-        "{}",
-        v.summary
-    );
-    assert!(v.summary.contains("no agy capture (PA-3)"), "{}", v.summary);
+    assert_eq!(v.status, Status::Pass, "{v:?}");
     let text = evidence_text(&v);
     assert!(text.contains("claude main Origin: none"), "{text}");
     assert!(
@@ -110,18 +104,13 @@ fn pm_1_needs_human_until_every_client_exists_and_fails_on_origin() {
     let i = Inputs::new().with(with_origin);
     assert_eq!(pm_1(&run_of("PM-1", vec![]), &i.get()).status, Status::Fail);
 
-    let codex = {
-        let mut r = pc1_run();
-        r.probe = "PX-1".into();
-        r
-    };
-    let agy = {
-        let mut r = pc1_run();
-        r.probe = "PA-3".into();
-        r
-    };
-    let i = Inputs::new().with(pc1_run()).with(codex).with(agy);
-    assert_eq!(pm_1(&run_of("PM-1", vec![]), &i.get()).status, Status::Pass);
+    // The other clients' halves are PX-10 and PA-10: their captures say nothing about Claude's.
+    let mut codex = pc1_run();
+    codex.probe = "PX-1".into();
+    let i = Inputs::new().with(codex);
+    let v = pm_1(&run_of("PM-1", vec![]), &i.get());
+    assert_eq!(v.status, Status::NeedsHuman);
+    assert!(v.summary.contains("no PC-1 capture"), "{}", v.summary);
 }
 
 fn pm2_capture(variant: &str, status: u16) -> Capture {
@@ -142,7 +131,7 @@ fn pm2_capture(variant: &str, status: u16) -> Capture {
 }
 
 #[test]
-fn pm_2_records_a_clean_failure_but_waits_for_the_other_clients() {
+fn pm_2_passes_on_a_clean_failure_of_both_variants() {
     let i = Inputs::new();
     let run = run_of(
         "PM-2",
@@ -152,12 +141,8 @@ fn pm_2_records_a_clean_failure_but_waits_for_the_other_clients() {
         ],
     );
     let v = pm_2(&run, &i.get());
-    assert_eq!(v.status, Status::NeedsHuman, "{v:?}");
-    assert!(
-        v.summary.contains("claude fails cleanly") && v.summary.contains("no codex or agy capture"),
-        "{}",
-        v.summary
-    );
+    assert_eq!(v.status, Status::Pass, "{v:?}");
+    assert!(v.summary.contains("claude fails cleanly"), "{}", v.summary);
     let text = evidence_text(&v);
     assert!(
         text.contains("wrong-token init.mcp_servers: daromadar=failed"),
@@ -668,10 +653,10 @@ fn pr_16_07_reads_the_view_the_model_got() {
     assert_eq!(
         v.status,
         Status::NeedsHuman,
-        "the question is about every client: {v:?}"
+        "the stream is the CLI's own report: {v:?}"
     );
     assert!(
-        v.summary.contains("the text view; no codex or agy capture"),
+        v.summary.contains("the text view, by its stream"),
         "{}",
         v.summary
     );

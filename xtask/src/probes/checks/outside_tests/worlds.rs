@@ -450,6 +450,10 @@ fn foreign(c: &Capture, method: &str, path: &str) -> LogEntry {
     request
 }
 
+fn other_client(id: &str) -> ProbeRun {
+    run_of(id, vec![echo(id, "main")])
+}
+
 /// A derived probe that reads PC-1's capture.
 fn over_pc1(id: &str, c: Capture) -> World {
     World::of(id, vec![]).with(run_of("PC-1", vec![c]))
@@ -457,16 +461,6 @@ fn over_pc1(id: &str, c: Capture) -> World {
 
 fn after_pc6(c: Capture, base: Capture) -> World {
     World::from(c).with(run_of("PC-6", vec![base]))
-}
-
-fn other_client(id: &str) -> ProbeRun {
-    run_of(id, vec![echo(id, "main")])
-}
-
-fn three_clients(claude: Capture) -> World {
-    over_pc1("PM-1", claude)
-        .with(other_client("PX-1"))
-        .with(other_client("PA-3"))
 }
 
 /// The log ends before the first `tools/call`.
@@ -704,12 +698,11 @@ pub(super) fn group_m() -> Vec<Case> {
     });
     let pm2_pair = |a: Capture, b: Capture| World::from([a, b]);
     let mut out = vec![
-        right("PM-1", Pass, three_clients(pc1())),
-        // The runs are read in the order of their ids: PA-3, PC-1, PX-1.
-        Case::fails("PM-1", "Origin", Stream, &[1], three_clients(origin)),
+        right("PM-1", Pass, over_pc1("PM-1", pc1())),
+        fails("PM-1", "Origin", over_pc1("PM-1", origin)),
         right(
             "PM-2",
-            NeedsHuman,
+            Pass,
             pm2_pair(pm2("wrong-token", 401), pm2("forbidden", 403)),
         ),
         fails(
@@ -1411,12 +1404,12 @@ pub(super) fn wrong_parameters_of_the_rest() -> Vec<Wrong> {
         (
             "PM-1",
             "claude's turn has no result",
-            three_clients(pc1().but(|c| drop(c.stdout.pop()))),
+            over_pc1("PM-1", pc1().but(|c| drop(c.stdout.pop()))),
         ),
         (
             "PM-1",
             "no successful tools/call",
-            three_clients(no_call(pc1())),
+            over_pc1("PM-1", no_call(pc1())),
         ),
         (
             "PM-2",
@@ -1583,12 +1576,15 @@ pub(super) fn wrong_parameters_of_the_rest() -> Vec<Wrong> {
         (
             "PM-1",
             "another program sent an Origin",
-            three_clients(pc1().but(|c| {
-                let mut scan = foreign(c, "GET", "/");
-                scan.headers
-                    .insert("origin".into(), "http://example.invalid".into());
-                c.server_log.push(scan);
-            })),
+            over_pc1(
+                "PM-1",
+                pc1().but(|c| {
+                    let mut scan = foreign(c, "GET", "/");
+                    scan.headers
+                        .insert("origin".into(), "http://example.invalid".into());
+                    c.server_log.push(scan);
+                }),
+            ),
         ),
         (
             "PM-2",
