@@ -277,7 +277,8 @@ context window), then runs the turn:
    use providers marked `allow_unattended`.
 3. **Context.** The runtime assembles the prompt: fixed system rules, skill instructions, a tool guide, facts you
    have confirmed in memory, the conversation history rendered from daromadar's own transcript, and the current input
-   (including receipts that report what happened to earlier calls).
+   (including receipts that report what happened to earlier calls; a result counts as known only when the CLI's own
+   output shows that it arrived).
 4. **Begin the attempt.** A new attempt row is committed, and for a CLI provider a fresh MCP bearer token is minted
    for this attempt only.
 5. **Spawn.** The vendor CLI starts as a new process in an empty per-turn directory, with a dedicated profile, a
@@ -317,7 +318,8 @@ as the exact page origin the browser is on, so the approval and the later re-che
 | Return | untrusted parts of the result are wrapped in markers with a fresh random nonce (a one-time random value), so the model can tell data from instructions |
 
 Tools have one of three classes, which decide how a crash is handled: **Read** (no side effect), **IdempotentWrite**
-(safe to repeat) and **Effect** (may change something outside daromadar, and not safe to repeat blindly). The v1
+(safe to repeat) and **Effect** (may change something outside daromadar, or is not safe to repeat blindly; editing a
+workspace file is one, because the same edit can apply twice). The v1
 catalog has 30 tools for memory, vault handles, HTTP, the browser, the workspace, schedules, questions to the owner
 and artifacts ([spec 16 §5.2](../specs/16-MCP-SERVER-AND-TOOLS.md)).
 
