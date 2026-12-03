@@ -11,3 +11,24 @@ publish = true
 
 [lints]
 workspace = true
+
+[features]
+default = ["serde"]
+# Serialize / Deserialize on the public model types (spec 03 §1).
+serde = ["dep:serde"]
+# Contract macro, fixture generator, SimulatedClock, SeqIdGen and MemGraphStore fault injection (spec 03 §1, §8).
+# Only dev edges may enable it (spec 00 R8).
+testkit = []
+
+# Spec 00 §2 row 10 and spec 03 §1. No sqlx, redb, tokio net/process/fs (spec 00 R2, R3); no graph crate (D-03-1).
+[dependencies]
+async-trait = { workspace = true }
+serde       = { workspace = true, optional = true, features = ["rc"] }   # Arc<FactVersionBody> in FactVersion
+thiserror   = { workspace = true }
+tokio       = { workspace = true, features = ["sync"] }
+uuid        = { workspace = true }
+
+[dev-dependencies]
+proptest   = { workspace = true }
+serde_json = { workspace = true }
+tokio      = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros"] }
