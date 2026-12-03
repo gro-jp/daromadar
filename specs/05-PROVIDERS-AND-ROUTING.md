@@ -436,7 +436,7 @@ pub trait ProcessInspector: Send + Sync {
 pub struct ProcessIdentity {
     pub start_time: String,   // Linux: field 22 (starttime, clock ticks since boot) of /proc/<pid>/stat
                               // macOS: `ps -o lstart= -p <pid>` output, trimmed (a date such as
-                              // `Mon Nov 30 23:52:16 2026`, in the zone of the environment; P-SYS-01)
+                              // `Thu Jan  1 00:00:00 2026`, in the zone of the environment; P-SYS-01)
     pub exe: Option<PathBuf>, // Linux: readlink /proc/<pid>/exe; macOS: `ps -o comm= -p <pid>`
 }
 ```
@@ -1258,9 +1258,9 @@ are then:
    the error by §5.6 and the stderr classifier (§4.5): `SessionUnavailable` for a `--resume` whose session is missing
    (§4.11), `AuthRequired` for a logged-out profile, otherwise `ProcessFailed` unless §5.6 names another class.
    `init_gate = NotReached`; the prompt was written, so this is an `Ok(TurnReceipt)`. P-CL-19 (2026-12-01, one run
-   each): a missing session gave exactly this, an `error_during_execution` result without init and exit 1, 0.5 s after
-   the spawn and before a prompt was written; a logged-out profile gave init first and its error after it (§5.6), so it
-   does not end by this rule. Both orders stay covered.
+   each): a missing session gave exactly this, an `error_during_execution` result without init 0.5 s after the spawn,
+   before a prompt was written, and exit 1 at 1.0 s; a logged-out profile gave init first and its error after it
+   (§5.6), so it does not end by this rule. Both orders stay covered.
    A logged-out init can also fail rule 2's first row: in a new, empty profile the `agents` lacked `web-fetch`
    (P-CL-19, one run; why is not known). That is a checked field with a wrong value, so it stays a
    `LockdownViolation` and decertifies the provider; the login of `providers login` runs a canary (§14), which
@@ -2832,8 +2832,9 @@ Fast tier (`cargo nextest run -p daromadar-providers --lib`; no network, no real
     `claude_error_result_before_init_{session,auth,other}.jsonl` (`session` from P-CL-19's capture; `auth` and
     `other` stay synthetic, because the logged-out profile printed init first), `claude_logged_out_after_init.jsonl`
     (P-CL-19: init, the CLI's `authentication_failed` line, a `success` result with `is_error: true`),
-    `claude_rate_limit_before_answer.jsonl` (a `rejected` event, the CLI's `rate_limit` line, a `success` result with
-    `is_error: true` and 429; scrubbed of the limit notice's time zone or synthetic),
+    `claude_rate_limit_before_answer.jsonl` (captured, in PC-5's fixture: PC-12's turn of 2026-12-01 with Fable 5.1
+    at its weekly limit, with init, a `rejected` event, the CLI's `rate_limit` line and a `success` result with
+    `is_error: true` and 429; the notice's reset time and time zone are scrubbed, spec 11 §9),
     `claude_second_init_differs.jsonl`, `claude_user_tool_result_mixed.jsonl`,
     `claude_sigint_aborted_tools.jsonl`, `claude_refusal_fallback_then_success.jsonl`,
     `claude_injected_user_line.jsonl`, `claude_auth_status_loggedin.json`, `claude_auth_status_loggedout.json`
@@ -3433,8 +3434,10 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     violation would change INV-06's closed list of missing evidence, which is the owner's (spec 14 decision 58).
 73. P-CL-01 and P-CL-03 (PC-1) are `changed` (2026-11-30, Fable 5.1, one run; 12 more sessions of that day had the
     same init). The gate passes under the recipe. Init comes only after the prompt, so P-CL-01's "before" is answered
-    no, as decision 51 already follows. A subscription login reports `apiKeySource: none`. P-CL-03 is narrowed to that
-    mode: the `api_key` and `oauth_token` modes are recorded by their first canary (§4.10). The canaries of a profile
+    no, as decision 51 already follows. A subscription login reports `apiKeySource: none`. Agent's choice (the lead,
+    2026-12-03; not an owner decision, and the owner is told): P-CL-03 is narrowed to that mode, and the `api_key` and
+    `oauth_token` modes are recorded by their first canary (§4.10). This fails closed: a mode without a baseline value
+    stays uncertified until its canary passed. The canaries of a profile
     MCP server and a profile plugin could not be planted and stay unproven (spec 11 decision 53; they return with
     SEC-LOCK-12). The init carries an `agents` list and plugin entries `{name, path, source}`, which §5.5 now names.
     F1's count "14 of 14" was wrong: the recordings of 2026-11-30 hold 13 sessions with a prompt, all with init after
@@ -3444,12 +3447,12 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     (2026-12-02). Question: may PC-3 be narrowed to "does Claude's `--safe-mode` drop our MCP server"? Owner's choice:
     "Yes, narrow both (Recommended)". Whether it drops `--settings` hooks is recorded as not measured; nothing in the
     design uses the flag or a Claude settings hook.
-75. Agent's choice (the lead, 2026-12-03; put to the lead and the owner as an open point): a canary that ends as
-    `Refusal` certifies nothing and fails as `canary_refused`, naming the model and advising another
-    `models.default` (§4.10). Reason: the canary prompt was refused by Fable 5.1 in 2 of 2 turns, and a refused turn
-    shows no successful end. The provider stays uncertified (fail closed), and the failed report answers a due canary,
-    so the canary is not repeated by itself. Another prompt or a fixed canary model was not chosen: nothing shows which
-    prompt every default model answers.
+75. Agent's choice (the lead, 2026-12-03; kept by the lead on 2026-12-03, and the owner is asked when M2's enrollment
+    is near, open question 1): a canary that ends as `Refusal` certifies nothing and fails as `canary_refused`, naming
+    the model and advising another `models.default` (§4.10). Reason: the canary prompt was refused by Fable 5.1 in 2
+    of 2 turns, and a refused turn shows no successful end. The provider stays uncertified (fail closed), and the
+    failed report answers a due canary, so the canary is not repeated by itself. Another prompt or a fixed canary model
+    was not chosen: nothing shows which prompt every default model answers.
 76. Owner decision (2026-12-02). Question: may P-CL-07 (plan limit mid-turn) and P-CL-12 (background updater during a
     run) be marked not-run, so that M2 starts without them? Owner's choice: "Yes, not-run; pin the binary
     (Recommended)". Both are `not-run` and are re-checked when such an event is first seen. The pin, as worded by the
@@ -3515,6 +3518,18 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
 
 ## Open questions
 
-None. The three earlier questions are settled by sheet B5 (decisions 15, 31, 40); the agy isolation fallback is put
+1. Which model does the `claude` canary run on (owner's choice; asked when M2's enrollment is near, the lead,
+   2026-12-03)? Decision 75 keeps the fail-closed rule: a canary that ends as `Refusal` certifies nothing. Fable 5.1,
+   the default model, refused the canary prompt (`Reply with the single word OK. Do not call any tool.`) in 2 of 2
+   turns (PC-2, PC-13, 2026-11-30; a fallback model answered `OK` and `result.safety_stops` was 2), so a `claude`
+   provider on it may stay uncertified. That would block every Claude turn and M2's live close (spec 11 §3.4: A1, B1,
+   D and SEC-LOCK-12 with the real `claude`). Options:
+   - (a) set `[providers.claude] models.default` to `claude-sonnet-5-5` (recommended: it answered the same prompt in
+     3 of 3 turns on 2026-12-01, PC-12 and PM-2, and the rule stays as it is);
+   - (b) change the canary prompt, which needs a new probe run to show that Fable 5.1 answers it;
+   - (c) keep the rule and the default model, and accept that Claude stays uncertified on Fable 5.1 until a version
+     answers the prompt.
+
+The three earlier questions are settled by sheet B5 (decisions 15, 31, 40); the agy isolation fallback is put
 to the owner only if probe P-AG-01 fails. In the same way, codex with only code-mode models goes to the owner only if
 P-CX-14 (PX-9) is refuted (§6.5, spec 11 §3.8/§3.10, spec 14 Q3).

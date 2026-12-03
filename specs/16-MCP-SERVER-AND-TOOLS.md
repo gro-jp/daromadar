@@ -1232,8 +1232,8 @@ in the text. Therefore the wire result for a principal whose provider is `claude
 `ProviderId` of a canary, §4.2a) has **no** `structuredContent`; it is encoded per era and principal. The provider
 comes from the binding, never from what the client declares. Everything else of the wire form, and
 `ToolResult.structured`, `StoredResult` and the ledger, stay as they are; no `outputSchema` is published (§5.3), so the
-field is optional. Codex and agy keep both views until PX-10 and PA-10. The M2 live test `real_cli_paused_turn`
-(spec 12) shows one PENDING_APPROVAL text reaching the real CLI.
+field is optional. Codex and agy keep both views until PX-10 and PA-10. A PENDING_APPROVAL result was not measured;
+live scenario A1 with the real `claude` at M2's close (spec 11 §3.4, step 3) is the first run that returns one.
 
 Key order: the workspace's `serde_json` has no `preserve_order` feature (spec 00 §12), so a `serde_json::Map` keeps
 its keys sorted by name, on the wire too (the probe server built `view` before `text`; the wire and Claude had `text`
@@ -1940,7 +1940,9 @@ running call at most 78 ms after SIGTERM (F3); the closed gate answers such a re
 `ERROR unavailable` if it had already passed the perimeter, whether it carries the same call id or a new one.
 
 Each delivery of a duplicate call (§6.8) has its own in-flight entry and its own `CancelSignal`. Closing a duplicate's
-connection, cancelling it or reaching its deadline ends only its join. The original call is never cancelled by it.
+connection, cancelling it or reaching its deadline ends only its join. The original call is never cancelled by it,
+with one exception: a `notifications/cancelled` whose `(token_key, requestId)` the original shares (ids restart per
+connection) cancels every live entry under it, the original included (decision 63; it fails closed).
 
 ### 8.2 What a cancel does, by call phase (enforced by the dispatcher, spec 12; required here)
 
@@ -2910,8 +2912,9 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
     `claude` gets none, and the result is encoded per era and principal (§6.1). Otherwise Claude's model would never
     see a PENDING_APPROVAL line or the other fixed texts of §6.6 and would get file content JSON-escaped. The rejected
     option was to keep the field and reword every stop sentence to its JSON form. No invariant changes: the untrusted
-    markers are in both views (INV-12), and pausing is enforced by the dispatcher. Not measured: `isError` results and
-    images; the M2 live test `real_cli_paused_turn` sees one PENDING_APPROVAL text arrive.
+    markers are in both views (INV-12), and pausing is enforced by the dispatcher. Not measured: `isError` results,
+    images and a PENDING_APPROVAL result; live scenario A1 with the real `claude` (spec 11 §3.4, step 3) is the first
+    run that returns one.
 63. Agent's fix (the lead, 2026-12-03), named "in-flight entry per request": JSON-RPC ids start again on a new client
     connection under the same bearer (F3: the repeat had id 0 after 1). With the key `(token_key, request_id)` a repeat
     or a new call on a new connection could meet an id that a running call still holds and get −32600 instead of the
