@@ -57,3 +57,8 @@ pub use store::{
     AppendOutcome, CreateOutcome, GraphStore, MemGraphStore, NamespaceSnapshot, RevisionBatch,
 };
 pub use view::{Direction, TemporalView, TxView, ValidView, visible};
+
+/// The README's examples, compiled and run by `cargo test --doc`.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

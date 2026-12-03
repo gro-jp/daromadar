@@ -308,6 +308,8 @@ pinning.
 
 #### silsila (سلسلہ, "chain, lineage"): bi-temporal graph memory
 
+**`silsila-core` is available (M3a):** read [silsila.md](silsila.md); the stores `silsila-pg` and `silsila-redb` follow in M3b.
+
 Facts about entities on two time axes: when a fact was true in the world (valid time) and which revision of the store
 believed it (transaction time). Old versions are closed, not edited (the one exception is a ticketed redaction of
 content), so any past view can be reproduced
