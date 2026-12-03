@@ -231,6 +231,19 @@ mod tests {
             licence: "MIT",
         };
         assert!(!good.is_placeholder());
+        // The const helpers, also called at run time.
+        assert_eq!(
+            file("a", "b", 3),
+            ModelFile {
+                path: "a",
+                sha256: "b",
+                size: 3
+            }
+        );
+        assert_eq!(
+            (placeholder("a").sha256, placeholder("a").size),
+            (ZERO_SHA256, 0)
+        );
         assert!(
             ModelManifest {
                 revision: ZERO_REVISION,
