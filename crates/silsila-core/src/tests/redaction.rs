@@ -487,44 +487,61 @@ async fn request_validation_dedupe_and_errors() {
     assert!(w.deduplicated && w.rev == first.rev);
 }
 
-#[tokio::test]
-async fn expansion_over_the_limit_is_batch_too_large() {
-    // 10,001 versions of one (subject, predicate, object), built directly in an arena: one listed version expands
-    // to more than 10,000 targets.
-    let (e, s, _, _) = env().await;
-    let snap = crate::GraphStore::load_namespace(e.store.as_ref(), e.space.id())
-        .await
-        .unwrap();
-    let mut arena = Arena::load(snap).unwrap();
-    let rev = arena.head().next();
+#[test]
+fn expansion_over_the_limit_is_batch_too_large() {
+    // 10,001 versions of one (subject, predicate, object), applied directly to an arena in one revision: one
+    // listed version expands to more than 10,000 targets.
+    let ns = crate::NamespaceId(uuid::Uuid::from_u128(1));
+    let mut arena = Arena::new(crate::NamespaceRecord {
+        id: ns,
+        name: ns_name("bulk"),
+        created_at_ms: EpochMs(T0),
+        attributes: Default::default(),
+    });
+    let s = NodeId(uuid::Uuid::from_u128(2));
     let info = crate::RevisionInfo {
-        rev,
+        rev: Rev(1),
         committed_at_ms: EpochMs(T0 + 100),
         kind: RevisionKind::Write,
         source_id: "bulk".into(),
         idempotency_key: None,
         attributes: Default::default(),
     };
-    let mut batch = crate::RevisionBatch::empty(e.space.id(), info);
+    let mut batch = crate::RevisionBatch::empty(ns, info);
+    batch.predicates = vec![crate::PredicateDef {
+        name: pn("tags"),
+        cardinality: Cardinality::Multi,
+        value_type: ValueType::Text,
+        description: String::new(),
+        defined_rev: Rev(1),
+    }];
+    batch.nodes = vec![crate::NodeRecord {
+        id: s,
+        kind: kind(),
+        key: nkey("s"),
+        created_rev: Rev(1),
+        redacted_rev: None,
+    }];
+    let (tags, x, src) = (pn("tags"), text("x"), Provenance::new("e"));
     batch.inserts = (0..10_001i64)
         .map(|i| crate::FactVersionBody {
             id: FactVersionId(uuid::Uuid::from_u128(1 << 64 | u128::try_from(i).unwrap())),
             subject: s,
-            predicate: pn("tags"),
-            object: text("x"),
+            predicate: tags.clone(),
+            object: x.clone(),
             valid: iv(2 * i, 2 * i + 1),
-            tx_from: rev,
+            tx_from: Rev(1),
             confidence: crate::Confidence::ONE,
             evidence_count: 1,
             evidence_at_ms: EpochMs(T0),
             cause: VersionCause::Asserted,
             prior: None,
-            provenance: Provenance::new("e"),
+            provenance: src.clone(),
             redaction: None,
         })
         .collect();
     let first = batch.inserts[0].id;
-    arena.apply(batch.clone()).unwrap();
+    arena.apply(batch).unwrap();
     let r = plan_redaction(
         &arena,
         &req(vec![first], Expand::SameObject, RedactFields::ALL),
