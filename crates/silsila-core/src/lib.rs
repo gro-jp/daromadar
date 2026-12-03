@@ -12,6 +12,7 @@ mod arena;
 pub mod config;
 mod error;
 mod graph;
+mod hash;
 mod inject;
 pub mod limits;
 mod model;

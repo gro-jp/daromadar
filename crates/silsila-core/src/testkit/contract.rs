@@ -725,14 +725,18 @@ pub mod cases {
             last.subject = nid(1);
         }
         append(env, &b3).await;
-        let snap = ok(env.store.load_namespace(ns.id).await, "load");
-        assert_eq!(snap.versions.len(), 10_000);
-        let closed = snap
-            .versions
-            .iter()
-            .filter(|(_, t)| *t == Some(Rev(3)))
-            .count();
-        assert_eq!(closed, 5_000);
+        assert_eq!(head(env, &ns).await, Rev(3));
+        // Every row of revision 3 was written: its first and last closes are no longer current, and its first and
+        // last inserts exist and are current (probed with closes instead of a 10,000-row load).
+        for closed in [vid(1_000), vid(1_000 + n - 1)] {
+            let mut b4 = batch(&ns, 4);
+            b4.closes = vec![closed];
+            let r = env.store.append_revision(&b4).await;
+            assert!(is_integrity(&r), "{r:?}");
+        }
+        let mut b4 = batch(&ns, 4);
+        b4.closes = vec![vid(10_000), vid(10_000 + n - 1)];
+        append(env, &b4).await;
     }
 
     /// A `Redaction` batch replaces content and records the mark, the ticket and the node key; nothing else

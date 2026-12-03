@@ -13,6 +13,7 @@ use super::{
     check_redacted_body, check_redacted_node,
 };
 use crate::error::StoreError;
+use crate::hash::IdSet;
 use crate::model::{
     EpochMs, FactObject, FactVersionBody, FactVersionId, NamespaceId, NamespaceName,
     NamespaceRecord, NodeId, NodeKey, NodeKind, NodeRecord, PredicateDef, PredicateName, Rev,
@@ -206,7 +207,7 @@ impl MemNs {
                 return Err(integrity(format!("predicate {}", p.name)));
             }
         }
-        let mut node_ids = HashSet::new();
+        let mut node_ids = IdSet::default();
         let mut keys = HashSet::new();
         for n in &b.nodes {
             let key = (n.kind.clone(), n.key.clone());
@@ -220,14 +221,14 @@ impl MemNs {
                 return Err(integrity(format!("node {}", n.id)));
             }
         }
-        let mut closes = HashSet::new();
+        let mut closes = IdSet::default();
         for id in &b.closes {
             let current = matches!(self.versions.get(id), Some((_, None)));
             if !current || !closes.insert(*id) {
                 return Err(integrity(format!("close of {id} (not a current version)")));
             }
         }
-        let batch_ids: HashSet<FactVersionId> = b.inserts.iter().map(|v| v.id).collect();
+        let batch_ids: IdSet<FactVersionId> = b.inserts.iter().map(|v| v.id).collect();
         if batch_ids.len() != b.inserts.len() {
             return Err(integrity("duplicate version id in batch".into()));
         }
@@ -276,7 +277,7 @@ impl MemNs {
             return done;
         }
         let rev = b.info.rev;
-        let mut seen = HashSet::new();
+        let mut seen = IdSet::default();
         for v in &b.redacted {
             let Some((old, _)) = self.versions.get(&v.id) else {
                 return Err(integrity(format!("redaction of unknown version {}", v.id)));

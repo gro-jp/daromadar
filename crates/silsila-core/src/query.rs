@@ -1,9 +1,8 @@
 //! Read API types and their implementation on the arena (spec 03 §5.3).
 
-use std::collections::HashSet;
-
 use crate::arena::{Arena, fact_order};
 use crate::error::SilsilaError;
+use crate::hash::IdSet;
 use crate::model::{
     FactObject, FactVersion, FactVersionId, Interval, NodeId, NodeKey, NodeKind, NodeRecord,
     PredicateDef, PredicateName, Rev, RevisionInfo,
@@ -146,7 +145,9 @@ impl Arena {
     }
 
     fn sort_facts(&self, ixs: &mut [usize]) {
-        ixs.sort_by(|&a, &b| fact_order(&self.bodies[a], &self.bodies[b]));
+        if ixs.len() > 1 {
+            ixs.sort_by(|&a, &b| fact_order(&self.bodies[a], &self.bodies[b]));
+        }
     }
 
     /// Out-list of a node at `r`: the current index at the head, the full subject index otherwise.
@@ -177,7 +178,10 @@ impl Arena {
             (Some(s), _) => match self.node_ix(s) {
                 None => &[],
                 Some(si) => match &q.predicate {
-                    Some(p) if r == self.head() => self.current_of(s, p),
+                    Some(p) if r == self.head() => self
+                        .pred_ix(p)
+                        .and_then(|pi| self.current_sp.get(&(si, pi)))
+                        .map_or(&[], Vec::as_slice),
                     _ => &self.by_subject[si],
                 },
             },
@@ -306,7 +310,7 @@ impl Arena {
         max_limit: usize,
     ) -> Result<FactPage, SilsilaError> {
         let r = self.resolve(view.tx)?;
-        let set: HashSet<NodeId> = nodes.iter().copied().collect();
+        let set: IdSet<NodeId> = nodes.iter().copied().collect();
         let mut subjects: Vec<usize> = set.iter().filter_map(|n| self.node_ix(*n)).collect();
         subjects.sort_unstable();
         let mut ixs = Vec::new();

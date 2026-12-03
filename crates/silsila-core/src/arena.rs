@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::SilsilaError;
+use crate::hash::{IdMap, IdSet};
 use crate::model::{
     Cardinality, EpochMs, FactObject, FactVersion, FactVersionBody, FactVersionId, NamespaceRecord,
     NodeId, NodeKey, NodeKind, NodeRecord, PredicateDef, PredicateName, Rev, RevisionInfo,
@@ -28,19 +29,19 @@ pub(crate) struct Arena {
     pub(crate) idem: HashMap<String, Rev>,
     pub(crate) predicates: BTreeMap<PredicateName, (usize, PredicateDef)>,
     pub(crate) nodes: Vec<NodeRecord>,
-    pub(crate) node_by_id: HashMap<NodeId, usize>,
+    pub(crate) node_by_id: IdMap<NodeId, usize>,
     pub(crate) node_by_key: HashMap<(NodeKind, NodeKey), usize>,
     /// An `Arc` is swapped only by a redaction (SIL-1 b).
     pub(crate) bodies: Vec<Arc<FactVersionBody>>,
     /// Parallel to `bodies`; closed once (SIL-1 a).
     pub(crate) tx_to: Vec<Option<Rev>>,
-    pub(crate) ver_by_id: HashMap<FactVersionId, usize>,
+    pub(crate) ver_by_id: IdMap<FactVersionId, usize>,
     /// Per node: every version with this subject, in position order.
     pub(crate) by_subject: Vec<Vec<usize>>,
     /// Per node: every version with object `Node(n)`, in position order.
     pub(crate) by_object: Vec<Vec<usize>>,
     /// Current versions per (subject, predicate position), sorted by (valid.from, id).
-    pub(crate) current_sp: HashMap<(usize, usize), Vec<usize>>,
+    pub(crate) current_sp: IdMap<(usize, usize), Vec<usize>>,
     /// Per node: current node-object versions as subject, sorted by id.
     pub(crate) cur_out: Vec<Vec<usize>>,
     /// Per node: current node-object versions as object, sorted by id.
@@ -108,14 +109,14 @@ impl Arena {
             idem: HashMap::new(),
             predicates: BTreeMap::new(),
             nodes: Vec::new(),
-            node_by_id: HashMap::new(),
+            node_by_id: IdMap::default(),
             node_by_key: HashMap::new(),
             bodies: Vec::new(),
             tx_to: Vec::new(),
-            ver_by_id: HashMap::new(),
+            ver_by_id: IdMap::default(),
             by_subject: Vec::new(),
             by_object: Vec::new(),
-            current_sp: HashMap::new(),
+            current_sp: IdMap::default(),
             cur_out: Vec::new(),
             cur_in: Vec::new(),
             current_count: 0,
@@ -257,7 +258,7 @@ impl Arena {
                 return Err(format!("predicate {} at revision {}", p.name, rev.0));
             }
         }
-        let mut new_nodes = HashSet::new();
+        let mut new_nodes = IdSet::default();
         let mut new_keys = HashSet::new();
         for n in &b.nodes {
             if n.created_rev != rev
@@ -271,7 +272,7 @@ impl Arena {
                 return Err(format!("node {} at revision {}", n.id, rev.0));
             }
         }
-        let mut closes = HashSet::new();
+        let mut closes = IdSet::default();
         for id in &b.closes {
             let current = self
                 .ver_by_id
@@ -282,7 +283,7 @@ impl Arena {
             }
         }
         let node_ok = |n: &NodeId| self.node_by_id.contains_key(n) || new_nodes.contains(n);
-        let mut ids = HashSet::new();
+        let mut ids = IdSet::default();
         for v in &b.inserts {
             let refs = node_ok(&v.subject)
                 && (self.predicates.contains_key(&v.predicate)

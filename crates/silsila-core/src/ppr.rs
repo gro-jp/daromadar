@@ -2,11 +2,12 @@
 //! reference). Single-threaded f64 with a fixed seed order, a FIFO queue, canonical neighbour order and sums in
 //! `NodeId` order, so results are bit-identical for the same store contents (SIL-8).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::arena::Arena;
 use crate::config::PprDefaults;
 use crate::error::SilsilaError;
+use crate::hash::{IdMap, IdSet};
 use crate::limits::{MAX_PPR_RESULTS, MAX_PPR_SEEDS};
 use crate::model::{EpochMs, FactObject, NodeId, PredicateName, Rev};
 use crate::view::{Direction, TemporalView, TxView, ValidView, tx_visible, valid_visible};
@@ -164,7 +165,7 @@ struct PprGraph<'a> {
     /// `TxView::Current`: neighbour lists come from the current indexes.
     current: bool,
     valid: ValidView,
-    cache: HashMap<usize, (Vec<(usize, f64)>, f64)>,
+    cache: IdMap<usize, (Vec<(usize, f64)>, f64)>,
 }
 
 impl<'a> PprGraph<'a> {
@@ -176,7 +177,7 @@ impl<'a> PprGraph<'a> {
             r,
             current: matches!(req.view.tx, TxView::Current),
             valid: req.view.valid,
-            cache: HashMap::new(),
+            cache: IdMap::default(),
         })
     }
 
@@ -313,7 +314,7 @@ impl<'a> PprGraph<'a> {
     }
 
     /// Sum of a sparse vector in `NodeId` order.
-    fn ordered_sum(&self, m: &HashMap<usize, f64>) -> f64 {
+    fn ordered_sum(&self, m: &IdMap<usize, f64>) -> f64 {
         let mut entries: Vec<(NodeId, f64)> = m.iter().map(|(&ix, &x)| (self.id(ix), x)).collect();
         entries.sort_by_key(|e| e.0);
         entries.iter().map(|e| e.1).sum()
@@ -340,10 +341,10 @@ impl Arena {
             return Ok(result);
         }
         let alpha = req.alpha;
-        let mut p: HashMap<usize, f64> = HashMap::new();
-        let mut r: HashMap<usize, f64> = HashMap::new();
+        let mut p: IdMap<usize, f64> = IdMap::default();
+        let mut r: IdMap<usize, f64> = IdMap::default();
         let mut queue: VecDeque<usize> = VecDeque::new();
-        let mut in_queue: HashSet<usize> = HashSet::new();
+        let mut in_queue: IdSet<usize> = IdSet::default();
         for &(u, s) in &seeds {
             *r.entry(u).or_insert(0.0) += s;
             if in_queue.insert(u) {
@@ -424,7 +425,7 @@ impl Arena {
             return Ok(out);
         }
         // Reachable nodes in BFS order from the seeds (canonical order), dense positions.
-        let mut pos: HashMap<usize, usize> = HashMap::new();
+        let mut pos: IdMap<usize, usize> = IdMap::default();
         let mut order: Vec<usize> = Vec::new();
         let mut frontier: VecDeque<usize> = VecDeque::new();
         for &(u, _) in &seeds {

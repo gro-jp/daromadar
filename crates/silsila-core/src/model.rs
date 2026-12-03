@@ -33,9 +33,18 @@ impl Rev {
 macro_rules! uuid_id {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
         #[cfg_attr(feature = "serde", derive(Serialize, Deserialize), serde(transparent))]
         pub struct $name(pub uuid::Uuid);
+
+        // Two words instead of a length-prefixed byte slice: cheaper for the arena's id maps.
+        impl Hash for $name {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                let (hi, lo) = self.0.as_u64_pair();
+                state.write_u64(hi);
+                state.write_u64(lo);
+            }
+        }
 
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
