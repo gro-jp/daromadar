@@ -45,6 +45,7 @@ Queries are CPU-bound and hold a read lock; call them from a blocking thread whe
 ## Working on this crate
 
 Read [spec 02](../../specs/02-NUQTA-VECTOR-ENGINE.md) completely first, then [CLAUDE.md](../../CLAUDE.md) and
-[CONTRIBUTING.md](../../CONTRIBUTING.md). Tests run with `cargo nextest run -p nuqta-hnsw --lib`; they include both
-vector-store contracts (HNSW and exact index kinds), the two-store cases (`assert_hnsw_store_contract!`, feature
+[CONTRIBUTING.md](../../CONTRIBUTING.md). Tests run with `cargo nextest run -p nuqta-hnsw --lib`; they include the
+vector-store contract three times (HNSW index kind, exact index kind, and HNSW with the planner's small-set rules
+off so that the graph search answers), the two-store cases (`assert_hnsw_store_contract!`, feature
 `testkit`) and a small recall check (300 points, 32 dimensions, recall@10 ≥ 0.90).

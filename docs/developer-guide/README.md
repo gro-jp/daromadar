@@ -21,7 +21,7 @@ For the contribution process (pull requests, review, gates, development environm
 | 3 | [Writing a provider adapter](#3-writing-a-provider-adapter) | `provider-adapter.md` | M2 (Claude), complete in M6 |
 | 4 | [Adding a tool](#4-adding-a-tool) | `adding-a-tool.md` | M2 |
 | 5 | [Writing policies](#5-writing-policies-cedar-and-policytoml) | `policies.md` | M2 (minimal), complete in M4 |
-| 6 | [Using the engines standalone](#6-using-the-engines-standalone) | one file per engine: [`zaamin.md`](zaamin.md) (**available**, M1); `tijori.md`, `silsila.md`, `nuqta.md` planned | M1 (zaamin, done), M3a/M3b (tijori, silsila, nuqta), M8 (Qdrant, Valkey, quantization) |
+| 6 | [Using the engines standalone](#6-using-the-engines-standalone) | one file per engine: [`zaamin.md`](zaamin.md) (**available**, M1); `tijori.md`, `silsila.md`, `nuqta.md` planned | M1 (zaamin, done), M3a/M3b (tijori, silsila, nuqta), M8 (Qdrant, Valkey, quantization recall matrix) |
 | 7 | [Probes and fixtures](#7-probes-and-fixtures): [Running the live probes (step P)](running-live-probes.md) | [`running-live-probes.md`](running-live-probes.md) (**available**, groups C and M) | step P (after M0) |
 | 8 | [Release process](#8-release-process) | `release-process.md` | M0 (automatic releases), crates.io part in M8 |
 | 9 | [Docs conventions](#9-docs-conventions) | `docs-conventions.md` | now |
@@ -215,7 +215,7 @@ memory and model output can never change policy.
 
 zaamin is **available** (milestone M1): read [zaamin.md](zaamin.md). The other engines are planned: M3a (the tijori, silsila and nuqta cores) and M3b (their storage adapters and `tijori-cli`; see
 [spec 11 §2](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md#2-milestone-overview)); `nuqta-qdrant`, `zaamin-valkey`
-and f16/int8 quantization in M8).
+and the quantization recall matrix in M8; f16 and int8 storage itself lands with the nuqta cores in M3a).
 
 Each engine is a set of `MIT OR Apache-2.0` crates with no dependency on daromadar or on the other engines. The
 `*-core` crate holds the logic, an in-memory store and a contract-test macro; adapter crates add PostgreSQL, redb or
@@ -274,7 +274,7 @@ Runs are started with `RunAdmin::start::<SendInvoice>(…)` and executed by a `W
 
 A `VectorStore` with Cosine, Dot and Euclidean metrics, payload filters and an own HNSW index that is deterministic
 for the same seed and insert order ([spec 02 §3, §5, §16](../../specs/02-NUQTA-VECTOR-ENGINE.md#5-vectorstore-trait)).
-The cores are implemented on the `m3-nuqta-core` branch (M3a, not closed yet): see the
+The cores are implemented in milestone M3a (not closed yet): see the
 [nuqta-core](../../crates/nuqta-core/README.md), [nuqta-hnsw](../../crates/nuqta-hnsw/README.md) and
 [nuqta-embed](../../crates/nuqta-embed/README.md) READMEs. The sketch below uses those names; the redb and
 PostgreSQL logs follow in M3b.

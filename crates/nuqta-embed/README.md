@@ -18,12 +18,13 @@ crate provides the implementations and the model download code:
 With default features it has no heavy dependencies and does no I/O of its own: the network only through the
 `Fetcher` you pass, the file system only through the `ModelCache` you pass.
 
-- **Status:** partly implemented in milestone M3 ([spec 11 §3.5](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)).
-  `CandleBert` (feature `candle`) and `StaticEmbedder` (feature `model2vec`) are implemented and tested on tiny
-  generated models. `StaticEmbedder` takes its file and tensor names as a `StaticLayout`; the layouts of
-  `potion-retrieval-32M` and `blink-8M` are added once probe PE-1 has confirmed them.
-  The manifests still hold placeholder pins until build step P records them (probe PE-1); until then
-  `ensure_model` never downloads, and the test `manifests_hold_no_placeholders` fails on purpose.
+- **Status:** implemented in milestone M3 ([spec 11 §3.5](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)); the
+  milestone is not closed yet. Pre-1.0, so the API may still change. The three manifests are pinned to one commit
+  each, with the size and SHA-256 of every file (probe PE-1, 2026-12-03). `StaticEmbedder::potion_retrieval_32m` and
+  `StaticEmbedder::blink_8m` load the two Model2Vec models (a custom model takes a `StaticLayout`), and
+  `CandleBert::bge_small` loads bge-small-en-v1.5. Both runners are tested on tiny generated models in the unit
+  tests and on the real pinned files in the integration tests, where the Model2Vec runners must reproduce the golden
+  vectors in `testdata/probes/model2vec_golden.json` (cosine ≥ 0.9999).
 - **Defined by:** [spec 02](../../specs/02-NUQTA-VECTOR-ENGINE.md) §20; [spec 00 §2](../../specs/00-WORKSPACE-AND-CRATE-DAG.md) row 6.
 - **Kind:** core-ish. **Licence:** MIT OR Apache-2.0 (the model files carry their own licences). **MSRV:** Rust 1.94.
 
@@ -48,3 +49,14 @@ Read [spec 02](../../specs/02-NUQTA-VECTOR-ENGINE.md) completely first, then [CL
 read a real model file and never use the network (`MemModelCache`, `MapFetcher` and the `tiny_bert()` fixture behind
 the `testkit` feature). Add `--features candle,model2vec,testkit` to run the runner tests; the first build compiles
 candle and takes several minutes.
+
+The integration tests read the real model files from a directory you name; they never download. Fill it once
+(about 300 MB, with `curl`; each file is checked against its pinned size and SHA-256), then run them:
+
+```bash
+DAROMADAR_IT_MODELS_DIR=$PWD/target/it-models cargo xtask it-setup
+NUQTA_IT_MODELS_DIR=$PWD/target/it-models cargo nextest run -p nuqta-embed --all-features --profile integration --test integration
+```
+
+Without the variable the model tests print `SKIP models: …` and pass; with it set, a missing or corrupt file fails
+them.
