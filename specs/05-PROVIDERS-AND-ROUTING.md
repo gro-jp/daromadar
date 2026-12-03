@@ -550,7 +550,7 @@ pub struct ToolResult {
     pub status: ResultStatus,          // Ok | PendingApproval | Paused | Denied | Indeterminate | TimedOut |
                                        // QuestionSent | VaultSealed | InvalidArguments | Error
     pub is_error: bool,
-    pub structured: serde_json::Map<String, serde_json::Value>, // first key "status" (spec 16 §6.1)
+    pub structured: serde_json::Map<String, serde_json::Value>, // has the key "status" (spec 16 §6.1)
     pub text: String,                                           // always describes images too (text mirror)
     pub images: Vec<ImagePart>,
     pub turn_effect: Option<TurnEffect>,
