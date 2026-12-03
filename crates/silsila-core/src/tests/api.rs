@@ -635,7 +635,10 @@ fn bench_report_lists_every_timing_against_its_target() {
     assert!(md.starts_with(
         "### Run on test box\n\n- build: release; fixture: 1 % of `FixtureSpec::BENCH`, 10 nodes\n- note a\n\n"
     ));
-    assert!(md.contains("| `ppr_push_current` | 100 | 51ms | 96ms | ≤ 20ms | no |\n"));
+    assert!(md.contains("| `ppr_push_current` | 100 | 50ms | 95ms | ≤ 20ms | no |\n"));
     assert!(md.contains("| `write_100_asserts` | 1 | 1ms | 1ms | ≤ 5ms | yes |\n"));
     assert!(md.contains("| `facts_as_of` | 0 | 0ns | 0ns | report only | - |\n"));
+    // Nearest rank: the first sample at p0, the last at p100.
+    assert_eq!(timings[0].percentile(0), ms(1));
+    assert_eq!(timings[0].percentile(100), ms(100));
 }

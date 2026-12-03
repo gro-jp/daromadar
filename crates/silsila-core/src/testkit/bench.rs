@@ -231,12 +231,13 @@ pub struct Timing {
 }
 
 impl Timing {
-    /// The `p`-th percentile (nearest rank, `p` in 0..=100); zero when there are no samples.
+    /// The `p`-th percentile by nearest rank (the sample at rank `ceil(p / 100 * n)`, at least the first; `p` in
+    /// 0..=100); zero when there are no samples.
     #[must_use]
     pub fn percentile(&self, p: usize) -> Duration {
         match self.samples.len() {
             0 => Duration::ZERO,
-            n => self.samples[(n * p / 100).min(n - 1)],
+            n => self.samples[(n * p).div_ceil(100).clamp(1, n) - 1],
         }
     }
 }
