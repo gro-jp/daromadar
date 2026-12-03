@@ -28,15 +28,27 @@ pub fn is_system(path_in_crate: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crates::Milestone;
 
     #[test]
-    fn the_gated_active_crates_are_those_of_closed_milestones() {
+    fn the_gated_active_crates_are_those_of_closed_milestones_and_finished_worktrees() {
         let active: Vec<&str> = CRATES
             .iter()
             .filter(|e| e.active && e.gate != Gate::None)
             .map(|e| e.name)
             .collect();
-        assert_eq!(active, ["zaamin-core", "zaamin-pg", "daromadar-types"]);
+        let expected: Vec<&str> = CRATES
+            .iter()
+            .filter(|e| {
+                e.gate != Gate::None
+                    && (matches!(e.milestone, Milestone::M0 | Milestone::M1)
+                        || crate::crates::ACTIVATED_BEFORE_CLOSE.contains(&e.name))
+            })
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(active, expected);
+        assert!(active.starts_with(&["zaamin-core", "zaamin-pg"]));
+        assert!(active.contains(&"daromadar-types"));
         assert_eq!(find("xtask").map(|e| e.gate), Some(Gate::None));
         assert_eq!(find("nope"), None);
     }
