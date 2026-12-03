@@ -377,7 +377,9 @@ Things a verdict does not cover:
   summary starts with the answer: `tools reported before the prompt: yes, via …` or `no`. It is always `needs-human`:
   read which came before the prompt and what each lists. The evidence names the keys of the `control_response`, never
   their values. The raw `stdout.jsonl` keeps the whole answer, which can name your account: read it before a fixture
-  is made from it.
+  is made from it. In the run of 2026-12-03 its `account` held the login's e-mail address, an organisation name built
+  from it and the subscription type. The scrubber replaces the address but keeps the subscription type, so that capture
+  stays out, like the logged-in `auth status` capture.
 - PR-16-08: the turn offers the 31 schema tools besides the four probe tools, and the prompt asks for one call that
   uses `propertyNames` (`env` of `workspace_exec`) and one that uses `format` (`artifact_id` of `artifact_read`). A
   `pass` needs every listed tool in `system/init`, both calls in the server log, a successful result and exit status 0.
@@ -400,7 +402,8 @@ Things a verdict does not cover:
   in the nightly slow tier on `ubuntu-24.04` (or start the nightly workflow by hand). A green run means that field 22
   of `/proc/<pid>/stat` is a number, `/proc/<pid>/exe` is the wrapper's interpreter, the boot id is a UUID, and `ps`
   with `TZ=UTC LC_ALL=C` prints the start in UTC as `Www Mmm dd hh:mm:ss yyyy` and the wrapper's name as its command.
-  A red run prints every record.
+  A red run prints every record. The run of 2026-12-03 was green, and spec 05 §3.2 holds the formats. A green run
+  keeps no raw text.
 - P-CL-13 measures only captures whose turn succeeded and whose CLI did not exit before stdin was closed. How many it left out is in the evidence.
 
 Then run the checks and open a pull request with the fixtures, the registry entries and any spec changes:
