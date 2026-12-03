@@ -6,7 +6,7 @@
 //! daromadar-memory's real-model eval then read the files from there; tests never download.
 //!
 //! Each missing file is fetched by a spawned `curl` (xtask has no Rust HTTP client): https only, for
-//! redirects too, at most the pinned size, into `<path>.partial`. Its size and SHA-256 are then
+//! redirects too, with a body size cap ([`max_filesize`]), into `<path>.partial`. Its size and SHA-256 are then
 //! checked against the pin, and only a matching file is renamed to its final path. A failed fetch or
 //! a mismatch removes the partial file and fails the run, so nothing unverified is ever left at a
 //! final path. A file already present with the pinned size and digest is not fetched again, so a
@@ -38,8 +38,21 @@ pub fn partial_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The smallest body size cap [`curl_cmd`] passes.
+pub const MIN_MAX_FILESIZE: u64 = 64 * 1024;
+
+/// The `--max-filesize` of a download: the pinned size, but at least [`MIN_MAX_FILESIZE`]. curl applies
+/// the cap to every response it reads, redirects included, and Hugging Face's `307` to
+/// `/api/resolve-cache/…` carries a body of about 300 bytes (seen with curl 8.7.1 on 2026-12-03), more
+/// than the pinned 200 and 202 bytes of the two Model2Vec `config.json` files; with the exact size curl
+/// aborts them with "Maximum file size exceeded". The cap only bounds the transfer; the size and SHA-256
+/// check after it decides.
+pub fn max_filesize(f: &ModelFile) -> u64 {
+    f.size.max(MIN_MAX_FILESIZE)
+}
+
 /// The `curl` command that fetches `f` of `m` into `out` (spec 00 row 33): https only (also after
-/// a redirect), fail on HTTP errors, follow redirects, refuse a body above the pinned size.
+/// a redirect), fail on HTTP errors, follow redirects, refuse a body above [`max_filesize`].
 pub fn curl_cmd(m: &ModelManifest, f: &ModelFile, out: &Path) -> Cmd {
     Cmd::new("curl").args([
         "--proto".to_owned(),
@@ -50,7 +63,7 @@ pub fn curl_cmd(m: &ModelManifest, f: &ModelFile, out: &Path) -> Cmd {
         "--silent".to_owned(),
         "--show-error".to_owned(),
         "--max-filesize".to_owned(),
-        f.size.to_string(),
+        max_filesize(f).to_string(),
         "--output".to_owned(),
         out.display().to_string(),
         m.url(f),
@@ -298,11 +311,32 @@ mod tests {
                 "--silent",
                 "--show-error",
                 "--max-filesize",
-                "18",
+                "65536",
                 "--output",
                 "/models/org__tiny/0123456789abcdef0123456789abcdef01234567/model.safetensors.partial",
                 "https://huggingface.co/org/tiny/resolve/0123456789abcdef0123456789abcdef01234567/model.safetensors",
             ]
+        );
+    }
+
+    #[test]
+    fn the_size_cap_is_the_pin_but_never_below_the_redirect_bodies() {
+        let small = ModelFile {
+            path: "config.json",
+            sha256: "ab",
+            size: 202,
+        };
+        let big = ModelFile {
+            size: 133_466_304,
+            ..small
+        };
+        assert_eq!(max_filesize(&small), MIN_MAX_FILESIZE);
+        assert_eq!(max_filesize(&big), 133_466_304);
+        assert!(
+            nuqta_embed::MANIFESTS
+                .iter()
+                .flat_map(|m| m.files)
+                .all(|f| max_filesize(f) >= f.size)
         );
     }
 
