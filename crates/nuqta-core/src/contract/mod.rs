@@ -13,8 +13,11 @@
 //! ```
 //!
 //! The optional fourth argument of the vector-store macro is the `IndexKind` the cases put into their specs
-//! (default `Hnsw(HnswParams::default())`), so a backend runs the contract once per index kind. Each case creates
-//! its own uniquely named collections (`contract-<case>-<n>`), so cases may run concurrently against one backend.
+//! (default `Hnsw(HnswParams::default())`), and the optional fifth the `Quantization` (default `F32`), so a backend
+//! runs the contract once per index kind and quantization; under F16 and Int8 without rescoring the cases compare
+//! vectors and scores within the stored form's fidelity ([`component_tolerance`], [`Ctx::score_tolerance`]). Each
+//! case creates its own uniquely named collections (`contract-<case>-<n>`), so cases may run concurrently against
+//! one backend.
 
 pub mod point_log;
 pub mod vector_store;
@@ -65,14 +68,63 @@ pub struct Ctx {
     pub caps: VectorStoreCaps,
     /// The index kind the cases' specs use.
     pub index: IndexKind,
+    /// The quantization the cases' specs use (cases that need a particular one set it themselves).
+    pub quantization: Quantization,
+}
+
+/// Allowed difference between a component of a vector as stored under `q` (§6.3) and the f32 input `w` it came
+/// from, where `max_abs` is the largest component magnitude of that vector: f32 originals for F32 and Int8 with
+/// rescoring, half an f16 ulp for F16 (§9.1), half an int8 code step for Int8 without rescoring (§9.2).
+#[must_use]
+pub fn component_tolerance(q: Quantization, w: f32, max_abs: f32) -> f32 {
+    match q {
+        Quantization::F32 | Quantization::Int8 { rescore: true, .. } => 1e-6 * w.abs().max(1.0),
+        Quantization::F16 => w.abs() / 1024.0 + 1e-7,
+        // Half a code step, plus the f32 rounding of the scale for a component exactly halfway between codes.
+        Quantization::Int8 { rescore: false, .. } => max_abs * (1.0 / 254.0 + 1e-6) + 1e-6,
+    }
 }
 
 impl Ctx {
+    /// Whether the cases' quantization returns f32 vectors and exact f32 scores (F32, Int8 with rescoring).
+    #[must_use]
+    pub fn lossless(&self) -> bool {
+        matches!(
+            self.quantization,
+            Quantization::F32 | Quantization::Int8 { rescore: true, .. }
+        )
+    }
+
+    /// Allowed difference between a returned score and the exact f32 score `exact`: the backend's tolerance, plus
+    /// for F16 the rounding of the stored components (2⁻¹¹ relative each, §9.1), and for Int8 without rescoring
+    /// the int8 approximation of query and point (§9.2, documented as approximate), whose Euclidean form takes a
+    /// square root of the error near zero.
+    #[must_use]
+    pub fn score_tolerance(&self, exact: f32) -> f32 {
+        let scale = exact.abs().max(1.0);
+        self.caps.score_tolerance
+            + match self.quantization {
+                Quantization::F32 | Quantization::Int8 { rescore: true, .. } => 0.0,
+                Quantization::F16 => 2e-3 * scale,
+                Quantization::Int8 { rescore: false, .. } => 0.25 * scale,
+            }
+    }
+
+    /// Allowed difference from 1 of the norm of a stored Cosine vector (§6.2, §6.3).
+    #[must_use]
+    pub fn norm_tolerance(&self) -> f64 {
+        match self.quantization {
+            Quantization::F32 | Quantization::Int8 { rescore: true, .. } => 1e-6,
+            Quantization::F16 => 1e-3,
+            Quantization::Int8 { rescore: false, .. } => 1e-2,
+        }
+    }
+
     /// A spec for collection `contract-<case>-<n>`.
     #[must_use]
     pub fn spec(&self, case: &str, n: u32, dimension: u32, metric: Metric) -> CollectionSpec {
         CollectionSpec {
-            quantization: Quantization::F32,
+            quantization: self.quantization,
             ..CollectionSpec::new(coll_name(case, n), dimension, metric, self.index)
         }
     }
@@ -132,7 +184,8 @@ pub fn ok<T, E: std::fmt::Debug>(r: Result<T, E>, what: &str) -> T {
 /// Generates one `#[tokio::test]` per vector-store case (spec 02 §21) in a module `$name`.
 ///
 /// `$make` is an expression evaluated and awaited once per case that yields a fresh store; `$caps` a
-/// [`VectorStoreCaps`]; the optional `$index` the `IndexKind` the cases' specs use.
+/// [`VectorStoreCaps`]; the optional `$index` the `IndexKind` and the optional `$quantization` the `Quantization`
+/// the cases' specs use.
 #[macro_export]
 macro_rules! assert_vector_store_contract {
     ($name:ident, $make:expr, $caps:expr) => {
@@ -144,6 +197,15 @@ macro_rules! assert_vector_store_contract {
         );
     };
     ($name:ident, $make:expr, $caps:expr, $index:expr) => {
+        $crate::assert_vector_store_contract!(
+            $name,
+            $make,
+            $caps,
+            $index,
+            $crate::Quantization::F32
+        );
+    };
+    ($name:ident, $make:expr, $caps:expr, $index:expr, $quantization:expr) => {
         #[allow(unused_imports)]
         mod $name {
             use super::*;
@@ -152,6 +214,7 @@ macro_rules! assert_vector_store_contract {
                 $crate::contract::Ctx {
                     caps: $caps,
                     index: $index,
+                    quantization: $quantization,
                 }
             }
 

@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use super::{Ctx, coll_name, ok, payload, pid, point};
+use super::{Ctx, coll_name, component_tolerance, ok, payload, pid, point};
 use crate::error::NuqtaError;
 use crate::exact::ExactStore;
 use crate::filter::{Condition, Filter, Scalar, matches};
@@ -68,6 +68,46 @@ fn assert_err(
     }
 }
 
+/// `got` (a stored-form vector) equals `want` (its f32 input in stored f32 form) within the run's fidelity.
+#[track_caller]
+fn assert_vector_close(ctx: &Ctx, got: &[f32], want: &[f32], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: dimension");
+    let max_abs = want.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    for (g, w) in got.iter().zip(want) {
+        let tol = component_tolerance(ctx.quantization, *w, max_abs);
+        assert!((g - w).abs() <= tol, "{what}: {g} vs {w}");
+    }
+}
+
+/// Records equal to the oracle's: identical when the run is lossless, else equal ids, payloads and vector presence
+/// with vectors within the stored form's fidelity of the oracle's f32 ones.
+#[track_caller]
+fn assert_records_close(
+    ctx: &Ctx,
+    got: &[Option<PointRecord>],
+    want: &[Option<PointRecord>],
+    what: &str,
+) {
+    if ctx.lossless() {
+        assert_eq!(got, want, "{what}");
+        return;
+    }
+    assert_eq!(got.len(), want.len(), "{what}: length");
+    for (g, w) in got.iter().zip(want) {
+        match (g, w) {
+            (None, None) => {}
+            (Some(g), Some(w)) => {
+                assert_eq!((g.id, &g.payload), (w.id, &w.payload), "{what}");
+                match (&g.vector, &w.vector) {
+                    (Some(gv), Some(wv)) => assert_vector_close(ctx, &gv.0, &wv.0, what),
+                    (gv, wv) => assert_eq!(gv.is_some(), wv.is_some(), "{what}: vector"),
+                }
+            }
+            _ => panic!("{what}: presence differs"),
+        }
+    }
+}
+
 fn other_index(i: IndexKind) -> IndexKind {
     match i {
         IndexKind::Exact => IndexKind::Hnsw(HnswParams::default()),
@@ -102,17 +142,6 @@ pub async fn vs01_ensure(s: &dyn VectorStore, ctx: &Ctx) {
             ..spec.clone()
         },
         CollectionSpec {
-            quantization: Quantization::F16,
-            ..spec.clone()
-        },
-        CollectionSpec {
-            quantization: Quantization::Int8 {
-                rescore: true,
-                oversampling: 2.0,
-            },
-            ..spec.clone()
-        },
-        CollectionSpec {
             index: other_index(ctx.index),
             ..spec.clone()
         },
@@ -125,6 +154,26 @@ pub async fn vs01_ensure(s: &dyn VectorStore, ctx: &Ctx) {
             ..spec.clone()
         },
     ];
+    // Every other quantization (the run's own may be any of them).
+    for quantization in [
+        Quantization::F32,
+        Quantization::F16,
+        Quantization::Int8 {
+            rescore: true,
+            oversampling: 2.0,
+        },
+        Quantization::Int8 {
+            rescore: false,
+            oversampling: 2.0,
+        },
+    ] {
+        if quantization != spec.quantization {
+            variants.push(CollectionSpec {
+                quantization,
+                ..spec.clone()
+            });
+        }
+    }
     if let IndexKind::Hnsw(p) = ctx.index {
         for q in [
             HnswParams { m: p.m + 1, ..p },
@@ -407,13 +456,7 @@ pub async fn vs05_roundtrip_per_metric_and_quantization(s: &dyn VectorStore, ctx
                 assert_eq!(got_v.len(), 4);
                 let max_abs = want.iter().fold(0.0f32, |m, x| m.max(x.abs()));
                 for (g, w) in got_v.iter().zip(&want) {
-                    let tol = match q {
-                        Quantization::F32 | Quantization::Int8 { rescore: true, .. } => {
-                            1e-6 * w.abs().max(1.0)
-                        }
-                        Quantization::F16 => w.abs() / 1024.0 + 1e-7,
-                        Quantization::Int8 { rescore: false, .. } => max_abs / 254.0 + 1e-6,
-                    };
+                    let tol = component_tolerance(q, *w, max_abs);
                     assert!((g - w).abs() <= tol, "{metric:?} {q:?}: {g} vs {w}");
                 }
             }
@@ -721,7 +764,6 @@ pub async fn vs11_empty_collection(s: &dyn VectorStore, ctx: &Ctx) {
 
 /// VS12: the score convention (§6.1) on hand-computed values.
 pub async fn vs12_score_convention(s: &dyn VectorStore, ctx: &Ctx) {
-    let tol = ctx.caps.score_tolerance;
     type Case = (Metric, [f32; 2], Vec<([f32; 2], f32)>);
     let cases: [Case; 3] = [
         (
@@ -761,7 +803,7 @@ pub async fn vs12_score_convention(s: &dyn VectorStore, ctx: &Ctx) {
                 .find(|p| p.id == pid(i as u128 + 1))
                 .map(|p| p.score);
             assert!(
-                got.is_some_and(|g| (g - want).abs() <= tol),
+                got.is_some_and(|g| (g - want).abs() <= ctx.score_tolerance(*want)),
                 "{metric:?} point {i}: {got:?} vs {want}"
             );
         }
@@ -794,7 +836,7 @@ pub async fn vs13_cosine_scaling(s: &dyn VectorStore, ctx: &Ctx) {
     );
     assert_eq!(ids(&a), ids(&b));
     for (x, y) in a.iter().zip(&b) {
-        assert!((x.score - y.score).abs() <= ctx.caps.score_tolerance);
+        assert!((x.score - y.score).abs() <= ctx.score_tolerance(x.score));
     }
     // A scaled copy of a stored vector scores 1.
     ok(
@@ -805,7 +847,7 @@ pub async fn vs13_cosine_scaling(s: &dyn VectorStore, ctx: &Ctx) {
     let r = ok(s.query(c, exact_query(&[3.0, 3.0, 0.0], 2)).await, "query");
     assert!(
         r.iter()
-            .all(|p| (p.score - 1.0).abs() <= ctx.caps.score_tolerance)
+            .all(|p| (p.score - 1.0).abs() <= ctx.score_tolerance(1.0))
     );
     for rec in ok(
         s.get(c, &[pid(1), pid(2), pid(3), pid(4)], ReadOptions::ALL)
@@ -817,7 +859,7 @@ pub async fn vs13_cosine_scaling(s: &dyn VectorStore, ctx: &Ctx) {
     {
         let v = rec.vector.unwrap_or_else(|| panic!("vector")).0;
         let n: f64 = v.iter().map(|x| f64::from(*x) * f64::from(*x)).sum();
-        assert!((n.sqrt() - 1.0).abs() < 1e-6, "norm {n}");
+        assert!((n.sqrt() - 1.0).abs() < ctx.norm_tolerance(), "norm {n}");
     }
 }
 
@@ -1580,7 +1622,9 @@ pub async fn vs21_concurrency(s: &dyn VectorStore, ctx: &Ctx) {
         .enumerate()
     {
         let rec = rec.unwrap_or_else(|| panic!("point {i} missing"));
-        assert_eq!(rec.vector, Some(Vector(vec_of(i as u128).to_vec())));
+        let want = vec_of(i as u128);
+        let got = rec.vector.unwrap_or_else(|| panic!("vector {i} missing")).0;
+        assert_vector_close(ctx, &got, &want, "final get");
     }
 }
 
@@ -1649,7 +1693,7 @@ pub async fn vs22_differential(s: &dyn VectorStore, ctx: &Ctx, seeds: Range<u64>
         let every: Vec<PointId> = (0..12).map(pid).collect();
         let a = ok(s.get(c, &every, ReadOptions::ALL).await, "get");
         let b = ok(oracle.get(c, &every, ReadOptions::ALL).await, "oracle get");
-        assert_eq!(a, b, "get (seed {seed})");
+        assert_records_close(ctx, &a, &b, &format!("get (seed {seed})"));
         let f = must(eq("g", Scalar::Int(1)));
         for filt in [None, Some(&f)] {
             assert_eq!(
@@ -1657,23 +1701,55 @@ pub async fn vs22_differential(s: &dyn VectorStore, ctx: &Ctx, seeds: Range<u64>
                 ok(oracle.count(c, filt).await, "oracle count"),
                 "count (seed {seed})"
             );
-            assert_eq!(
-                scroll_all(s, c, filt, ReadOptions::ALL).await,
-                scroll_all(&oracle, c, filt, ReadOptions::ALL).await,
-                "scroll (seed {seed})"
+            let some = |r: Vec<PointRecord>| r.into_iter().map(Some).collect::<Vec<_>>();
+            assert_records_close(
+                ctx,
+                &some(scroll_all(s, c, filt, ReadOptions::ALL).await),
+                &some(scroll_all(&oracle, c, filt, ReadOptions::ALL).await),
+                &format!("scroll (seed {seed})"),
             );
             let q = Query {
                 filter: filt.cloned(),
                 ..exact_query(&[0.3, -0.2, 0.9], 5)
             };
             let a = ok(s.query(c, q.clone()).await, "query");
-            let b = ok(oracle.query(c, q).await, "oracle query");
-            assert_eq!(ids(&a), ids(&b), "query ids (seed {seed})");
-            for (x, y) in a.iter().zip(&b) {
-                assert!(
-                    (x.score - y.score).abs() <= ctx.caps.score_tolerance,
-                    "score (seed {seed})"
+            if ctx.lossless() {
+                let b = ok(oracle.query(c, q).await, "oracle query");
+                assert_eq!(ids(&a), ids(&b), "query ids (seed {seed})");
+                for (x, y) in a.iter().zip(&b) {
+                    assert!(
+                        (x.score - y.score).abs() <= ctx.caps.score_tolerance,
+                        "score (seed {seed})"
+                    );
+                }
+            } else {
+                // Approximate scores (§9): each result is a matching point with its exact score within the
+                // tolerance, and no point clearly better than the worst result is missing.
+                let all = ok(
+                    oracle.query(c, Query { k: 1000, ..q }).await,
+                    "oracle query",
                 );
+                assert_eq!(a.len(), all.len().min(5), "query length (seed {seed})");
+                let exact = |id: PointId| all.iter().find(|t| t.id == id).map(|t| t.score);
+                let mut worst = f32::INFINITY;
+                for p in &a {
+                    let e =
+                        exact(p.id).unwrap_or_else(|| panic!("query (seed {seed}): {:?}", p.id));
+                    assert!(
+                        (p.score - e).abs() <= ctx.score_tolerance(e),
+                        "score (seed {seed}): {} vs {e}",
+                        p.score
+                    );
+                    worst = worst.min(e);
+                }
+                for t in &all {
+                    assert!(
+                        t.score <= worst + 2.0 * ctx.score_tolerance(t.score)
+                            || a.iter().any(|p| p.id == t.id),
+                        "query (seed {seed}) missed {:?}",
+                        t.id
+                    );
+                }
             }
         }
     }

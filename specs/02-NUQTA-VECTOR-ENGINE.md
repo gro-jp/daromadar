@@ -1387,7 +1387,8 @@ pub struct VectorStoreCaps { pub prefix_filter: bool, pub null_and_has_key_exact
 ```
 
 The optional fourth argument of `assert_vector_store_contract!` is the `IndexKind` the cases put into their specs
-(default `IndexKind::Hnsw(HnswParams::default())`), so a backend runs the contract once per index kind (Decision 40).
+(default `IndexKind::Hnsw(HnswParams::default())`) and the optional fifth the `Quantization` (default `F32`), so a
+backend runs the contract once per index kind and quantization (Decision 40).
 
 Feature `testkit` of `nuqta-hnsw` (dev edges only, like nuqta-core's) exposes `nuqta_hnsw::contract::hnsw_store` and
 `nuqta_hnsw::assert_hnsw_store_contract!(name, async { log_factory })`, where the factory returns a closure that opens
@@ -1688,11 +1689,15 @@ only on the fetch path), asserted as a failure, never as a skip):
     contract also runs once with the small-allowed and ratio rules of §13 step 2 turned off, so the graph path, not
     only the exact scan, answers it (`nuqta-hnsw`'s `hnsw_index_graph_planner` run).
 40. `assert_vector_store_contract!(name, factory, caps)` takes an optional fourth argument, the `IndexKind` the cases
-    put into their specs (default `Hnsw(HnswParams::default())`), because the run matrix (§21, §Tests) runs the
-    `HnswStore` contract "for Exact and Hnsw" and the cases build their own specs. Quantization is not an argument
-    yet: VS05 and VS07 build their quantized specs themselves (spec 11 decision 61). Running every case once per
-    quantization, as §Tests lists, needs stored-form tolerances in the cases that compare scores or vectors exactly
-    (VS06, VS12, VS13, VS15, VS21, VS22) and is still open.
+    put into their specs (default `Hnsw(HnswParams::default())`), and an optional fifth, the `Quantization` (default
+    `F32`), because the run matrix (§21, §Tests) runs the `HnswStore` contract for Exact and Hnsw × {F32, F16, Int8
+    rescore, Int8 no-rescore} and the cases build their own specs (VS05 and VS07 still build their quantized specs
+    themselves). Under F16 and Int8 without rescoring the cases compare against stored-form fidelity instead of bit
+    equality: a vector component within half an f16 ulp or half an int8 code step of its input (VS05's bounds), a
+    score within the backend tolerance plus 2·10⁻³ (F16) or 0.25 (Int8 without rescoring, approximate by §9.3) times
+    max(1, |exact score|), a Cosine norm within 10⁻³ or 10⁻² of 1; VS22's exact queries there require every result
+    to be a matching point with its exact score within that tolerance and no point missing whose exact score beats
+    the worst result's by more than twice it. F32 and Int8 with rescoring keep the exact checks.
 41. §13 step 2's small-allowed rule (`|allowed| ≤ max(k_eff, exact_max_allowed)`) applies under `Auto` only, like
     the ratio rule; the text marked only the ratio rule. `ForceGraph` exists so that the recall gate measures the
     graph (§22 step 5), and §22's selective filter F3 leaves 500 allowed points, fewer than `exact_max_allowed`, so
