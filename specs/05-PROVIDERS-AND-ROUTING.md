@@ -2205,7 +2205,7 @@ resume = true                        # §4.11 condition 0 (sheet B16)
 binary = ""                          # "" = resolve on PATH at boot
 on_version_change = "self_test"      # self_test | disable
 models = { default = "" }            # "" = vendor default
-effort = ""                          # low|medium|high|xhigh|max|""; applied only after P-CL-17 (§5.1)
+effort = ""                          # low|medium|high|xhigh|max|""; never passed before M6 (P-CL-17, §5.1)
 
 [providers.codex]
 kind = "codex_cli"
