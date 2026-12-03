@@ -563,6 +563,91 @@ async fn use_path_order() {
     );
 }
 
+/// The integrity alarms and use denials recorded since the last clear.
+fn step4_events(fx: &Fx) -> (Vec<IntegrityWhat>, Vec<UseDenyReason>) {
+    let ev = fx.events();
+    let alarms = ev
+        .iter()
+        .filter_map(|e| match e {
+            VaultEvent::IntegrityAlarm { what, .. } => Some(*what),
+            _ => None,
+        })
+        .collect();
+    let denied = ev
+        .iter()
+        .filter_map(|e| match e {
+            VaultEvent::UseDenied { reason, .. } => Some(*reason),
+            _ => None,
+        })
+        .collect();
+    (alarms, denied)
+}
+
+/// §9.4 and §11.2 step 4: the current version row deleted without a commit is `Integrity(VersionRow)` with no
+/// AEAD work; the handle is not marked corrupt, so it works again once the row is back.
+#[tokio::test]
+async fn use_with_current_row_missing_is_integrity() {
+    let fx = Fx::new();
+    let v = fx.init().await;
+    put_bearer(&v, "a", "secret-token-a1", "https://a.example").await;
+    let vid = Fx::vid(&v);
+    let mut saved = None;
+    fx.store
+        .tamper_version(vid, sc(1), &h("a"), 1, |r| saved = r.take())
+        .await;
+    fx.obs.clear();
+    let before = v.aead_counts();
+    assert_eq!(
+        header(&v, "a", "https://a.example/").await.unwrap_err(),
+        TijoriError::Integrity(IntegrityWhat::VersionRow)
+    );
+    assert_eq!(v.aead_counts(), before);
+    assert_eq!(
+        step4_events(&fx),
+        (
+            vec![IntegrityWhat::VersionRow],
+            vec![UseDenyReason::Integrity]
+        )
+    );
+    assert!(v.with_live(|l| l.corrupt.is_empty()).unwrap());
+    assert_state(&v, VaultState::Unsealed);
+    fx.store
+        .tamper_version(vid, sc(1), &h("a"), 1, |r| *r = saved)
+        .await;
+    assert_eq!(
+        header(&v, "a", "https://a.example/").await.unwrap(),
+        "Bearer secret-token-a1"
+    );
+}
+
+/// §9.4 "row present and not destroyed": the current row destroyed in place without a commit is
+/// `Integrity(VersionRow)`, not a retry.
+#[tokio::test]
+async fn use_with_current_row_destroyed_in_place_is_integrity() {
+    let fx = Fx::new();
+    let v = fx.init().await;
+    put_bearer(&v, "a", "secret-token-a1", "https://a.example").await;
+    fx.store
+        .tamper_version(Fx::vid(&v), sc(1), &h("a"), 1, |r| {
+            let row = r.as_mut().unwrap();
+            row.sealed = None;
+            row.destroyed_at_ms = Some(T0);
+        })
+        .await;
+    fx.obs.clear();
+    assert_eq!(
+        header(&v, "a", "https://a.example/").await.unwrap_err(),
+        TijoriError::Integrity(IntegrityWhat::VersionRow)
+    );
+    assert_eq!(
+        step4_events(&fx),
+        (
+            vec![IntegrityWhat::VersionRow],
+            vec![UseDenyReason::Integrity]
+        )
+    );
+}
+
 #[tokio::test]
 async fn use_gate_receives_delivered_version() {
     let fx = Fx::new();

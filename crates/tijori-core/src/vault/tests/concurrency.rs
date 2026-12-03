@@ -310,6 +310,40 @@ async fn unseal_that_never_settles_fails_without_quarantine() {
 }
 
 #[tokio::test]
+async fn version_destroyed_during_use_is_retried() {
+    let fx = Fx::new();
+    let store = HookStore::new(fx.store.clone());
+    let a = on(&fx, store.clone()).await;
+    a.init(pass_slot(PASS)).await.unwrap();
+    put_bearer(&a, "a", "secret-token-a1", "https://a.example").await;
+    let b = Arc::new(fx.reopen().await);
+    // B rotates "a" (destroying v1) after A's use synced and before it read v1 at step 4.
+    let b2 = b.clone();
+    store.hook(
+        At::GetVersion,
+        Box::new(move || {
+            Box::pin(async move {
+                b2.rotate(sc(1), &h("a"), bearer("secret-token-a2"), None)
+                    .await
+                    .unwrap();
+            })
+        }),
+    );
+    fx.obs.clear();
+    assert_eq!(
+        header(&a, "a", "https://a.example/").await.unwrap(),
+        "Bearer secret-token-a2"
+    );
+    assert_eq!(alarms(&fx), 0);
+    assert!(
+        !fx.events()
+            .iter()
+            .any(|e| matches!(e, VaultEvent::UseDenied { .. }))
+    );
+    assert_eq!(fx.gate.seen.lock().unwrap().last().unwrap().0, 2);
+}
+
+#[tokio::test]
 async fn version_destroyed_during_load_is_not_corrupt() {
     let fx = Fx::new();
     let store = HookStore::new(fx.store.clone());
