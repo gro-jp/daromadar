@@ -1471,7 +1471,7 @@ recipe = ""
 fixture = "crates/nuqta-embed/testdata/probes/models/PE-1"
 turns = 0
 status = "pending"
-consumers = ["m3-nuqta-core"]
+consumers = ["m3-nuqta-core:close"]
 result = ""
 
 # ==== group T ===================================================================================================
@@ -1601,7 +1601,7 @@ recipe = ""
 fixture = ""
 turns = 0
 status = "pending"
-consumers = ["m3-nuqta-core"]
+consumers = ["m3-nuqta-core:close"]
 result = ""
 
 [[probe]]

@@ -21,8 +21,19 @@ cargo xtask probes list --check    # is every marker in the specs mapped to a pr
 ```
 
 The milestones that wait for a probe are its `consumers`. A consumer `M2` means that M2 cannot start while the probe is
-`pending`. A consumer `M2:close` means that M2 may start, but cannot close until the probe is settled; `probes list`
-prints `blocked: M2 cannot close while pending: …` for it. This works for branch names too (`m6-codex:close`).
+`pending`. A consumer `M2:close` means that M2 may start, but cannot close until the probe has actually run: `pending`
+blocks the close, and so does `not-run` (leaving such a probe out needs an owner decision that removes the consumer).
+`probes list` prints `blocked: M2 cannot close while pending: …` (or `… while not run: …`) for it. This works for
+branch names too (`m6-codex:close`, `m3-nuqta-core:close`).
+
+The milestone close checklist enforces it (spec 11 §7.3 item 5):
+
+```bash
+cargo xtask invariants --milestone M2   # exits 1 and names each probe while one keeps M2 from closing
+```
+
+It fails while a probe whose consumers name the milestone or one of its branches (`m2-…` for M2) is `pending`, or one
+named with `:close` is `not-run`. The rest of `invariants` (the red-team rows) arrives with M2.
 
 A probe run does four things:
 
@@ -171,9 +182,10 @@ cargo xtask probes run --milestone P --cli-bin <versioned claude 2.1.332 file> -
 
 Those five turns ran on 2026-12-03 and all met the plan's weekly limit after init (count 35 of 40). Only P-CL-20 was
 answered. The owner let M2 start anyway (spec 11 decision 62): PC-4, PC-8, PC-9 and PR-16-08 have the consumer
-`M2:close` and run again after the weekly reset, before M2 closes. The same command without `--only P-CL-20` reserves
-4 turns, and its dry run should say `35 of 40 used: would fit`. If the count is not 35, find out which turns were
-counted before you go on.
+`M2:close` and run again after the weekly reset, before M2 closes. They must actually run: `not-run` does not let M2
+close, and a `refuted` or `changed` result that changes an M2 exit test goes back to the owner first. The same command
+without `--only P-CL-20` reserves 4 turns, and its dry run should say `35 of 40 used: would fit`. If the count is not
+35, find out which turns were counted before you go on.
 
 If your plan's limit for the default model is used up, every turn ends in a limit error. `--model <model>` (for example
 `--model claude-sonnet-5-5`) names another one for all turns of the run. Run PC-6, PC-7 and P-CL-10 with the same model.
