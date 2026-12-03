@@ -120,7 +120,7 @@ argon2           = { version = "0.6", default-features = false, features = ["all
 hkdf             = { version = "0.13" }
 hmac             = { version = "0.13" }      # tijori-core; daromadar-daemon control MAC (§15.5)
 sha2             = { version = "0.11" }
-sha1             = { version = "0.11" }      # TOTP SHA-1 only; Probe: line
+sha1             = { version = "0.11" }      # TOTP SHA-1 only (PZ-04-1)
 ed25519-dalek    = { version = "3", default-features = false, features = ["zeroize"] }  # tijori-core, daromadar-audit; 3.x has no "std" feature (PZ-00-6, changed)
 zeroize          = { version = "1", features = ["derive"] }
 subtle           = { version = "2" }         # direct in daromadar-mcp (constant-time token compare)
@@ -128,7 +128,7 @@ getrandom        = { version = "0.4" }       # called only in `system` modules
 base64           = { version = "0.23" }      # daromadar-types (hash_presented), daromadar-audit, daromadar-mcp, daromadar-runtime; not tijori-core (spec 04); Probe: line
 ring             = { version = "0.17.12" }   # rustls provider only; Probe: default features
 aho-corasick     = { version = "1" }
-age              = { version = "0.12", default-features = false }  # tijori-core feature "age"; never the plugin feature (Probe: name)
+age              = { version = "0.13", default-features = false }  # tijori-core feature "age"; never the plugin feature (Probe: name)
 url              = { version = "2.5.9" }     # >= 2.5.9 (RUSTSEC-2026-0592)
 
 # ---- storage ----

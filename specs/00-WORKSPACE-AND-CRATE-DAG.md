@@ -497,7 +497,7 @@ argon2           = { version = "<pin at scaffold>", default-features = false, fe
 hkdf             = { version = "<pin at scaffold>" }
 hmac             = { version = "<pin at scaffold>" }      # tijori-core; daromadar-daemon control MAC (§15.5)
 sha2             = { version = "<pin at scaffold>" }
-sha1             = { version = "<pin at scaffold>" }      # TOTP SHA-1 only; Probe: line
+sha1             = { version = "0.11" }      # TOTP SHA-1 only (PZ-04-1)
 ed25519-dalek    = { version = "3", default-features = false, features = ["zeroize"] }  # tijori-core, daromadar-audit; 3.x has no "std" feature (PZ-00-6)
 zeroize          = { version = "<pin at scaffold>", features = ["derive"] }
 subtle           = { version = "<pin at scaffold>" }      # direct in daromadar-mcp (constant-time token compare)
@@ -737,7 +737,7 @@ disallowed-methods = [
   { path = "uuid::Uuid::now_v7",           reason = "use the injected IdGen so ids replay deterministically" },
   { path = "uuid::Uuid::new_v7",           reason = "use the injected IdGen (new_v7 draws OS randomness)" },
   { path = "uuid::Timestamp::now",         reason = "inject a Clock" },
-  { path = "rand::thread_rng",             reason = "inject Entropy; deterministic in tests, OS CSPRNG in production", allow-invalid = true },  # rand 0.8 line only (age); gone in 0.10
+  { path = "rand::thread_rng",             reason = "inject Entropy; deterministic in tests, OS CSPRNG in production", allow-invalid = true },  # rand 0.8 only; none in the tree since age 0.13, kept so that it would be caught
   { path = "rand::rng",                    reason = "inject Entropy", allow-invalid = true },  # rand 0.10 feature `thread_rng`; off in the tree
   { path = "rand::random",                 reason = "inject Entropy", allow-invalid = true },  # thread-local RNG; rand 0.10 feature `thread_rng`
   { path = "rand::random_range",           reason = "inject Entropy", allow-invalid = true },  # rand 0.10 feature `thread_rng`
@@ -892,15 +892,8 @@ deny = [
   { crate = "age",           wrappers = ["tijori-core"], reason = "age key slot (optional feature)" },
   { crate = "cargo_metadata", wrappers = ["xtask"], reason = "tooling only" },
 ]
-# Duplicate RustCrypto lines forced by age 0.12 (chacha20poly1305 ^0.10, hkdf ^0.12, hmac ^0.12, sha2 ^0.10, rand ^0.8)
-# while sqlx-postgres 0.9 needs the 0.11/0.13/0.10 lines [research: deps Q1-rustcrypto].
-skip = [
-  { crate = "chacha20poly1305:<0.11", reason = "age 0.12" },
-  { crate = "hkdf:<0.13",             reason = "age 0.12" },
-  { crate = "hmac:<0.13",             reason = "age 0.12" },
-  { crate = "sha2:<0.11",             reason = "age 0.12" },
-  { crate = "rand:<0.10",             reason = "age 0.12; must resolve >= 0.8.6 (RUSTSEC-2026-0097)" },
-]
+# No `skip` entries: age 0.13 is on the RustCrypto line of the rest of the workspace (chacha20poly1305 0.11, hkdf and
+# hmac 0.13, sha2 0.11, rand 0.10), so the age 0.12 duplicates are gone (spec 04 decision 39).
 
 [sources]
 unknown-registry = "deny"
@@ -915,14 +908,19 @@ yanked = "deny"
 # Every entry needs an id, a reason and an expiry (review) date (key name per the installed cargo-deny).
 ignore = [
   { id = "RUSTSEC-2024-0436", reason = "paste (unmaintained, archived, no patched version; proc-macro only) is a normal dependency of gemm 0.19 (candle-core) and tokenizers 0.23, both under nuqta-embed features candle/model2vec; review by 2027-06-01 or when candle/tokenizers move to pastey" },
+  { id = "RUSTSEC-2026-0374", reason = "basic-toml (unmaintained, no patched version) is read only at build time by i18n-config, under the proc-macros i18n-embed-fl and i18n-embed-impl of age 0.13 (tijori-core feature age); it parses age's own i18n.toml, never input; review by 2027-06-01 or when i18n-config drops it" },
 ]
 ```
 
-`multiple-versions` stays `"warn"` (resolution B1). The `skip` entries document that these duplicates are known and
-why; they come from the optional `age` feature, which only `tijori-cli` and (through `daromadar-daemon/age`)
-`daromadar-cli` enable (resolution B4), and `all-features = true` makes cargo-deny see them in every run. They are
-removed when `age` moves to the 0.11 RustCrypto line. The setting is revisited once, after the first real
-`Cargo.lock` exists: if the duplicate list is short and stable, it moves to `"deny"` with the `skip` list kept.
+`multiple-versions` stays `"warn"` (resolution B1). The `skip` entries for the duplicate RustCrypto line of the
+optional `age` feature (age 0.12) were removed when `age` moved to 0.13, which is on the same RustCrypto line as the
+rest of the workspace (spec 04 decision 39). The setting is revisited once, after the first real `Cargo.lock` exists: if the
+duplicate list is short and stable, it moves to `"deny"` with a `skip` list for what remains.
+
+The `RUSTSEC-2026-0374` entry (basic-toml, unmaintained) is the one advisory age 0.13 brings: basic-toml runs only at
+build time, inside the proc-macros that compile age's own `i18n.toml`. Only an `unmaintained` advisory with no fixed
+version is ignored this way, with a reason and a review date; a timing, memory-safety or other vulnerability
+advisory is never ignored.
 
 The `[licenses]` allowlist covers Rust crates only and does not list `0BSD`. Vendored front-end files (htmx 2.0.11 and
 its SSE extension, 0BSD) are outside cargo-deny's view. Owner decision D9 accepts 0BSD for those files only; they are
@@ -1364,7 +1362,7 @@ recorded here in the M0 review.
 | hkdf / hmac | 0.13 / 0.13 | MIT OR Apache-2.0 | 1.85 | digest ^0.11.2 |
 | rand (transitive only) | 0.10 (≥ 0.10.1) | MIT OR Apache-2.0 | 1.85 | RUSTSEC-2026-0097 fixed ≥ 0.10.1 / ≥ 0.8.6 |
 | getrandom | 0.4 | MIT OR Apache-2.0 | 1.85 | 0.4.3 |
-| age | 0.12 | MIT OR Apache-2.0 | — | 0.12.1; still requires chacha20poly1305 ^0.10, hkdf ^0.12, hmac ^0.12, sha2 ^0.10, rand ^0.8 → duplicate RustCrypto line (§6 skip); 0.12 unaffected by RUSTSEC-2024-0433 |
+| age | 0.13 | MIT OR Apache-2.0 | 1.87 | 0.13.0 (moved from 0.12 on 2026-12-03: 0.12.1 pulled RUSTSEC-2026-0387 via crypto-bigint 0.5 and RUSTSEC-2026-0620 via curve25519-dalek 4); on chacha20poly1305 0.11, hkdf / hmac 0.13, sha2 0.11, rand 0.10, x25519-dalek 3, so no duplicate RustCrypto line; `default-features = false` plus feature `legacy` in tijori-core (X25519 recipients, deprecated in 0.13 in favour of post-quantum ones; PZ-04-4); never `plugin`; RUSTSEC-2026-0374 (basic-toml, build time only) ignored in §6; unaffected by RUSTSEC-2024-0433 |
 | zeroize | 1 | Apache-2.0 OR MIT | — | 1.9.2 |
 | aho-corasick | 1 | Unlicense OR MIT | — | 1.1.5 |
 | subtle (direct: daromadar-mcp, spec 16) | **Probe** | BSD-3-Clause | — | licence from [research: deps Q2-license-sweep]; line and features at scaffold |
@@ -1400,7 +1398,8 @@ recorded here in the M0 review.
 | proptest | 1 | MIT OR Apache-2.0 | 1.88 | 1.12.0 |
 | insta | 1 | Apache-2.0 | — | 1.49.0 |
 | ed25519-dalek (tijori-core, daromadar-audit) | 3 | BSD-3-Clause | 1.85 | 3.0.0; `default-features = false, features = ["zeroize"]` (3.x has no `std` feature; it is no_std + alloc); deps curve25519-dalek 5 (BSD-3-Clause), ed25519 3 and signature 3 (Apache-2.0 OR MIT), sha2 0.11, optional rand_core 0.10; **Probe:** `SigningKey::from_bytes`, `VerifyingKey::verify_strict` with features `std`, `zeroize` only (spec 08 §1) — settled `changed` 2026-11-29: the names exist, the feature list is `zeroize` only |
-| sha1, hyper-util, http, tempfile | **Probe** | **Probe** | — | not in research |
+| sha1 (tijori-core) | 0.11 | MIT OR Apache-2.0 | 1.85 | 0.11.0; TOTP SHA-1 only (spec 04 §13); on `digest` 0.11 like `sha2` 0.11; deps `cfg-if`, `cpufeatures`, `digest`; default features (`alloc`, `oid`) — settled 2026-12-03 from the lockfile (PZ-04-1) |
+| hyper-util, http, tempfile | **Probe** | **Probe** | — | not in research |
 | base64 | 0.23 | MIT OR Apache-2.0 | 1.71 | 0.23.1; daromadar-types (`hash_presented`), daromadar-audit, daromadar-mcp, daromadar-runtime; not tijori-core (spec 04) — settled 2026-11-30 from the M0 lockfile |
 | tokio-util | 0.7 | MIT | 1.85 | 0.7.20; `CancellationToken` in daromadar-types and daromadar-mcp (spec 16 §7.1); `default-features = false`: its `default` is empty and it enables only tokio `sync` (no `net`/`fs`, R3) — settled 2026-11-30 from the M0 lockfile |
 | image | **Probe** | **Probe** | — | not in research; `default-features = false`, features `png`, `jpeg` (spec 16 §6.5); check the licences of its codec dependencies and that none builds C (R7) |
@@ -2046,8 +2045,9 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   and its SSE extension, licence verified from the upstream LICENSE and npm metadata). Each such file has an entry in
   the root `THIRD-PARTY` notice, and `cargo xtask asset-licences` checks `VENDORED.toml` against that rule and the
   notice. The `deny.toml` crate allowlist is unchanged (§6).
-- `multiple-versions = "warn"` with documented `skip` entries for the age-driven RustCrypto duplicates, revisited
-  once after the first real lockfile (resolution B1); `deny-multiple-versions` for `ring` and `rustls`.
+- `multiple-versions = "warn"` with documented `skip` entries for duplicates, revisited once after the first real
+  lockfile (resolution B1); `deny-multiple-versions` for `ring` and `rustls`. The age-driven RustCrypto skips are gone
+  since age 0.13 (the age decision below).
 - `daromadar_types::netblocks` uses spec 06 §6.4's names (`BlockedRange`, `BLOCKED_V4`, `BLOCKED_V6`,
   `builtin_block`, `Overridable`); the scope-aware `classify` is in `daromadar-egress::ip`.
 - `TurnCredentials::lookup` accepts attempts in states `starting`, `running` and `paused` with an unrevoked,
@@ -2153,6 +2153,19 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
 - `CanaryTokens` (spec 16 decision 59, spec 05 decision 64) is a port in `daromadar_types::dispatch`:
   `daromadar-providers` needs a self-test bearer from `daromadar-mcp`, and neither may depend on the other. No new crate
   edge or dependency.
+- `sha1` is settled by `m3-tijori-core`, the first worktree that uses it (probe PZ-04-1, 2026-12-03, from the
+  lockfile and the crate's own manifest): 0.11.0, `MIT OR Apache-2.0`, rust-version 1.85, on the `digest` 0.11 line
+  that `sha2` 0.11 uses, so it adds no second RustCrypto line. §12 gives it its own row; `hyper-util`, `http` and
+  `tempfile` stay **Probe** until the milestone that first uses each. `ed25519-dalek`, the other half of PZ-04-1,
+  was settled with PZ-00-6.
+- age moves from 0.12 to 0.13 (2026-12-03, `m3-tijori-core`; the lead's choice, recorded by the lead). age 0.12.1
+  pulled RUSTSEC-2026-0387 (crypto-bigint 0.5.5, timing) and RUSTSEC-2026-0620 (curve25519-dalek 4.1.3), and kept a
+  second RustCrypto line (chacha20poly1305 0.10, hkdf/hmac/sha2 0.10-0.12, rand 0.8) alive. age 0.13.0 uses the
+  workspace's RustCrypto line, p256 0.14 and curve25519-dalek 5, which clears both; the five age-0.12 `[bans]` skips
+  are removed from `deny.toml` and §6. Its only advisory, RUSTSEC-2026-0374 (basic-toml, unmaintained, no patched
+  version, read at build time only by a proc-macro dependency), is ignored in `[advisories]` with a reason and a review
+  date (2027-06-01), as RUSTSEC-2024-0436 is; a timing or memory-safety advisory is never ignored. X25519 recipients
+  stay available through age's `legacy` feature (spec 04 decision 39). MSRV of age 0.13 is 1.87, below ours (1.94).
 
 ## Changes from the Gemini draft
 

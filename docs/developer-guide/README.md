@@ -21,7 +21,7 @@ For the contribution process (pull requests, review, gates, development environm
 | 3 | [Writing a provider adapter](#3-writing-a-provider-adapter) | `provider-adapter.md` | M2 (Claude), complete in M6 |
 | 4 | [Adding a tool](#4-adding-a-tool) | `adding-a-tool.md` | M2 |
 | 5 | [Writing policies](#5-writing-policies-cedar-and-policytoml) | `policies.md` | M2 (minimal), complete in M4 |
-| 6 | [Using the engines standalone](#6-using-the-engines-standalone) | one file per engine: [`zaamin.md`](zaamin.md) (**available**, M1); `tijori.md`, `silsila.md`, `nuqta.md` planned | M1 (zaamin, done), M3a/M3b (tijori, silsila, nuqta), M8 (Qdrant, Valkey, quantization) |
+| 6 | [Using the engines standalone](#6-using-the-engines-standalone) | one file per engine: [`zaamin.md`](zaamin.md) (**available**, M1); [`tijori.md`](tijori.md) (**available** for `tijori-core`, M3a); `silsila.md`, `nuqta.md` planned | M1 (zaamin, done), M3a/M3b (tijori, silsila, nuqta), M8 (Qdrant, Valkey, quantization) |
 | 7 | [Probes and fixtures](#7-probes-and-fixtures): [Running the live probes (step P)](running-live-probes.md) | [`running-live-probes.md`](running-live-probes.md) (**available**, groups C and M) | step P (after M0) |
 | 8 | [Release process](#8-release-process) | `release-process.md` | M0 (automatic releases), crates.io part in M8 |
 | 9 | [Docs conventions](#9-docs-conventions) | `docs-conventions.md` | now |
@@ -213,7 +213,9 @@ memory and model output can never change policy.
 
 ### 6. Using the engines standalone
 
-zaamin is **available** (milestone M1): read [zaamin.md](zaamin.md). The other engines are planned: M3a (the tijori, silsila and nuqta cores) and M3b (their storage adapters and `tijori-cli`; see
+zaamin is **available** (milestone M1): read [zaamin.md](zaamin.md). `tijori-core` is **available** (milestone M3a):
+read [tijori.md](tijori.md). The rest is planned: M3a (the silsila and nuqta cores) and M3b (the storage adapters and
+`tijori-cli`; see
 [spec 11 §2](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md#2-milestone-overview)); `nuqta-qdrant`, `zaamin-valkey`
 and f16/int8 quantization in M8).
 
@@ -350,12 +352,17 @@ benchmark targets, not guarantees.
 
 #### tijori (تجوری, "strongbox"): LLM-blind secret vault
 
+**`tijori-core` available (M3a); storage adapters and the CLI planned (M3b).** The full chapter is
+[tijori.md](tijori.md); the API reference is the [tijori-core](../../crates/tijori-core/README.md) README, whose
+example is a doctest. The sketch below is kept as a short preview.
+
 Programs that act for a language model give it opaque handles (`vault://<namespace>/<key>`). Plaintext exists only
 inside a closure that receives a typed delivery, after the target has been checked against the secret's pins
 ([spec 04 §5, §11, §12](../../specs/04-TIJORI-VAULT.md#11-typed-sinks-and-the-use-path)).
 
 ```rust
-// Planned API (spec 04). Crates: tijori-core; tijori-pg or tijori-redb for storage.
+// tijori-core API (M3a); a complete, runnable version is in crates/tijori-core/README.md. Storage: tijori-pg or
+// tijori-redb (M3b).
 let vault = Vault::open(cfg, deps).await?;   // VaultConfig, VaultDeps { store, checkpoints, clock, entropy, … }
 vault.unseal(UnsealInput::Passphrase { slot: None, passphrase },
              UnsealOptions { accept_rollback: false, accept_missing_checkpoint: false }).await?;

@@ -113,6 +113,14 @@ use Gate::{Fast95, Ratchet};
 use Kind::{Adapter, Binary, Core, CoreIsh, Lib, Pure, Root};
 use Milestone::{M0, M1, M2, M3, M4, M5, M8};
 
+/// Crates of a milestone that has not closed yet whose worktree passed its exit rows and set `active` (spec 11
+/// §3, §6.2). One per line, sorted, so parallel worktrees each add their own line; the tests check it against
+/// `CRATES`.
+#[cfg(test)]
+pub(crate) const ACTIVATED_BEFORE_CLOSE: &[&str] = &[
+    "tijori-core", // M3a, worktree m3-tijori-core
+];
+
 /// Every crate of spec 00 §2, in row order (the order of spec 00 §4's `members`).
 pub const CRATES: &[CrateEntry] = &[
     entry("zaamin-core", Core, Fast95, M1, true),
@@ -127,7 +135,7 @@ pub const CRATES: &[CrateEntry] = &[
     entry("silsila-core", Core, Fast95, M3, false),
     entry("silsila-pg", Adapter, Ratchet, M3, false),
     entry("silsila-redb", Adapter, Fast95, M3, false),
-    entry("tijori-core", Core, Fast95, M3, false),
+    entry("tijori-core", Core, Fast95, M3, true),
     entry("tijori-pg", Adapter, Ratchet, M3, false),
     entry("tijori-redb", Adapter, Fast95, M3, false),
     entry("tijori-cli", Binary, Ratchet, M3, false),
@@ -266,17 +274,11 @@ mod tests {
     }
 
     #[test]
-    fn closed_milestones_m0_and_m1_activate_their_crates_only() {
-        let active: Vec<&str> = CRATES.iter().filter(|e| e.active).map(|e| e.name).collect();
-        assert_eq!(
-            active,
-            ["zaamin-core", "zaamin-pg", "daromadar-types", "xtask"]
-        );
-        assert!(
-            CRATES
-                .iter()
-                .all(|e| e.active == matches!(e.milestone, Milestone::M0 | Milestone::M1))
-        );
+    fn closed_milestones_and_finished_worktrees_activate_their_crates_only() {
+        // Active exactly when the milestone closed (M0, M1) or the crate's worktree passed its exit rows.
+        assert!(CRATES.iter().all(|e| e.active
+            == (matches!(e.milestone, Milestone::M0 | Milestone::M1)
+                || super::ACTIVATED_BEFORE_CLOSE.contains(&e.name))));
     }
 
     #[test]
