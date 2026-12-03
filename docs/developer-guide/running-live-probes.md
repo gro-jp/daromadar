@@ -313,14 +313,22 @@ The request log holds `REDACTED` instead of the bearer. The scrubber writes the 
 
 For the rmcp self-test of PR-16-06 the directory is `crates/daromadar-mcp/testdata/probes/rmcp-<version>/`, with the
 self-test's `stdout.jsonl` and the server log. PC-5 has no capture of its own: its fixture holds the whole streams of
-other probes that carry `rate_limit_event`s.
+other probes that carry `rate_limit_event`s, one of them a turn that met the weekly limit
+(`claude_rate_limit_before_answer.jsonl`). Copy each stream into one directory with a `meta.toml` that says where it
+came from, and scrub that directory, as for the request logs above.
 
 Read every scrubbed file before you commit it. The check finds known shapes of personal data; it cannot know everything.
 Never edit a captured file by hand: if something is left in it, fix the scrub rule and scrub again, or leave the capture
-out. Two things the rules of `scrub_version` 1 leave in place, so step P left those captures out (spec 11 decision 60):
-- a limit notice (`You've hit your … limit · resets …`) names your time zone, in the `assistant` line and the `result`;
+out. Two examples from step P (spec 11 decision 60):
+- a limit notice (`You've hit your … limit · resets Dec 7 at 11am (<your zone>)`) names your time zone, in the
+  `assistant` line and the `result`. Its local reset time, with the UTC times of the capture, gives your UTC offset too.
+  Since `scrub_version` 2 the scrubber writes `resets LOCAL-TIME (TIME-ZONE)`, and `fixtures check` fails on a notice
+  that still has either. Look at the notice anyway: a new wording may need a new rule.
 - `claude auth status --json` when logged in holds your plan tier, subscription type and an organisation name built
-  from your e-mail address.
+  from your e-mail address. No rule removes these, so that capture stays out.
+
+After a rule change, `cargo xtask fixtures scrub` without arguments scrubs every committed fixture again and writes the
+new `scrub_version` into its `meta.toml`; `fixtures check` fails on a fixture with an older one.
 
 ## Step 6: write the result down
 
