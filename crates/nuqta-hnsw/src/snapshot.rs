@@ -55,7 +55,7 @@ pub(crate) fn encode(ix: &CollectionIndex) -> Vec<u8> {
     });
     header.u32(entry);
     header.u8(top);
-    header.u8(0);
+    header.u8(u8::from(nuqta_core::kernels::SIMD_WIDE)); // kernel_flags bit 0, informational (§15)
     let header = header.into_bytes();
 
     let mut w = Writer::new();

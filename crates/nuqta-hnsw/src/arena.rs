@@ -128,7 +128,10 @@ impl VectorArena {
             .unwrap_or_default()
     }
 
-    /// Whether `v` (stored f32 form) has a bit-identical stored representation to `slot`'s.
+    /// Whether `v` (stored f32 form) has a bit-identical stored representation to `slot`'s. For Int8 without
+    /// originals that includes `norm_sq` (the f32 vector's, used by Euclidean distances, §9.2): two vectors with the
+    /// same codes and scale but different norms are different, or a rebuild from the log would not reproduce the
+    /// live index.
     pub(crate) fn same_stored(&self, slot: u32, v: &[f32]) -> bool {
         if let Some(a) = &self.f32 {
             return self
@@ -147,7 +150,9 @@ impl VectorArena {
         match self.int8_of(slot) {
             Some(q) => {
                 let n = quantize_i8(v);
-                q.codes == n.codes && q.scale.to_bits() == n.scale.to_bits()
+                q.codes == n.codes
+                    && q.scale.to_bits() == n.scale.to_bits()
+                    && q.norm_sq.to_bits() == n.norm_sq.to_bits()
             }
             None => false,
         }
@@ -261,6 +266,22 @@ mod tests {
                 matches!(q, Quantization::Int8 { rescore: true, .. })
             );
         }
+    }
+
+    #[test]
+    fn int8_without_originals_compares_the_norm() {
+        // Same codes and scale (1/127; [127, 64]), different f32 norms.
+        let q = Quantization::Int8 {
+            rescore: false,
+            oversampling: 2.0,
+        };
+        let mut a = VectorArena::new(2, Metric::Euclidean, q);
+        a.push(&[1.0, 0.5]);
+        let other = quantize_i8(&[1.0, 0.501]);
+        let own = quantize_i8(&[1.0, 0.5]);
+        assert_eq!((other.codes, other.scale), (own.codes, own.scale));
+        assert!(a.same_stored(0, &[1.0, 0.5]));
+        assert!(!a.same_stored(0, &[1.0, 0.501]));
     }
 
     #[test]

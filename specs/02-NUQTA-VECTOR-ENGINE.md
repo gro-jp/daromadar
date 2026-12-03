@@ -229,6 +229,7 @@ backends reject the same inputs with the same variants.
 | batch size (upsert/delete/get) | 1..=4096 items (0 items is a no-op `Ok`) | `BatchTooLarge` |
 | vector length | == dimension | `DimensionMismatch` |
 | vector components | all finite | `NonFinite` |
+| vector components of a point in an `F16` collection with metric Dot or Euclidean | \|x_i\| ≤ 65,504 (`f16::MAX`; Cosine stores unit-norm components) | `NonFinite` (Decision 38) |
 | vector norm² (computed in f64) | ≤ 1e30 for all metrics; additionally > 0 for Cosine | `BadNorm` |
 | ids in one batch | unique | `DuplicateId` (index of the second occurrence) |
 | payload keys | ≤ 64 keys, `^[A-Za-z_][A-Za-z0-9_]{0,63}$` | `InvalidPayload{reason:"key"}` |
@@ -816,7 +817,8 @@ ep := entry; for lc in (1..=top_level).rev(): ep := greedy(q, ep, lc)        // 
 ef_eff := max(query.ef or default_ef_search, k_eff)
 layer 0: mode Navigate (§13) → search_layer(q, [ep], ef_eff, 0, allowed, budget)
          mode Acorn  (§13) → acorn_search(q, ep, ef_eff, allowed, budget)
-take top k_eff → rescore (Int8 rescore) → sort §6.4 → truncate k → threshold → attach payload/vector
+take top k_eff, plus every candidate whose distance equals the k_eff-th (Decision 39) → rescore (Int8 rescore)
+     → sort §6.4 → truncate k → threshold → attach payload/vector
 ```
 
 ## 13. Filter planner
@@ -1667,6 +1669,17 @@ only on the fetch path), asserted as a failure, never as a skip):
     with `python3 -I` on the pinned files); the Rust `StaticEmbedder` reproduces all 64 vectors at cosine
     ≥ 0.9999 in the integration tier. A later run of the package itself may replace the file. `CandleBert` has no
     golden vectors yet; its integration test checks shape, normalisation, the query prefix and a ranking sanity case.
+38. `F16` collections reject a stored component outside ±65,504 (§4) with `NonFinite { index, pos }`, because
+    `f16::from_f32` turns it into ±infinity, which breaks §6.1's finite scores (inf·0 is NaN) and makes every
+    snapshot of the index fail its checks. The other choice, saturating to ±65,504, was not taken: it would change
+    the stored vector silently. The rule is in `nuqta_core::validate`, so every backend, `ExactStore` included,
+    rejects the same points; query vectors are not affected (they stay f32). VS07 checks it.
+39. The graph path keeps the candidates tied with the k_eff-th before the final sort (§12.7). Heaps order by
+    (distance, slot) (§6.4), so cutting at exactly k_eff would cut a run of equal distances by slot, that is by
+    insertion order, while `HnswStore` declares `VectorStoreCaps::FULL` (`tie_cut_by_id`). With the ties kept, the
+    §6.4 sort cuts them by id. Ties beyond the beam (`ef`) stay out, as any approximate search may miss them. The
+    contract also runs once with the small-allowed and ratio rules of §13 step 2 turned off, so the graph path, not
+    only the exact scan, answers it (`nuqta-hnsw`'s `hnsw_index_graph_planner` run).
 
 ## Changes from the Gemini draft
 

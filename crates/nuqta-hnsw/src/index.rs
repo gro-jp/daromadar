@@ -524,8 +524,8 @@ impl CollectionIndex {
         (out, trace)
     }
 
-    /// Graph search; `None` when the visited budget ran out. Results are (score, slot), best first, at most k_eff,
-    /// rescored with f32 originals for Int8 with rescoring.
+    /// Graph search; `None` when the visited budget ran out. Results are (score, slot), best first: k_eff of them
+    /// plus any tied with the k_eff-th, rescored with f32 originals for Int8 with rescoring.
     #[allow(clippy::too_many_arguments)]
     fn graph_search(
         &self,
@@ -590,12 +590,22 @@ impl CollectionIndex {
         };
         trace.graph_evals = budget.used;
         self.give_visited(visited);
-        let w = res.ok()?;
+        let mut w = res.ok()?;
         let metric = self.spec.metric;
         let rescore = self.vectors.rescores();
+        // Top k_eff by (distance, slot), plus every candidate tied with the k_eff-th, so the final §6.4 sort cuts
+        // ties at the boundary by id, not by slot (§12.7).
+        if let Some(last) = w.get(keff.saturating_sub(1)).map(|c| c.d.to_bits())
+            && keff > 0
+        {
+            let tied = w[keff..]
+                .iter()
+                .take_while(|c| c.d.to_bits() == last)
+                .count();
+            w.truncate(keff + tied);
+        }
         Some(
             w.into_iter()
-                .take(keff)
                 .map(|c| {
                     let d = if rescore {
                         self.vectors.fine(probe, c.s)

@@ -757,6 +757,11 @@ fn corrupt_snapshots_are_rejected_with_reasons() {
     // A neighbour slot out of range: the first layer-0 list starts right after the slots and the f32 vectors.
     let n = ix.slots.len();
     let header_len = usize::try_from(u32::from_le_bytes(good[10..14].try_into().unwrap())).unwrap();
+    // The header ends with kernel_flags: bit 0 = this build's simd-wide (§15).
+    assert_eq!(
+        good[14 + header_len - 1],
+        u8::from(nuqta_core::kernels::SIMD_WIDE)
+    );
     let graph_at = 14 + header_len + n * 26 + n * 3 * 4;
     let len0 = u16::from_le_bytes([good[graph_at], good[graph_at + 1]]);
     assert!(len0 > 0);
@@ -770,13 +775,44 @@ fn corrupt_snapshots_are_rejected_with_reasons() {
 }
 
 #[test]
-fn recall_smoke_300_by_32() {
-    // Spec 02 §22 fast-tier smoke: N = 300, d = 32, Cosine F32, F0 and F1, recall@10 ≥ 0.90 against exact.
-    let data = nuqta_core::testkit::clustered(0x5EED_0001, 300, 32, 16, 0.15, false);
+fn graph_path_cuts_boundary_ties_by_id() {
+    // Six identical vectors at the query, inserted in descending id order (so slot order is the reverse of id
+    // order), among 20 distant points. k = 3 on the graph path must return the three smallest ids (§6.4).
     let mut ix = CollectionIndex::new(
-        spec(32, Metric::Cosine, hnsw(16, 100), Quantization::F32),
+        spec(2, Metric::Euclidean, hnsw(4, 16), Quantization::F32),
         1,
     );
+    let mut pts: Vec<Point> = (0..20u128)
+        .map(|i| {
+            let x = 10.0 + f32::from(u16::try_from(i).unwrap());
+            pt(100 + i, vec![x, -x], 1)
+        })
+        .collect();
+    pts.extend((0..6u128).rev().map(|i| pt(i, vec![0.5, 0.5], 1)));
+    apply_all(&mut ix, pts);
+    let forced = HnswStoreConfig {
+        planner: PlannerConfig {
+            mode: PlannerMode::ForceGraph,
+            ..PlannerConfig::default()
+        },
+        ..HnswStoreConfig::default()
+    };
+    let (got, trace) = query(&ix, vec![0.5, 0.5], 3, None, &forced);
+    assert!(matches!(trace.path, PlanPath::Graph(_)));
+    assert_eq!(ids(&got), vec![0, 1, 2]);
+}
+
+#[tokio::test]
+async fn recall_smoke_300_by_32() {
+    // Spec 02 §22 fast-tier smoke: N = 300, d = 32, Cosine F32, F0 and F1, recall@10 ≥ 0.90; the truth comes from
+    // `ExactStore` (spec 11 §3.5, §22 step 7), with §22's tie tolerance on its exact f32 scores.
+    use std::collections::BTreeMap;
+
+    use nuqta_core::{ExactStore, VectorStore};
+
+    let data = nuqta_core::testkit::clustered(0x5EED_0001, 300, 32, 16, 0.15, false);
+    let sp = spec(32, Metric::Cosine, hnsw(16, 100), Quantization::F32);
+    let mut ix = CollectionIndex::new(sp.clone(), 1);
     let pts: Vec<Point> = data
         .iter()
         .enumerate()
@@ -794,6 +830,9 @@ fn recall_smoke_300_by_32() {
             }
         })
         .collect();
+    let oracle = ExactStore::new();
+    oracle.ensure_collection(sp.clone()).await.unwrap();
+    oracle.upsert(&sp.name, pts.clone()).await.unwrap();
     apply_all(&mut ix, pts);
     let queries = nuqta_core::testkit::clustered(0x5EED_0002, 20, 32, 16, 0.15, false);
     let forced = HnswStoreConfig {
@@ -807,14 +846,33 @@ fn recall_smoke_300_by_32() {
         let mut hits = 0usize;
         let mut total = 0usize;
         for (_, v, _) in &queries {
-            let truth = exact(&ix, v.clone(), 10, filter.clone());
+            // Every allowed point with its exact score (k = 1000 ≥ 300), best first.
+            let all = oracle
+                .query(
+                    &sp.name,
+                    Query {
+                        filter: filter.clone(),
+                        ..Query::new(v.clone(), 1000)
+                    },
+                )
+                .await
+                .unwrap();
+            let exact_score: BTreeMap<PointId, f32> = all.iter().map(|p| (p.id, p.score)).collect();
+            let truth = &all[..all.len().min(10)];
             let tenth = truth.last().map_or(f32::NEG_INFINITY, |p| p.score);
-            let (got, _) = query(&ix, v.clone(), 10, filter.clone(), &forced);
+            let (got, trace) = query(&ix, v.clone(), 10, filter.clone(), &forced);
+            assert!(
+                matches!(trace.path, PlanPath::Graph(_)) && trace.fallback.is_none(),
+                "ForceGraph measures the graph"
+            );
             hits += got
                 .iter()
-                .filter(|p| truth.iter().any(|t| t.id == p.id) || p.score >= tenth - 1e-6)
+                .filter(|p| {
+                    truth.iter().any(|t| t.id == p.id)
+                        || exact_score.get(&p.id).is_some_and(|s| *s >= tenth - 1e-6)
+                })
                 .count();
-            total += truth.len().min(10);
+            total += truth.len();
         }
         #[allow(clippy::cast_precision_loss)]
         let recall = hits as f64 / total as f64;

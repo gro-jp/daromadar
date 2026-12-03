@@ -438,8 +438,9 @@ async fn refresh_applies_foreign_writes() {
 }
 
 #[tokio::test]
-async fn foreign_write_between_freshness_check_and_append_is_caught_up() {
-    // Two handles write alternately; each write's receipt lsn reveals the other's ops.
+async fn alternating_writers_catch_up_at_the_freshness_check() {
+    // Two handles write alternately; each write's freshness check (head > applied) applies the other's ops. The
+    // receipt path (a foreign write between the check and the append) is in `hooks`.
     let log = MemPointLog::new();
     let a = open(log.clone()).await;
     let b = open(log.clone()).await;
@@ -646,3 +647,5 @@ async fn query_with_trace_reports_the_route() {
     ));
     let _ = Quantization::F32;
 }
+
+mod hooks;

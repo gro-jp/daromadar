@@ -33,22 +33,40 @@ mod contract_runs {
     use nuqta_core::contract::VectorStoreCaps;
 
     use crate::contract::hnsw_store::FixedClock;
-    use crate::{HnswStore, HnswStoreConfig};
+    use crate::{HnswStore, HnswStoreConfig, PlannerConfig};
 
-    async fn open_mem() -> HnswStore<MemPointLog> {
-        match HnswStore::open(
-            MemPointLog::new(),
-            Arc::new(FixedClock(0)),
-            HnswStoreConfig::default(),
-        )
-        .await
-        {
+    async fn open_with(config: HnswStoreConfig) -> HnswStore<MemPointLog> {
+        match HnswStore::open(MemPointLog::new(), Arc::new(FixedClock(0)), config).await {
             Ok((s, _)) => s,
             Err(e) => panic!("open: {e:?}"),
         }
     }
 
+    async fn open_mem() -> HnswStore<MemPointLog> {
+        open_with(HnswStoreConfig::default()).await
+    }
+
+    /// The contract fixtures hold at most a few hundred points, so with the default planner every query of an Hnsw
+    /// collection takes §13 step 2's small-allowed exact scan. This configuration turns that rule and the ratio
+    /// rule off (mode `Auto` keeps its fallbacks), so the graph search itself answers the contract.
+    async fn open_graph_planner() -> HnswStore<MemPointLog> {
+        open_with(HnswStoreConfig {
+            planner: PlannerConfig {
+                exact_max_allowed: 0,
+                exact_max_ratio: 0.0,
+                ..PlannerConfig::default()
+            },
+            ..HnswStoreConfig::default()
+        })
+        .await
+    }
+
     nuqta_core::assert_vector_store_contract!(hnsw_index, open_mem(), VectorStoreCaps::FULL);
+    nuqta_core::assert_vector_store_contract!(
+        hnsw_index_graph_planner,
+        open_graph_planner(),
+        VectorStoreCaps::FULL
+    );
     nuqta_core::assert_vector_store_contract!(
         exact_index,
         open_mem(),
