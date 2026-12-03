@@ -3866,7 +3866,7 @@ probe = "CI-3"
 [[marker]]
 spec = "12"
 contains = "PR-16-01..03, spec 16); otherwise"
-probe = "PR-16-01"
+probe = "PR-16-02"
 
 [[marker]]
 spec = "12"
@@ -3930,7 +3930,7 @@ probe = "P-AG-17"
 [[marker]]
 spec = "14"
 contains = "PR-16-01..03, spec 16 §3.1;"
-probe = "PR-16-01"
+probe = "PR-16-02"
 
 [[marker]]
 spec = "14"
@@ -4074,4 +4074,4 @@ probe = "P-AG-07"
 [[marker]]
 spec = "16"
 contains = "PR-16-01..03); otherwise"
-probe = "PR-16-01"
+probe = "PR-16-02"
