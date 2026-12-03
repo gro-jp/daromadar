@@ -303,8 +303,8 @@ A change that weakens an invariant needs an edit to this spec first.
   `apiKeySource` matches the configured auth (brief §7) [research: claude Q1a, Q1d, Q6a]. A tool-less Claude turn
   needs `tools == []` and `mcp_servers == []`, and any `tool_use` in it is a violation (spec 05 §5.5; Claude never
   gets `--json-schema`, which would add a `StructuredOutput` tool).
-  Claude prints `system/init` only after it got the first user message (14 of 14 sessions, step P, 2026-11-30; F1 to F7
-  are listed in spec 11 decision 55), so
+  Claude prints `system/init` only after it got the first user message (in all 25 sessions of step P that got one,
+  2026-11-30 and 2026-12-01; F1 to F7 are listed in spec 11 decision 55), so
   the prompt is written first. Until `system/init` passed the gate, no `tools/call` is executed and no model output
   is accepted: a `tools/call` waits, bounded by `mcp.init_gate_wait`, before it is parsed, bound or written to the
   ledger (`server/discover` and `tools/list` are served), and an `assistant` line or a success `result` before init is a
@@ -452,8 +452,9 @@ A change that weakens an invariant needs an edit to this spec first.
   JSON-RPC −32602 with no ledger row (spec 16 §7.4). Codex and agy have none until a probe shows one (**Probe:**
   PR-16-01..03, spec 16 §3.1; sheet B14; PX-10, PA-10). Without an id, a repeated MCP request is a new intent with its
   own ledger row and its own policy evaluation; at-most-once execution of an `Effect` rests on the `executing` marker,
-  not on dedupe. A stop admits nothing after it: Claude repeated a running call within 50 ms of our SIGTERM (step P,
-  2026-11-30), so the attempt's `AttemptGate` (spec 00 §15.2) is closed in memory, synchronously, before the first
+  not on dedupe. A stop admits nothing after it: Claude repeated a running call within 100 ms of our SIGTERM (step P,
+  2026-11-30: at most 78 ms), so the attempt's `AttemptGate` (spec 00 §15.2) is closed in memory, synchronously,
+  before the first
   signal of any stop, and no database write stands in front of the signal. From then on a call of that attempt gets 401
   or `ERROR unavailable`, whatever its id. The gate's last check, right before `ToolRegistry::execute`, is the
   linearization point: a call that passed it counts as started before the stop. An in-turn call whose row is already
@@ -1439,7 +1440,8 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
     their F-tier red-team tests in a lib target (`xtask/src/`, `crates/tijori-cli/src/`), and compile_fail rows are
     doctests in `#[cfg(doctest)] pub mod redteam`, so the `--lib` and per-package doctest gates run them (§Tests).
 53. Owner decision (2026-12-01), init gate after the prompt. Step P (2026-11-30, F1) found that Claude prints
-    `system/init` only after it got the first user message (14 of 14 sessions); INV-06 had demanded an abort before
+    `system/init` only after it got the first user message (13 of 13 sessions with a prompt; corrected by decision
+    62); INV-06 had demanded an abort before
     that message. Question: may INV-06 be reworded for Claude? Owner's choice: "Reword, gate the calls
     (Recommended)". INV-06 now forbids executing a `tools/call` and accepting model output until `system/init` passed
     the gate. Accepted risk (R-01): if a Claude update brought back a built-in tool, the vendor would already have the
@@ -1502,6 +1504,15 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
 61. The id of an API call is compared only within its model request (INV-09, spec 05 §8.1). Our own loop reads each
     response once, so there is no redelivery across requests that the wider scope would catch; it would only answer a
     new call from an old row. SEC-EFF-03 (a) is widened.
+62. Results of step P groups C and M (spec 11 decision 60) that touch this spec. No invariant is weakened and no
+    SEC row changes. The F1 count is corrected (13 of 13 sessions with a prompt on 2026-11-30, 25 of 25 with those of
+    2026-12-01; "14 of 14" was a miscount) and so is the F3 time (at most 78 ms, so INV-09 says within 100 ms; the rule,
+    close the gate before the signal, is unchanged). Decision 53's reason that a failed resume and a logged-out profile
+    were not measured is out of date: P-CL-19 measured both on 2026-12-01 (spec 05 §5.5 rule 5, §5.6); an error result
+    before init stays no violation. A logged-out init whose `agents` lack a name of the baseline stays a violation,
+    because INV-06's list of missing evidence is not widened (spec 05 decision 72, the agent's safe default told to the
+    owner on 2026-12-02). A Claude principal gets no `structuredContent` on the wire (spec 16 §6.1); the untrusted
+    markers are in the text view, so INV-12 holds as before.
 
 ## Changes from the Gemini draft
 

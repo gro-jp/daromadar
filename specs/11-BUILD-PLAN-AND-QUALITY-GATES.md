@@ -245,7 +245,7 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 |---|---|---|---|---|---|
 | PC-1 | Claude `system/init` under the full recipe: `tools` ⊆ {`mcp__daromadar__*`, `EndConversation`}, `mcp_servers` = [`daromadar` connected], no `mcp_server_errors`, skills/plugins/agents/slash_commands, `apiKeySource` [research: claude Q1a, Q1d, Q2a] | recipe + canaries; read init, then one `probe_echo` call | daromadar-providers | 1 | spec 05 init gate |
 | PC-2 | Is an `initialize` control request required as the first stdin line with `--input-format stream-json` (`initialize_not_first`) [research: claude Q3a] | run without it; if startup fails, rerun with it | daromadar-providers | 1–2 | spec 05 stdin protocol |
-| PC-3 | `--safe-mode` drops `--mcp-config` servers / `--settings` hooks (flag not used; recorded) [research: claude Q1c] | one short turn whose prompt works with and without the server (init follows the prompt, decision 55); read init | daromadar-providers | 1 | spec 05 |
+| PC-3 | `--safe-mode` drops `--mcp-config` servers (flag not used; recorded) [research: claude Q1c]; narrowed by the owner (decision 60): whether it drops `--settings` hooks is not measured | one short turn whose prompt works with and without the server (init follows the prompt, decision 55); read init | daromadar-providers | 1 | spec 05 |
 | PC-4 | `--restricted` + env switches stop CLAUDE.md, user skills, plugins, auto memory [research: claude Q1d, open questions] | canaries | daromadar-providers | 1 | spec 05, SEC-LOCK-12 |
 | PC-5 | `rate_limit_event` wire field names incl. window type [research: claude Q2c] | record any event seen in PC-*; if none, fixture is synthetic from the documented type | daromadar-providers | 0 | spec 05 quota parser |
 | PC-6 | `result.modelUsage` shape; per-message `output_tokens` placeholder [research: claude Q2b] | two-tool turn | daromadar-providers | 1 | spec 05 usage, spec 08 |
@@ -255,7 +255,7 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 | PC-10 | SIGINT ends the turn with a `result`; SIGTERM exits 143 with none [research: claude Q3b] | start a `probe_sleep`, signal | daromadar-providers | 2 | spec 05 `Interrupted` |
 | PC-11 | `claude auth status` in the dedicated `CLAUDE_CONFIG_DIR` (authMethod) [research: claude Q7e] | no model turn | daromadar-providers | 0 | spec 05 preflight |
 | PC-12 | `--no-chrome` accepted by the pinned `claude` (not in research/claude.md; an unknown flag makes `claude -p` exit with an error) | one short turn (init follows the prompt, decision 55) | daromadar-providers | 1 | spec 05 §5.1 argv (flag omitted until `confirmed`) |
-| PC-13 | `--effort <low\|medium\|high\|xhigh\|max>` accepted, and how the applied effort shows in `system/init` or `result` | one short turn | daromadar-providers | 1 | spec 05 §5.1 argv, routing `effort` (omitted until `confirmed`; turn records `effort_applied = false`) |
+| PC-13 | `--effort <low\|medium\|high\|xhigh\|max>` accepted, and how the applied effort shows in `system/init` or `result` | one short turn | daromadar-providers | 1 | spec 05 §5.1 argv, routing `effort` from M6 (never passed to Claude before M6; turn records `effort_applied = false`; owner decision of decision 60) |
 | PC-14 | `--json-schema <schema>` on a tool-less turn: accepted, `tools == []`, name of the structured-output field | one tool-less turn | daromadar-providers | 1 | spec 05 §13 tribunal transport (Claude never gets `--json-schema`: the verdict is requested in the prompt and parsed leniently; decision 55) |
 | PM-1 | protocol revision and headers Claude sends (`initialize.protocolVersion`, `MCP-Protocol-Version`, `Mcp-Session-Id`, Origin presence, DELETE at end; Codex: PX-10, agy: PA-10) [research: mcp Q1b] | server log from PC-1 | daromadar-mcp | 0 extra | spec 16 protocol eras |
 | PM-2 | what Claude does on a 401 and a 403 (OAuth discovery requests?; Codex: PX-10, agy: PA-10) [research: mcp open questions] | one short turn with a wrong token and one with a forced 403: Claude's report of the failed server is in `system/init`, which follows the prompt (decision 55); stdin stays open for 15 s after init | daromadar-mcp | 2 | spec 16 auth errors |
@@ -364,14 +364,16 @@ Probe questions added by the round-2 review (each belongs to the entry named; th
   SIGTERM during a slow call of such a destructive tool, (2) the probe server drops the connection during one, without
   an answer. Both use `probe_slow_effect` (Tooling above), which no other probe lists.
   Blocks: spec 16 §5.2, §6.8, §7.4 step 5. The specs assume in both cases that a repeat can come (spec 12 §6.2).
+  The run of 2026-12-01 showed none in either case (one run each); the assumption stays (decision 60).
 - P-CL-19 (own group C entry, decision 57; the questions were part of P-CL-10 for a short time, decision 55): what a
   failed `--resume` (missing session) and a logged-out profile print, and whether `system/init` comes before the error
   `result`. Two short turns, both with the normal recipe: `--resume <fresh random uuid>`; and a `CLAUDE_CONFIG_DIR` that
   is a new empty 0700 directory of the run below `<data>/run/`, removed afterwards. Before it starts the second one the
   runner refuses a directory that is not new and empty, and any environment variable that is not the recipe's, so no auth
   variable is passed. `HOME` stays the owner's, as in every turn; whether the CLI finds a login kept elsewhere under it
-  was not researched, and a turn that succeeds is reported as "did not ask its question". Not
-  measured yet; until then spec 05 §5.5 rule 5 covers both orders.
+  was not researched, and a turn that succeeds is reported as "did not ask its question". Measured
+  2026-12-01, one run each: a missing session gives the error result before init, a logged-out profile after it
+  (spec 05 §5.5 rule 5, §5.6; decision 60).
 - P-CL-20 (own group C entry, decision 59; until then the second question of P-CL-02): does an `initialize` control
   request, written as the first stdin line before any user message, make the CLI report its tools (`system/init`, or a
   `control_response` that lists them) before it gets the prompt? One short turn with the normal recipe: the request of
@@ -2346,23 +2348,35 @@ Integration tier:
 55. Findings of step P (2026-11-30, `claude` 2.1.332, `claude -p` with stream-json in and out, one HTTP MCP server,
     protocol 2026-07-28). This is the one list; the other specs cite the numbers. A finding without a count is one run:
     it shows that the case happens, not that it always does.
-    - F1: in 14 of 14 sessions the CLI printed nothing until the first user message was written to its stdin.
-      `system/init` came 50 to 120 ms later and before any assistant message. In the sessions with the MCP server the
+    - F1: in all 13 sessions with a prompt the CLI printed nothing until the first user message was written to its
+      stdin, and the 5 sessions without one printed nothing for 60 s. `system/init` came 54 to 124 ms later and before
+      any assistant message. (Corrected by decision 60: this list first said 14 of 14 and 50 to 120 ms. The 12 sessions
+      with a prompt of 2026-12-01 showed the same, 36 to 69 ms.) In the sessions with the MCP server the
       client did `server/discover` and `tools/list` before init. Where there was a `tools/call`, the first one came
       after init in stdout, by seconds; that is no proof of an order between the stdout pipe and the HTTP connection.
     - F2: every `tools/call` carried `params._meta["claudecode/toolUseId"]`, equal to the id of the `tool_use` block in
       the stream.
-    - F3: one run. SIGTERM during a running `tools/call` (read-only, `idempotentHint: true`, 60 s): 18 ms after the
-      signal a new `server/discover`, and 47 to 49 ms after it the same `tools/call` with the same `toolUseId` and a new
-      JSON-RPC id; exit 143 about 0.6 s after the signal, no result. It is the only repeat in 18 captures. Not measured:
-      a destructive, non-idempotent tool, and a lost connection.
+    - F3: one run. SIGTERM during a running `tools/call` (read-only, `idempotentHint: true`, 60 s): at most 47 ms after
+      the signal a new `server/discover`, and at most 78 ms after it the same `tools/call` with the same `toolUseId` and
+      a new JSON-RPC id (0, where the first call had 1: the ids started again on the new connection); exit 143 about
+      0.6 s after the signal, no result. The times are measured from just before the runner sent the signal, so they are
+      upper bounds (corrected by decision 60: this list first said 18 ms and 47 to 49 ms). It is the only repeat in 18
+      captures. Not measured then: a destructive, non-idempotent tool, and a lost connection. Measured on 2026-12-01
+      (PR-16-11, Sonnet 5.5, one run each): such a call was not repeated after SIGTERM, and not after the server
+      dropped its connection; in both the client wrote an error `tool_result` of its own. That is no proof that it
+      never happens.
     - F4: one run. SIGINT during the same call: no repeat, a `result` with `error_during_execution` and
       `terminal_reason: aborted_tools`, exit 0.
-    - F5: neither signal produced `notifications/cancelled` (the runs of F3 and F4).
+    - F5: neither signal produced `notifications/cancelled` (the runs of F3 and F4; on 2026-12-01 also not a SIGTERM
+      and a dropped connection during a destructive call, PR-16-12).
     - F6: one run. `--json-schema` on a turn without tools: `init.tools == ["StructuredOutput"]`, the model calls it as
       a `tool_use`, and `result.structured_output` holds the value.
-    - F7: seen once. A vendor safety classifier stopped a reply; the CLI emitted `system/model_refusal_fallback`, a
-      `system/informational` event and an injected user message, and a fallback model then answered, wrongly.
+    - F7: seen in 4 of the 10 sessions with Fable 5.1 and the daromadar tools that ended with a success result (PC-2,
+      PC-4, PC-9, PC-13). A vendor safety classifier stopped a reply; the CLI emitted a `system/informational` event, an
+      injected user message (`isSynthetic`, `refusal_retry`) and then `system/model_refusal_fallback`, and a fallback
+      model answered: `OK` in PC-2 and PC-13, `NONE` in PC-4, a wrong text in PC-9; `result.safety_stops` was 2. The
+      sessions of 2026-12-01 with Sonnet 5.5 showed none. (Corrected by decision 60: this list first said "seen once"
+      and named the marker first.)
 
     The design they lead to is in specs 00, 05, 07, 08, 10, 12, 13, 14 and 16. This spec takes over the following.
     - F1: `system/init` needs a prompt. PC-3 and PC-12 are one short turn each and PM-2 is two (§3.2). The owner's
