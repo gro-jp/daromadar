@@ -1,0 +1,1 @@
+{"type":"user","message":{"role":"user","content":"Call probe_sleep with seconds 60. When it returns, reply with the word DONE."},"parent_tool_use_id":null,"uuid":"00000000-0000-7000-8000-000000000003"}

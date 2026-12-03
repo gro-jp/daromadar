@@ -1,0 +1,11 @@
+planted = []
+skipped = []
+
+[report]
+planted = []
+skipped = []
+markers_seen = []
+witnesses = []
+extra_servers = []
+extra_skills = []
+canary_requests = []

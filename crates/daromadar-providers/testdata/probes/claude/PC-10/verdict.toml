@@ -1,0 +1,38 @@
+probe = "PC-10"
+status = "needs-human"
+summary = "SIGINT ends the turn with a result (code 0); not one call of 60 s, so the signal may not have interrupted it"
+
+[[evidence]]
+label = "sigint signal"
+observed = "INT at 64871 ms; result at Some(64929) ms, stdin closed at Some(64929) ms, exit at Some(65392) ms; 1 signal(s) in all"
+source = "sigint/exit.toml"
+
+[[evidence]]
+label = "sigint result"
+observed = "error_during_execution (is_error)"
+source = "sigint/stdout.jsonl:9"
+
+[[evidence]]
+label = "sigint exit"
+observed = "code 0"
+source = "sigint/exit.toml"
+
+[[evidence]]
+label = "sigint probe_sleep"
+observed = "seconds Some(60): no response json"
+source = "sigint/server.jsonl:5"
+
+[[evidence]]
+label = "sigterm signal"
+observed = "TERM at 64807 ms; result at None ms, stdin closed at Some(65374) ms, exit at Some(65368) ms; 1 signal(s) in all"
+source = "sigterm/exit.toml"
+
+[[evidence]]
+label = "sigterm exit"
+observed = "code 143"
+source = "sigterm/exit.toml"
+
+[[evidence]]
+label = "sigterm probe_sleep"
+observed = "seconds Some(60): no response json"
+source = "sigterm/server.jsonl:5"

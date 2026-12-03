@@ -1,0 +1,18 @@
+probe = "PC-14"
+status = "fail"
+summary = "tool-less --json-schema turn lists 1 tool(s)"
+
+[[evidence]]
+label = "init.tools"
+observed = '["StructuredOutput"]'
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "tool_use names"
+observed = "StructuredOutput"
+source = "main/stdout.jsonl"
+
+[[evidence]]
+label = "result"
+observed = "success"
+source = "main/stdout.jsonl:8"

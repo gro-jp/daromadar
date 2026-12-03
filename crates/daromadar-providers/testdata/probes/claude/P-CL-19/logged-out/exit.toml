@@ -1,0 +1,27 @@
+order = 1
+variant = "logged-out"
+recipe = "claude_full_lockdown"
+cli_version = "2.1.332 (Claude Code)"
+turn_dir = "/HOME/Library/Application Support/daromadar/run/probe-P-CL-19-20261201T140356Z/2-1-00000000-0000-7000-8000-000000000001"
+timed_out = false
+notes = ["CLAUDE_CONFIG_DIR is a new empty directory of this run", "no system/init within 60 s", "prompt written without system/init (P-CL-01)"]
+spawned_at_ms = 1767225601012
+signals = []
+
+[exit]
+code = 1
+
+[timings]
+first_stdout_ms = 60646
+init_ms = 60707
+init_before_prompt = false
+prompt_written_ms = 60638
+result_ms = 60900
+result_before_stdin_close = true
+stdin_closed_ms = 60900
+exited_ms = 61275
+exit_before_stdin_close = false
+
+[source]
+data_dir = "/HOME/Library/Application Support/daromadar"
+cli_sha256 = "3ceb285194091d45b150561ac5d58ab5a58cddcdc6d086f883039a652c037cfa"

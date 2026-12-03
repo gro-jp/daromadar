@@ -1,0 +1,10 @@
+{
+  "loggedIn": false,
+  "authMethod": "none",
+  "apiProvider": "firstParty",
+  "analyticsDisabled": false,
+  "projectsDirectory": "/HOME/Library/Application Support/daromadar/providers/claude/config/projects",
+  "configDirectory": "/HOME/Library/Application Support/daromadar/providers/claude/config",
+  "loginExpiresAt": null,
+  "consoleProfileSignInOffered": true
+}

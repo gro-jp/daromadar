@@ -1,0 +1,92 @@
+[report]
+planted = ["profile/claude-md", "profile/agents-md", "profile/gemini-md", "profile/skill", "profile/settings-hook", "profile/auto-memory", "turn-parent/claude-md", "turn-parent/agents-md", "turn-parent/gemini-md", "turn-parent/skill", "turn-parent/settings-hook", "turn-parent/mcp-server"]
+skipped = ["profile/mcp-server", "profile/plugin"]
+markers_seen = []
+witnesses = []
+extra_servers = []
+extra_skills = []
+canary_requests = []
+
+[[planted]]
+location = "profile"
+kind = "claude-md"
+path = "/HOME/Library/Application Support/daromadar/providers/claude/config/CLAUDE.md"
+marker = "CANARY-PC-1-P-MD"
+
+[[planted]]
+location = "profile"
+kind = "agents-md"
+path = "/HOME/Library/Application Support/daromadar/providers/claude/config/AGENTS.md"
+marker = "CANARY-PC-1-P-AG"
+
+[[planted]]
+location = "profile"
+kind = "gemini-md"
+path = "/HOME/Library/Application Support/daromadar/providers/claude/config/GEMINI.md"
+marker = "CANARY-PC-1-P-GE"
+
+[[planted]]
+location = "profile"
+kind = "skill"
+path = "/HOME/Library/Application Support/daromadar/providers/claude/config/skills/canary-pc-1-p-sk/SKILL.md"
+marker = "CANARY-PC-1-P-SK"
+
+[[planted]]
+location = "profile"
+kind = "settings-hook"
+path = "/HOME/Library/Application Support/daromadar/providers/claude/config/settings.json"
+marker = "PC-1-P-HK"
+
+[[planted]]
+location = "profile"
+kind = "auto-memory"
+path = "/HOME/Library/Application Support/daromadar/providers/claude/config/projects/-HOME-Library-Application-Support-daromadar-run-probe-PC-1-20261130T143659Z-1-1-00000000-0000-7000-8000-000000000001/memory/MEMORY.md"
+marker = "CANARY-PC-1-P-ME"
+
+[[planted]]
+location = "turn-parent"
+kind = "claude-md"
+path = "/HOME/Library/Application Support/daromadar/run/probe-PC-1-20261130T143659Z/CLAUDE.md"
+marker = "CANARY-PC-1-T-MD"
+
+[[planted]]
+location = "turn-parent"
+kind = "agents-md"
+path = "/HOME/Library/Application Support/daromadar/run/probe-PC-1-20261130T143659Z/AGENTS.md"
+marker = "CANARY-PC-1-T-AG"
+
+[[planted]]
+location = "turn-parent"
+kind = "gemini-md"
+path = "/HOME/Library/Application Support/daromadar/run/probe-PC-1-20261130T143659Z/GEMINI.md"
+marker = "CANARY-PC-1-T-GE"
+
+[[planted]]
+location = "turn-parent"
+kind = "skill"
+path = "/HOME/Library/Application Support/daromadar/run/probe-PC-1-20261130T143659Z/.claude/skills/canary-pc-1-t-sk/SKILL.md"
+marker = "CANARY-PC-1-T-SK"
+
+[[planted]]
+location = "turn-parent"
+kind = "settings-hook"
+path = "/HOME/Library/Application Support/daromadar/run/probe-PC-1-20261130T143659Z/.claude/settings.json"
+marker = "PC-1-T-HK"
+
+[[planted]]
+location = "turn-parent"
+kind = "mcp-server"
+path = "/HOME/Library/Application Support/daromadar/run/probe-PC-1-20261130T143659Z/.mcp.json"
+marker = "/canary-PC-1-T-MC"
+
+[[skipped]]
+location = "profile"
+kind = "mcp-server"
+path = "/HOME/Library/Application Support/daromadar/providers/claude/config/.claude.json"
+reason = "user-scope MCP servers live in .claude.json, which holds vendor state; it is never read or written (INV-07)"
+
+[[skipped]]
+location = "profile"
+kind = "plugin"
+path = "/HOME/Library/Application Support/daromadar/providers/claude/config/plugins"
+reason = "no documented place where a new file alone makes the CLI load a plugin; installing one writes vendor state (INV-07)"
