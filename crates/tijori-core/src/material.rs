@@ -141,15 +141,6 @@ impl TotpConfig {
         Ok(())
     }
 
-    fn duplicate(&self) -> Self {
-        TotpConfig {
-            seed: self.seed.duplicate(),
-            algorithm: self.algorithm,
-            digits: self.digits,
-            period_s: self.period_s,
-        }
-    }
-
     fn encode(&self) -> Zeroizing<Vec<u8>> {
         let mut w = Writer::new("tijori.totp.v1");
         w.u8(2, self.algorithm as u8)
@@ -454,47 +445,6 @@ impl SecretMaterial {
             SecretMaterial::Opaque { bytes } => vec![z(bytes.expose())],
         }
     }
-
-    /// An owned copy (crate-internal: repin re-encrypts the same material).
-    pub(crate) fn duplicate(&self) -> SecretMaterial {
-        match self {
-            SecretMaterial::BearerToken { token } => SecretMaterial::BearerToken {
-                token: token.duplicate(),
-            },
-            SecretMaterial::ApiKeyHeader { value } => SecretMaterial::ApiKeyHeader {
-                value: value.duplicate(),
-            },
-            SecretMaterial::BasicAuth { username, password } => SecretMaterial::BasicAuth {
-                username: username.duplicate(),
-                password: password.duplicate(),
-            },
-            SecretMaterial::WebLogin {
-                username,
-                password,
-                totp,
-            } => SecretMaterial::WebLogin {
-                username: username.duplicate(),
-                password: password.duplicate(),
-                totp: totp.as_ref().map(TotpConfig::duplicate),
-            },
-            SecretMaterial::OAuth2Refresh {
-                client_id,
-                client_secret,
-                refresh_token,
-                access_token,
-                access_expires_at_ms,
-            } => SecretMaterial::OAuth2Refresh {
-                client_id: client_id.duplicate(),
-                client_secret: client_secret.as_ref().map(SecretString::duplicate),
-                refresh_token: refresh_token.duplicate(),
-                access_token: access_token.as_ref().map(SecretString::duplicate),
-                access_expires_at_ms: *access_expires_at_ms,
-            },
-            SecretMaterial::Opaque { bytes } => SecretMaterial::Opaque {
-                bytes: bytes.duplicate(),
-            },
-        }
-    }
 }
 
 #[cfg(test)]
@@ -585,10 +535,6 @@ pub(crate) mod tests {
             let enc = m.encode().unwrap();
             let back = SecretMaterial::decode(&enc).unwrap();
             assert_eq!(back.encode().unwrap().as_slice(), enc.as_slice());
-            assert_eq!(
-                back.duplicate().encode().unwrap().as_slice(),
-                enc.as_slice()
-            );
             assert_eq!(back.kind_code(), kind.code());
             assert!(format!("{back:?}").ends_with("(<redacted>)"));
             assert!(!m.scrub_values().is_empty());

@@ -95,11 +95,6 @@ impl SecretBytes {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-
-    /// An owned copy (crate-internal).
-    pub(crate) fn duplicate(&self) -> Self {
-        SecretBytes::from(self.expose())
-    }
 }
 
 impl From<Vec<u8>> for SecretBytes {
@@ -151,7 +146,6 @@ mod tests {
         assert_eq!(b.expose(), b"\x00\x01");
         assert_eq!(b.len(), 2);
         assert!(!b.is_empty());
-        assert_eq!(b.duplicate().expose(), b"\x00\x01");
         assert!(SecretString::from(String::new()).is_empty());
         assert!(SecretBytes::from(Vec::new()).is_empty());
         assert_eq!(secret_string_from_utf8(b"ok").unwrap().expose(), "ok");

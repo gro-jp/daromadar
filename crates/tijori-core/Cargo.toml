@@ -20,7 +20,7 @@ fs = []
 reveal = []
 # KdfPolicy::TestOnly, SeededEntropy, FixedClock, SeqIdGen, the MemVaultStore tamper hooks, RecordingObserver and
 # assert_vault_store_contract! for other crates' tests (spec 04 §1). Only dev edges may enable it (spec 00 R8).
-testkit = ["tokio/rt"]
+testkit = ["tokio/rt", "tokio/macros"]
 
 # Spec 00 §2 row 13 and spec 04 §1. No sqlx, redb, keyring, tokio net/process/fs (spec 00 R2, R3).
 [dependencies]

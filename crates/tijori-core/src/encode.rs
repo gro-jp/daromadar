@@ -231,9 +231,9 @@ mod tests {
         ] {
             for pre in 0..=5usize {
                 for suf in 0..=3usize {
-                    let mut whole: Vec<u8> = (0..pre).map(|i| 0x41 + i as u8).collect();
+                    let mut whole: Vec<u8> = b"ABCDE"[..pre].to_vec();
                     whole.extend_from_slice(v);
-                    whole.extend((0..suf).map(|i| 0x7a - i as u8));
+                    whole.extend_from_slice(&b"zyx"[..suf]);
                     for alpha in [B64::Std, B64::Url] {
                         let enc = base64(&whole, alpha, true);
                         let pat = base64_aligned(v, pre % 3, alpha);

@@ -1,5 +1,5 @@
 //! tijori canon v1 (spec 04 §7.1): `"TJRI" 0x01` then `tag:u8 len:u32-BE value` fields in strictly increasing tag
-//! order (a record may repeat one tag for a list). Tag 1 is the purpose label. Integers are fixed-width big-endian,
+//! order. Tag 1 is the purpose label. Integers are fixed-width big-endian,
 //! UUIDs their 16 raw bytes, strings UTF-8 without terminator.
 //!
 //! The decoder rejects a wrong magic or version, an unknown, missing or out-of-order tag, a length beyond the data
@@ -187,15 +187,6 @@ impl<'a> Reader<'a> {
         Ok(value)
     }
 
-    /// The next field if it carries `tag` (repeated list tags), else `None`.
-    pub(crate) fn repeated(&mut self, tag: u8) -> Result<Option<&'a [u8]>, CanonError> {
-        if self.peek_tag() == Some(tag) {
-            self.field(tag).map(Some)
-        } else {
-            Ok(None)
-        }
-    }
-
     /// A fixed-width field.
     pub(crate) fn array<const N: usize>(&mut self, tag: u8) -> Result<[u8; N], CanonError> {
         let v = self.field(tag)?;
@@ -290,9 +281,7 @@ mod tests {
         assert_eq!(r.i64(5).unwrap(), -1);
         assert_eq!(r.uuid(6).unwrap(), uuid::Uuid::from_bytes([9; 16]));
         assert_eq!(r.str(7, 10).unwrap(), "hé");
-        assert_eq!(r.repeated(9).unwrap(), None);
-        assert!(r.repeated(8).unwrap().is_some());
-        assert_eq!(r.repeated(8).unwrap(), None);
+        assert_eq!(r.field(8).unwrap().len(), 15);
         r.finish().unwrap();
     }
 

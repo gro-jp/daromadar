@@ -22,9 +22,14 @@ mod pins;
 mod records;
 mod scrub;
 mod secret;
+mod sinks;
 mod slots;
 mod store;
+pub mod system;
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;
 mod totp;
+mod vault;
 
 pub use error::{
     AgeErrorKind, FieldRejectReason, IntegrityWhat, KeychainErrorKind, LimitWhat, PinError,
@@ -48,9 +53,18 @@ pub use scrub::{
     ScrubForm, ScrubHit, ScrubOutput, ScrubStream, Scrubber,
 };
 pub use secret::{SecretBytes, SecretString};
+pub use sinks::{
+    BasicAuthSink, BrowserFillSink, BrowserFillTarget, EnvDelivery, EnvTarget, EnvVarSink,
+    FieldRole, FillDelivery, HeaderDelivery, HttpHeaderSink, HttpTarget, OAuth2RefreshDelivery,
+    OAuth2RefreshSink, Sink, TotpDelivery, TotpSink,
+};
 pub use slots::{
     KeySlotRecord, KeychainBackend, MemKeychain, NewSlot, SlotDescriptor, SlotKind, UnsealInput,
     UnsealOptions,
 };
 pub use store::{CheckpointStore, CommitBatch, RewrapVersion, VaultStore};
 pub use totp::{TotpCode, base32_decode, parse_otpauth, totp_at};
+pub use vault::{
+    HandleDescriptor, InitReport, OAuth2Update, PinCheck, PutRequest, RefreshReport, RekeyOptions,
+    RekeyReport, UnsealReport, UseRequest, Vault, VaultConfig, VaultDeps, VaultState, VersionMeta,
+};

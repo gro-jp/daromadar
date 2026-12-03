@@ -170,11 +170,6 @@ fn check_batch(
             return Err(corrupt("rewrap precondition"));
         }
     }
-    for (s, h, n) in &b.destroy_versions {
-        if !v.versions.contains_key(&(*s, h.clone(), *n)) {
-            return Err(corrupt("destroy of a missing version"));
-        }
-    }
     Ok(())
 }
 
@@ -187,11 +182,11 @@ fn apply_batch(v: &mut VaultData, b: &CommitBatch) {
             .insert((r.scope, r.handle.clone(), r.version), r.clone());
     }
     for (s, h, n) in &b.destroy_versions {
-        if let Some(r) = v.versions.get_mut(&(*s, h.clone(), *n)) {
-            if r.sealed.is_some() {
-                r.sealed = None;
-                r.destroyed_at_ms = Some(b.vault.updated_at_ms);
-            }
+        if let Some(r) = v.versions.get_mut(&(*s, h.clone(), *n))
+            && r.sealed.is_some()
+        {
+            r.sealed = None;
+            r.destroyed_at_ms = Some(b.vault.updated_at_ms);
         }
     }
     for rw in &b.rewrap_versions {
@@ -391,10 +386,10 @@ impl CheckpointStore for MemCheckpointStore {
         let mut files = self.files();
         let new = checkpoint_counter(bytes);
         let old = files.get(&vault).and_then(|b| checkpoint_counter(b));
-        if let (Some(o), Some(n)) = (old, new) {
-            if o > n {
-                return Ok(());
-            }
+        if let (Some(o), Some(n)) = (old, new)
+            && o > n
+        {
+            return Ok(());
         }
         files.insert(vault, bytes.to_vec());
         Ok(())

@@ -179,10 +179,13 @@ pub trait KeychainBackend: Send + Sync {
     async fn delete(&self, service: &str, account: &str) -> Result<(), KeychainErrorKind>;
 }
 
+/// Keychain items by (service, account).
+type Items = BTreeMap<(String, String), Zeroizing<Vec<u8>>>;
+
 /// In-memory keychain (tests, single-process tools). An optional forced error simulates a locked keychain.
 #[derive(Default)]
 pub struct MemKeychain {
-    items: Mutex<BTreeMap<(String, String), Zeroizing<Vec<u8>>>>,
+    items: Mutex<Items>,
     fail: Mutex<Option<KeychainErrorKind>>,
 }
 
