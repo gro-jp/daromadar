@@ -2450,7 +2450,8 @@ Calls and modes:
 - `claude_result_has_no_structured_content` (both eras, an `ok`, a PENDING_APPROVAL and an ERROR result, and a canary
   call), `codex_and_agy_result_has_both_views`, `result_view_follows_binding_not_client_info`
 - `unknown_tool_32602_no_dispatch`, `invalid_arguments_is_tool_error_not_protocol_error`,
-  `fast_tool_answers_json`, `slow_tool_answers_sse`, `sse_keepalive_comments_sent` (tokio paused time),
+  `fast_tool_answers_json`, `slow_tool_answers_sse` (a modern call with a progressToken, and a legacy call),
+  `sse_keepalive_comments_sent` (tokio paused time),
   `progress_sent_only_with_token`, `progress_interval_respected`,
   `modern_slow_call_without_token_answers_json`, `legacy_slow_call_without_token_streams`,
   `reused_request_id_on_new_connection_is_dispatched` (two live requests share `(token, id)`; both reach the
@@ -2901,7 +2902,8 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
     handler on a client disconnect in both eras, so `RmcpServer` never maps that token to a `CancelSignal`, the
     dispatch runs in a task of its own, and our guard covers the pending service future as well as the body (§8.1).
     A modern slow call without a progressToken answers in JSON (§3.5): rmcp streams only after a first message, and an
-    invented notification was not chosen. −32021, the base64 `Mcp-Name` and an unknown modern method were not sent;
+    invented notification was not chosen. A legacy slow call without one goes to a second rmcp service with
+    `json_response = false`, which the run showed to stream at once. −32021, the base64 `Mcp-Name` and an unknown modern method were not sent;
     the conformance suite covers them.
 62. Agent's choice (the lead, 2026-12-03), after PR-16-07 `changed` (claude 2.1.332, 2026-11-30, 7 of 7 successful
     calls in era 2026-07-28): Claude showed its model only the `structuredContent`, so a principal whose provider is
