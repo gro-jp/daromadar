@@ -110,9 +110,9 @@ fn keychain_account(vault: &VaultId, slot: &SlotId) -> String {
 }
 
 /// Why one slot did not open.
-struct SlotFail {
-    reason: UnsealFailReason,
-    err: TijoriError,
+pub(super) struct SlotFail {
+    pub(super) reason: UnsealFailReason,
+    pub(super) err: TijoriError,
 }
 
 impl Vault {
@@ -322,7 +322,7 @@ impl Vault {
     }
 
     /// Opens one slot with the input; the MK on success.
-    async fn open_slot(
+    pub(super) async fn open_slot(
         &self,
         vault: &VaultId,
         slot: &KeySlotRecord,
@@ -392,7 +392,7 @@ impl Vault {
         .ok_or_else(bad)
     }
 
-    fn throttle(&self) -> Result<(), TijoriError> {
+    pub(super) fn throttle(&self) -> Result<(), TijoriError> {
         let inner = self.inner();
         let after = self.cfg.unseal_backoff_after;
         if inner.failures < after {
@@ -409,7 +409,7 @@ impl Vault {
         Ok(())
     }
 
-    fn record_failure(&self) {
+    pub(super) fn record_failure(&self) {
         let now = self.now();
         let mut inner = self.inner();
         inner.failures = inner.failures.saturating_add(1);
@@ -439,8 +439,11 @@ impl Vault {
                 State::Unsealed(_) => {
                     return Err(TijoriError::Unsupported("vault is already unsealed"));
                 }
+                // §5: only an accepting unseal through a passphrase or age slot leaves quarantine; anything
+                // else, the keychain slot included, keeps it.
                 State::Quarantined(r)
-                    if !(opts.accept_rollback || opts.accept_missing_checkpoint) =>
+                    if !(opts.accept_rollback || opts.accept_missing_checkpoint)
+                        || input.kind() == SlotKind::Keychain =>
                 {
                     return Err(TijoriError::Quarantined(*r));
                 }
@@ -536,10 +539,12 @@ impl Vault {
                         QuarantineReason::CheckpointMissing => opts.accept_missing_checkpoint,
                         _ => false,
                     };
-                if !acceptable {
+                // The checkpoint's counter is not authenticated when its signature failed; a value at the top of
+                // the range cannot be re-baselined above, so it stays quarantined.
+                let new_counter = db_counter.max(c).checked_add(1);
+                let Some(new_counter) = new_counter.filter(|_| acceptable) else {
                     return Err(self.quarantine(reason, db_counter, c));
-                }
-                let new_counter = db_counter.max(c) + 1;
+                };
                 let mut v = live.vault.clone();
                 v.counter = new_counter;
                 v.updated_at_ms = self.now();

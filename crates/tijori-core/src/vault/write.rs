@@ -696,8 +696,71 @@ impl Vault {
         .map(|_| ())
     }
 
-    async fn mk(&self) -> Result<zeroize::Zeroizing<[u8; 32]>, TijoriError> {
-        self.with_live(|l| zeroize::Zeroizing::new(*l.keys.mk))
+    /// Slot changes. The new slot is made under the writer lock from the live MK, so a rekey cannot replace the
+    /// MK between making the slot and committing it. After a lost CAS the refresh in `prepare_write` re-verifies
+    /// the vault row under this MK; a rekey by another process fails that check, so a retried commit still wraps
+    /// the live MK.
+    async fn mutate_slots(
+        &self,
+        op: CommitOp,
+        new: Option<NewSlot>,
+        remove: Option<SlotId>,
+    ) -> Result<Option<SlotId>, TijoriError> {
+        let _w = self.writer.lock().await;
+        self.prepare_write().await?;
+        if let Some(id) = remove
+            && op == CommitOp::ChangePassphrase
+            && !self.with_live(|l| {
+                l.slots
+                    .iter()
+                    .any(|s| s.slot_id == id && s.kind == SlotKind::Passphrase)
+            })?
+        {
+            return Err(TijoriError::NotFound);
+        }
+        let (vid, mk) =
+            self.with_live(|l| (l.vault.vault_id, zeroize::Zeroizing::new(*l.keys.mk)))?;
+        let rec = match new {
+            Some(n) => Some(self.make_slot(&vid, &mk, n).await?),
+            None => None,
+        };
+        drop(mk);
+        let mut attempts = 0;
+        let result = loop {
+            let planned = self
+                .plan(&Op::Slots {
+                    op,
+                    add: rec.as_ref(),
+                    remove,
+                })
+                .await;
+            let committed = match planned {
+                Ok(plan) => self.commit_plan(plan).await,
+                Err(e) => Err(CommitErr::Fail(e)),
+            };
+            match committed {
+                Ok(_) => break Ok(()),
+                Err(CommitErr::Retry) if attempts < 3 => {
+                    attempts += 1;
+                    if let Err(e) = self.prepare_write().await {
+                        break Err(e);
+                    }
+                }
+                Err(CommitErr::Retry) => {
+                    break Err(TijoriError::Store(StoreError::CounterMismatch {
+                        actual: 0,
+                    }));
+                }
+                Err(CommitErr::Fail(e)) => break Err(e),
+            }
+        };
+        if result.is_err()
+            && let Some(r) = &rec
+            && r.kind == SlotKind::Keychain
+        {
+            self.forget_keychain_item(&vid, &r.slot_id).await;
+        }
+        result.map(|()| rec.map(|r| r.slot_id))
     }
 
     /// Adds a key slot.
@@ -706,20 +769,9 @@ impl Vault {
     ///
     /// `Limits(Slots)` beyond 16 slots; slot creation errors; state errors; `Store(_)`.
     pub async fn add_slot(&self, slot: NewSlot) -> Result<SlotId, TijoriError> {
-        let mk = self.mk().await?;
-        let vid = self.vault_id().ok_or(TijoriError::Uninitialized)?;
-        let rec = self.make_slot(&vid, &mk, slot).await?;
-        let r = self
-            .mutate(Op::Slots {
-                op: CommitOp::SlotAdd,
-                add: Some(&rec),
-                remove: None,
-            })
-            .await;
-        if r.is_err() && rec.kind == SlotKind::Keychain {
-            self.forget_keychain_item(&vid, &rec.slot_id).await;
-        }
-        r.map(|_| rec.slot_id)
+        self.mutate_slots(CommitOp::SlotAdd, Some(slot), None)
+            .await?
+            .ok_or(TijoriError::NotFound)
     }
 
     /// Removes a key slot (refused for the last one).
@@ -734,12 +786,8 @@ impl Vault {
                 .iter()
                 .any(|s| s.slot_id == slot && s.kind == SlotKind::Keychain)
         })?;
-        self.mutate(Op::Slots {
-            op: CommitOp::SlotRemove,
-            add: None,
-            remove: Some(slot),
-        })
-        .await?;
+        self.mutate_slots(CommitOp::SlotRemove, None, Some(slot))
+            .await?;
         if was_keychain {
             self.forget_keychain_item(&vid, &slot).await;
         }
@@ -758,33 +806,16 @@ impl Vault {
         passphrase: SecretString,
         params: Option<crate::kdf::Argon2Params>,
     ) -> Result<SlotId, TijoriError> {
-        let ok = self.with_live(|l| {
-            l.slots
-                .iter()
-                .any(|s| s.slot_id == slot && s.kind == SlotKind::Passphrase)
-        })?;
-        if !ok {
-            return Err(TijoriError::NotFound);
-        }
-        let mk = self.mk().await?;
-        let vid = self.vault_id().ok_or(TijoriError::Uninitialized)?;
-        let rec = self
-            .make_slot(
-                &vid,
-                &mk,
-                NewSlot::Passphrase {
-                    label,
-                    passphrase,
-                    params,
-                },
-            )
-            .await?;
-        self.mutate(Op::Slots {
-            op: CommitOp::ChangePassphrase,
-            add: Some(&rec),
-            remove: Some(slot),
-        })
-        .await?;
-        Ok(rec.slot_id)
+        self.mutate_slots(
+            CommitOp::ChangePassphrase,
+            Some(NewSlot::Passphrase {
+                label,
+                passphrase,
+                params,
+            }),
+            Some(slot),
+        )
+        .await?
+        .ok_or(TijoriError::NotFound)
     }
 }

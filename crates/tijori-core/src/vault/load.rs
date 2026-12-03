@@ -66,13 +66,23 @@ impl Vault {
                 if r.sealed.is_some()
                     && r.version == head.current_version
                     && r.version >= head.min_version
-                    && r.kind == head.kind_code
                     && r.scope == head.scope
                     && r.handle == head.handle =>
             {
                 Ok(())
             }
             _ => Err(IntegrityWhat::VersionRow),
+        }
+    }
+
+    /// After the DEK unwrapped, the row's kind is authenticated by the AAD; it must equal the MAC'd head's kind.
+    /// The check runs after step 7 so that a tampered row kind fails at the unwrap (`DekWrap`) like every other
+    /// AAD field.
+    pub(crate) fn check_kind(head: &HeadRecord, row: &VersionRecord) -> Result<(), IntegrityWhat> {
+        if row.kind == head.kind_code {
+            Ok(())
+        } else {
+            Err(IntegrityWhat::VersionRow)
         }
     }
 
@@ -143,6 +153,7 @@ impl Vault {
             head.current_version,
             row,
         )?;
+        Self::check_kind(head, row)?;
         self.decrypt_payload(
             &dek,
             vault,

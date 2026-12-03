@@ -177,6 +177,15 @@ pub(crate) struct AeadStats {
 }
 
 /// An LLM-blind vault.
+///
+/// Plaintext leaves it only through a typed sink inside `use_secret`'s closure. The one plaintext-returning
+/// method, `reveal`, exists only with the feature `reveal`, which only the standalone `tijori` CLI enables
+/// (spec 04 §11.1). Without it, this does not compile:
+#[cfg_attr(
+    not(feature = "reveal"),
+    doc = "```compile_fail\nasync fn f(v: &tijori_core::Vault, h: &tijori_core::Handle) {\n    let _ = v.reveal(tijori_core::ScopeId::DEFAULT, h, \"pass\".into()).await;\n}\n```"
+)]
+#[cfg_attr(feature = "reveal", doc = "(With the feature on, it does.)")]
 pub struct Vault {
     cfg: VaultConfig,
     deps: VaultDeps,

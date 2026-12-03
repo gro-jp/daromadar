@@ -363,7 +363,7 @@ pub fn match_origin<'p>(pins: &'p [String], target: &str) -> Result<&'p str, Tij
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn origin(url: &str) -> PinSpec {

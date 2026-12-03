@@ -346,10 +346,15 @@ impl Scrubber {
         let ac = if patterns.is_empty() {
             None
         } else {
-            AhoCorasick::builder()
+            match AhoCorasick::builder()
                 .match_kind(MatchKind::LeftmostLongest)
                 .build(patterns.iter().map(|p| p.as_slice()))
-                .ok()
+            {
+                Ok(ac) => Some(ac),
+                // The automaton exceeded aho-corasick's size limits (far beyond `max_patterns`). Keep the previous
+                // set armed rather than swap in one that matches nothing.
+                Err(_) => return,
+            }
         };
         src.generation += 1;
         let count = labels.len();

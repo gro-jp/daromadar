@@ -222,6 +222,10 @@ impl Vault {
                     return Err(self.denied(u, e));
                 }
             };
+            if let Err(what) = Self::check_kind(&head, &row) {
+                let e = self.integrity(u.scope, u.handle, what, true);
+                return Err(self.denied(u, e));
+            }
             // 8. decrypt and decode the payload
             let material = match self.decrypt_payload(
                 &dek,
@@ -284,6 +288,13 @@ impl Vault {
             })
             .await?;
         let version = opened.head.current_version;
+        let ctx = DeliverCtx {
+            material: &opened.material,
+            kind_param: &opened.row.kind_param,
+            version,
+            now_ms: self.now(),
+        };
+        S::check_material(&ctx, token()).map_err(|e| self.denied(&u, e))?;
         // 9. the host's durability gate
         let rec = UseRecord {
             scope: &req.scope,
@@ -297,13 +308,7 @@ impl Vault {
             drop(opened);
             return Err(self.denied(&u, TijoriError::AuditUnavailable));
         }
-        // 10. delivery, event, closure
-        let ctx = DeliverCtx {
-            material: &opened.material,
-            kind_param: &opened.row.kind_param,
-            version,
-            now_ms: self.now(),
-        };
+        // 10. delivery, event, closure (the delivery uses the time checked above)
         let delivery = S::deliver(target, &ctx, token())?;
         drop(opened);
         self.emit(VaultEvent::SecretUsed {
@@ -359,6 +364,80 @@ impl Vault {
             correlation: None,
         });
         Ok(m)
+    }
+
+    /// The plaintext of the current version of (scope, handle) for the owner (feature `reveal`, spec 04 §11.1;
+    /// only the standalone `tijori` CLI enables it, never a daromadar crate). Requires Unsealed and a fresh proof:
+    /// `passphrase` must open a passphrase slot of this vault to the MK in memory, whatever slot opened the vault;
+    /// a wrong passphrase counts towards the unseal throttle. Then the use path steps 1–4, 7 and 8 and the
+    /// `UseGate` run as for a sink, with the sink name `"reveal"` in the gate record and in `SecretUsed` /
+    /// `UseDenied`.
+    ///
+    /// # Errors
+    ///
+    /// State errors; `UnsealThrottled`; `BadCredential`; `NotFound`, `Tombstoned`, `Integrity(_)`,
+    /// `AuditUnavailable`; `Store(_)`.
+    #[cfg(feature = "reveal")]
+    pub async fn reveal(
+        &self,
+        scope: ScopeId,
+        handle: &Handle,
+        passphrase: crate::secret::SecretString,
+    ) -> Result<SecretMaterial, TijoriError> {
+        use crate::slots::{SlotKind, UnsealInput};
+        let (vid, keys, mut slots) =
+            self.with_live(|l| (l.vault.vault_id, l.keys.clone(), l.slots.clone()))?;
+        self.throttle()?;
+        slots.retain(|s| s.kind == SlotKind::Passphrase);
+        slots.sort_by_key(|s| (s.created_at_ms, s.slot_id));
+        let input = UnsealInput::Passphrase {
+            slot: None,
+            passphrase,
+        };
+        let mut proven = false;
+        for s in slots.iter().take(4) {
+            if let Ok(mk) = self.open_slot(&vid, s, &input).await
+                && *mk == *keys.mk
+            {
+                proven = true;
+                break;
+            }
+        }
+        drop(keys);
+        if !proven {
+            self.record_failure();
+            return Err(TijoriError::BadCredential);
+        }
+        self.inner().failures = 0;
+        let u = UseCtx {
+            scope,
+            handle,
+            sink: "reveal",
+            origin: "",
+            correlation: None,
+        };
+        let opened = self.open_for_use(&u, |_| Ok(())).await?;
+        let rec = UseRecord {
+            scope: &scope,
+            handle,
+            version: opened.head.current_version,
+            sink: "reveal",
+            target_origin: "",
+            correlation: None,
+        };
+        if self.deps.use_gate.before_use(&rec).await.is_err() {
+            drop(opened);
+            return Err(self.denied(&u, TijoriError::AuditUnavailable));
+        }
+        self.emit(VaultEvent::SecretUsed {
+            scope,
+            handle: handle.clone(),
+            version: opened.head.current_version,
+            sink: "reveal",
+            target_origin: String::new(),
+            correlation: None,
+        });
+        Ok(opened.material)
     }
 
     fn descriptor(
@@ -566,67 +645,5 @@ impl Vault {
             target_origin,
             verified,
         })
-    }
-
-    /// The plaintext of the current version (feature `reveal`, owner-only CLI): requires Unsealed and a FRESH
-    /// proof, re-running the KDF of a passphrase slot with `passphrase` (the unlock that opened the vault does not
-    /// count; keychain and age slots never qualify).
-    ///
-    /// # Errors
-    ///
-    /// `BadCredential`; state errors; `NotFound`, `Tombstoned`, `Integrity(_)`; `Store(_)`.
-    #[cfg(feature = "reveal")]
-    pub async fn reveal(
-        &self,
-        scope: ScopeId,
-        handle: &Handle,
-        passphrase: crate::secret::SecretString,
-    ) -> Result<SecretMaterial, TijoriError> {
-        let (vid, mk) =
-            self.with_live(|l| (l.vault.vault_id, zeroize::Zeroizing::new(*l.keys.mk)))?;
-        let mut slots: Vec<_> = self
-            .deps
-            .store
-            .list_slots(vid)
-            .await?
-            .into_iter()
-            .filter(|s| s.kind == crate::slots::SlotKind::Passphrase)
-            .collect();
-        slots.sort_by_key(|s| (s.created_at_ms, s.slot_id));
-        let mut proven = false;
-        for s in slots.iter().take(4) {
-            let (Ok(p), Some(nonce)) = (crate::kdf::Argon2Params::decode(&s.params), s.wrap_nonce)
-            else {
-                continue;
-            };
-            if self.cfg.kdf_policy.check(&p).is_err() {
-                continue;
-            }
-            let Ok(kek) = self
-                .deps
-                .kdf
-                .argon2id(&p, passphrase.expose().as_bytes())
-                .await
-            else {
-                continue;
-            };
-            let aad = crate::records::slot_aad(&vid, &s.slot_id, s.kind as u8, &s.params);
-            if crate::crypto::open_key(&kek, &nonce, &aad, &s.wrapped_mk).is_some_and(|k| *k == *mk)
-            {
-                proven = true;
-                break;
-            }
-        }
-        if !proven {
-            return Err(TijoriError::BadCredential);
-        }
-        let u = UseCtx {
-            scope,
-            handle,
-            sink: "reveal",
-            origin: "",
-            correlation: None,
-        };
-        Ok(self.open_for_use(&u, |_| Ok(())).await?.material)
     }
 }

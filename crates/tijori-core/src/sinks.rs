@@ -54,6 +54,13 @@ pub trait Sink: sealed::Sealed + Send {
         pins: &[String],
         tok: sealed::Token,
     ) -> Result<(), TijoriError>;
+    /// Checks on the decrypted material that decide whether a delivery can be built at all (an expired OAuth2
+    /// access token), so that a use that cannot happen never reaches the host's `UseGate`.
+    #[doc(hidden)]
+    fn check_material(ctx: &DeliverCtx<'_>, tok: sealed::Token) -> Result<(), TijoriError> {
+        let _ = (ctx, tok);
+        Ok(())
+    }
     /// §11.2 step 10: the delivery.
     #[doc(hidden)]
     fn deliver(
@@ -244,6 +251,21 @@ impl Sink for HttpHeaderSink {
         _tok: sealed::Token,
     ) -> Result<(), TijoriError> {
         check_http(target, pins)
+    }
+
+    fn check_material(ctx: &DeliverCtx<'_>, _tok: sealed::Token) -> Result<(), TijoriError> {
+        match ctx.material {
+            SecretMaterial::OAuth2Refresh {
+                access_token,
+                access_expires_at_ms,
+                ..
+            } if access_token.is_none()
+                || access_expires_at_ms.is_some_and(|e| e <= ctx.now_ms) =>
+            {
+                Err(TijoriError::AccessTokenExpired)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn deliver(
