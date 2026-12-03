@@ -2428,6 +2428,46 @@ Integration tier:
     PR-16-11 (5 turns), the owner answered "Yes, Sonnet 5.5 (Recommended)". These probes ask about the CLI and the MCP
     connection. The argv of the recording and `system/init` name the model, and a name that could be read as another
     option is refused.
+60. Results of step P groups C and M (written 2026-12-03). Recordings: 2026-11-30 (Fable 5.1, the default model),
+    2026-12-01 13-14Z (Fable 5.1; six turns met the weekly limit) and 2026-12-01 15Z (Sonnet 5.5, decision 58). Dates
+    are UTC, as in the capture stamps; the last run was 2026-12-02 in the owner's time. A judge read each recording and
+    an independent skeptic reviewed each judgement; where they differed, the skeptic's reading was followed after the
+    disputed value was checked in the recording again. This PR ran no turn: the ledger stays at 30 of 40.
+    - Statuses in `xtask/probes.toml`. `confirmed`: PC-7, PC-10, PC-11, PC-12, P-CL-10, P-CL-13, PM-1, PM-2, PR-16-01,
+      PR-16-01b, PR-16-12, and PR-16-04 as narrowed. `changed`: PC-1, PC-3 as narrowed, PC-5, PC-6, P-CL-19, PR-16-06,
+      PR-16-07, PR-16-11. `refuted`: PC-14. `not-run`: P-CL-07, P-CL-12. Still `pending`: PC-2, PC-8 and PR-16-08 (a
+      parallel branch splits PC-2's second question off and adds decision 59), PC-4 and PC-9 (a repeat with Sonnet 5.5
+      is approved), PC-13 (consumer M6), P-SYS-01 (its Linux half; the macOS half is in spec 05 §3.2). The owning specs
+      record every `changed` and `refuted` result in their "Decisions taken": spec 05 decisions 68 to 78, spec 16
+      decisions 61 to 67, spec 14 decision 62.
+    - Owner decisions of 2026-12-02. (1) "Yes, 5 turns; PC-13 to M6 (Recommended)": PC-13's consumer is M6, and until
+      then `--effort` is never passed to Claude and turns record `effort_applied = false` (table above, spec 05 §5.1,
+      decision 77). (2) "Yes, narrow both (Recommended)": PC-3 asks only whether `--safe-mode` drops our MCP server, and
+      PR-16-04 only whether a 90 s streamed call succeeds with the generated timeout; the dropped halves are recorded
+      as not measured (spec 05 decision 74, spec 16 decision 65). (3) "Yes, not-run; pin the binary (Recommended)":
+      P-CL-07 and P-CL-12 are `not-run` and are re-checked when such an event is first seen, and daromadar runs the
+      resolved versioned file (spec 05 §4.3, decision 76). (4) "After the 5 turns (Recommended)": M2 starts after the
+      approved repeat.
+    - Choices of the lead, not of the owner, each marked in its spec: Claude gets no `structuredContent` (spec 16
+      decision 62); a limit of one model blocks the whole `claude` provider until its reset (spec 05 decision 69); a
+      logged-out init with fewer agents stays a violation and spec 14 INV-06 is unchanged (spec 05 decision 72); a
+      refused canary certifies nothing (spec 05 decision 75: Fable 5.1 refused the canary prompt in 2 of 2 turns, an
+      open point for the owner); the wording of the binary pin (spec 05 §4.3). Fixes the agent named: in-flight entries
+      per request, because JSON-RPC ids restart per client connection (spec 16 decision 63); `result.safety_stops` as
+      a late refusal signal and `TZ=UTC`, `LC_ALL=C` for `ps` and `sysctl` (spec 05 decision 78); the turn row of spec
+      08 keeps the worst rate-limit observation of the turn's last event.
+    - Decision 55 is corrected in place, with a note at each finding: F1 counted 13 of 13 sessions with a prompt (not
+      14 of 14) and 54 to 124 ms (not 50 to 120 ms); F3's times are upper bounds of 47 and 78 ms (not 18 and 47 to
+      49 ms), and the JSON-RPC id restarted; F5 and F3 gained the destructive runs of PR-16-11; F7 came in 4 of the 10
+      Fable sessions that ended with a success result, with the marker last. Specs 05, 12, 14 and 16 follow.
+    - Fixtures (scrub_version 1, `fixtures check` clean, searched by hand for personal data): PC-1, PC-5 (the event
+      streams of PC-6 and PC-12), PC-6, PC-7, PC-10, PC-11 (logged out only), PC-12, PC-14, P-CL-10 and P-CL-19 under
+      `crates/daromadar-providers/testdata/probes/claude/`; Claude's request logs per scenario and the rmcp self-test
+      under `crates/daromadar-mcp/testdata/probes/`. Left out: PC-11's logged-in capture (its plan tier and account
+      fields remain after scrubbing) and every capture with a limit notice (it names the owner's time zone, which no
+      scrub rule removes), among them PC-3's only answering run and the `rejected` events of PC-5. No fixture was
+      edited by hand. P-CL-13 has no capture of its own (its evidence is the `exit.toml` of the others); P-CL-07 and
+      P-CL-12 were not run.
 
 59. Probe tool round 3 (2026-12-03), so that the owner's five approved Claude turns can answer their questions. The
     owner was asked on 2026-12-02: "May I run 5 more short Claude 2.1.332 turns with Sonnet 5.5 (step P from 30 to 35
