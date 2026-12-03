@@ -717,11 +717,11 @@ No `outputSchema`, `icons` or `_meta`. `anthropic/maxResultSizeChars` is not set
 `additionalProperties`, `items`, `enum`, `minimum`/`maximum`, `minLength`/`maxLength`, `minItems`/`maxItems`,
 `maxProperties`, `pattern`, `format`, `default` and `description` (`items` was missing from this list until 2026-12-03;
 §5.4 uses it in `memory_recall`, `memory_remember`, `browser_select_option` and `ask_user`). No `$schema`, `$ref`,
-`oneOf`/`anyOf`/`allOf`. Until PR-16-08 passes (it must be settled before M2 closes, spec 11 decision 62), the schemas
-that M2 publishes use neither `propertyNames` nor `format`: the descriptor leaves a `format` out and the handler still
-checks it (in M2 only `artifact_read`'s `artifact_id`, a UUID), and a `propertyNames` takes §5.4.18's fallback. §5.4
-keeps the full schemas, which PR-16-08 offers Claude; once it passes, the published schemas follow §5.4, with a line
-in the changelog below (decision 68). Mutually exclusive fields are validated by the handler. The descriptor list is
+`oneOf`/`anyOf`/`allOf`. Until PR-16-08 passes (it must be run and settled before M2 closes, spec 11 decision 62), the
+schemas that M2 publishes use neither `propertyNames` nor `format`: the descriptor leaves a `format` out and the handler
+still checks it (in M2 only `artifact_read`'s `artifact_id`, a UUID), and a `propertyNames` takes §5.4.18's fallback.
+§5.4 keeps the full schemas, which PR-16-08 offers Claude; once it passes, the published schemas follow §5.4, with a
+line in the changelog below (decision 68). Mutually exclusive fields are validated by the handler. The descriptor list is
 serialised once at boot. A golden test (`testdata/tools_list.json`) fixes the bytes. Every schema change in §5.4
 regenerates that golden and the `catalog_digest` golden (§5.1) in the same change, and adds a line to this schema
 changelog:
@@ -2418,7 +2418,7 @@ compare structurally against the recorded expectations after normalising ids, no
 | PR-16-05 | Claude's reaction to `401` and to `403` (clean failure, no OAuth loop; Codex: PX-10, agy: PA-10, spec 11 §3.2). Runs as PM-2. One short prompt per status code, so 2 turns: the CLI's report of a failed server is in `system/init`, which needs a prompt (F1); stdin stays open for 15 s after init, so that a later retry is seen. Confirmed 2026-12-01: one `initialize` after the refused `server/discover`, then nothing (§2.3) | §2.3 |
 | PR-16-06 | rmcp pinned version: items (a)–(e) of §2.5. Changed (rmcp 3.12.0, 2026-11-30): (c) needs our own header check; (b) and (e) change how `RmcpServer` is written (§2.5, §3.5, §8.1) | §2.5, §3, §8 |
 | PR-16-07 | Which view (text vs structuredContent) Claude gives the model (Codex: PX-10, agy: PA-10). Changed (2026-11-30): only the structured one when it is there, so Claude gets none (§6.1) | §6.1 |
-| PR-16-08 | Claude (Codex: PX-10, agy: PA-10) accepts every published schema, in particular `propertyNames`, `format`, `pattern`, `additionalProperties:false`. One short turn with every §5.4 schema offered as a probe tool (spec 11 decision 59). Seen 2026-12-03 (one run, claude 2.1.332): `system/init` listed all 31 schema tools, so none was refused at init; the model API was not reached (the plan's weekly limit, 429), so no call was made. Pending; it must be settled before M2 closes, and until it passes M2 publishes neither `propertyNames` nor `format` (§5.3, spec 11 decision 62) | §5.3 |
+| PR-16-08 | Claude (Codex: PX-10, agy: PA-10) accepts every published schema, in particular `propertyNames`, `format`, `pattern`, `additionalProperties:false`. One short turn with every §5.4 schema offered as a probe tool (spec 11 decision 59). Seen 2026-12-03 (one run, claude 2.1.332): `system/init` listed all 31 schema tools, so none was refused at init; the model API was not reached (the plan's weekly limit, 429), so no call was made. Pending; it must be run and settled before M2 closes, and until it passes M2 publishes neither `propertyNames` nor `format` (§5.3, spec 11 decision 62) | §5.3 |
 | PR-16-09 | Codex delivers a 45 000-char result untruncated [research: mcp Q4b] | §6.4 |
 | PR-16-10 | `@playwright/mcp` pinned version: parameter names and result text sections for every mapped tool (fixture shared with spec 06) [research: sandbox Q9a, Q9c] | §9.4 |
 | PR-16-11 | Does Claude repeat an `idempotentHint: true` call on reconnect, and with what id [research: mcp Q5a]. Also: does it repeat a `destructiveHint: true`, `idempotentHint: false` call, on SIGTERM and on a dropped connection. 2 turns: SIGTERM during a slow destructive call, and the server drops the connection of one while it runs. Seen so far (one capture each): a read-only, idempotent call was repeated after SIGTERM on a new `server/discover`, with the same `claudecode/toolUseId` and a new JSON-RPC id (F3). A `destructiveHint: true`, `idempotentHint: false` call was not repeated, neither after SIGTERM (0.6 s until exit) nor after a dropped connection (1.4 s until exit; 2026-12-01); in both the client wrote an error `tool_result` of its own. This agrees with the vendor's documented use of `idempotentHint` [research: mcp Q5a], but one capture each does not show that such a call is never repeated, an idempotent call on a dropped connection was not measured, and every rule here still assumes that a repeat can come | §5.2, §6.8, §7.4 step 5 |
@@ -2941,9 +2941,11 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
 67. PM-1, PM-2 (PR-16-05), PR-16-01, PR-16-01b and PR-16-12 are `confirmed` for Claude (2026-11-30 and 2026-12-01):
     the facts are in §2.3, §3.1 and §13. Codex and agy are PX-10 and PA-10.
 68. Owner decision (2026-12-04, spec 11 decision 62): M2 starts while PC-9 and PR-16-08 are still `pending`, and both
-    must be settled before M2 closes. Owner's choice: "Start M2 now, verify later (Recommended)". The run of
-    2026-12-03 answered neither: PC-9's turn met the plan's weekly limit before any call, and PR-16-08's init listed
-    all 31 schema tools but the model API was not reached. Until they pass, M2 takes the cautious side. Tool results
+    must be run and settled before M2 closes (`not-run` needs a new owner decision; a `refuted` or `changed` result that
+    changes an M2 exit test goes back to the owner first, spec 11 G3). Owner's choice: "Start M2 now, verify later
+    (Recommended)". The run of 2026-12-03 answered neither: PC-9's turn met the plan's weekly limit before any call, and
+    PR-16-08's init listed all 31 schema tools but the model API was not reached. Until they pass, M2 takes the
+    cautious side. Tool results
     stay at the default `max_result_chars` of 45 000, below the 49 000 characters of PC-9, and nothing uses the
     50 000 cap (§6.4): Claude saves a longer result to a file the model cannot read, and nothing has shown yet that a
     result just below that arrives intact. The schemas that M2 publishes use neither `propertyNames` nor `format`
