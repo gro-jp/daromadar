@@ -18,7 +18,7 @@ disallowed-methods = [
   { path = "uuid::Uuid::now_v7",           reason = "use the injected IdGen so ids replay deterministically" },
   { path = "uuid::Uuid::new_v7",           reason = "use the injected IdGen (new_v7 draws OS randomness)" },
   { path = "uuid::Timestamp::now",         reason = "inject a Clock" },
-  { path = "rand::thread_rng",             reason = "inject Entropy; deterministic in tests, OS CSPRNG in production", allow-invalid = true },  # rand 0.8 line only (age); gone in 0.10
+  { path = "rand::thread_rng",             reason = "inject Entropy; deterministic in tests, OS CSPRNG in production", allow-invalid = true },  # rand 0.8 only; none in the tree since age 0.13, kept so that it would be caught
   { path = "rand::rng",                    reason = "inject Entropy", allow-invalid = true },  # rand 0.10 feature `thread_rng`; off in the tree
   { path = "rand::random",                 reason = "inject Entropy", allow-invalid = true },  # thread-local RNG; rand 0.10 feature `thread_rng`
   { path = "rand::random_range",           reason = "inject Entropy", allow-invalid = true },  # rand 0.10 feature `thread_rng`

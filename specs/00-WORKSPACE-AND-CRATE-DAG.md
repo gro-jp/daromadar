@@ -737,7 +737,7 @@ disallowed-methods = [
   { path = "uuid::Uuid::now_v7",           reason = "use the injected IdGen so ids replay deterministically" },
   { path = "uuid::Uuid::new_v7",           reason = "use the injected IdGen (new_v7 draws OS randomness)" },
   { path = "uuid::Timestamp::now",         reason = "inject a Clock" },
-  { path = "rand::thread_rng",             reason = "inject Entropy; deterministic in tests, OS CSPRNG in production", allow-invalid = true },  # rand 0.8 line only (age); gone in 0.10
+  { path = "rand::thread_rng",             reason = "inject Entropy; deterministic in tests, OS CSPRNG in production", allow-invalid = true },  # rand 0.8 only; none in the tree since age 0.13, kept so that it would be caught
   { path = "rand::rng",                    reason = "inject Entropy", allow-invalid = true },  # rand 0.10 feature `thread_rng`; off in the tree
   { path = "rand::random",                 reason = "inject Entropy", allow-invalid = true },  # thread-local RNG; rand 0.10 feature `thread_rng`
   { path = "rand::random_range",           reason = "inject Entropy", allow-invalid = true },  # rand 0.10 feature `thread_rng`
@@ -2045,8 +2045,9 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   and its SSE extension, licence verified from the upstream LICENSE and npm metadata). Each such file has an entry in
   the root `THIRD-PARTY` notice, and `cargo xtask asset-licences` checks `VENDORED.toml` against that rule and the
   notice. The `deny.toml` crate allowlist is unchanged (§6).
-- `multiple-versions = "warn"` with documented `skip` entries for the age-driven RustCrypto duplicates, revisited
-  once after the first real lockfile (resolution B1); `deny-multiple-versions` for `ring` and `rustls`.
+- `multiple-versions = "warn"` with documented `skip` entries for duplicates, revisited once after the first real
+  lockfile (resolution B1); `deny-multiple-versions` for `ring` and `rustls`. The age-driven RustCrypto skips are gone
+  since age 0.13 (the age decision below).
 - `daromadar_types::netblocks` uses spec 06 §6.4's names (`BlockedRange`, `BLOCKED_V4`, `BLOCKED_V6`,
   `builtin_block`, `Overridable`); the scope-aware `classify` is in `daromadar-egress::ip`.
 - `TurnCredentials::lookup` accepts attempts in states `starting`, `running` and `paused` with an unrevoked,
@@ -2157,6 +2158,14 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   that `sha2` 0.11 uses, so it adds no second RustCrypto line. §12 gives it its own row; `hyper-util`, `http` and
   `tempfile` stay **Probe** until the milestone that first uses each. `ed25519-dalek`, the other half of PZ-04-1,
   was settled with PZ-00-6.
+- age moves from 0.12 to 0.13 (2026-12-03, `m3-tijori-core`; the lead's choice, recorded by the lead). age 0.12.1
+  pulled RUSTSEC-2026-0387 (crypto-bigint 0.5.5, timing) and RUSTSEC-2026-0620 (curve25519-dalek 4.1.3), and kept a
+  second RustCrypto line (chacha20poly1305 0.10, hkdf/hmac/sha2 0.10-0.12, rand 0.8) alive. age 0.13.0 uses the
+  workspace's RustCrypto line, p256 0.14 and curve25519-dalek 5, which clears both; the five age-0.12 `[bans]` skips
+  are removed from `deny.toml` and §6. Its only advisory, RUSTSEC-2026-0374 (basic-toml, unmaintained, no patched
+  version, read at build time only by a proc-macro dependency), is ignored in `[advisories]` with a reason and a review
+  date (2027-06-01), as RUSTSEC-2024-0436 is; a timing or memory-safety advisory is never ignored. X25519 recipients
+  stay available through age's `legacy` feature (spec 04 decision 39). MSRV of age 0.13 is 1.87, below ours (1.94).
 
 ## Changes from the Gemini draft
 
