@@ -210,6 +210,60 @@ pub fn tiny_bert() -> (crate::fetch::ModelFiles, nuqta_core::EmbedderInfo) {
     (files, info)
 }
 
+/// A tiny static (Model2Vec-style) fixture: a 7 × 4 F16 table whose rows for `alpha beta gamma delta` are unit
+/// vectors, a WordLevel tokenizer with whitespace splitting, `[UNK]` (id 1) skipped, `max_tokens` 4 and query prefix
+/// `"q: "`. The file and tensor names are the fixture's own (the real ones come from probe PE-1).
+#[cfg(feature = "model2vec")]
+#[must_use]
+pub fn tiny_static() -> (
+    crate::fetch::ModelFiles,
+    crate::StaticLayout,
+    nuqta_core::EmbedderInfo,
+) {
+    use crate::safetensors::{Dtype, write};
+    let mut table = vec![0.0f32; 7 * 4];
+    for (row, col) in [(2usize, 0usize), (3, 1), (4, 2), (5, 3)] {
+        table[row * 4 + col] = 1.0;
+    }
+    table[6 * 4..].copy_from_slice(&[0.5, 0.5, 0.5, 0.5]);
+    let weights = write(&[("table", Dtype::F16, vec![7, 4], table)]);
+    let tokenizer = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [], "normalizer": null,
+        "pre_tokenizer": { "type": "WhitespaceSplit" }, "post_processor": null, "decoder": null,
+        "model": {
+            "type": "WordLevel",
+            "vocab": { "[PAD]": 0, "[UNK]": 1, "alpha": 2, "beta": 3, "gamma": 4, "delta": 5, "q:": 6 },
+            "unk_token": "[UNK]"
+        }
+    });
+    let files = crate::fetch::ModelFiles::from_parts(
+        "nuqta/tiny-static",
+        "1",
+        [
+            ("weights.safetensors".to_owned(), weights),
+            ("tok.json".to_owned(), tokenizer.to_string().into_bytes()),
+        ],
+    );
+    let layout = crate::StaticLayout {
+        weights_file: "weights.safetensors".into(),
+        tokenizer_file: "tok.json".into(),
+        tensor: "table".into(),
+        skip_ids: vec![0, 1],
+    };
+    let info = nuqta_core::EmbedderInfo {
+        model_id: "nuqta/tiny-static".into(),
+        revision: "1".into(),
+        dims: 4,
+        pooling: nuqta_core::Pooling::Mean,
+        normalized: true,
+        query_prefix: "q: ".into(),
+        passage_prefix: String::new(),
+        max_tokens: 4,
+        recommended_metric: nuqta_core::Metric::Cosine,
+    };
+    (files, layout, info)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

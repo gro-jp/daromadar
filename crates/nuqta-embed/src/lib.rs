@@ -15,6 +15,8 @@ mod hash;
 mod manifest;
 pub mod pool;
 pub mod safetensors;
+#[cfg(feature = "model2vec")]
+mod static_embedder;
 pub mod system;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
@@ -27,3 +29,5 @@ pub use manifest::{
     BGE_SMALL_EN_V1_5, BLINK_8M, MANIFESTS, MODEL_ORIGINS, ModelFile, ModelManifest,
     POTION_RETRIEVAL_32M,
 };
+#[cfg(feature = "model2vec")]
+pub use static_embedder::{StaticEmbedder, StaticLayout};

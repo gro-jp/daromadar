@@ -20,6 +20,8 @@ default = []
 testkit = []
 # `CandleBert` (spec 02 §20.2); `daromadar-daemon` enables it.
 candle = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
+# `StaticEmbedder` with nuqta's own Model2Vec inference (spec 02 §20.2); `daromadar-daemon` enables it.
+model2vec = ["dep:tokenizers"]
 
 # Spec 00 §2 row 6 and spec 02 §2. The network only through the injected Fetcher, the file system only through
 # the injected ModelCache (`system::FsModelCache` is the std-fs one).
