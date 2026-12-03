@@ -101,6 +101,8 @@ let you play the database writer; `assert_vault_store_contract!` checks your own
   inside the dependency; tijori's age tests therefore check round trips and errors, not fixed bytes. The age tests
   need `--features age` (or `--all-features`); a passphrase export test sits in the slow tier because age's
   scrypt cost is tuned to about one second.
+- The store has no snapshot read, so a load re-reads when another process committed in the middle (spec 04
+  decision 41); a store adapter does not need a transaction across its read calls.
 - Every value that may be secret lives in a zeroizing buffer; plaintext types have no `Clone`, `Display` or
   `Serialize`, and their `Debug` prints `<redacted len=N>`.
 

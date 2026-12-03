@@ -1854,6 +1854,20 @@ Integration tier:
     (open question 1). A wrong export passphrase opens no stanza and is `Age(NoMatchingIdentity)`, like a wrong
     identity. A passphrase export uses age's scrypt recipient with the work factor age calibrates to about one second
     on the exporting machine; import accepts up to age's limit (that factor plus four).
+40. `Vault::reveal` (feature `reveal`, §11.1) runs the `UseGate` and emits events like a sink use, with the sink name
+    `"reveal"` in the `UseRecord`, in `SecretUsed` and in `UseDenied` (agent's choice, the lead, 2026-12-03). The
+    name is not a `Sink::NAME`; no daromadar build enables `reveal`, so spec 08 needs no value for it.
+41. The store has no multi-row snapshot read (§14), so a load (unseal, refresh, export) reads the vault row, the
+    slots, the heads and the current versions in separate calls and counts the read only when the store counter
+    after it equals the vault row's counter; a read torn by another process's commit is repeated up to three times,
+    then fails with `Store(Backend(_))`, never with a quarantine. Unseal verifies every MAC and digest and compares
+    the checkpoint before it decrypts any payload (§5 unseal row). A use whose step 4, 7 or 8 check fails while the
+    counter moved re-runs from step 1 instead of marking the handle `Corrupt`. When the reload after a successful
+    commit fails, the committed values enter the scrub set at once and the next sync reloads although the counters
+    agree. Sink checks that could fail after the `UseGate` (TOTP config, header name, a non-UTF-8 `Opaque` value for
+    `EnvVarSink`) run before it. `list`, `describe`, `history` and `pin_check` fall back to unverified rows when the
+    sync inside them fails (decision 23). (Agent's choice, 2026-12-03, from the M3a review; no adapter needs a
+    snapshot read.)
 
 ## Changes from the Gemini draft
 
@@ -1900,3 +1914,8 @@ The three earlier questions (`tijori reveal`, wildcard depth, `age` duplicates) 
    recipients (`age1pq1…`, ML-KEM-768 with X25519) for new keys and deprecates X25519 ones. Should age slots,
    exports and the backup helpers accept them, and should new keys be post-quantum by default? Until decided, tijori
    accepts X25519 only (§4.4, §17.2).
+2. Cross-process rekey (owner or lead, raised 2026-12-03 by the M3a review). After one process rekeys, another
+   process that is still unsealed with the old MK cannot verify the new vault MAC at its next refresh and quarantines
+   with `VaultMacInvalid` (fail closed); leaving that quarantine needs a passphrase or age unseal with an accept
+   flag, so an unattended keychain-only daemon stays stopped. §5 does not say whether a foreign rekey should seal
+   (re-unseal with any slot) or quarantine. Until decided, it quarantines.
