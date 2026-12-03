@@ -1,7 +1,8 @@
-# The rate_limit_events of step P in two whole streams (spec 11 §3.2, PC-5 records events seen in other probes):
+# The rate_limit_events of step P in whole streams (spec 11 §3.2, PC-5 records events seen in other probes):
 # allowed.jsonl is PC-6's stdout of 2026-11-30 (Fable 5.1), allowed-warning.jsonl is PC-12's stdout of 2026-12-01
-# (Sonnet 5.5). The rejected events of 2026-12-01 13-14Z are not here: their streams carry the limit notice with the
-# owner's time zone, which no scrub rule removes yet (spec 11 decision 60).
+# (Sonnet 5.5), and claude_rate_limit_before_answer.jsonl is PC-12's stdout of 2026-12-01 14:00Z (Fable 5.1 at its
+# weekly limit: init, a rejected event, the CLI's rate_limit line, a success result with is_error true and 429). The
+# limit notice's reset time and time zone are replaced by scrub rule 11 (spec 11 §9, decision 60).
 probe = "PC-5"
 cli = "claude"
 cli_version = "2.1.332"
@@ -9,4 +10,4 @@ captured_on = "2026-12-01"
 recipe_sha256 = "941773e8ebc4dc04a709236a3ab1c35bdfa862833d72ac821047dbae82dc4b19"
 synthetic = false
 source = ""
-scrub_version = 1
+scrub_version = 2

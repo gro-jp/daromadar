@@ -1,0 +1,28 @@
+probe = "PC-3"
+status = "needs-human"
+summary = "--safe-mode drops the --mcp-config server (flag stays unused); whether it drops --settings hooks was not tested"
+
+[[evidence]]
+label = "main exit"
+observed = "code 1"
+source = "main/exit.toml"
+
+[[evidence]]
+label = "init.mcp_servers"
+observed = "[]"
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "init.tools"
+observed = "[]"
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "probe server log entries"
+observed = "0"
+source = "main/server.jsonl"
+
+[[evidence]]
+label = "result"
+observed = "success (is_error)"
+source = "main/stdout.jsonl:7"
