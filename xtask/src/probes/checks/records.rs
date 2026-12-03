@@ -12,7 +12,7 @@
 //! ```text
 //! {"record":"binary","when":"start"|"end","path","size","mtime_ms","sha256","version"}
 //! {"record":"wrapper","pid"}
-//! {"record":"command","argv":[…],"exit":{"code","signal"},"stdout","stderr"}
+//! {"record":"command","argv":[…],"exit":{"code","signal"},"stdout","stderr","env"?:{…}}
 //! {"record":"file","path","content"}
 //! {"record":"link","path","target"}
 //! {"record":"exchange","step","request":{"headers","body"},"status","headers","stream","body","head_ms","elapsed_ms"}
@@ -57,11 +57,14 @@ pub struct BinaryObservation {
     pub version: String,
 }
 
-/// One OS command and its raw output (P-SYS-01, macOS).
+/// One OS command and its raw output (P-SYS-01: `sysctl` and `ps` on macOS, `ps` on Linux).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandRecord {
     /// Program and arguments (the wrapper's pid appears literally).
     pub argv: Vec<String>,
+    /// What the command got besides the wrapper's environment (`TZ`, `LC_ALL` of Linux `ps`); empty when nothing.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     /// How it ended; `None` when it was not reaped.
     #[serde(default)]
     pub exit: Option<ExitInfo>,

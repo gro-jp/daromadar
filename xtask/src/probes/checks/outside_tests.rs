@@ -169,6 +169,20 @@ const SETTLED: &[(&str, &str, &str, Status, &str)] = &[
         NOT_FOUND,
     ),
     ("PR-16-01b", "right", "E", Status::Pass, NO_RESULT_WAIT),
+    (
+        "PR-16-08",
+        "a tool missing from init",
+        "abcueE",
+        Status::Fail,
+        ANSWERED,
+    ),
+    (
+        "PR-16-08",
+        "an error names a schema",
+        "u",
+        Status::Fail,
+        SCHEMA_NAMED,
+    ),
 ];
 
 const INIT: &str =
@@ -182,6 +196,7 @@ const WAIT: &str = "whether the signal ends the CLI within the wait is the quest
 const INTERRUPTED: &str = "an error result without a reason is what a turn that SIGINT ended prints: that is the question";
 const NOT_FOUND: &str =
     "the error result says that the session was not found: that is the question";
+const SCHEMA_NAMED: &str = "the error result names the schema that was refused, and no status names another reason: that is the question";
 const NO_RESULT_WAIT: &str = "an init-only run waits for no result, and the server's log shows \
      that the client accepted the answer";
 
@@ -300,16 +315,16 @@ fn a_wait_that_ran_out_answers_only_the_question_about_the_wait() {
     assert_undecided(&worlds::group_m(), "E", false);
 }
 
-/// The other side of (e): an answer that what is there proves is not lost with the part that is missing.
-#[test]
-fn a_gap_in_the_record_takes_no_proof_away() {
+/// The other side of (e): an answer that what is there proves is not lost with the part that is missing. Returns the
+/// probes whose answer survived.
+fn proven_despite_a_gap(cases: Vec<Case>) -> BTreeSet<&'static str> {
     let settled = |case: &Case| {
         SETTLED
             .iter()
             .any(|(id, name, on, ..)| (*id, *name) == (case.id, case.name) && on.contains('e'))
     };
     let mut proven = BTreeSet::new();
-    for case in worlds::group_c().into_iter().chain(worlds::group_m()) {
+    for case in cases {
         for target in &case.targets {
             let mut world = case.world.clone();
             world.captures()[*target].incomplete = vec!["a part is missing".into()];
@@ -328,9 +343,22 @@ fn a_gap_in_the_record_takes_no_proof_away() {
             }
         }
     }
+    proven
+}
+
+#[test]
+fn group_c_a_gap_in_the_record_takes_no_proof_away() {
     assert_eq!(
-        proven,
-        ["PC-1", "PC-14", "PC-3", "PC-4", "PM-1", "PM-2"].into()
+        proven_despite_a_gap(worlds::group_c()),
+        ["PC-1", "PC-14", "PC-3", "PC-4"].into()
+    );
+}
+
+#[test]
+fn group_m_a_gap_in_the_record_takes_no_proof_away() {
+    assert_eq!(
+        proven_despite_a_gap(worlds::group_m()),
+        ["PM-1", "PM-2", "PR-16-08"].into()
     );
 }
 
@@ -431,18 +459,14 @@ fn the_wrong_parameters_of_a_turn_answer_nothing() {
 }
 
 #[test]
-fn every_evaluator_is_in_the_table_and_answers_the_unharmed_runs() {
+fn every_evaluator_is_in_the_table() {
     let mut cases = worlds::group_c();
     cases.extend(worlds::group_m());
     let all: BTreeSet<&str> = EVALUATORS.iter().map(|(id, _)| *id).collect();
     assert_eq!(cases.iter().map(|c| c.id).collect::<BTreeSet<_>>(), all);
-    for case in &cases {
-        let v = case.world.verdict();
-        assert_eq!(v.status, case.expect, "{} {:?}: {v:#?}", case.id, case.name);
-    }
     // The evaluators that only record: they have no way to fail, so they have no case that does.
     let recording: BTreeSet<&str> = [
-        "PC-5", "P-CL-07", "P-CL-19", "PR-16-02", "PR-16-03", "PR-16-07", "PR-16-08", "PR-16-09",
+        "PC-5", "P-CL-07", "P-CL-19", "P-CL-20", "PR-16-02", "PR-16-03", "PR-16-07", "PR-16-09",
         "PR-16-11", "PR-16-12",
     ]
     .into();
@@ -455,6 +479,24 @@ fn every_evaluator_is_in_the_table_and_answers_the_unharmed_runs() {
         records.map(|c| c.id).collect::<BTreeSet<_>>(),
         no_api.collect()
     );
+}
+
+/// Every unharmed world gets the verdict its case expects.
+fn answers_the_unharmed_runs(cases: &[Case]) {
+    for case in cases {
+        let v = case.world.verdict();
+        assert_eq!(v.status, case.expect, "{} {:?}: {v:#?}", case.id, case.name);
+    }
+}
+
+#[test]
+fn group_c_answers_the_unharmed_runs() {
+    answers_the_unharmed_runs(&worlds::group_c());
+}
+
+#[test]
+fn group_m_answers_the_unharmed_runs() {
+    answers_the_unharmed_runs(&worlds::group_m());
 }
 
 mod slow {

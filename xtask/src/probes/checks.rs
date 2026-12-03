@@ -136,6 +136,7 @@ pub const EVALUATORS: &[(&str, Evaluator)] = &[
     ("P-CL-12", claude::p_cl_12),
     ("P-CL-13", claude::p_cl_13),
     ("P-CL-19", claude::p_cl_19),
+    ("P-CL-20", claude::p_cl_20),
     ("P-SYS-01", claude::p_sys_01),
     ("PM-1", mcp::pm_1),
     ("PM-2", mcp::pm_2),
@@ -267,6 +268,29 @@ mod tests {
             });
             let expected = if drives { CLAUDE_FULL_LOCKDOWN } else { "" };
             assert_eq!(entry.recipe, expected, "{}", probe.id);
+        }
+    }
+
+    #[test]
+    fn only_pr_16_08_offers_the_schema_tools_and_only_with_its_prompt() {
+        for probe in plan::PLANS {
+            for variant in probe.variants {
+                assert_eq!(
+                    variant.schema_tools,
+                    probe.id == "PR-16-08",
+                    "{} {}",
+                    probe.id,
+                    variant.name
+                );
+            }
+        }
+        let pr_16_08 = plan::plan("PR-16-08").unwrap();
+        let prompt = plan::prompt_of(&pr_16_08.variants[0]).unwrap();
+        for (tool, argument, _) in plan::PR_16_08_CALLS {
+            assert!(
+                prompt.contains(&format!("probe_schema_{tool}")) && prompt.contains(argument),
+                "{prompt}"
+            );
         }
     }
 

@@ -647,6 +647,49 @@ fn the_slow_effect_is_offered_only_while_its_switch_is_on() {
 }
 
 #[test]
+fn the_schema_tools_are_offered_only_while_their_switch_is_on_and_do_nothing() {
+    let fx = fixture();
+    let listed = || -> Vec<Value> {
+        let reply = fx
+            .post(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+            .json();
+        reply["result"]["tools"].as_array().unwrap().clone()
+    };
+    let exec = "probe_schema_workspace_exec";
+    let arguments = json!({"command": "true", "env": {"PROBE": "1"}});
+    assert_eq!(listed().len(), TOOLS.len());
+    assert_eq!(fx.call(exec, &arguments)["error"]["code"], -32602);
+
+    fx.shared.controls.write().unwrap().schema_tools = true;
+    let tools = listed();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names[..TOOLS.len()], super::tools::expected_tools());
+    assert_eq!(names[TOOLS.len()..], super::schemas::schema_tool_names());
+    let published = super::schemas::published().unwrap();
+    let (_, schema) = published
+        .iter()
+        .find(|(n, _)| n == "workspace_exec")
+        .unwrap();
+    let offered = tools.iter().find(|t| t["name"] == exec).unwrap();
+    assert_eq!(offered["inputSchema"], Value::Object(schema.clone()));
+    assert_eq!(
+        offered["annotations"],
+        json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})
+    );
+    for args in [arguments, json!({"anything": [1, 2]})] {
+        let result = fx.call(exec, &args);
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        assert_eq!(
+            result["result"]["content"][0]["text"],
+            super::schemas::SCHEMA_TOOL_TEXT
+        );
+    }
+    assert!(!fx.dir.join("server.effects").exists());
+    fx.shared.controls.write().unwrap().schema_tools = false;
+    assert_eq!(listed().len(), TOOLS.len());
+}
+
+#[test]
 fn only_the_first_running_call_is_dropped_and_a_fast_one_keeps_its_answer() {
     // The tool never ends, the drop comes at once.
     let fx = fixture_with(Vec::new(), Some(Arc::new(NeverSleeper)));

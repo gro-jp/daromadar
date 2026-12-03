@@ -63,6 +63,9 @@
 //!   variant's observation time after `system/init` (PM-2), closes stdin and waits ≤
 //!   [`EXIT_WAIT`] for exit; a child that is still running then gets the `Kill` ladder (SIGTERM,
 //!   [`KILL_GRACE`], SIGKILL);
+//! - a turn that writes an `initialize` control request first (PC-2's rerun, P-CL-20) also ends the wait for
+//!   `system/init` at the request's `control_response`; init then gets [`INIT_AFTER_ANSWER_WAIT`] more before the
+//!   prompt is written, and the capture's timings say whether each came before the prompt;
 //! - an init-only variant writes no stdin and stops the group with the `Kill` ladder once
 //!   `system/init` (or a startup failure, or the init wait) is seen;
 //! - PC-10, and PR-16-11's `sigterm`, wait until the server log shows the `tools/call` of the named tool,
@@ -157,6 +160,10 @@ pub const SUPPORTED_GROUPS: &[&str] = &["C", "M"];
 /// How long to wait for `system/init` before writing the prompt anyway (P-CL-01 records which
 /// came first) or, for an init-only variant, before giving up.
 pub const INIT_WAIT: Duration = Duration::from_secs(60);
+
+/// How long `system/init` may still come after the answer to an `initialize` request, before the prompt is written
+/// (P-CL-20: whether the tools are reported before the prompt).
+pub const INIT_AFTER_ANSWER_WAIT: Duration = Duration::from_secs(2);
 
 /// Longest wait for the `result` of one probe turn (the longest planned call is 90 s; PR-16-03's
 /// 200 s agy call runs elsewhere).
@@ -833,6 +840,19 @@ fn is_result(m: &Value) -> bool {
     msg_type(m) == Some("result")
 }
 
+fn is_control_response(m: &Value) -> bool {
+    msg_type(m) == Some("control_response")
+}
+
+/// What ends the wait for `system/init` after an `initialize` request: init, a result, or its answer.
+fn is_init_result_or_answer(m: &Value) -> bool {
+    is_init(m) || is_result(m) || is_control_response(m)
+}
+
+fn is_init_or_result(m: &Value) -> bool {
+    is_init(m) || is_result(m)
+}
+
 /// True when the log slice has a client `tools/call` of `tool` that was not answered yet.
 fn tool_call_runs(entries: &[LogEntry], tool: &str) -> bool {
     entries.iter().any(|e| {
@@ -868,6 +888,8 @@ enum Waited {
 enum InitWait {
     /// It arrived.
     Init,
+    /// The answer to the `initialize` request arrived, and no init within [`INIT_AFTER_ANSWER_WAIT`] after it.
+    Answered,
     /// A `result` arrived first.
     Result {
         /// Whether it is a success.
@@ -911,6 +933,8 @@ struct Driver {
     stderr_waited: bool,
     exit: Option<ExitInfo>,
     init: Option<Value>,
+    /// An `initialize` control request was written (PC-2's rerun, P-CL-20): its answer ends the wait for init too.
+    initialize_written: bool,
     notes: Vec<String>,
     incomplete: Vec<String>,
 }
@@ -951,6 +975,7 @@ impl Driver {
             stderr_waited: false,
             exit: None,
             init: None,
+            initialize_written: false,
             notes: Vec::new(),
             incomplete: Vec::new(),
         }
@@ -990,6 +1015,12 @@ impl Driver {
                         self.timings.result_ms = Some(at);
                         self.timings.result_before_stdin_close =
                             Some(self.timings.stdin_closed_ms.is_none());
+                    } else if is_control_response(&value)
+                        && self.timings.control_response_ms.is_none()
+                    {
+                        self.timings.control_response_ms = Some(at);
+                        self.timings.control_response_before_prompt =
+                            Some(self.timings.prompt_written_ms.is_none());
                     }
                 }
                 let line = self.scrub(line);
@@ -1102,18 +1133,30 @@ impl Driver {
     }
 
     /// Waits for `system/init` (it may have arrived already). A `result` that comes first ends the wait too: the
-    /// CLI has given its answer.
+    /// CLI has given its answer. After an `initialize` request its `control_response` ends it as well, and then
+    /// init gets [`INIT_AFTER_ANSWER_WAIT`] more (P-CL-20 asks whether the tools are reported before the prompt).
     fn await_init(&mut self) -> anyhow::Result<InitWait> {
         if self.init.is_some() {
             return Ok(InitWait::Init);
         }
-        let waited = self.read_until(INIT_WAIT, |m| is_init(m) || is_result(m))?;
+        let until = if self.initialize_written {
+            is_init_result_or_answer
+        } else {
+            is_init_or_result
+        };
+        let mut waited = self.read_until(INIT_WAIT, until)?;
+        if waited == Waited::Seen && self.init.is_none() && self.last_line_is(is_control_response) {
+            waited = self.read_until(INIT_AFTER_ANSWER_WAIT, is_init_or_result)?;
+            if waited == Waited::Timeout {
+                self.notes.push(format!(
+                    "a control_response came, and no system/init within {} ms after it",
+                    INIT_AFTER_ANSWER_WAIT.as_millis()
+                ));
+                return Ok(InitWait::Answered);
+            }
+        }
         if waited == Waited::Seen && self.init.is_none() {
-            let last = self
-                .stdout
-                .last()
-                .and_then(|l| serde_json::from_str(l).ok());
-            let success = last.is_some_and(|v: Value| checks::stream::result_success(&v));
+            let success = self.last_line_is(checks::stream::result_success);
             self.notes.push(format!(
                 "{} result came before system/init and before the prompt",
                 if success { "a successful" } else { "an error" }
@@ -1140,11 +1183,19 @@ impl Driver {
         })
     }
 
+    /// Whether the last stdout line is a JSON message for which `pred` holds.
+    fn last_line_is(&self, pred: fn(&Value) -> bool) -> bool {
+        self.stdout
+            .last()
+            .and_then(|l| serde_json::from_str::<Value>(l).ok())
+            .is_some_and(|v| pred(&v))
+    }
+
     /// Whether a turn may write its prompt after the wait for `system/init`: not to a CLI that is gone, and not
     /// after an error result.
     fn ready_for_prompt(&mut self) -> anyhow::Result<bool> {
         Ok(match self.await_init()? {
-            InitWait::Init | InitWait::Result { success: true } => true,
+            InitWait::Init | InitWait::Answered | InitWait::Result { success: true } => true,
             InitWait::Timeout => {
                 self.notes
                     .push("prompt written without system/init (P-CL-01)".to_owned());
@@ -1371,7 +1422,7 @@ impl Driver {
         observe: Duration,
     ) -> anyhow::Result<()> {
         if let Some(line) = initialize_line {
-            self.write_line(line);
+            self.initialize_written = self.write_line(line);
         }
         if !self.ready_for_prompt()? {
             return self.finish();
@@ -1383,7 +1434,7 @@ impl Driver {
     /// passed (what a client does after init, PM-2).
     fn init_only(&mut self, observe: Duration) -> anyhow::Result<()> {
         match self.await_init()? {
-            InitWait::Init | InitWait::Result { .. } => {}
+            InitWait::Init | InitWait::Answered | InitWait::Result { .. } => {}
             InitWait::Gone => return self.finish(),
             InitWait::Timeout => self.timed_out = true,
         }
@@ -2504,6 +2555,7 @@ fn cli_variant(
         forced_rejection: variant.server_forced,
         sse_tools: variant.sse_tools.iter().map(|s| (*s).to_owned()).collect(),
         slow_effect: variant.slow_effect,
+        schema_tools: variant.schema_tools,
         drop_call: variant.drop_call,
     })?;
     let mark = server.log_mark()?;
@@ -2893,6 +2945,9 @@ fn binary_observation(
 /// The P-SYS-01 wrapper: a script that only sleeps and never runs a vendor CLI.
 pub const WRAPPER_SCRIPT: &str = "#!/bin/sh\n# P-SYS-01 wrapper (xtask probes run): only sleeps; never runs a vendor CLI.\n/bin/sleep 30\n";
 
+/// The environment that P-SYS-01 adds to `ps` on Linux: UTC and the C locale.
+pub const PS_FIXED_ENV: &[(&str, &str)] = &[("LC_ALL", "C"), ("TZ", "UTC")];
+
 /// P-SYS-01: start a script wrapper, record how its process looks, stop it.
 fn process_formats(
     ctx: &RunContext,
@@ -2921,37 +2976,46 @@ fn process_formats(
     let pid = driver.child.pid();
     let mut records = vec![json!({"record": "wrapper", "pid": pid}).to_string()];
     let outcome = (|| -> anyhow::Result<()> {
+        let pid_text = pid.to_string();
+        let mut command =
+            |program: &str, args: &[&str], extra: &[(&str, &str)]| -> anyhow::Result<String> {
+                let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+                let mut command_env = env.clone();
+                for (key, value) in extra {
+                    command_env.insert((*key).to_owned(), (*value).to_owned());
+                }
+                let d = run_command(
+                    ctx,
+                    spawner,
+                    Path::new(program),
+                    &args,
+                    &command_env,
+                    &dirs.turn_dir,
+                )?;
+                let mut argv = vec![program.to_owned()];
+                argv.extend(args);
+                let extra: BTreeMap<&str, &str> = extra.iter().copied().collect();
+                let mut record = json!({
+                    "record": "command",
+                    "argv": argv,
+                    "exit": d.exit,
+                    "stdout": d.stdout.join("\n"),
+                    "stderr": d.stderr,
+                });
+                if !extra.is_empty() {
+                    record["env"] = json!(extra);
+                }
+                Ok(record.to_string())
+            };
         match ctx.host.os {
             Os::MacOs => {
-                let pid = pid.to_string();
-                let commands: [(&str, Vec<&str>); 3] = [
-                    ("/usr/sbin/sysctl", vec!["-n", "kern.boottime"]),
-                    ("/bin/ps", vec!["-o", "lstart=", "-p", &pid]),
-                    ("/bin/ps", vec!["-o", "comm=", "-p", &pid]),
-                ];
-                for (program, args) in commands {
-                    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-                    let d = run_command(
-                        ctx,
-                        spawner,
-                        Path::new(program),
-                        &args,
-                        &env,
-                        &dirs.turn_dir,
-                    )?;
-                    let mut argv = vec![program.to_owned()];
-                    argv.extend(args);
-                    records.push(
-                        json!({
-                            "record": "command",
-                            "argv": argv,
-                            "exit": d.exit,
-                            "stdout": d.stdout.join("\n"),
-                            "stderr": d.stderr,
-                        })
-                        .to_string(),
-                    );
-                }
+                records.push(command("/usr/sbin/sysctl", &["-n", "kern.boottime"], &[])?);
+                records.push(command(
+                    "/bin/ps",
+                    &["-o", "lstart=", "-p", &pid_text],
+                    &[],
+                )?);
+                records.push(command("/bin/ps", &["-o", "comm=", "-p", &pid_text], &[])?);
             }
             Os::Linux => {
                 for path in [
@@ -2970,6 +3034,15 @@ fn process_formats(
                     |t| t.to_string_lossy().into_owned(),
                 );
                 records.push(json!({"record": "link", "path": link, "target": target}).to_string());
+                // The `ps` formats too, with a fixed zone and locale (spec 11 decision 59), so that a zone change could
+                // not read as another process. Recorded; nothing relies on them yet.
+                for field in ["lstart=", "comm="] {
+                    records.push(command(
+                        "/bin/ps",
+                        &["-o", field, "-p", &pid_text],
+                        PS_FIXED_ENV,
+                    )?);
+                }
             }
         }
         Ok(())
@@ -3393,10 +3466,16 @@ pub fn dry_run_lines(ctx: &RunContext, ordered: &[&Probe]) -> Vec<String> {
             let recipe = recipes::claude_full_lockdown(&recipe_input(
                 ctx, variant, &dirs, 0, &bearer, session,
             ));
-            let prompt = plan::prompt_of(variant).map_or_else(
+            let mut prompt = plan::prompt_of(variant).map_or_else(
                 || "no prompt".to_owned(),
                 |p| format!("prompt {}", shell_word(p)),
             );
+            if variant.initialize_first {
+                prompt.insert_str(0, "the initialize control request first, then ");
+            }
+            if variant.schema_tools {
+                prompt.push_str("; the server also offers the schema tools of spec 16 §5.4");
+            }
             lines.push(format!(
                 "  {}: {:?}{condition}; {prompt}",
                 variant.name, variant.method
@@ -3813,10 +3892,25 @@ mod tests {
     }
 
     #[test]
+    fn the_five_approved_turns_are_one_selection_of_five() {
+        // Spec 11 decision 59: one turn each, and nothing else is pulled in.
+        let r = registry();
+        let ids = ["PC-4", "PC-8", "PC-9", "PR-16-08", "P-CL-20"].map(str::to_owned);
+        let selected = select(&r, None, &ids).unwrap();
+        let turns: Vec<(&str, u32)> = selected.iter().map(|p| (p.id.as_str(), p.turns)).collect();
+        assert_eq!(turns.len(), 5, "{turns:?}");
+        assert!(turns.iter().all(|(_, t)| *t == 1), "{turns:?}");
+        let mut ledger = QuotaLedger::default();
+        ledger.reserve("PC-9", "P", 30, 40, 1).unwrap();
+        precheck_quota(&ledger, &selected, "P", 40).unwrap();
+        assert!(precheck_quota(&ledger, &selected, "P", 34).is_err());
+    }
+
+    #[test]
     fn selection_by_group_alias_and_refusals() {
         let r = registry();
         let c = select(&r, Some("C"), &[]).unwrap();
-        assert_eq!(c.len(), 20);
+        assert_eq!(c.len(), 21);
         let only = select(&r, None, &["P-CL-05".to_owned(), "PC-7".to_owned()]).unwrap();
         assert_eq!(
             only.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),

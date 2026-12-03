@@ -171,7 +171,7 @@ aliases = ["P-CL-08"]
 group = "C"
 spec = "11"
 question = "per-server `timeout` in a `--mcp-config` file is honoured; a 25 s `probe_sleep` (above `approval.inline_wait` = 20 s) completes [research: claude Q6c, open questions]"
-method = "one call. Used by: spec 16 inline wait."
+method = "one call of 75 s, answered in one JSON body: longer than the 60 s default first-byte timer, so that it shows the `timeout` too (a 25 s call completed in step P, 2026-11-30, and shows nothing about the `timeout`; spec 11 decision 59). Used by: spec 16 inline wait."
 cli = "claude"
 recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-providers/testdata/probes/claude/PC-8"
@@ -339,6 +339,20 @@ consumers = ["M2"]
 result = ""
 
 [[probe]]
+id = "P-CL-20"
+group = "C"
+spec = "05"
+question = "Does an `initialize` control request, sent as the first stdin line before any user message, make the CLI report its tools (system/init or a control_response listing them) before it gets the prompt?"
+method = "One turn of the spec 05 §5 recipe (spec 11 decision 59): write the `initialize` control request of PC-2's second variant, wait up to the init wait for `system/init` or a `control_response` (then up to 2 s more for init), record which came and what it lists, then write the one-line prompt \"Reply with the single word OK. Do not call any tool.\" and end the turn as usual. Used by: spec 05 §5.5 (a check before the prompt), spec 14 INV-06."
+cli = "claude"
+recipe = "claude_full_lockdown"
+fixture = "crates/daromadar-providers/testdata/probes/claude/P-CL-20"
+turns = 1
+status = "pending"
+consumers = ["M2"]
+result = ""
+
+[[probe]]
 id = "P-SYS-01"
 group = "C"
 spec = "05"
@@ -482,10 +496,11 @@ id = "PR-16-08"
 group = "M"
 spec = "16"
 question = "Claude (Codex: PX-10, agy: PA-10) accepts every published schema, in particular `propertyNames`, `format`, `pattern`, `additionalProperties:false` Blocks: §5.3."
-method = "Spec 16 §13; reads the probe server log (PR-16-01 … 03 read the same log as PM-1)."
-recipe = ""
+method = "Spec 16 §13. One short turn of its own (spec 11 decision 59): the probe server also offers every input schema of spec 16 §5.4 as a read-only tool `probe_schema_<tool>` that does nothing, and the prompt asks for one call of `probe_schema_workspace_exec` with an `env` object (`propertyNames`) and one of `probe_schema_artifact_read` (`format`). Reads PC-1's log for the four probe tools too."
+cli = "claude"
+recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-mcp/testdata/probes"
-turns = 0
+turns = 1
 status = "pending"
 consumers = ["M2"]
 result = ""

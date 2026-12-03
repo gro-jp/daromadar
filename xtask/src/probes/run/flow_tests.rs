@@ -697,6 +697,78 @@ fn pc_2_reruns_with_initialize_first_only_after_a_startup_failure() {
     assert_ne!(run.captures[0].turn_dir, second.turn_dir);
 }
 
+/// P-CL-20's child: it answers the `initialize` request, then prints the rest of a turn; with `prompt_first`, init
+/// comes only after the prompt.
+fn initialize_child(prompt_first: bool) -> FakeChild {
+    let answer = json!({"type": "control_response", "response": {"subtype": "success",
+        "request_id": "r", "response": {"commands": []}}});
+    FakeChild {
+        stdout: vec![
+            answer.to_string(),
+            init_line("s", "/x", true),
+            r#"{"type":"user","isReplay":true}"#.to_owned(),
+            result_line_json("s"),
+        ],
+        wait_for_stdin_before: Some(0),
+        wait_for_prompt_before: prompt_first.then_some(1),
+        exit: exit(0),
+        ..FakeChild::default()
+    }
+}
+
+#[test]
+fn p_cl_20_writes_the_prompt_after_the_answer_and_records_that_init_came_after_it() {
+    let env = Env::new("pcl20-late");
+    let mut spawner = FakeSpawner::new(vec![initialize_child(true)]);
+    let run = run_one(
+        &env,
+        "P-CL-20",
+        &mut spawner,
+        &FakeServer::new(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let c = &run.captures[0];
+    assert_eq!(c.variant, "initialize-first");
+    assert_eq!(c.stdin.len(), 2);
+    assert!(
+        c.stdin[0].contains(r#""subtype":"initialize""#),
+        "{}",
+        c.stdin[0]
+    );
+    assert!(c.stdin[1].contains(r#""type":"user""#), "{}", c.stdin[1]);
+    assert_eq!(c.timings.control_response_before_prompt, Some(true));
+    assert_eq!(c.timings.init_before_prompt, Some(false));
+    assert!(!c.timed_out);
+    let exit_toml = fs::read_to_string(run.raw_dir.join("initialize-first/exit.toml")).unwrap();
+    assert!(
+        exit_toml.contains("control_response_before_prompt = true"),
+        "{exit_toml}"
+    );
+    assert!(
+        exit_toml.contains("no system/init within 2000 ms after it"),
+        "{exit_toml}"
+    );
+}
+
+#[test]
+fn p_cl_20_gives_init_a_moment_after_the_answer() {
+    let env = Env::new("pcl20-early");
+    let mut spawner = FakeSpawner::new(vec![initialize_child(false)]);
+    let run = run_one(
+        &env,
+        "P-CL-20",
+        &mut spawner,
+        &FakeServer::new(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let c = &run.captures[0];
+    assert_eq!(c.stdin.len(), 2);
+    assert_eq!(c.timings.control_response_before_prompt, Some(true));
+    assert_eq!(c.timings.init_before_prompt, Some(true));
+}
+
 #[test]
 fn pc_2_reruns_after_a_cli_that_died_with_the_prompt_and_both_turns_were_reserved() {
     // It looks like a startup failure, but a turn may have run.
@@ -1941,7 +2013,7 @@ fn dry_run_prints_the_recipe_and_writes_nothing() {
     );
     let summary = dry_run_summary(&ordered, "P", 0, DEFAULT_MAX_TURNS);
     assert!(
-        summary.starts_with("dry run: 20 probe(s), 19 turn(s) to reserve under milestone P"),
+        summary.starts_with("dry run: 21 probe(s), 20 turn(s) to reserve under milestone P"),
         "{summary}"
     );
     assert!(
@@ -2061,6 +2133,119 @@ fn an_init_only_variant_without_init_is_not_said_to_have_been_observed() {
 /// Tests that write many files: what they cost depends on how busy the disk is.
 mod slow {
     use super::*;
+
+    /// The record of one kind (`file`, `link`, `command`) whose path or argv contains `what`.
+    fn record_with<'a>(records: &'a [Value], kind: &str, what: &str) -> &'a Value {
+        records
+            .iter()
+            .find(|r| r["record"] == kind && r.to_string().contains(what))
+            .unwrap_or_else(|| panic!("no {kind} record with {what}"))
+    }
+
+    /// `HH:MM` of an epoch-millisecond time in UTC.
+    fn utc_minute(ms: i64) -> (i64, i64) {
+        let minutes = ms.div_euclid(60_000);
+        (
+            minutes.div_euclid(60).rem_euclid(24),
+            minutes.rem_euclid(60),
+        )
+    }
+
+    /// P-SYS-01's Linux half (spec 11 decision 59): the recipe, through the real runner and spawner, on the machine
+    /// that runs the test. The nightly slow tier runs it on Linux; on another system it returns at once (the macOS
+    /// half has its recording of 2026-11-30). It fails, with every record in the message, when a format is not the one
+    /// that spec 05 §3.2 relies on: field 22 of `/proc/<pid>/stat` a number, `/proc/<pid>/exe` the resolved
+    /// interpreter of the script wrapper, the boot id a UUID; and `ps` with `TZ=UTC LC_ALL=C` prints the start as
+    /// `Www Mmm dd hh:mm:ss yyyy` in UTC and the wrapper's file name as its command. No vendor CLI runs.
+    #[test]
+    fn p_sys_01_records_the_linux_formats() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let mut env = Env::new("psys-linux");
+        env.ctx.host.os = Os::Linux;
+        env.ctx.clock = wall_clock_ms;
+        let registry = registry();
+        let probe = registry.resolve("P-SYS-01").unwrap();
+        let plan = plan::plan("P-SYS-01").unwrap();
+        let server = FakeServer::new();
+        let run = run_probe(
+            &env.ctx,
+            probe,
+            plan,
+            &mut spawn::SystemSpawner,
+            &server,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let c = &run.captures[0];
+        let shown = c.stdout.join("\n");
+        let verdict = checks::evaluate(
+            &run,
+            &checks::CheckInputs {
+                runs: &BTreeMap::new(),
+                expected_tools: &[],
+                certified_version: checks::CERTIFIED_CLAUDE_VERSION,
+            },
+        );
+        assert!(
+            verdict.status == checks::Status::NeedsHuman
+                && verdict.summary.contains("format(s) recorded"),
+            "{verdict:#?}\n{shown}"
+        );
+        let records = c.stdout_json();
+        let stat = record_with(&records, "file", "/stat")["content"]
+            .as_str()
+            .unwrap();
+        let after_comm = &stat[stat.rfind(')').unwrap() + 1..];
+        let field_22 = after_comm.split_whitespace().nth(19).unwrap_or("");
+        assert!(
+            !field_22.is_empty() && field_22.bytes().all(|b| b.is_ascii_digit()),
+            "field 22 of /proc/<pid>/stat: {field_22:?}\n{shown}"
+        );
+        let boot_id = record_with(&records, "file", "boot_id")["content"]
+            .as_str()
+            .unwrap()
+            .trim();
+        let uuid =
+            regex::Regex::new("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+                .unwrap();
+        assert!(uuid.is_match(boot_id), "boot_id: {boot_id:?}\n{shown}");
+        let exe = record_with(&records, "link", "/exe")["target"]
+            .as_str()
+            .unwrap();
+        let interpreter = fs::canonicalize("/bin/sh").unwrap();
+        assert_eq!(Path::new(exe), interpreter, "/proc/<pid>/exe\n{shown}");
+        let ps = |field: &str| -> String {
+            let record = record_with(&records, "command", field);
+            assert_eq!(
+                record["env"],
+                json!({"LC_ALL": "C", "TZ": "UTC"}),
+                "{shown}"
+            );
+            assert_eq!(record["exit"]["code"], 0, "{shown}");
+            record["stdout"].as_str().unwrap().trim().to_owned()
+        };
+        let lstart = ps("lstart=");
+        let shape = regex::Regex::new(
+            r"^[A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] ([0-9]{2}):([0-9]{2}):[0-9]{2} [0-9]{4}$",
+        )
+        .unwrap();
+        let caps = shape
+            .captures(&lstart)
+            .unwrap_or_else(|| panic!("ps -o lstart=: {lstart:?}\n{shown}"));
+        let printed: (i64, i64) = (caps[1].parse().unwrap(), caps[2].parse().unwrap());
+        let spawned = c.spawned_at_ms.unwrap();
+        let near: Vec<(i64, i64)> = [-60_000, 0, 60_000]
+            .iter()
+            .map(|d| utc_minute(spawned + d))
+            .collect();
+        assert!(
+            near.contains(&printed),
+            "ps -o lstart= is not in UTC: {lstart:?} vs {near:?}\n{shown}"
+        );
+        assert_eq!(ps("comm="), "wrapper.sh", "ps -o comm=\n{shown}");
+    }
 
     #[test]
     fn the_token_file_is_removed_when_the_spawn_or_the_server_fails() {

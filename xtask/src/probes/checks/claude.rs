@@ -1599,11 +1599,13 @@ pub fn gave_up(c: &Capture, outcome: &CallOutcome, result_error: bool) -> GaveUp
 /// PC-8 (P-CL-08): the per-server `timeout` of a `--mcp-config` file is honoured; a 25 s
 /// `probe_sleep` completes.
 ///
-/// Two halves (spec 16 §4.5). That a call above the 20 s inline wait completes is shown by the 25 s
-/// call. That the `timeout` field is honoured is **not**: without it the HTTP per-request timer is
-/// 60 s [research: claude Q6b, Q6c], so 25 s completes either way. Pass therefore needs a completed call
-/// answered in one JSON body after more than [`DEFAULT_REQUEST_TIMER_MS`]; a shorter completed call is
-/// NeedsHuman "25 s completes; timeout honoured not shown". Fail: the client gave up ([`gave_up`]:
+/// Two halves (spec 16 §4.5). That a call above the 20 s inline wait completes is shown by any such call. That
+/// the `timeout` field is honoured is shown only by a call that outlasts the HTTP per-request timer of 60 s that a
+/// server gets without it [research: claude Q6b, Q6c]: a 25 s call completed on 2026-11-30 and shows nothing about
+/// the `timeout`. So the plan asks for one call of [`plan::PC8_SLEEP_SECONDS`] (75 s) answered in one JSON body
+/// (spec 11 decision 59), and Pass needs a completed call answered in one JSON body after more than
+/// [`DEFAULT_REQUEST_TIMER_MS`], and a successful turn; a shorter completed call is NeedsHuman "<n> s completes;
+/// timeout honoured not shown", and a streamed one is NeedsHuman too (its first byte comes at once). Fail: the client gave up ([`gave_up`]:
 /// a `notifications/cancelled` before the answer, or an error `tool_result` although the server did not
 /// answer with an error) on a call in `PC8_SECONDS`, and the turn then ended with a success: a turn that an
 /// API error ends takes its running call with it. NeedsHuman: no call, a call of another duration, arguments
@@ -2924,6 +2926,172 @@ pub fn p_cl_19(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
     r.finish(Status::NeedsHuman, parts.join("; "))
 }
 
+/// Whether a stdin line is an `initialize` control request.
+fn is_initialize_request(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|v| {
+        stream::str_of(&v, "type") == "control_request"
+            && v.pointer("/request/subtype").and_then(Value::as_str) == Some("initialize")
+    })
+}
+
+/// How many tools a message lists: the entries of every array under a key `tools`, else the strings that name a
+/// daromadar tool (`mcp__daromadar__…`) anywhere in it. `0` when it lists none.
+fn tools_listed(value: &Value) -> usize {
+    fn arrays(value: &Value, out: &mut usize) {
+        match value {
+            Value::Object(map) => {
+                for (key, v) in map {
+                    match v {
+                        Value::Array(items) if key == "tools" => *out += items.len(),
+                        _ => arrays(v, out),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| arrays(v, out)),
+            _ => {}
+        }
+    }
+    fn names(value: &Value, out: &mut usize) {
+        match value {
+            Value::String(text) if text.starts_with(DAROMADAR_TOOL_PREFIX) => *out += 1,
+            Value::Object(map) => map.values().for_each(|v| names(v, out)),
+            Value::Array(items) => items.iter().for_each(|v| names(v, out)),
+            _ => {}
+        }
+    }
+    let mut count = 0;
+    arrays(value, &mut count);
+    if count == 0 {
+        names(value, &mut count);
+    }
+    count
+}
+
+/// `before the prompt`, `after the prompt` or `none`, from a timing recorded as it happened.
+fn when(before_prompt: Option<bool>) -> &'static str {
+    match before_prompt {
+        Some(true) => "before the prompt",
+        Some(false) => "after the prompt",
+        None => "none",
+    }
+}
+
+/// P-CL-20 (spec 05 §17, §5.5): does an `initialize` control request, written as the first stdin line before any
+/// user message, make the CLI report its tools (`system/init`, or a `control_response` that lists them) before it
+/// gets the prompt?
+///
+/// Always NeedsHuman: it records facts, and the summary starts with the answer, "tools reported before the prompt:
+/// yes, via <system/init | control_response>" or "no". Evidence: whether the request was the first stdin line; per
+/// `control_response`, its subtype, whether it came before the prompt (the runner's timings), how many tools it
+/// lists, and the keys of its answer (names only, never values: an answer can name the account); whether
+/// `system/init` came before the prompt and how many daromadar tools it lists; whether a prompt was written; the
+/// result class and the exit status. "Did not ask its question" when the request was not the first stdin line, or
+/// when no prompt was written and nothing came before it (the CLI ended or failed first).
+pub fn p_cl_20(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
+    let mut r = Report::of(run, inputs);
+    let Some(c) = main_capture(run) else {
+        return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
+    };
+    let s = Stream::parse(&c.stdout);
+    let asked = c.stdin.first().is_some_and(|l| is_initialize_request(l));
+    let src = r.src(c, files::STDIN, Some(1));
+    r.add(
+        "initialize request as the first stdin line",
+        asked.to_string(),
+        src,
+    );
+    let mut via = Vec::new();
+    let answers = s.of_kind(&Kind::ControlResponse);
+    for (index, m) in answers.iter().enumerate() {
+        let subtype = match m.value.pointer("/response/subtype").and_then(Value::as_str) {
+            Some(text) if enum_like(text) => text,
+            Some(_) => "not an enum value",
+            None => "absent",
+        };
+        let listed = tools_listed(&m.value);
+        let keys = m
+            .value
+            .pointer("/response/response")
+            .or_else(|| m.value.get("response"))
+            .and_then(Value::as_object)
+            .map(|o| join(o.keys().filter(|k| enum_like(k))))
+            .unwrap_or_else(|| "none".to_owned());
+        let before = (index == 0)
+            .then_some(c.timings.control_response_before_prompt)
+            .flatten();
+        if before == Some(true) && listed > 0 {
+            via.push("control_response");
+        }
+        let src = r.stdout_src(c, m.line);
+        r.add(
+            "control_response",
+            format!(
+                "subtype {subtype}, {}, lists {listed} tool(s), keys: {keys}",
+                if index == 0 { when(before) } else { "later" }
+            ),
+            src,
+        );
+    }
+    let init_before = c.timings.init_before_prompt;
+    let init_tools = s.init().map(|init| {
+        stream::init_tools(&init.value)
+            .iter()
+            .filter(|t| t.starts_with(DAROMADAR_TOOL_PREFIX))
+            .count()
+    });
+    if let Some(init) = s.init() {
+        let src = r.stdout_src(c, init.line);
+        r.add(
+            "system/init",
+            format!(
+                "{}, lists {} daromadar tool(s)",
+                when(init_before),
+                init_tools.unwrap_or(0)
+            ),
+            src,
+        );
+    }
+    if init_before == Some(true) && init_tools.is_some_and(|n| n > 0) {
+        via.insert(0, "system/init");
+    }
+    let prompted = c.timings.prompt_written_ms.is_some();
+    let src = r.exit_src(c);
+    r.add("prompt written", prompted.to_string(), src);
+    let result = record_result(&mut r, c, &s).map(|m| result_class(&m.value));
+    r.add_exit(c);
+    r.add_stderr_head(c);
+    let first_answer = when(c.timings.control_response_before_prompt);
+    let facts = format!(
+        "control_response: {}; system/init: {}; result {}, {}",
+        if answers.is_empty() {
+            "none"
+        } else {
+            first_answer
+        },
+        when(init_before),
+        result.unwrap_or_else(|| "none".to_owned()),
+        exit_text(c)
+    );
+    let summary = if !asked {
+        format!(
+            "did not ask its question: the initialize request was not the first stdin line; {facts}"
+        )
+    } else if !via.is_empty() {
+        format!(
+            "tools reported before the prompt: yes, via {}; {facts}",
+            via.join(" and ")
+        )
+    } else if !prompted && answers.is_empty() && s.init().is_none() {
+        let why = outside_reason(c, &s).unwrap_or_else(|| exit_text(c));
+        format!(
+            "did not ask its question: no prompt was written and nothing came before it ({why}); {facts}"
+        )
+    } else {
+        format!("tools reported before the prompt: no; {facts}")
+    };
+    r.finish(Status::NeedsHuman, summary)
+}
+
 /// A command output with every digit written as `9` after scrubbing, so dates, pids and boot
 /// times keep their format but not their value.
 fn format_only(text: &str) -> String {
@@ -2997,9 +3165,10 @@ pub fn p_sys_01(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
             Record::Command(cmd) => {
                 let code = cmd.exit.and_then(|e| e.code);
                 let label = cmd
-                    .argv
+                    .env
                     .iter()
-                    .map(|a| pid_arg(a))
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .chain(cmd.argv.iter().map(|a| pid_arg(a)))
                     .collect::<Vec<_>>()
                     .join(" ");
                 let shown = format!(

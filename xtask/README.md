@@ -132,11 +132,21 @@ that is called `*.jsonl` or begins like a log, and that no other server has open
 answered over SSE, the log entry holds the messages the tool handler sent, not the bytes on the wire: xtask has no
 stream crate to copy them from. An entry with `dropped` is no answer: the server closed the connection of a running call
 then (PR-16-11). For a tool the variant wants streamed, the entry also says how the server tried to open
-the stream (`sse`) and when the response head went out (`head_ms`).
+the stream (`sse`) and when the response head went out (`head_ms`). Only PR-16-08's turn adds the schema tools to the
+four probe tools: every input schema of spec 16 §5.4 as a read-only tool `probe_schema_<tool>` that does nothing and
+returns a fixed text (`src/probes/server/schemas.rs`). The schemas are a copy in `testdata/probes-schemas/`, and a test
+fails when the copy no longer equals the spec.
+
+A turn that writes an `initialize` control request first (PC-2's rerun, P-CL-20) also stops waiting for `system/init`
+when the request's `control_response` comes, gives init 2 s more, and then writes the prompt. `exit.toml` records
+whether each came before the prompt (`init_before_prompt`, `control_response_before_prompt`).
 
 The tests never start a vendor CLI. They use a fake spawner, or the script `testdata/probes-fake-cli/claude` with an
 explicit `--cli-bin`, a temporary data directory and a decoy `claude` on `PATH` that must not run
-(`src/probes/run/e2e.rs`). `testdata/probes-checks/` holds synthetic captures for the checks.
+(`src/probes/run/e2e.rs`). `testdata/probes-checks/` holds synthetic captures for the checks. One slow test runs
+P-SYS-01's recipe for real on Linux (the nightly slow tier on `ubuntu-24.04`): it starts only the sleeping wrapper,
+`ps` and `kill`, and fails with every record in its message when a format is not the one spec 05 §3.2 relies on. On
+macOS it returns at once.
 
 ## Code layout
 

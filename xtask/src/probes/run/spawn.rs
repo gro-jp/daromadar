@@ -615,6 +615,9 @@ pub mod fake {
         /// Index into `stdout` before which the child waits for a stdin line (models "init first,
         /// then wait for the prompt"); `None` = never waits.
         pub wait_for_stdin_before: Option<usize>,
+        /// Index into `stdout` before which the child waits for a second stdin line (models "answer the
+        /// `initialize` request, then wait for the prompt"); `None` = never waits.
+        pub wait_for_prompt_before: Option<usize>,
         /// Index into `stdout` before which the child waits for a signal (models "a tool call is
         /// running"); after SIGINT it continues with the remaining lines, after SIGTERM or SIGKILL
         /// it drops them. `None` = never waits.
@@ -829,6 +832,9 @@ pub mod fake {
                 });
             }
             if self.child.wait_for_stdin_before == Some(self.pos) && self.stdin_lines == 0 {
+                return Ok(StdoutRead::Timeout);
+            }
+            if self.child.wait_for_prompt_before == Some(self.pos) && self.stdin_lines < 2 {
                 return Ok(StdoutRead::Timeout);
             }
             if self.child.wait_for_signal_before == Some(self.pos) && self.signalled.is_none() {

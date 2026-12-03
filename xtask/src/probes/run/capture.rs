@@ -56,9 +56,9 @@
 //!   "size","mtime_ms","sha256","version"}`;
 //! - `ProcessFormats` (P-SYS-01): `{"record":"wrapper","pid"}`, then one
 //!   `{"record":"command","argv":[…],"exit":{"code","signal"},"stdout","stderr"}` per command
-//!   (`sysctl -n kern.boottime`, `ps -o lstart= -p <pid>`, `ps -o comm= -p <pid>` on macOS) or one
-//!   `{"record":"file","path","content"}` / `{"record":"link","path","target"}` per `/proc` read
-//!   (Linux);
+//!   (`sysctl -n kern.boottime`, `ps -o lstart= -p <pid>`, `ps -o comm= -p <pid>` on macOS), or on Linux
+//!   one `{"record":"file","path","content"}` / `{"record":"link","path","target"}` per `/proc` read and then
+//!   the two `ps` commands with `"env":{"LC_ALL":"C","TZ":"UTC"}` (spec 11 decision 59);
 //! - `ServerSelfTest` (PR-16-06): one `{"record":"exchange","step","request":{"headers","body"},
 //!   "status","headers","stream","body","head_ms","elapsed_ms"}` per HTTP exchange (`head_ms` = time
 //!   to the first response byte; `body` of an SSE
@@ -130,6 +130,13 @@ pub struct Timings {
     /// Whether `system/init` came before the prompt was written (P-CL-01). Recorded as it happens,
     /// because both can fall into the same millisecond. `None` = no init.
     pub init_before_prompt: Option<bool>,
+    /// First `control_response` line: an answer to the `initialize` request (PC-2's rerun, P-CL-20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_response_ms: Option<u64>,
+    /// Whether the first `control_response` came before the prompt was written (P-CL-20). Recorded as it
+    /// happens, like `init_before_prompt`. `None` = no `control_response`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_response_before_prompt: Option<bool>,
     /// Prompt line written (None = never written: an init-only variant, or a startup failure).
     pub prompt_written_ms: Option<u64>,
     /// First `result` line.

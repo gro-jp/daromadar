@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::probes::checks::Evaluator;
 use crate::probes::checks::testkit::{
-    Inputs, TURN_DIR, capture, data, evidence_text, lines, run_of,
+    Inputs, TURN_DIR, capture, data, evidence_text, initialize_turn, lines, run_of,
 };
 use crate::probes::run::capture::SentSignal;
 use crate::probes::run::spawn::ExitInfo;
@@ -905,6 +905,113 @@ fn pc_8_a_25_s_call_does_not_show_that_the_timeout_is_honoured() {
     sse.server_log[3].body = json!([sse.server_log[3].body.clone()]);
     assert_eq!(
         pc_8(&run_of("PC-8", vec![sse]), &i.get()).status,
+        Status::NeedsHuman
+    );
+}
+
+#[test]
+fn pc_8_plans_one_json_call_that_only_an_honoured_timeout_lets_complete() {
+    let planned = plan::plan("PC-8").unwrap();
+    assert_eq!(planned.variants.len(), 1);
+    let variant = &planned.variants[0];
+    assert!(variant.sse_tools.is_empty(), "one JSON body, no stream");
+    assert!(!variant.schema_tools && !variant.slow_effect);
+    let prompt = plan::prompt_of(variant).unwrap();
+    assert!(
+        prompt.contains(&format!("seconds {}", plan::PC8_SLEEP_SECONDS)),
+        "{prompt}"
+    );
+    let seconds = i64::try_from(plan::PC8_SLEEP_SECONDS).unwrap();
+    assert!(seconds * 1000 > DEFAULT_REQUEST_TIMER_MS + SLEEP_SLACK_MS);
+    assert!(PC8_SECONDS.contains(&seconds));
+    // The runner waits long enough for it, and the server allows it.
+    let call = std::time::Duration::from_secs(plan::PC8_SLEEP_SECONDS);
+    assert!(crate::probes::run::RESULT_WAIT > call * 2);
+    const { assert!(plan::PC8_SLEEP_SECONDS <= crate::probes::server::tools::MAX_SLEEP_SECONDS) };
+    let v = pc_8(&run_of("PC-8", vec![pc8_with(seconds)]), &inputs().get());
+    assert_eq!(v.status, Status::Pass, "{v:?}");
+    // The turn must have succeeded.
+    let mut failed = pc8_with(seconds);
+    edit_line(&mut failed, 4, |v| {
+        v["subtype"] = json!("error_during_execution");
+        v["is_error"] = json!(true);
+    });
+    assert_ne!(
+        pc_8(&run_of("PC-8", vec![failed]), &inputs().get()).status,
+        Status::Pass
+    );
+}
+
+#[test]
+fn p_cl_20_says_whether_the_tools_came_before_the_prompt() {
+    let i = inputs();
+    let check = |c: Capture| p_cl_20(&run_of("P-CL-20", vec![c]), &i.get());
+    let v = check(initialize_turn());
+    assert_eq!(v.status, Status::NeedsHuman);
+    assert!(
+        v.summary.starts_with("tools reported before the prompt: no; control_response: before the prompt; system/init: after the prompt"),
+        "{}",
+        v.summary
+    );
+    let text = evidence_text(&v);
+    assert!(
+        text.contains("initialize request as the first stdin line: true"),
+        "{text}"
+    );
+    assert!(
+        text.contains("control_response: subtype success, before the prompt, lists 0 tool(s), keys: commands, models"),
+        "{text}"
+    );
+    assert!(
+        text.contains("system/init: after the prompt, lists 4 daromadar tool(s)"),
+        "{text}"
+    );
+    // Init before the prompt.
+    let mut early = initialize_turn();
+    early.timings.init_before_prompt = Some(true);
+    let v = check(early);
+    assert!(
+        v.summary
+            .starts_with("tools reported before the prompt: yes, via system/init;"),
+        "{}",
+        v.summary
+    );
+    // An answer that lists the tools.
+    let mut listing = initialize_turn();
+    edit_line(&mut listing, 0, |v| {
+        v["response"]["response"]["tools"] = json!(["mcp__daromadar__probe_echo"]);
+    });
+    let v = check(listing);
+    assert!(
+        v.summary
+            .starts_with("tools reported before the prompt: yes, via control_response;"),
+        "{}",
+        v.summary
+    );
+    // No initialize request, or nothing at all before a CLI that ended.
+    let mut plain = initialize_turn();
+    plain.stdin.remove(0);
+    assert!(
+        check(plain)
+            .summary
+            .starts_with("did not ask its question: the initialize request")
+    );
+    let mut ended = initialize_turn();
+    ended.stdout.clear();
+    ended.timings = Timings::default();
+    ended.exit = Some(ExitInfo {
+        code: Some(1),
+        signal: None,
+    });
+    let v = check(ended);
+    assert!(
+        v.summary
+            .starts_with("did not ask its question: no prompt was written"),
+        "{}",
+        v.summary
+    );
+    assert_eq!(
+        p_cl_20(&run_of("P-CL-20", vec![]), &i.get()).status,
         Status::NeedsHuman
     );
 }

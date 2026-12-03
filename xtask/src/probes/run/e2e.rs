@@ -578,12 +578,12 @@ mod slow {
     fn groups_c_and_m_run_end_to_end_against_the_fake_cli() {
         let w = World::new("groups");
         let c = run_in(&w.inv, w.args(Some("C"), &[], fake_claude())).unwrap();
-        assert_eq!(c.len(), 20);
-        assert_eq!(w.used(), 19, "group C reserves 19 turns");
+        assert_eq!(c.len(), 21);
+        assert_eq!(w.used(), 20, "group C reserves 20 turns");
         assert_eq!(c.last().unwrap().0.probe, "P-CL-12");
         let m = run_in(&w.inv, w.args(Some("M"), &[], fake_claude())).unwrap();
         assert_eq!(m.len(), 13);
-        assert_eq!(w.used(), 24, "group M reserves five more");
+        assert_eq!(w.used(), 26, "group M reserves six more");
         assert!(!w.decoy_ran());
         for (run, verdict) in c.iter().chain(&m) {
             assert_eq!(run.probe, verdict.probe);
@@ -610,6 +610,19 @@ mod slow {
                 "canaries silent, but not planted (reasons in canaries.toml): profile/mcp-server, profile/plugin",
             ),
             ("PM-2", Status::Pass, "claude fails cleanly"),
+            // PR-16-08: the server offered the schema tools in this variant only, and the fake listed them all; it
+            // calls no tool for that prompt.
+            (
+                "PR-16-08",
+                Status::NeedsHuman,
+                "init lists every tool and the turn succeeded, but the model did not call",
+            ),
+            // P-CL-20: the fake prints system/init before it reads anything.
+            (
+                "P-CL-20",
+                Status::NeedsHuman,
+                "tools reported before the prompt: yes, via system/init",
+            ),
             (
                 "PR-16-07",
                 Status::NeedsHuman,
@@ -672,7 +685,7 @@ mod slow {
         let joined = read(&pc7.raw_dir.join("claude_resume_cumulative_usage.jsonl"));
         assert_eq!(joined.matches("\"type\":\"result\"").count(), 2, "{joined}");
 
-        // The cap holds across invocations: 24 used, 19 more do not fit under 40.
+        // The cap holds across invocations: 26 used, 20 more do not fit under 40.
         let mut args = w.args(Some("C"), &[], fake_claude());
         args.max_turns = 40;
         let err = run_in(&w.inv, args).unwrap_err();
@@ -681,7 +694,7 @@ mod slow {
                 .is_some(),
             "{err:#}"
         );
-        assert_eq!(w.used(), 24);
+        assert_eq!(w.used(), 26);
         for file in files_under(&w.base) {
             assert!(
                 !read(&file).contains(ProbeToken::PREFIX),
