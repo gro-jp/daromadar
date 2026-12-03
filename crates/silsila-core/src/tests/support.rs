@@ -74,6 +74,11 @@ impl Env {
         r.ops[0].node.unwrap()
     }
 
+    /// `committed_at_ms` of revision `r` (the `evidence_at_ms` of versions with new evidence at `r`).
+    pub(crate) fn time_of(&self, r: u64) -> EpochMs {
+        self.space.time_of_rev(Rev(r)).unwrap()
+    }
+
     pub(crate) async fn define(&self, name: &str, card: Cardinality, vt: ValueType) {
         self.write(vec![define(name, card, vt)]).await;
     }
@@ -222,7 +227,8 @@ pub(crate) fn retract_matching(s: NodeId, p: &str, object: ObjectSelector) -> Op
     }
 }
 
-/// One row of a version table: (object, valid, tx_from, tx_to, cause, prior).
+/// One row of a version table (spec 03 fast item 3): (object, valid, tx_from, tx_to, cause, prior,
+/// evidence_count, evidence_at_ms).
 pub(crate) type Row = (
     FactObject,
     Interval,
@@ -230,6 +236,8 @@ pub(crate) type Row = (
     Option<u64>,
     crate::VersionCause,
     Option<crate::FactVersionId>,
+    u32,
+    EpochMs,
 );
 
 pub(crate) fn rows(h: &[FactVersion]) -> Vec<Row> {
@@ -243,6 +251,8 @@ pub(crate) fn rows(h: &[FactVersion]) -> Vec<Row> {
                 v.tx_to.map(|r| r.0),
                 b.cause,
                 b.prior,
+                b.evidence_count,
+                b.evidence_at_ms,
             )
         })
         .collect()

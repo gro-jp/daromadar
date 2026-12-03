@@ -59,12 +59,14 @@ async fn example_a_later_assert_trims_and_keeps_history() {
     assert_eq!((r2.rev, r3.rev), (Rev(2), Rev(3)));
     let h = e.space.history(p, Some(&pn("p"))).unwrap();
     let v1 = h[0].body.id;
+    let (t2, t3) = (e.time_of(2), e.time_of(3));
+    // The Trimmed remainder keeps v1's evidence and evidence time.
     assert_eq!(
         rows(&h),
         vec![
-            (obj(a), since(0), 2, Some(3), Asserted, None),
-            (obj(a), iv(0, 5), 3, None, Trimmed, Some(v1)),
-            (obj(b), since(5), 3, None, Asserted, None),
+            (obj(a), since(0), 2, Some(3), Asserted, None, 1, t2),
+            (obj(a), iv(0, 5), 3, None, Trimmed, Some(v1), 1, t2),
+            (obj(b), since(5), 3, None, Asserted, None, 1, t3),
         ]
     );
     assert_eq!(e.objects(p, "p", as_of(2, 8)), vec![obj(a)]);
@@ -72,7 +74,6 @@ async fn example_a_later_assert_trims_and_keeps_history() {
     assert_eq!(e.objects(p, "p", at(8)), vec![obj(b)]);
     assert_eq!(r3.ops[0].closed, vec![v1]);
     assert_eq!(r3.ops[0].inserted, vec![h[1].body.id, h[2].body.id]);
-    assert_eq!(h[1].body.evidence_count, 1);
 }
 
 #[tokio::test]
@@ -90,13 +91,14 @@ async fn example_b_bounded_correction() {
     .await;
     let h = e.space.history(s, None).unwrap();
     let v1 = h[0].body.id;
+    let (t2, t3) = (e.time_of(2), e.time_of(3));
     assert_eq!(
         rows(&h),
         vec![
-            (obj(a), since(0), 2, Some(3), Asserted, None),
-            (obj(a), iv(0, 3), 3, None, Trimmed, Some(v1)),
-            (obj(a), since(6), 3, None, Trimmed, Some(v1)),
-            (obj(b), iv(3, 6), 3, None, Corrected, None),
+            (obj(a), since(0), 2, Some(3), Asserted, None, 1, t2),
+            (obj(a), iv(0, 3), 3, None, Trimmed, Some(v1), 1, t2),
+            (obj(a), since(6), 3, None, Trimmed, Some(v1), 1, t2),
+            (obj(b), iv(3, 6), 3, None, Corrected, None, 1, t3),
         ]
     );
     assert_eq!(e.objects(s, "p", at(4)), vec![obj(b)]);
@@ -114,11 +116,13 @@ async fn example_c_end_versus_retract() {
     e.write(vec![end(s, "p", ObjectSelector::Exactly(node_obj(a)), 7)])
         .await;
     ended = e.space.history(s, None).unwrap();
+    let t2 = e.time_of(2);
+    // The Ended remainder keeps v1's evidence and evidence time.
     assert_eq!(
         rows(&ended),
         vec![
-            (obj(a), since(0), 2, Some(3), Asserted, None),
-            (obj(a), iv(0, 7), 3, None, Ended, Some(v1)),
+            (obj(a), since(0), 2, Some(3), Asserted, None, 1, t2),
+            (obj(a), iv(0, 7), 3, None, Ended, Some(v1), 1, t2),
         ]
     );
     assert_eq!(e.objects(s, "p", at(3)), vec![obj(a)]);
@@ -136,7 +140,16 @@ async fn example_c_end_versus_retract() {
     assert_eq!(e.objects(s, "p", as_of(2, 3)), vec![obj(a)]);
     assert_eq!(
         rows(&e.space.history(s, None).unwrap()),
-        vec![(obj(a), since(0), 2, Some(3), Asserted, None)]
+        vec![(
+            obj(a),
+            since(0),
+            2,
+            Some(3),
+            Asserted,
+            None,
+            1,
+            e.time_of(2)
+        )]
     );
 }
 
@@ -181,17 +194,16 @@ async fn example_d_reassertion_noop_reaffirm_and_merge() {
     assert!(re.changed);
     let h = e.space.history(s, None).unwrap();
     let (v1, v2) = (&h[0].body, &h[1].body);
+    let (t2, t3) = (e.time_of(2), e.time_of(3));
     assert_eq!(
-        rows(&h)[1],
-        (obj(a), since(0), 3, None, Reaffirmed, Some(v1.id))
+        rows(&h),
+        vec![
+            (obj(a), since(0), 2, Some(3), Asserted, None, 1, t2),
+            (obj(a), since(0), 3, None, Reaffirmed, Some(v1.id), 2, t3),
+        ]
     );
-    assert_eq!(v2.evidence_count, 2);
     assert_eq!(v2.confidence.get(), 0.9);
     assert_eq!(v2.provenance.source_id, "e2");
-    assert_eq!(
-        v2.evidence_at_ms,
-        e.space.revision(Rev(3)).unwrap().committed_at_ms
-    );
     // Same source, new confidence: Reaffirmed without new evidence.
     e.write(vec![assert_op(
         s,
@@ -201,17 +213,31 @@ async fn example_d_reassertion_noop_reaffirm_and_merge() {
     )])
     .await;
     let h = e.space.history(s, None).unwrap();
-    assert_eq!(h[2].body.cause, Reaffirmed);
-    assert_eq!(h[2].body.evidence_count, 2);
+    assert_eq!(h[2].body.confidence.get(), 0.5);
     e.write(vec![assert_op(s, "p", value(node_obj(a), "e3"), iv(-5, 2))])
         .await;
     let h = e.space.history(s, None).unwrap();
-    let merged = &h[3].body;
+    let id = |i: usize| Some(h[i].body.id);
+    // Rev 4: same source, new confidence → Reaffirmed, evidence count kept, evidence time renewed. Rev 5: a
+    // touching assertion from a new source → Merged over the hull, 1 + 2 assertions folded in.
     assert_eq!(
-        (merged.cause, merged.valid, merged.prior),
-        (Merged, since(-5), Some(h[2].body.id))
+        rows(&h),
+        vec![
+            (obj(a), since(0), 2, Some(3), Asserted, None, 1, t2),
+            (obj(a), since(0), 3, Some(4), Reaffirmed, id(0), 2, t3),
+            (
+                obj(a),
+                since(0),
+                4,
+                Some(5),
+                Reaffirmed,
+                id(1),
+                2,
+                e.time_of(4)
+            ),
+            (obj(a), since(-5), 5, None, Merged, id(2), 3, e.time_of(5)),
+        ]
     );
-    assert_eq!(merged.evidence_count, 3);
     assert_eq!(e.objects(s, "p", at(-3)), vec![obj(a)]);
 }
 
@@ -623,7 +649,9 @@ async fn in_batch_creation_and_self_cancellation() {
             1,
             None,
             Asserted,
-            None
+            None,
+            1,
+            e.time_of(1)
         )]
     );
     let changes = e.space.revision_changes(r.rev).unwrap();
@@ -648,7 +676,9 @@ async fn in_batch_creation_and_self_cancellation() {
         2,
         None,
         Trimmed,
-        Some(base)
+        Some(base),
+        1,
+        e.time_of(1)
     )));
     assert!(
         r.ops[0].inserted.len() == 1,
