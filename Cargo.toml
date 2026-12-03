@@ -208,5 +208,17 @@ opt-level = 2
 [profile.dev.package.xtask]
 opt-level = 1                    # the fast tier's 100 ms per test (spec 11 §5.2); measured in spec 00's decisions
 
+# Probe PZ-00-2 (spec 00 §9.2): the coverage-only profile that measures nuqta-core and nuqta-hnsw at opt-level 0,
+# selected with `cargo llvm-cov nextest --cargo-profile coverage-o0`. On 2026-12-03 both opt-levels gave the same
+# line coverage, so the fast gate keeps the optimised dev profile; this one stays for a later re-measure.
+[profile.coverage-o0]
+inherits = "dev"
+
+[profile.coverage-o0.package.nuqta-core]
+opt-level = 0
+
+[profile.coverage-o0.package.nuqta-hnsw]
+opt-level = 0
+
 [profile.release]
 lto = "thin"

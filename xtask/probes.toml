@@ -1472,7 +1472,7 @@ fixture = "crates/nuqta-embed/testdata/probes/model2vec_golden.json"
 turns = 0
 status = "changed"
 consumers = ["m3-nuqta-core"]
-result = "2026-12-03, resolve URLs at the commit hash (x-repo-commit echoed; LFS sha256 equal to the local SHA-256): bge-small-en-v1.5@5c38ec7c, potion-retrieval-32M@6fc8051f, blink-8M@54c84674 pinned in nuqta-embed's manifest.rs (config.json, tokenizer.json, model.safetensors each); small files redirect within https://huggingface.co, model.safetensors to https://us.aws.cdn.hf.co (MODEL_ORIGINS); both Model2Vec models hold one F32 tensor `embeddings`, a WordPiece tokenizer ([UNK] id 1 resp. 0, dropped before the mean as model2vec 0.11.0 does), normalize = true; changed: the golden vectors come from an independent standard-library port of model2vec 0.11.0's encode, not the package itself (nothing is installed), and StaticEmbedder reproduces all 64 at cosine >= 0.9999 (spec 02 decision 39)"
+result = "2026-12-03, resolve URLs at the commit hash (x-repo-commit echoed; LFS sha256 equal to the local SHA-256): bge-small-en-v1.5@5c38ec7c, potion-retrieval-32M@6fc8051f, blink-8M@54c84674 pinned in nuqta-embed's manifest.rs (config.json, tokenizer.json, model.safetensors each); small files redirect within https://huggingface.co, model.safetensors to https://us.aws.cdn.hf.co (MODEL_ORIGINS); both Model2Vec models hold one F32 tensor `embeddings`, a WordPiece tokenizer ([UNK] id 1 resp. 0, dropped before the mean as model2vec 0.11.0 does), normalize = true; changed: the golden vectors come from an independent standard-library port of model2vec 0.11.0's encode, not the package itself (nothing is installed), and StaticEmbedder reproduces all 64 at cosine >= 0.9999 (spec 02 decision 37)"
 
 # ==== group T ===================================================================================================
 
@@ -1600,9 +1600,9 @@ method = "Settle at the m3-nuqta-core close, when both crates have code and test
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["m3-nuqta-core"]
-result = ""
+result = "2026-12-03, cargo 1.100.1, cargo-llvm-cov 0.9.2, cargo-nextest 0.9.152, fast tier of nuqta-core, nuqta-hnsw and nuqta-embed (--lib, system modules excluded): the default dev profile (opt-level 2 for both crates) and `--cargo-profile coverage-o0` (rustc ran without -C opt-level for both crates, so opt-level 0) gave the same line coverage, nuqta-core 3940/3970 = 99.24 % and nuqta-hnsw 1830/1904 = 96.11 % (0.0 percentage points apart); spec 11 §6.3's fast commands keep the optimised profile, and [profile.coverage-o0] stays in the root manifest for a later re-measure"
 
 [[probe]]
 id = "PZ-00-3"
