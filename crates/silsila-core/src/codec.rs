@@ -507,7 +507,12 @@ impl Record for FactVersionBody {
         let valid = Interval::new(EpochMs(r.i64(6)?), r.opt_i64(7)?.map(EpochMs))
             .map_err(|_| corrupt("fields 6-7 are an empty interval"))?;
         let tx_from = Rev(r.u64(8)?);
-        let confidence = Confidence::new(f32::from_bits(r.u32(9)?))
+        let bits = r.u32(9)?;
+        // Confidence normalises -0.0 too, so a stored negative zero would not re-encode to the same bytes.
+        if bits == (-0.0f32).to_bits() {
+            return Err(corrupt("field 9 is a negative zero"));
+        }
+        let confidence = Confidence::new(f32::from_bits(bits))
             .map_err(|_| corrupt("field 9 is not a confidence"))?;
         let evidence_count = r.u32(10)?;
         let evidence_at_ms = EpochMs(r.i64(11)?);
@@ -875,15 +880,17 @@ mod tests {
     fn invalid_values_are_corrupt() {
         let zero = 0i64.to_be_bytes();
         let two = 2.0f32.to_bits().to_be_bytes();
+        let negative_zero = (-0.0f32).to_bits().to_be_bytes();
         let cases: Vec<(u8, Option<&[u8]>)> = vec![
-            (1, None),                // missing id
-            (1, Some(&[0; 15])),      // wrong width
-            (3, Some(b"Bad Name")),   // invalid predicate name
-            (3, Some(&[0xff, 0xfe])), // not UTF-8
-            (4, Some(&[9])),          // unknown object kind
-            (7, Some(&zero)),         // empty interval [0, 0)
-            (9, Some(&two)),          // confidence > 1
-            (12, Some(&[9])),         // unknown cause
+            (1, None),                 // missing id
+            (1, Some(&[0; 15])),       // wrong width
+            (3, Some(b"Bad Name")),    // invalid predicate name
+            (3, Some(&[0xff, 0xfe])),  // not UTF-8
+            (4, Some(&[9])),           // unknown object kind
+            (7, Some(&zero)),          // empty interval [0, 0)
+            (9, Some(&two)),           // confidence > 1
+            (9, Some(&negative_zero)), // confidence -0.0 (not canonical)
+            (12, Some(&[9])),          // unknown cause
         ];
         for (tag, bytes) in cases {
             assert!(
@@ -891,6 +898,8 @@ mod tests {
                 "field {tag}"
             );
         }
+        let positive_zero = 0.0f32.to_bits().to_be_bytes();
+        assert!(decode::<FactVersionBody>(&with_field(9, Some(&positive_zero))).is_ok());
         let float = |bits: u64| {
             let mut b = with_field(4, Some(&[3]));
             let r = Reader::parse(&b[4..]).unwrap();
