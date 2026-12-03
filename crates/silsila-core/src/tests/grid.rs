@@ -773,8 +773,15 @@ fn check_sil1(before: &Rows, after: &Rows, rev: Rev, redaction: bool) -> Result<
 }
 
 /// Fast item 6's grid assertion at one revision: for every subject, predicate and valid cell `t`, the objects of
-/// `facts(s, p, AsOfRev(rev), At(t))` equal the oracle's cell, each object at most once.
-fn check_cells(e: &Engine, d: Domain, cells: &Cells, rev: Rev) -> Result<(), TestCaseError> {
+/// `facts(s, p, AsOfRev(rev), At(t))` on `space` (the engine's, or one reloaded from its store) equal the oracle's
+/// cell, each object at most once.
+fn check_cells(
+    e: &Engine,
+    space: &Space,
+    d: Domain,
+    cells: &Cells,
+    rev: Rev,
+) -> Result<(), TestCaseError> {
     for (si, s) in e.subjects.iter().enumerate() {
         for (pi, p) in e.preds.iter().enumerate() {
             let mut q = FactQuery {
@@ -786,7 +793,7 @@ fn check_cells(e: &Engine, d: Domain, cells: &Cells, rev: Rev) -> Result<(), Tes
             };
             for t in 0..d.cells {
                 q.view.valid = ValidView::At(EpochMs(t));
-                let page = e.space.facts(&q).unwrap();
+                let page = space.facts(&q).unwrap();
                 prop_assert_eq!(page.rev, rev);
                 let mut got = 0u8;
                 for v in page.facts {
@@ -920,7 +927,7 @@ async fn grid_case(d: Domain, s: Seq) -> Result<(), TestCaseError> {
     // The grid at every revision r ∈ 0..=head and every cell, after all later writes: every r < head is served
     // by the time-travel path (`by_subject` and the tx-visibility check), not by the current index.
     for (r, cells) in oracle.iter().enumerate() {
-        check_cells(&e, d, cells, Rev(r as u64))?;
+        check_cells(&e, &e.space, d, cells, Rev(r as u64))?;
     }
     // SIL-6: every answer recorded right after its revision is unchanged at the end.
     for (r, rec) in recorded.iter().enumerate() {
@@ -947,8 +954,10 @@ async fn grid_case(d: Domain, s: Seq) -> Result<(), TestCaseError> {
     e.space
         .verify_history()
         .map_err(|x| TestCaseError::fail(x.to_string()))?;
-    // Item 7: a second Graph over the same store answers bit-identically.
+    // Item 7: a second Graph over the same store answers bit-identically. The answers above read the subject and
+    // object indexes; the grid at the head also reads the reloaded current index.
     let again = e.reload().await;
+    check_cells(&e, &again, d, oracle.last().unwrap(), head)?;
     for (r, rec) in recorded.iter().enumerate() {
         prop_assert_eq!(
             &answers(&again, &e, TxView::AsOfRev(Rev(r as u64))),
