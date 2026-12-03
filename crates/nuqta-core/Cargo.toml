@@ -11,3 +11,27 @@ publish = true
 
 [lints]
 workspace = true
+
+[features]
+# Contract modules and macros, MemPointLog's fault hook, fixture generators and a manual clock (spec 02 §21).
+# Only dev edges may enable it (spec 00 R8).
+testkit = ["dep:futures"]
+# The f32 kernels on `wide::f32x8`, bit-identical to the scalar path (spec 02 §8). Off by default.
+simd-wide = ["dep:wide"]
+
+# Spec 00 §2 row 4 and spec 02 §2. No sqlx, redb, qdrant-client, tokio net/process/fs (spec 00 R2, R3).
+[dependencies]
+async-trait = { workspace = true }
+futures     = { workspace = true, optional = true }   # testkit: concurrent contract cases (VS21)
+half        = { workspace = true }
+roaring     = { workspace = true }
+serde       = { workspace = true }
+sha2        = { workspace = true }
+thiserror   = { workspace = true }
+uuid        = { workspace = true }
+wide        = { workspace = true, optional = true }
+
+[dev-dependencies]
+futures  = { workspace = true }
+proptest = { workspace = true }
+tokio    = { workspace = true, features = ["sync", "rt", "macros"] }
