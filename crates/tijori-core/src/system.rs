@@ -62,8 +62,10 @@ mod file {
     use crate::store::CheckpointStore;
 
     /// Checkpoint files `<dir>/tijori-<vault_id>.ckpt`, written through a temp file, fsync, rename and directory
-    /// fsync, mode 0600; a file whose decoded counter is higher is never replaced. The directory must be outside
-    /// the database's write and restore authority.
+    /// fsync, mode 0600; a file whose decoded counter is higher is never replaced. Several processes may write
+    /// one vault's file: each write holds an exclusive lock on `<dir>/tijori-<vault_id>.lock` from the counter
+    /// check to the rename, so the check and the replacement are one step. The directory must be outside the
+    /// database's write and restore authority.
     #[derive(Debug, Clone)]
     pub struct FileCheckpointStore {
         dir: PathBuf,
@@ -109,6 +111,17 @@ mod file {
 
         fn write(&self, vault: VaultId, bytes: &[u8]) -> Result<(), StoreError> {
             let path = self.path(vault);
+            // Held until it drops at the end of this call: another writer of this vault (in any process) waits
+            // here, so it can neither replace a higher file between our check and our rename nor use our temp
+            // file.
+            let lock = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(self.dir.join(format!("tijori-{vault}.lock")))
+                .map_err(|e| io(&e))?;
+            lock.lock().map_err(|e| io(&e))?;
             if let (Some(old), Some(new)) = (
                 self.read(vault)?.as_deref().and_then(checkpoint_counter),
                 checkpoint_counter(bytes),
@@ -152,87 +165,118 @@ mod tests {
         assert_ne!(x, y);
     }
 
-    /// `checkpoint_never_lowered` (spec 04 Tests) on files: written atomically with mode 0600 in a 0700
-    /// directory, and a file is never replaced by one with a lower counter.
+    /// A fresh directory for one fs test under the workspace's build output (no temp-dir lookup through the
+    /// environment).
     #[cfg(feature = "fs")]
-    #[tokio::test]
-    async fn file_checkpoint_store_never_lowered() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::sync::Arc;
-
-        use crate::ids::VaultId;
-        use crate::records::checkpoint_counter;
-        use crate::store::CheckpointStore;
-        use crate::testkit::{FixedClock, RecordingObserver, SeededEntropy, SeqIdGen};
-        use crate::{InlineKdf, MemVaultStore, NewSlot, NoGate, Vault, VaultConfig, VaultDeps};
-
-        // A fresh directory under the workspace's build output (no temp-dir lookup through the environment).
+    fn test_dir(name: &str) -> std::path::PathBuf {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tijori-core-tests")
-            .join(format!("ckpt-{}", std::process::id()));
+            .join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let dir = base.join("checkpoints");
-        let files = Arc::new(FileCheckpointStore::new(&dir).unwrap());
-        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir), 0o700);
-        assert_eq!(files.read(VaultId(uuid::Uuid::nil())).unwrap(), None);
-        let deps = VaultDeps {
-            store: Arc::new(MemVaultStore::new()),
-            checkpoints: files.clone(),
-            clock: Arc::new(FixedClock::new(1_767_225_600_000)),
-            entropy: Arc::new(SeededEntropy::new(3)),
-            ids: Arc::new(SeqIdGen::new(0x0190_f3c2_0000_0000)),
-            kdf: Arc::new(InlineKdf),
-            keychain: None,
-            observer: Arc::new(RecordingObserver::new()),
-            use_gate: Arc::new(NoGate),
+        base
+    }
+
+    /// The file form of a checkpoint with `counter` (unsigned: the store only decodes the counter).
+    #[cfg(feature = "fs")]
+    fn ckpt(vault: crate::ids::VaultId, counter: u64) -> Vec<u8> {
+        let v = crate::records::VaultRecord {
+            vault_id: vault,
+            format_version: 1,
+            counter,
+            heads_digest: [0; 32],
+            slots_digest: [0; 32],
+            checkpoint_pubkey: [0; 32],
+            checkpoint_prev_pubkey: [0; 32],
+            checkpoint_key_since: 1,
+            host_root_nonce: [0; 24],
+            host_root_ct: Vec::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            mac: [0; 32],
         };
-        let v = Vault::open(
-            VaultConfig {
-                kdf_policy: crate::KdfPolicy::TestOnly,
-                ..VaultConfig::default()
-            },
-            deps,
-        )
-        .await
-        .unwrap();
-        let report = v
-            .init(NewSlot::Passphrase {
-                label: "main".to_owned(),
-                passphrase: "correct horse battery".into(),
-                params: Some(crate::Argon2Params {
-                    m_kib: 8,
-                    t_cost: 1,
-                    p_cost: 1,
-                    salt: Vec::new(),
-                }),
-            })
-            .await
-            .unwrap();
-        let vid = report.vault_id;
-        let path = dir.join(format!("tijori-{vid}.ckpt"));
+        crate::records::checkpoint_file(&crate::records::checkpoint_body(&v, 0), &[0; 64])
+    }
+
+    #[cfg(feature = "fs")]
+    fn mode(p: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(feature = "fs")]
+    const VID: crate::ids::VaultId = crate::ids::VaultId(uuid::Uuid::from_bytes([7; 16]));
+
+    /// spec 04 §9.5 on files: a missing directory is created 0700 and a missing file reads as `None`; a write over
+    /// a lower file replaces it with a 0600 file, leaves no temp file and a 0600 lock file. One synced write (each
+    /// fsync is a full flush on macOS).
+    #[cfg(feature = "fs")]
+    #[test]
+    fn file_checkpoint_store_writes_private_files() {
+        use crate::store::CheckpointStore;
+
+        let base = test_dir("ckpt-files");
+        let dir = base.join("checkpoints");
+        let files = FileCheckpointStore::new(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(files.read(VID).unwrap(), None);
+        // The lower file is placed directly, without the store's fsyncs.
+        let path = dir.join(format!("tijori-{VID}.ckpt"));
+        std::fs::write(&path, ckpt(VID, 1)).unwrap();
+        files.write(VID, &ckpt(VID, 2)).unwrap();
+        assert_eq!(files.read(VID).unwrap(), Some(ckpt(VID, 2)));
         assert_eq!(mode(&path), 0o600);
-        let first = files.read(vid).unwrap().unwrap();
-        assert_eq!(checkpoint_counter(&first), Some(1));
-        v.write_checkpoint().await.unwrap();
-        v.add_slot(NewSlot::Passphrase {
-            label: "second".to_owned(),
-            passphrase: "another passphrase".into(),
-            params: Some(crate::Argon2Params {
-                m_kib: 8,
-                t_cost: 1,
-                p_cost: 1,
-                salt: Vec::new(),
-            }),
-        })
-        .await
-        .unwrap();
-        let second = files.read(vid).unwrap().unwrap();
-        assert_eq!(checkpoint_counter(&second), Some(2));
-        // An older file never replaces a newer one.
-        files.write(vid, &first).unwrap();
-        assert_eq!(files.read(vid).unwrap().unwrap(), second);
-        assert!(!dir.join(format!(".tijori-{vid}.ckpt.tmp")).exists());
+        assert_eq!(mode(&dir.join(format!("tijori-{VID}.lock"))), 0o600);
+        assert!(!dir.join(format!(".tijori-{VID}.ckpt.tmp")).exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// `checkpoint_never_lowered` (spec 04 Tests, §9.5): a lower checkpoint never replaces a higher file. No synced
+    /// write.
+    #[cfg(feature = "fs")]
+    #[test]
+    fn file_checkpoint_store_never_lowered() {
+        use crate::store::CheckpointStore;
+
+        let base = test_dir("ckpt-lower");
+        let files = FileCheckpointStore::new(&base).unwrap();
+        std::fs::write(base.join(format!("tijori-{VID}.ckpt")), ckpt(VID, 2)).unwrap();
+        files.write(VID, &ckpt(VID, 1)).unwrap();
+        assert_eq!(files.read(VID).unwrap(), Some(ckpt(VID, 2)));
+        assert!(!base.join(format!(".tijori-{VID}.ckpt.tmp")).exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// I/O failures are `Backend` errors that carry only the error kind; none of these paths syncs a file.
+    #[cfg(feature = "fs")]
+    #[test]
+    fn file_checkpoint_store_reports_io_errors() {
+        use crate::error::StoreError;
+        use crate::store::CheckpointStore;
+
+        let backend = |r: Result<(), StoreError>| matches!(r, Err(StoreError::Backend(m)) if m.starts_with("checkpoint file: "));
+        let base = test_dir("ckpt-errors");
+        std::fs::create_dir_all(&base).unwrap();
+        // A directory that cannot be created (its parent is a file).
+        let plain = base.join("plain-file");
+        std::fs::write(&plain, b"x").unwrap();
+        assert!(backend(
+            FileCheckpointStore::new(plain.join("sub")).map(|_| ())
+        ));
+        // A "directory" that is a file: reads and writes fail.
+        let on_file = FileCheckpointStore::new(&plain).unwrap();
+        assert!(backend(on_file.read(VID).map(|_| ())));
+        assert!(backend(on_file.write(VID, &ckpt(VID, 1))));
+        // The checkpoint path is a directory: the read inside the write fails.
+        let ok = base.join("ok");
+        let store = FileCheckpointStore::new(&ok).unwrap();
+        std::fs::create_dir(ok.join(format!("tijori-{VID}.ckpt"))).unwrap();
+        assert!(backend(store.read(VID).map(|_| ())));
+        assert!(backend(store.write(VID, &ckpt(VID, 1))));
+        // The temp path is a directory: the temp file cannot be opened.
+        let other = crate::ids::VaultId(uuid::Uuid::from_bytes([8; 16]));
+        std::fs::create_dir(ok.join(format!(".tijori-{other}.ckpt.tmp"))).unwrap();
+        assert!(backend(store.write(other, &ckpt(other, 1))));
+        assert_eq!(store.read(other).unwrap(), None);
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -635,8 +635,10 @@ below the cached one (live process → quarantine) or below the checkpoint (at u
 
 `CheckpointStore` trait (sync, small files): `read(vault_id) -> Result<Option<Vec<u8>>>`,
 `write(vault_id, bytes) -> Result<()>`. `FileCheckpointStore` writes `<dir>/tijori-<vault_id>.ckpt` via temp file,
-fsync, rename, fsync dir, mode 0600; it never replaces a file whose decoded counter is higher. The directory must be
-outside the database's write and restore authority [consult: codex Q9]; the daromadar host uses
+fsync, rename, fsync dir, mode 0600; it never replaces a file whose decoded counter is higher. Each write holds an
+exclusive lock on `<dir>/tijori-<vault_id>.lock` (mode 0600) from that counter check to the rename, so writers in
+several processes on one store (§9.3) neither lower the file nor share a temp file (decision 42). The directory must
+be outside the database's write and restore authority [consult: codex Q9]; the daromadar host uses
 `<data>/checkpoints/` (brief §9).
 
 Format: `body = "TJCK" 0x01 canon-fields(1 "tijori.checkpoint.v1", 2 vault_id, 3 counter u64, 4 heads_digest,
@@ -1876,6 +1878,12 @@ Integration tier:
     `describe`, `history` and `pin_check` fall back to unverified rows when the sync inside them fails (decision
     23). (Agent's choice, 2026-12-03, from the M3a review and, for the settled unseal view, its third round; no
     adapter needs a snapshot read.)
+42. `FileCheckpointStore::write` takes an exclusive advisory lock (`std::fs::File::lock`, stable since Rust 1.89,
+    below the 1.94 MSRV; `flock` on macOS and Linux) on `<dir>/tijori-<vault_id>.lock` and holds it from the
+    never-lower check to the rename (§9.5). Without it, two processes that commit one after the other could each
+    read the old file, and the slower one could replace checkpoint N+1 with N or rename the other's temp file away.
+    The lock file stays in the directory; readers take no lock, because the rename is atomic. (Agent's choice,
+    2026-12-04, from the third M3a review round; no new dependency.)
 
 ## Changes from the Gemini draft
 

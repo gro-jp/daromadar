@@ -79,8 +79,9 @@ Add the crate and follow the [README example](../../crates/tijori-core/README.md
 `VaultDeps` (store, checkpoint store, clock, entropy, ids, KDF runner, optional keychain, observer, use gate),
 `Vault::open`, `init` once, then `unseal` in later processes. Production code uses `system::SystemClock`,
 `system::OsEntropy`, `system::UuidV7Gen` and, with feature `fs`, `system::FileCheckpointStore` in a directory the
-database cannot write or restore. Until `tijori-pg` and `tijori-redb` exist, `MemVaultStore` is the only store (not
-durable).
+database cannot write or restore. Several processes may share that directory: each checkpoint write holds a lock on
+`tijori-<vault_id>.lock` there, so a slower writer never replaces a newer file. Until `tijori-pg` and `tijori-redb`
+exist, `MemVaultStore` is the only store (not durable).
 
 ## 4. Testing your code
 

@@ -195,7 +195,7 @@ and vault isolation, concurrent commits and 64 KiB values (spec 04 §14).
 
 | feature | adds | who enables it |
 |---|---|---|
-| `fs` | `system::FileCheckpointStore` (atomic file per vault, never lowered) | `tijori-cli`, `daromadar-daemon` |
+| `fs` | `system::FileCheckpointStore` (atomic file per vault, never lowered; a lock file serialises writers in several processes) | `tijori-cli`, `daromadar-daemon` |
 | `reveal` | `Vault::reveal`, the only plaintext-returning call; needs a freshly typed passphrase | `tijori-cli` only |
 | `testkit` | the test doubles and the contract macro above | dev-dependencies only |
 | `age` | age key slots, `Vault::export` / `Vault::import`, the backup stream helpers `age_encrypt_to` / `age_decrypt_with` (see below) | `tijori-cli`; `daromadar-daemon`'s feature `age` |
