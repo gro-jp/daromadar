@@ -366,9 +366,10 @@ Read [spec 03](../../specs/03-SILSILA-BITEMPORAL-GRAPH.md) completely first, the
 [CONTRIBUTING.md](../../CONTRIBUTING.md). The developer guide chapter [silsila.md](../../docs/developer-guide/silsila.md)
 explains the design.
 
-- Fast tier: `cargo nextest run -p silsila-core --lib`. It holds the full-grid oracle property test (every revision
-  and valid cell against a naive oracle), the redaction property test against a twin engine, the contract on
-  `MemGraphStore`, the PPR bounds against the power-iteration reference on random graphs, and the codec round trips.
+- Fast tier: `cargo nextest run -p silsila-core --lib`. It holds the full-grid oracle property test (an as-of
+  read at every revision and valid cell against a naive oracle), the redaction property test against a twin engine,
+  the contract on `MemGraphStore`, the PPR bounds against the power-iteration reference on random graphs, and the
+  codec round trips.
 - Slow tier: `cargo nextest run -p silsila-core --lib --profile slow` (10,000 grid cases on a bigger domain, 2,000
   redaction cases, PPR and `verify_history` on the full fixture, the bench smoke).
 - Coverage: the fast tier alone must cover at least 95 % of the lines (spec 11 §6.1, `Fast95`).

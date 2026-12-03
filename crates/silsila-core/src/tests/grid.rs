@@ -2,9 +2,13 @@
 //! property test (item 18).
 //!
 //! Item 6: random op sequences run against the engine and against a naive oracle that keeps, per revision, a cell
-//! map `(subject, predicate, t) → set of objects`. After every batch the engine's `facts(s, p, AsOfRev(head),
-//! At(t))` must equal the oracle for every cell; the answers recorded right after each revision must equal the
-//! answers at `AsOfRev(r)` at the end (SIL-6), which together cover every (revision, cell) pair.
+//! map `(subject, predicate, t) → set of objects`. After every batch the current index (`facts(s, p, Current,
+//! All)`) must cover exactly the oracle's cells. At the end of the sequence, `facts(s, p, AsOfRev(r), At(t))` must
+//! equal the oracle of revision r for every revision `r ∈ 0..=head` and every cell (every revision before the head
+//! is served by the time-travel path, the head by the current index). The answers recorded
+//! right after each revision must equal the answers at `AsOfRev(r)` at the end (SIL-6), `AsOfTime(m)` answers must
+//! equal those at `AsOfRev(rev_at_time(m))` for every millisecond of the clock range, and each batch may change
+//! only what SIL-1 allows in every row kind (versions, nodes, predicates, revisions).
 //!
 //! The fast tier runs 256 cases as 256 tests of one case each (every test with its own fixed seed), so each test
 //! stays inside the 100 ms budget; the slow tier runs 10,000 cases on the bigger domain of spec 03 slow item 1.
@@ -20,14 +24,15 @@ use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
 
 use super::support::{T0, kind, nkey, ns_name, pn};
 use crate::Clock;
-use crate::store::check_redacted_body;
+use crate::store::{check_redacted_body, check_redacted_node};
 use crate::testkit::{SeqIdGen, SimulatedClock};
 use crate::{
     Cardinality, Confidence, Direction, EdgePage, EpochMs, Expand, FactObject, FactObjectRef,
     FactPage, FactQuery, FactVersion, FactVersionId, Graph, GraphStore, Interval, Literal,
-    MemGraphStore, NeighbourQuery, NewValue, NodeId, NodeRef, ObjectSelector, Op, PprRequest,
-    PredicateName, Provenance, RedactFields, RedactRequest, RedactTicket, Rev, SilsilaConfig,
-    Space, TemporalView, TxView, ValidView, ValueType, WriteBatch,
+    MemGraphStore, NeighbourQuery, NewValue, NodeId, NodeRecord, NodeRef, ObjectSelector, Op,
+    PprRequest, PredicateDef, PredicateName, Provenance, RedactFields, RedactRequest, RedactTicket,
+    Rev, RevisionInfo, RevisionKind, SilsilaConfig, Space, TemporalView, TxView, ValidView,
+    ValueType, WriteBatch,
 };
 
 /// Domain of one property run.
@@ -679,16 +684,37 @@ fn answers(space: &Space, e: &Engine, tx: TxView) -> Answers {
     }
 }
 
-/// The SIL-1 diff of one revision: old rows unchanged except `tx_to None → Some(rev)` (and, for a redaction
-/// revision, the content of redacted rows); new rows are inserted at `rev` and current.
-fn check_sil1(
-    before: &[FactVersion],
-    after: &[FactVersion],
-    rev: Rev,
-    redaction: bool,
-) -> Result<(), TestCaseError> {
-    prop_assert!(after.len() >= before.len());
-    for (old, new) in before.iter().zip(after) {
+/// Every row of the namespace, for the SIL-1 diff: versions and nodes in their scan order, predicates by name and
+/// revision rows by rev.
+#[derive(Debug)]
+struct Rows {
+    versions: Vec<FactVersion>,
+    nodes: Vec<NodeRecord>,
+    predicates: Vec<PredicateDef>,
+    revisions: Vec<RevisionInfo>,
+}
+
+fn all_rows(space: &Space) -> Rows {
+    let rows = Rows {
+        versions: space.scan_versions(None, 10_000),
+        nodes: space.scan_nodes(None, 10_000),
+        predicates: space.predicates(),
+        revisions: (1..=space.head().0)
+            .map(|r| space.revision(Rev(r)).unwrap())
+            .collect(),
+    };
+    // The scans above are not paginated; the harness domains stay far below the limit.
+    assert!(rows.versions.len() < 10_000 && rows.nodes.len() < 10_000);
+    rows
+}
+
+/// The SIL-1 diff of one revision over every row kind: old rows unchanged except `tx_to None → Some(rev)` on a
+/// version (and, for a redaction revision, the content of redacted versions and node keys); new versions, nodes and
+/// predicates are created at `rev`; exactly one revision row, `rev` of the expected kind, is added.
+fn check_sil1(before: &Rows, after: &Rows, rev: Rev, redaction: bool) -> Result<(), TestCaseError> {
+    let (b, a) = (&before.versions, &after.versions);
+    prop_assert!(a.len() >= b.len());
+    for (old, new) in b.iter().zip(a) {
         let body_ok = old.body == new.body
             || (redaction && check_redacted_body(&old.body, &new.body, rev).is_ok());
         prop_assert!(body_ok, "SIL-1: body of {} changed", old.body.id);
@@ -700,8 +726,111 @@ fn check_sil1(
             new.tx_to
         );
     }
-    for new in &after[before.len()..] {
+    for new in &a[b.len()..] {
         prop_assert!(new.body.tx_from == rev && new.tx_to.is_none());
+    }
+    // Nodes: (created_rev, id) order, so new nodes come last.
+    let (b, a) = (&before.nodes, &after.nodes);
+    prop_assert!(a.len() >= b.len());
+    for (old, new) in b.iter().zip(a) {
+        let ok = old == new || (redaction && check_redacted_node(old, new, rev).is_ok());
+        prop_assert!(ok, "SIL-1: node {:?} changed", old.id);
+    }
+    for new in &a[b.len()..] {
+        prop_assert!(new.created_rev == rev && new.redacted_rev.is_none());
+    }
+    // Predicates: sorted by name, so a new one may sit anywhere; an old one never changes.
+    for old in &before.predicates {
+        prop_assert!(
+            after.predicates.contains(old),
+            "SIL-1: predicate {} changed",
+            old.name
+        );
+    }
+    for new in &after.predicates {
+        prop_assert!(before.predicates.contains(new) || new.defined_rev == rev);
+    }
+    prop_assert_eq!(
+        after.predicates.len(),
+        before.predicates.len()
+            + after
+                .predicates
+                .iter()
+                .filter(|p| p.defined_rev == rev)
+                .count()
+    );
+    // Revisions: the old rows unchanged, one new row.
+    let (b, a) = (&before.revisions, &after.revisions);
+    prop_assert_eq!(a.len(), b.len() + 1);
+    prop_assert_eq!(&a[..b.len()], &b[..]);
+    let last = &a[b.len()];
+    prop_assert_eq!(last.rev, rev);
+    prop_assert_eq!(
+        matches!(last.kind, RevisionKind::Redaction { .. }),
+        redaction
+    );
+    Ok(())
+}
+
+/// Fast item 6's grid assertion at one revision: for every subject, predicate and valid cell `t`, the objects of
+/// `facts(s, p, AsOfRev(rev), At(t))` equal the oracle's cell, each object at most once.
+fn check_cells(e: &Engine, d: Domain, cells: &Cells, rev: Rev) -> Result<(), TestCaseError> {
+    for (si, s) in e.subjects.iter().enumerate() {
+        for (pi, p) in e.preds.iter().enumerate() {
+            let mut q = FactQuery {
+                subject: Some(*s),
+                predicate: Some(p.clone()),
+                object: None,
+                view: TemporalView::as_of_rev(rev, ValidView::All),
+                limit: 10_000,
+            };
+            for t in 0..d.cells {
+                q.view.valid = ValidView::At(EpochMs(t));
+                let page = e.space.facts(&q).unwrap();
+                prop_assert_eq!(page.rev, rev);
+                let mut got = 0u8;
+                for v in page.facts {
+                    let o = object_index(e, pi, &v.body.object).unwrap();
+                    prop_assert!(got & (1 << o) == 0, "duplicate object at s{si} {p} t={t}");
+                    got |= 1 << o;
+                }
+                let want = cells.bits[si * e.npred + pi][usize::try_from(t).unwrap()];
+                prop_assert_eq!(got, want, "rev {} s{} {} t={}", rev.0, si, p, t);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The current index right after a write: the cells covered by the valid intervals of `facts(s, p, Current, All)`
+/// equal the oracle's, each object at most once per cell. One query per (subject, predicate) instead of one per
+/// cell keeps a case inside the fast-tier budget; [`check_cells`] queries every cell of every revision at the end.
+fn check_head_cells(e: &Engine, d: Domain, cells: &Cells) -> Result<(), TestCaseError> {
+    for (si, s) in e.subjects.iter().enumerate() {
+        for (pi, p) in e.preds.iter().enumerate() {
+            let q = FactQuery {
+                subject: Some(*s),
+                predicate: Some(p.clone()),
+                object: None,
+                view: TemporalView {
+                    tx: TxView::Current,
+                    valid: ValidView::All,
+                },
+                limit: 10_000,
+            };
+            let mut got = vec![0u8; usize::try_from(d.cells).unwrap()];
+            for v in e.space.facts(&q).unwrap().facts {
+                let o = object_index(e, pi, &v.body.object).unwrap();
+                for t in cells.range(&v.body.valid) {
+                    prop_assert!(
+                        got[t] & (1 << o) == 0,
+                        "duplicate object at s{si} {p} t={t}"
+                    );
+                    got[t] |= 1 << o;
+                }
+            }
+            prop_assert_eq!(&got, &cells.bits[si * e.npred + pi], "head s{} {}", si, p);
+        }
     }
     Ok(())
 }
@@ -743,8 +872,9 @@ async fn grid_case(d: Domain, s: Seq) -> Result<(), TestCaseError> {
     ];
     for (adv, gops) in &s {
         let (ops, oops) = b.batch(gops);
-        let before = e.space.scan_versions(None, 10_000);
+        let before = all_rows(&e.space);
         let versions: HashMap<FactVersionId, (usize, usize, usize, Interval, bool)> = before
+            .versions
             .iter()
             .filter_map(|v| {
                 let s = e.subjects.iter().position(|x| *x == v.body.subject)?;
@@ -775,35 +905,21 @@ async fn grid_case(d: Domain, s: Seq) -> Result<(), TestCaseError> {
         prop_assert_eq!(r.rev, head.next());
         times.push(now.max(*times.last().unwrap()));
         prop_assert_eq!(e.space.time_of_rev(r.rev), times.last().copied());
-        check_sil1(&before, &e.space.scan_versions(None, 10_000), r.rev, false)?;
-        for (si, s) in e.subjects.iter().enumerate() {
-            for (pi, p) in e.preds.iter().enumerate() {
-                let mut q = FactQuery {
-                    subject: Some(*s),
-                    predicate: Some(p.clone()),
-                    object: None,
-                    view: TemporalView::as_of_rev(r.rev, ValidView::All),
-                    limit: 10_000,
-                };
-                for t in 0..d.cells {
-                    q.view.valid = ValidView::At(EpochMs(t));
-                    let mut got = 0u8;
-                    for v in e.space.facts(&q).unwrap().facts {
-                        let o = object_index(&e, pi, &v.body.object).unwrap();
-                        prop_assert!(got & (1 << o) == 0, "duplicate object at s{si} {p} t={t}");
-                        got |= 1 << o;
-                    }
-                    let want = next.bits[si * npred + pi][usize::try_from(t).unwrap()];
-                    prop_assert_eq!(got, want, "rev {} s{} {} t={}", r.rev.0, si, p, t);
-                }
-            }
-        }
+        check_sil1(&before, &all_rows(&e.space), r.rev, false)?;
+        // The new head, served from the current index.
+        check_head_cells(&e, d, &next)?;
         recorded.push(answers(&e.space, &e, TxView::AsOfRev(r.rev)));
         oracle.push(next);
     }
     let head = e.space.head();
     prop_assert_eq!(usize::try_from(head.0).unwrap() + 1, recorded.len());
-    // SIL-6: every recorded answer is unchanged at the end, so the per-revision grid checks hold at every r.
+    prop_assert_eq!(oracle.len(), recorded.len());
+    // The grid at every revision r ∈ 0..=head and every cell, after all later writes: every r < head is served
+    // by the time-travel path (`by_subject` and the tx-visibility check), not by the current index.
+    for (r, cells) in oracle.iter().enumerate() {
+        check_cells(&e, d, cells, Rev(r as u64))?;
+    }
+    // SIL-6: every answer recorded right after its revision is unchanged at the end.
     for (r, rec) in recorded.iter().enumerate() {
         prop_assert_eq!(
             &answers(&e.space, &e, TxView::AsOfRev(Rev(r as u64))),
@@ -812,17 +928,17 @@ async fn grid_case(d: Domain, s: Seq) -> Result<(), TestCaseError> {
             r
         );
     }
-    // rev_at_time and AsOfTime.
+    // rev_at_time, and AsOfTime(m) answers equal the AsOfRev(rev_at_time(m)) answers (equal to `recorded` by the
+    // SIL-6 check above) for every millisecond of the clock range.
     let last = times.last().unwrap().0;
     for m in (T0 - 1)..=(last + 1) {
-        let want = Rev(times[1..].iter().filter(|t| t.0 <= m).count() as u64);
-        prop_assert_eq!(e.space.rev_at_time(EpochMs(m)), want);
-        let s0 = e.subjects[0];
+        let want = times[1..].iter().filter(|t| t.0 <= m).count();
+        prop_assert_eq!(e.space.rev_at_time(EpochMs(m)), Rev(want as u64));
         prop_assert_eq!(
-            e.space
-                .timeline(s0, TxView::AsOfTime(EpochMs(m)), None)
-                .unwrap(),
-            e.space.timeline(s0, TxView::AsOfRev(want), None).unwrap()
+            &answers(&e.space, &e, TxView::AsOfTime(EpochMs(m))),
+            &recorded[want],
+            "AsOfTime({})",
+            m
         );
     }
     e.space
@@ -976,17 +1092,14 @@ async fn redaction_case(d: Domain, prefix: Seq, later: Seq) -> Result<(), TestCa
     let run = |e: &'_ Engine, b: &mut Builder<'_>, adv: u8, gops: &[GOp]| {
         let (ops, _) = b.batch(gops);
         e.clock.advance_ms(i64::from(adv));
-        (
-            e.space.scan_versions(None, 10_000),
-            WriteBatch::new("grid", ops),
-        )
+        (all_rows(&e.space), WriteBatch::new("grid", ops))
     };
     for (adv, gops) in &prefix {
         for (e, b) in [(&red, &mut bred), (&twin, &mut btwin)] {
             let (before, batch) = run(e, b, *adv, gops);
             let r = e.space.write(batch).await.unwrap();
             if r.changed {
-                check_sil1(&before, &e.space.scan_versions(None, 10_000), r.rev, false)?;
+                check_sil1(&before, &all_rows(&e.space), r.rev, false)?;
             }
         }
         if usize::try_from(red.space.head().0).unwrap() >= recorded.len() {
@@ -1009,7 +1122,7 @@ async fn redaction_case(d: Domain, prefix: Seq, later: Seq) -> Result<(), TestCa
         .filter(|n| n.key.as_str().contains(CANARY))
         .map(|n| n.id)
         .collect();
-    let before = red.space.scan_versions(None, 10_000);
+    let before = all_rows(&red.space);
     red.clock.advance_ms(1);
     twin.clock.advance_ms(1);
     let rr = red
@@ -1032,7 +1145,7 @@ async fn redaction_case(d: Domain, prefix: Seq, later: Seq) -> Result<(), TestCa
     let k = rr.rev;
     prop_assert!(rr.changed && k == red.space.head());
     prop_assert!(rr.already_redacted.is_empty());
-    check_sil1(&before, &red.space.scan_versions(None, 10_000), k, true)?;
+    check_sil1(&before, &all_rows(&red.space), k, true)?;
     recorded.push(answers(&red.space, &red, TxView::AsOfRev(k)));
     bred.pools = later_pools;
     btwin.pools = later_pools;
@@ -1043,7 +1156,7 @@ async fn redaction_case(d: Domain, prefix: Seq, later: Seq) -> Result<(), TestCa
             let (before, batch) = run(e, b, *adv, gops);
             let r = e.space.write(batch).await.unwrap();
             if r.changed {
-                check_sil1(&before, &e.space.scan_versions(None, 10_000), r.rev, false)?;
+                check_sil1(&before, &all_rows(&e.space), r.rev, false)?;
             }
         }
         if usize::try_from(red.space.head().0).unwrap() >= recorded.len() {
@@ -1269,8 +1382,9 @@ mod slow {
     use super::*;
 
     /// Slow item 1: 10,000 cases on the domain 0..64 with 6 subjects and up to 200 batches, as 50 tests of 200
-    /// cases: a case costs about 0.65 s of CPU in a debug build, so each test stays well inside the slow
-    /// profile's 600 s limit (spec 11 §5.2) and nextest spreads them over the cores.
+    /// cases: a case costs about 0.85 s of CPU in a debug build (most of it the as-of read of every cell at every
+    /// revision), so each test stays inside the slow profile's 600 s limit (spec 11 §5.2) and nextest spreads
+    /// them over the cores.
     macro_rules! slow_grid {
         ($($name:ident $n:literal,)+) => {
             $( #[test] fn $name() { run_grid(Domain { cells: 64, subjects: 6, max_batches: 200 }, 200, 0x5151_f000 + $n); } )+

@@ -138,10 +138,13 @@ SIL-5 revision by revision). Use `silsila_core::codec` if your store keeps recor
 The fast tier (`cargo nextest run -p silsila-core --lib`) covers spec 03 fast items 1–19:
 
 - **the full-grid oracle** (`tests/grid.rs`): 256 random op sequences, each run against the engine and against a naive
-  oracle that keeps a set of objects per (subject, predicate, valid cell). After every batch every cell must match;
-  every answer recorded right after a revision must still be identical at the end (SIL-6); a second `Graph` loaded
-  from the same store must answer bit-identically (SIL-8). Each case is its own test, so each stays inside the
-  100 ms budget;
+  oracle that keeps a set of objects per (subject, predicate, valid cell) for every revision. After every batch the
+  current versions must cover exactly the oracle's cells, and the batch may change only what SIL-1 allows in any row
+  (versions, nodes, predicates, revisions). At the end, an as-of read `facts(s, p, AsOfRev(r), At(t))` must equal
+  the oracle for every revision r and every cell t, so the time-travel path is checked against the oracle, not only
+  the current index; every answer recorded right after a revision must still be identical (SIL-6); `AsOfTime(m)`
+  must answer like `AsOfRev(rev_at_time(m))` for every millisecond m; a second `Graph` loaded from the same store
+  must answer bit-identically (SIL-8). Each case is its own test, so each stays inside the 100 ms budget;
 - **the redaction property test** (same file): a random prefix with a canary string, a redaction of everything that
   holds it, a random suffix, compared with a twin engine that never redacted (SIL-9), and a byte search of every read,
   batch and snapshot for the canary;
