@@ -380,13 +380,17 @@ Probe questions added by the round-2 review (each belongs to the entry named; th
   PC-2's second variant first, then up to the init wait for `system/init` or a `control_response` (after a
   `control_response`, up to 2 s more for init), then the one-line prompt of spec 05 §4.10's canary turn. It records
   which came before the prompt and what each lists, and is always `needs-human`. A check before the prompt would
-  replace the rule of spec 14 INV-06 (spec 05 §5.5).
+  replace the rule of spec 14 INV-06 (spec 05 §5.5). Measured 2026-12-03, one run: no; the `control_response` came
+  before the prompt without tools, and `system/init` after it, so the rule stays (spec 05 §5.5, decision 80).
 - PR-16-08 (own entry, group M) gets one short turn of its own (decision 59): the probe server also offers the schema
   tools (Tooling above), and the prompt asks for one call of `probe_schema_workspace_exec` with an `env` object
   (`propertyNames`) and one of `probe_schema_artifact_read` (`format`). It passes when init lists every tool the server
   listed, the turn succeeds with exit status 0, and both calls reach the server with those arguments; it fails when a
   listed tool is missing from init, or when the error result, `system/init`, stderr or a stdout line that is not JSON
-  names a schema or a tool and no login, limit, overload or network problem explains it.
+  names a schema or a tool and no login, limit, overload or network problem explains it. The run of 2026-12-03 got
+  only half way: init listed all 31 schema tools beside the four probe tools, so no schema was refused at init, but the
+  model API was not reached (the request ended with the plan's weekly limit, 429), so whether the API accepts every
+  schema is not known, and no call was made. It stays `pending`.
 - **Probe:** P-SBX-09 extension (group S, M5 entry). `browser_evaluate` with an element target runs the v3 inspector
   and a submit evaluate (with the bound values as embedded JSON constants); `HTMLElement.prototype.click.call(def)`
   inside it submits the form with the submitter's `formaction`; `browser_type{submit:false}` on a stale ref after

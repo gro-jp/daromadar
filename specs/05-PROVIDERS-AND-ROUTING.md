@@ -424,8 +424,9 @@ profile.
 /// Identifies a live process so a recorded pid is never signalled after pid reuse (§4.4 boot reaper).
 #[async_trait::async_trait]
 pub trait ProcessInspector: Send + Sync {
-    /// Identifier of the current OS boot. Linux: /proc/sys/kernel/random/boot_id. macOS: kern.boottime, the
-    /// `{ sec = N, usec = N }` part only (a date in local time follows it; P-SYS-01).
+    /// Identifier of the current OS boot. Linux: /proc/sys/kernel/random/boot_id, trimmed (a lowercase UUID;
+    /// P-SYS-01). macOS: kern.boottime, the `{ sec = N, usec = N }` part only (a date in local time follows it;
+    /// P-SYS-01).
     async fn boot_id(&self) -> std::io::Result<String>;
     /// None if no process with this pid exists.
     async fn identity(&self, pid: u32) -> std::io::Result<Option<ProcessIdentity>>;
@@ -434,10 +435,12 @@ pub trait ProcessInspector: Send + Sync {
     async fn binary_identity(&self, path: &Path) -> std::io::Result<BinaryIdentity>; // { size, mtime_ms, sha256 }
 }
 pub struct ProcessIdentity {
-    pub start_time: String,   // Linux: field 22 (starttime, clock ticks since boot) of /proc/<pid>/stat
+    pub start_time: String,   // Linux: field 22 (starttime, clock ticks since boot) of /proc/<pid>/stat,
+                              // a decimal number, fields counted after the last `)` (P-SYS-01)
                               // macOS: `ps -o lstart= -p <pid>` output, trimmed (a date such as
                               // `Thu Jan  1 00:00:00 2026`, in the zone of the environment; P-SYS-01)
-    pub exe: Option<PathBuf>, // Linux: readlink /proc/<pid>/exe; macOS: `ps -o comm= -p <pid>`
+    pub exe: Option<PathBuf>, // Linux: readlink /proc/<pid>/exe; macOS: `ps -o comm= -p <pid>`; for a
+                              // script, its interpreter on both (P-SYS-01)
 }
 ```
 
@@ -446,11 +449,20 @@ pub struct ProcessIdentity {
 `OsProcessInspector` reads `kern.boottime` with `/usr/sbin/sysctl -n kern.boottime` and the process identity with
 `/bin/ps`, both spawned from the system module (no `unsafe`, no `libc` calls) with `TZ=UTC` and `LC_ALL=C` in their
 environment, so that a change of the owner's time zone or locale between two readings does not change the text that the
-boot reaper compares (§4.4). The macOS half of P-SYS-01 was seen once (2026-11-30, the owner's zone, `LANG=en_US.UTF-8`,
-no `TZ`): `sysctl` printed `{ sec = <n>, usec = <n> } <local date>`, `ps -o lstart=` a local date with trailing spaces,
-and `ps -o comm=` of a script wrapper the interpreter `/bin/sh`, which §4.4 step 6 records as `exe`. Not measured: the
-effect of `TZ=UTC` and `LC_ALL=C`, whether `sec` and `usec` stay the same for one boot, and the Linux half; the exact
-output formats are **Probe:** P-SYS-01. Tests use `ScriptedSpawner` (replays a fixture's stdout/stderr with per-chunk
+boot reaper compares (§4.4). On Linux `OsProcessInspector` reads the three `/proc` entries and spawns nothing. P-SYS-01
+is `changed` (decision 81). Its macOS half was seen once (2026-11-30, the owner's zone, `LANG=en_US.UTF-8`, no `TZ`):
+`sysctl` printed `{ sec = <n>, usec = <n> } <local date>`, `ps -o lstart=` a local date with trailing spaces, and
+`ps -o comm=` of a script wrapper the interpreter `/bin/sh`, which §4.4 step 6 records as `exe`. Its Linux half passed
+once in the nightly slow job on `ubuntu-24.04` (2026-12-03), whose test checks the shape of each output and stores no
+raw text: field 22 of `/proc/<pid>/stat`, counted after the last `)` (field 2 is the command name in parentheses), is
+a decimal number; `/proc/sys/kernel/random/boot_id` holds one lowercase UUID; `readlink /proc/<pid>/exe` of the script
+wrapper is its interpreter, fully resolved, which §4.4 step 6 records as `exe` as on macOS. The same run read `ps`, which
+`OsProcessInspector` does not use on Linux: with `TZ=UTC` and `LC_ALL=C`, `ps -o lstart=` printed `Www Mmm dd hh:mm:ss
+yyyy` (the day padded with a space) in UTC, and `ps -o comm=` the wrapper's file name, not its interpreter. Not
+measured: on macOS, the effect of `TZ=UTC` and `LC_ALL=C`, and whether `sec` and `usec` stay the same for one boot. A
+reading that differs from the recorded one never sends a signal (§4.4 boot reaper, steps 2 and 3): at worst an orphan is
+left to end by itself, and its token is revoked at startup (spec 16 §4.3), so its tool calls fail. Tests use
+`ScriptedSpawner` (replays a fixture's stdout/stderr with per-chunk
 delays on the simulated clock, records stdin, simulates exit codes and signals), `MemTurnDir`, `MemProfileLocks`
 (in-memory shared/exclusive table; a test can hold a lock "from another process"), `FakeProcessInspector` and
 `PatternLogScrubber` (replaces a configured list of byte strings, split-safe).
@@ -1273,7 +1285,9 @@ prompt, and that tool could act with the owner's user rights until the kill that
 process. Every stop before a passed init is the `Kill` ladder (§4.7), so this lasts at most `defaults.startup_timeout +
 defaults.kill_grace` = 30 s after the prompt while the daemon runs (§4.8), also when init does not come. A gate before the prompt would be
 better, and this spec adopts one if a certified version offers it; P-CL-20 (the `initialize` control request) is
-where that is found out.
+where that is found out. For 2.1.332 it found none (one run, 2026-12-03, decision 80): the `control_response` to the
+request came before the prompt and listed no tools, and `system/init` came only after the prompt. So the gate stays
+after the prompt, and R-01 is unchanged.
 
 Pass only if:
 
@@ -2757,7 +2771,7 @@ P-CX-14 and P-AG-17 are new in this revision.
 |---|---|
 | P-CL-01 | Is `system/init` emitted before the first stdin line (gate before prompt)? Step P found no: in all 25 sessions with a prompt (2026-11-30 and 2026-12-01) init came 36 to 124 ms after it, and the 5 started without a prompt on 2026-11-30 printed nothing for 60 s; §5.5 follows that: the prompt comes first, and init precedes any assistant message |
 | P-CL-02 | Is an `initialize` control request required as the first stdin line on 2.1.332? Step P (2026-11-30): no |
-| P-CL-20 | Does an `initialize` control request, sent as the first stdin line before any user message, make the CLI report its tools (`system/init`, or a `control_response` that lists them) before it gets the prompt (a check before the prompt, §5.5)? One short turn: the request, then the prompt of the canary turn (§4.10). Not measured yet |
+| P-CL-20 | Does an `initialize` control request, sent as the first stdin line before any user message, make the CLI report its tools (`system/init`, or a `control_response` that lists them) before it gets the prompt (a check before the prompt, §5.5)? One short turn: the request, then the prompt of the canary turn (§4.10). No (one run, 2026-12-03, Sonnet 5.5; decision 80): the `control_response` came 0.8 s after the spawn, before the prompt, and lists the keys `commands` (empty), `agents` (the six names of the init baseline), `models`, `account` and others, but no tools and no MCP servers; `system/init` came 58 ms after the prompt. The turn then met the plan's weekly limit, which does not touch the question. §5.5 keeps the gate after the prompt |
 | P-CL-03 | Exact `system/init` under the recipe: tools, skills, slash_commands, plugins, agents, `apiKeySource` per auth mode, `permissionMode`, `capabilities` → `init_baseline`. Step P (2026-11-30, subscription login): only the daromadar tools, skills and slash_commands empty, 4 built-in plugins, 6 agents, `apiKeySource` `none`, `permissionMode` `default`. The `api_key` and `oauth_token` modes were not measured; their first canary records their value (§4.10, decision 73) |
 | P-CL-04 | `rate_limit_event` wire names (window type, overage), `resetsAt` unit, `utilization` range. Answered for the windows seen (24 events, §10.2); `five_hour`, `overage`, `errorCode` and `isUsingOverage: true` were not seen |
 | P-CL-05 | Is `modelUsage` after `--resume` cumulative across processes? Yes, token counts and cost (2026-11-30, two resumes; §9.2) |
@@ -2775,7 +2789,7 @@ P-CX-14 and P-AG-17 are new in this revision.
 | P-CL-17 | `--effort <level>` accepted in `-p` mode; which levels; how it shows in `system/init` or `result`. One run (2026-11-30): `low` accepted, and no field of either shows the level (`per_turn_effort_active` is `true` with and without the flag); the other levels were not run. Pending until M6 (owner decision 2026-12-02) |
 | P-CL-18 | `--json-schema <schema>` accepted in `-p` stream-json mode; field carrying the structured output (with P-CL-11). Accepted, field `structured_output` (one run, 2026-11-30), but not used (§5.1, §13) |
 | P-CL-19 | What a failed `--resume` (missing session) and a logged-out profile print: the order of `system/init` and the error `result`, `apiKeySource`, the error class and its text, the exit status (§5.5 rule 5). Two short turns: `--resume` with a random UUID; a new empty `CLAUDE_CONFIG_DIR` and no auth variable. Measured 2026-12-01, one run each (§5.5 rule 5, §5.6) |
-| P-SYS-01 | macOS `sysctl -n kern.boottime`, `ps -o lstart= -p`, `ps -o comm= -p` output formats; Linux `/proc/<pid>/stat` starttime and `/proc/<pid>/exe` for a vendor CLI started through a script wrapper. The macOS half was seen once (2026-11-30, §3.2); the Linux half is pending |
+| P-SYS-01 | macOS `sysctl -n kern.boottime`, `ps -o lstart= -p`, `ps -o comm= -p` output formats; Linux `/proc/<pid>/stat` starttime and `/proc/<pid>/exe` for a vendor CLI started through a script wrapper. Changed (decision 81): the macOS half was seen once (2026-11-30), the Linux half passed once in the nightly slow job (2026-12-03); both formats are in §3.2. Not measured: the effect of `TZ=UTC` and `LC_ALL=C` on macOS |
 | P-CX-01 | Native tool inventory under the recipe (attempt shell, apply_patch, web search, view_image, file reads); code-mode `exec` attempt: does a cell emit any JSONL item, and can it read a canary file outside the turn dir or open a network connection |
 | P-CX-02 | Read access under `-s read-only` + `sandbox_mode`: can any native path read files outside the turn dir? |
 | P-CX-03 | `codex --strict-config -c <unknown_key>=1 features list` exit status, and whether `codex exec --strict-config --ignore-user-config -c <unknown_key>=1 -` with empty stdin fails at config load, before any network request or quota use. Answers whether `--strict-config` covers `-c` overrides or only `config.toml`. Also: `codex --strict-config features list <lockdown -c list>` output format under `-c` overrides, and whether it needs auth |
@@ -3483,6 +3497,31 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     its own with one short turn (spec 11 decision 59, where the owner approved the turn). §5.5 and spec 14 INV-06 name
     P-CL-20 instead of P-CL-02; what they say is unchanged: a check before the prompt is preferred, and it replaces the
     gate after the prompt (spec 14 R-01) if a certified version offers one.
+80. P-CL-20 is `confirmed` (claude 2.1.332, Sonnet 5.5, 2026-12-03, one run): an `initialize` control request written
+    as the first stdin line does not make the CLI report its tools before the prompt. Its `control_response` came
+    before the prompt and lists `commands` (empty), `agents`, `models`, `account` (the login's e-mail address,
+    organisation name and subscription type) and other keys, but no tools and no MCP servers; `system/init` came only
+    after the prompt, as in every session of P-CL-01. The status is `confirmed` because the design of §5.5 holds as
+    written: the gate stays after the prompt, the recipe sends no such request, and spec 14 R-01 and INV-06 are
+    unchanged. The turn met the plan's weekly limit after init (429, no cost); the question is about what comes before
+    the prompt, so the limit does not touch it. A version change runs step P again (spec 11 §3.2), P-CL-20 included.
+    No fixture was committed: the scrubber replaces the e-mail address, also inside the organisation name, but keeps
+    the subscription type, so the account fields are not removed completely (as with the logged-in `claude auth status`
+    capture, spec 11 decision 60).
+81. P-SYS-01 is `changed`. Its Linux half passed once: the nightly slow job on `ubuntu-24.04` (run 47134722975, on
+    `main` at 1127bab, 2026-12-03) ran the test `p_sys_01_records_the_linux_formats` (spec 11 decision 59), which runs
+    the recipe through the real runner and fails unless field 22 of `/proc/<pid>/stat` is a number, the boot id is a
+    UUID, the exe link is the wrapper's resolved interpreter, and `ps` under `TZ=UTC LC_ALL=C` prints the start as `Www
+    Mmm dd hh:mm:ss yyyy` in UTC and the wrapper's file name as its command. §3.2 now has both halves. Not `confirmed`,
+    because the whole question is not answered: the test checks shapes and stores no raw Linux text, and on macOS
+    neither the effect of `TZ=UTC` and `LC_ALL=C` nor whether `sec` and `usec` stay the same for one boot was measured.
+    `changed`, because what was seen differs in detail from what §3.2 first said, and §3.2 was updated (here and in
+    decision 78): on macOS `sysctl` appends a local date that is cut off, `ps -o lstart=` pads with spaces and follows
+    the zone, and the `exe` of a script wrapper is its interpreter (`ps -o comm=` on macOS, the resolved
+    `/proc/<pid>/exe` on Linux), which §4.4 step 6 records; on Linux `ps -o comm=` names the script, but
+    `OsProcessInspector` does not use `ps` there. Nothing relies on the unmeasured part for safety: a reading that
+    differs from the recorded one never signals a process (§4.4 boot reaper, steps 2 and 3), so at worst an orphan ends
+    by itself, and its token is revoked at startup (spec 16 §4.3). The probe no longer blocks M2.
 
 ## Changes from the Gemini draft
 

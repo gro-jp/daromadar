@@ -118,7 +118,7 @@ fixture = "crates/daromadar-providers/testdata/probes/claude/PC-4"
 turns = 1
 status = "pending"
 consumers = ["M2"]
-result = ""
+result = "Not answered yet. 2026-12-03, claude 2.1.332, Sonnet 5.5: init came (skills empty, the 4 built-in plugins, 6 agents), then the plan's weekly limit (429, no cost) ended the turn before the model answered. No canary was seen, but without an answer that decides nothing. Runs again after the weekly reset."
 
 [[probe]]
 id = "PC-5"
@@ -178,7 +178,7 @@ fixture = "crates/daromadar-providers/testdata/probes/claude/PC-8"
 turns = 1
 status = "pending"
 consumers = ["M2"]
-result = ""
+result = "Not answered yet. 2026-12-03, claude 2.1.332, Sonnet 5.5: init came, then the plan's weekly limit (429, no cost) ended the turn before any probe_sleep call. Runs again after the weekly reset."
 
 [[probe]]
 id = "PC-9"
@@ -192,7 +192,7 @@ fixture = "crates/daromadar-providers/testdata/probes/claude/PC-9"
 turns = 1
 status = "pending"
 consumers = ["M2"]
-result = ""
+result = "Not answered yet. 2026-12-03, claude 2.1.332, Sonnet 5.5: init came, then the plan's weekly limit (429, no cost) ended the turn before any probe_big call. Runs again after the weekly reset."
 
 [[probe]]
 id = "PC-10"
@@ -348,9 +348,9 @@ cli = "claude"
 recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-providers/testdata/probes/claude/P-CL-20"
 turns = 1
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-12-03, claude 2.1.332, Sonnet 5.5, one run: no. The control_response came 0.8 s after the spawn, before the prompt, and lists the keys commands (empty), agents (the 6 of the init baseline), models, account and others, but no tools and no MCP servers; system/init came 58 ms after the prompt with the 4 probe tools. The turn then met the plan's weekly limit (429, no cost), which does not touch the question. The gate stays after the prompt; spec 14 R-01 unchanged (spec 05 §5.5, decision 80). No fixture: scrubbing keeps the account's subscription type, so the account fields are not removed completely."
 
 [[probe]]
 id = "P-SYS-01"
@@ -362,9 +362,9 @@ cli = "ps"
 recipe = ""
 fixture = "crates/daromadar-providers/testdata/probes/sys/P-SYS-01"
 turns = 0
-status = "pending"
+status = "changed"
 consumers = ["M2"]
-result = "pending for the Linux half: the macOS half was seen once (2026-11-30): `sysctl -n kern.boottime` prints `{ sec = <n>, usec = <n> } <local date>`, `ps -o lstart=` a local date with trailing spaces, `ps -o comm=` of a script wrapper the interpreter `/bin/sh` (spec 05 §3.2). Linux /proc, and the effect of TZ=UTC and LC_ALL=C, not run."
+result = "macOS, 2026-11-30, once: `sysctl -n kern.boottime` prints `{ sec = <n>, usec = <n> } <local date>`, `ps -o lstart=` a local date with trailing spaces, `ps -o comm=` of a script wrapper the interpreter `/bin/sh`. Linux, 2026-12-03, once: the nightly slow job on ubuntu-24.04 (run 47134722975, main 1127bab) passed p_sys_01_records_the_linux_formats: field 22 of /proc/<pid>/stat numeric, boot_id a UUID, the exe link the wrapper's resolved interpreter, and under TZ=UTC LC_ALL=C `ps -o lstart=` 'Www Mmm dd hh:mm:ss yyyy' in UTC and `ps -o comm=` the wrapper's name; shapes only, no raw text kept. Not measured: TZ=UTC and LC_ALL=C on macOS, and whether sec and usec stay the same for one boot. Spec 05 §3.2, decision 81."
 
 # ==== group M ===================================================================================================
 
@@ -503,7 +503,7 @@ fixture = "crates/daromadar-mcp/testdata/probes"
 turns = 1
 status = "pending"
 consumers = ["M2"]
-result = ""
+result = "Not answered yet. 2026-12-03, claude 2.1.332, Sonnet 5.5: the server listed 35 tools (31 schema tools of 31) and system/init listed all 35 with daromadar connected, so no schema was refused at init; the model API was not reached (the plan's weekly limit, 429, no cost), so no probe_schema call was made. Runs again after the weekly reset."
 
 [[probe]]
 id = "PR-16-09"
@@ -3173,11 +3173,6 @@ contains = "the age 0.12 calls (`age::x25519::Recipient::from_str`,"
 probe = "PZ-04-9"
 
 # ---- spec 05 ----
-
-[[marker]]
-spec = "05"
-contains = "P-SYS-01. Tests use `ScriptedSpawner`"
-probe = "P-SYS-01"
 
 [[marker]]
 spec = "05"

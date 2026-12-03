@@ -327,7 +327,7 @@ A change that weakens an invariant needs an edit to this spec first.
   throwaway first message is sent: it would cost a turn and still hand over the system prompt and resumed history. The
   prompt has reached the vendor when the gate runs; what that leaves open is R-01, accepted by the owner (decision 53).
   A check before the prompt is preferred and replaces this rule if a Claude version offers one; spec 05 P-CL-20 (the
-  `initialize` control request) is where that is found out.
+  `initialize` control request) is where that is found out. For 2.1.332 it found none (spec 05 decision 80).
   The gate is one `AttemptGate` per turn attempt (`Waiting` → `Open` → `Closed`, spec 00 §15.2). It starts `Waiting`
   for providers that report a tool inventory at init (claude, agy) and `Open` for codex and `api:*`. Only the
   provider harness opens it, in its stdout reader, when the init gate passed. `Closed` is final: a late init never
