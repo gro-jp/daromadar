@@ -11,8 +11,10 @@
 //!   untouched, so running it twice changes nothing.
 //! - **Test databases** (M1): each test creates its own `it_<crate>_<pid>_<n>` database through
 //!   the harness of spec 11 §5.4; nothing is prepared here before M1.
-//! - **Model cache** (M3, `m3-nuqta-core`): with `DAROMADAR_IT_MODELS_DIR` set, fills and verifies
-//!   the pinned embedding models. Until then it reports "skipped until M3".
+//! - **Model cache** (M3, `m3-nuqta-core`): with `DAROMADAR_IT_MODELS_DIR` set, fills that
+//!   directory with every file of nuqta-embed's pinned manifests, each downloaded by `curl` and
+//!   checked against its size and SHA-256 pin, and downloads nothing for files already in place
+//!   ([`crate::models`]).
 //!
 //! Without `DAROMADAR_IT_PG_URL` the PostgreSQL part is skipped with a notice; with
 //! `DAROMADAR_IT_REQUIRED=1` a missing variable is an error instead. A configured server that is
@@ -54,9 +56,6 @@ pub const PG_ADMIN_URL: &str = "DAROMADAR_IT_PG_ADMIN_URL";
 pub const REQUIRED: &str = "DAROMADAR_IT_REQUIRED";
 /// The embedding-model cache directory.
 pub const MODELS_DIR: &str = "DAROMADAR_IT_MODELS_DIR";
-
-/// The milestone that implements the model-cache step.
-pub const MODELS_MILESTONE: &str = "M3";
 
 /// Arguments of `cargo xtask it-setup` (none; configuration comes from `DAROMADAR_IT_*`).
 #[derive(Debug, Clone, Default, Args)]
@@ -144,10 +143,8 @@ pub fn setup(exec: &mut dyn Exec, env: &EnvView) -> anyhow::Result<()> {
             "it-setup: test databases are created per test by the integration harness (from M1)",
         );
     }
-    if env.get(MODELS_DIR).is_some() {
-        output::notice(&format!(
-            "it-setup: model cache ({MODELS_DIR}) skipped until {MODELS_MILESTONE} (m3-nuqta-core adds the pinned manifests)"
-        ));
+    if let Some(dir) = env.get(MODELS_DIR) {
+        crate::models::provision(exec, std::path::Path::new(&dir))?;
     }
     Ok(())
 }
@@ -308,12 +305,22 @@ mod tests {
     }
 
     #[test]
-    fn models_dir_is_reported_but_never_touched() {
-        let env = EnvView::isolated([(MODELS_DIR, "/models")]);
+    fn setup_provisions_the_models_dir_and_clean_leaves_it() {
+        let dir = crate::verify::exec::scratch_dir("it-models");
+        let env = EnvView::isolated([(MODELS_DIR, dir.display().to_string())]);
+        // it-setup fetches into the directory: the fake curl writes nothing, so the first pinned file
+        // fails its check (crate::models covers the full flow).
         let mut exec = FakeExec::new();
-        setup(&mut exec, &env).unwrap();
+        let err = format!("{:#}", setup(&mut exec, &env).unwrap_err());
+        assert!(err.contains("wrote no file"), "{err}");
+        assert_eq!(exec.seen.len(), 1);
+        assert_eq!(exec.seen[0].program, "curl");
+        // it-clean never touches it.
+        std::fs::write(dir.join("keep"), b"x").unwrap();
+        let mut exec = FakeExec::new();
         clean(&mut exec, &env).unwrap();
-        assert!(exec.seen.is_empty());
+        assert!(exec.seen.is_empty() && dir.join("keep").is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

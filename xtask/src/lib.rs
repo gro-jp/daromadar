@@ -31,6 +31,7 @@ pub mod images;
 pub mod invariants;
 pub mod it;
 pub mod lint_deploy;
+pub mod models;
 pub mod output;
 pub mod probes;
 pub mod root;

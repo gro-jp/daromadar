@@ -339,7 +339,7 @@ Integration tests skip themselves unless their service variable is set. A skippe
 | `DAROMADAR_IT_DOCKER_HOST` | every test in a `containers` module | `unix://$HOME/.colima/default/docker.sock` |
 | `DAROMADAR_IT_CLICKHOUSE_URL` | `daromadar-otel`, daemon tests | `http://127.0.0.1:8123` |
 | `DAROMADAR_IT_QDRANT_URL`, `DAROMADAR_IT_VALKEY_URL` | `nuqta-qdrant`, `zaamin-valkey` | service URL |
-| `DAROMADAR_IT_MODELS_DIR` | `nuqta-embed` real-model tests | directory of pre-downloaded models |
+| `DAROMADAR_IT_MODELS_DIR` | `nuqta-embed` real-model tests | a directory for the pinned embedding models (about 300 MB); `cargo xtask it-setup` fills it |
 | `DAROMADAR_IT_REQUIRED` | all | `1` turns a skip into a failure |
 | `DAROMADAR_IT_KEEP` | debugging | `1` keeps test databases and containers |
 
@@ -349,13 +349,17 @@ variable adds a row there first. redb tests need no variable; they always run, i
 ```bash
 export DAROMADAR_IT_PG_URL=postgres://daromadar_it:it@127.0.0.1:5432/postgres
 cargo xtask it-setup                                          # creates the test roles (idempotent; needs psql)
+                                                              # and, with DAROMADAR_IT_MODELS_DIR set, the model cache (needs curl)
 cargo nextest run --workspace --all-features --profile integration --test integration     # from M1
 cargo nextest run -p zaamin-pg --all-features --profile integration --test integration    # one crate (from M1)
 cargo xtask it-clean                                          # drops leftover test databases
 ```
 
-At M0 no crate has an integration target yet, so the two `nextest` lines have nothing to run. Without
-`DAROMADAR_IT_PG_URL`, `it-setup` skips the PostgreSQL step with a notice.
+Without `DAROMADAR_IT_PG_URL`, `it-setup` skips the PostgreSQL step with a notice. With `DAROMADAR_IT_MODELS_DIR`
+set, it downloads every file of nuqta-embed's pinned models (bge-small-en-v1.5, potion-retrieval-32M, blink-8M) from
+Hugging Face with `curl`, checks each file's size and SHA-256 against the pin in `crates/nuqta-embed/src/manifest.rs`,
+and keeps only files that match. A second run downloads nothing. The tests themselves never download: a set models
+directory that lacks a pinned file, or holds one that fails its pin, fails the real-model tests.
 
 You can keep these values in `.config/it.env`, which is git-ignored and loaded by `cargo xtask verify --full`. If a
 variable is set but its service is unreachable, the test fails: a configured service that is down is an error.

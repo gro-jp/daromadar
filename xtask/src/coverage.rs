@@ -849,17 +849,22 @@ mod tests {
                 hit: 96
             }
         );
+        // The exempt runner's lines do not count, so active nuqta-embed has no data at all.
         let embed = rows.iter().find(|r| r.name == "nuqta-embed").unwrap();
         assert_eq!(embed.lines, Lines::default());
-        assert_eq!(embed.verdict, Verdict::Inactive);
+        assert_eq!(embed.verdict, Verdict::NoData);
     }
 
     #[test]
     fn active_crate_without_lines_fails_and_skeletons_never_fail() {
-        let rows = evaluate_fast(&sums(&lcov_record("crates/nuqta-core/src/lib.rs", 100, 0)));
+        let rows = evaluate_fast(&sums(&lcov_record(
+            "crates/daromadar-memory/src/lib.rs",
+            100,
+            0,
+        )));
         let types = rows.iter().find(|r| r.name == "daromadar-types").unwrap();
         assert_eq!(types.verdict, Verdict::NoData);
-        let skeleton = rows.iter().find(|r| r.name == "nuqta-core").unwrap();
+        let skeleton = rows.iter().find(|r| r.name == "daromadar-memory").unwrap();
         assert_eq!(skeleton.verdict, Verdict::Inactive);
         assert_eq!(rows.len(), 22);
         let rendered = render_fast(&rows);
@@ -871,7 +876,7 @@ mod tests {
         assert!(
             rendered
                 .iter()
-                .any(|l| l.contains("nuqta-core") && l.contains("skeleton"))
+                .any(|l| l.contains("daromadar-memory") && l.contains("skeleton"))
         );
     }
 
@@ -879,23 +884,28 @@ mod tests {
     fn fast_with_input_passes_and_fails_on_the_gate() {
         let dir = scratch_dir("coverage-fast");
         let root = Path::new(ROOT);
+        // One record per active Fast95 crate; `bad` drops daromadar-types to 94 %.
+        let report = |types_hit: u64| -> String {
+            gates::CRATES
+                .iter()
+                .filter(|g| g.active && g.gate == Gate::Fast95)
+                .map(|g| {
+                    let hit = if g.name == "daromadar-types" {
+                        types_hit
+                    } else {
+                        96
+                    };
+                    lcov_record(&format!("crates/{}/src/lib.rs", g.name), 100, hit)
+                })
+                .collect()
+        };
         let good = dir.join("good.lcov");
-        std::fs::write(
-            &good,
-            lcov_record("crates/daromadar-types/src/lib.rs", 100, 95)
-                + &lcov_record("crates/zaamin-core/src/lib.rs", 100, 96),
-        )
-        .unwrap();
+        std::fs::write(&good, report(95)).unwrap();
         let mut exec = FakeExec::new();
         assert!(fast(&mut exec, root, Some(&good)).is_ok());
         assert!(exec.seen.is_empty(), "--input must not run llvm-cov");
         let bad = dir.join("bad.lcov");
-        std::fs::write(
-            &bad,
-            lcov_record("crates/daromadar-types/src/lib.rs", 100, 94)
-                + &lcov_record("crates/zaamin-core/src/lib.rs", 100, 96),
-        )
-        .unwrap();
+        std::fs::write(&bad, report(94)).unwrap();
         let err = fast(&mut exec, root, Some(&bad)).unwrap_err();
         assert!(err.to_string().contains("daromadar-types"));
         assert!(fast(&mut exec, root, Some(&dir.join("missing.lcov"))).is_err());

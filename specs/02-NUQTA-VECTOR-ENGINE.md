@@ -24,8 +24,8 @@ Non-goals:
 
 Name: `nuqta` was chosen by the owner (brief §1 D3). Known collision: an active ML project "Nuqta OCR" (PyPI
 `nuqta-ocr`) uses the name, and the "nukta" spelling variant splits search; crates.io `nuqta` and `nuqta-core` were
-free on 2026-11-29 [research: names Q3]. Publish the crates promptly once M3 lands (spec 11); `nuqta-qdrant` and the
-quantization recall matrix land in M8 (spec 11).
+free on 2026-11-29 [research: names Q3]. Publish the crates promptly once M3 lands (spec 11); quantized storage lands
+with M3 (spec 11 decision 61), while `nuqta-qdrant` and the quantization recall matrix land in M8 (spec 11).
 
 ## 2. Crates and dependency rules
 
@@ -229,6 +229,7 @@ backends reject the same inputs with the same variants.
 | batch size (upsert/delete/get) | 1..=4096 items (0 items is a no-op `Ok`) | `BatchTooLarge` |
 | vector length | == dimension | `DimensionMismatch` |
 | vector components | all finite | `NonFinite` |
+| vector components of a point in an `F16` collection with metric Dot or Euclidean | \|x_i\| ≤ 65,504 (`f16::MAX`; Cosine stores unit-norm components) | `NonFinite` (Decision 38) |
 | vector norm² (computed in f64) | ≤ 1e30 for all metrics; additionally > 0 for Cosine | `BadNorm` |
 | ids in one batch | unique | `DuplicateId` (index of the second occurrence) |
 | payload keys | ≤ 64 keys, `^[A-Za-z_][A-Za-z0-9_]{0,63}$` | `InvalidPayload{reason:"key"}` |
@@ -816,7 +817,8 @@ ep := entry; for lc in (1..=top_level).rev(): ep := greedy(q, ep, lc)        // 
 ef_eff := max(query.ef or default_ef_search, k_eff)
 layer 0: mode Navigate (§13) → search_layer(q, [ep], ef_eff, 0, allowed, budget)
          mode Acorn  (§13) → acorn_search(q, ep, ef_eff, allowed, budget)
-take top k_eff → rescore (Int8 rescore) → sort §6.4 → truncate k → threshold → attach payload/vector
+take top k_eff, plus every candidate whose distance equals the k_eff-th (Decision 39) → rescore (Int8 rescore)
+     → sort §6.4 → truncate k → threshold → attach payload/vector
 ```
 
 ## 13. Filter planner
@@ -835,7 +837,7 @@ Per query (`n_slots` = graph nodes including tombstones):
 | step | rule |
 |---|---|
 | 1 | `allowed` = live if no filter, else `evaluate(filter) ∧ live` (§7.4). |allowed| = 0 → return `[]`. |
-| 2 | Exact scan if any of: `IndexKind::Exact`, `query.exact`, mode `ForceExact`, `|allowed| ≤ max(k_eff, exact_max_allowed)`, `|allowed| / n_slots < exact_max_ratio` (Auto only). These defaults are hannoy's `linear_below` 1000 / ratio 0.01 [research: vector Q2-arroy-hannoy, Q2-qdrant-lucene]. |
+| 2 | Exact scan if any of: `IndexKind::Exact`, `query.exact`, mode `ForceExact`, and under `Auto` only (Decision 41) `|allowed| ≤ max(k_eff, exact_max_allowed)` or `|allowed| / n_slots < exact_max_ratio`. These defaults are hannoy's `linear_below` 1000 / ratio 0.01 [research: vector Q2-arroy-hannoy, Q2-qdrant-lucene]. |
 | 3 | Otherwise graph search; layer-0 mode `Acorn` if a filter is present and `|allowed| / n_slots < acorn_below_ratio`, else `Navigate`. |
 | 4 | Budget = `|allowed| + 1` distance evaluations (Lucene's visited limit [research: vector Q2-qdrant-lucene]). Exceeded → abandon, run exact scan over `allowed`. |
 | 5 | Graph returned fewer than `min(k, |allowed|)` results → run exact scan over `allowed`. |
@@ -1294,9 +1296,12 @@ and the safetensors-from-bytes loader name at the pinned candle version; how to 
 safetensors reader (8-byte LE header length, JSON header via `serde_json`, raw little-endian tensor data; dtypes F32
 and F16 supported, others → `Load`), tokenise with `tokenizers` (no special tokens added), average the embedding rows
 of the token ids, L2 normalise. **Probe:** the Model2Vec file names, embedding tensor name, whether unknown/pad tokens
-are skipped, and the `normalize` flag in `config.json`; step P records golden vectors from the reference
-implementation for 32 fixed texts into `crates/nuqta-embed/testdata/probes/model2vec_golden.json`, and the
-integration test requires cosine ≥ 0.9999 per text.
+are skipped, and the `normalize` flag in `config.json`; step P records golden vectors for 32 fixed texts into
+`crates/nuqta-embed/testdata/probes/model2vec_golden.json` (computed by an independent port of the reference
+implementation's inference, Decision 37), and the integration test requires cosine ≥ 0.9999 per text. Settled by
+PE-1 (Decision 37): both built-in models keep one F32 tensor `embeddings` in `model.safetensors`, tokenise with a
+WordPiece `tokenizer.json`, set `"normalize": true`, and the reference drops the unknown-token id before the mean;
+the runner's constructors `StaticEmbedder::potion_retrieval_32m` and `StaticEmbedder::blink_8m` use these facts.
 
 `HashEmbedder { dims }`: lowercase; tokens = maximal runs of Unicode alphanumerics; features = each token plus each
 character 3-gram of `"^" + token + "$"`; for each feature `h = fnv1a64(feature bytes)`, `idx = h % dims`, `sign =
@@ -1373,12 +1378,17 @@ point_log}` (one `pub async fn` per case) and two macros that expand to a module
 
 ```rust
 nuqta_core::assert_vector_store_contract!(hnsw_mem, async { HnswStore::open(MemPointLog::new(), clock(), cfg()).await.unwrap().0 }, VectorStoreCaps::FULL);
+nuqta_core::assert_vector_store_contract!(hnsw_mem_exact, async { /* same */ }, VectorStoreCaps::FULL, IndexKind::Exact);
 nuqta_core::assert_point_log_contract!(mem, async { MemPointLog::new() });
 
 pub struct VectorStoreCaps { pub prefix_filter: bool, pub null_and_has_key_exact: bool,
     pub tie_cut_by_id: bool, pub scroll_by_id: bool, pub score_tolerance: f32 }
 // FULL = all true, tolerance 1e-5;  QDRANT = prefix/null_has_key/tie_cut false, scroll per probe, tolerance 1e-4
 ```
+
+The optional fourth argument of `assert_vector_store_contract!` is the `IndexKind` the cases put into their specs
+(default `IndexKind::Hnsw(HnswParams::default())`) and the optional fifth the `Quantization` (default `F32`), so a
+backend runs the contract once per index kind and quantization (Decision 40).
 
 Feature `testkit` of `nuqta-hnsw` (dev edges only, like nuqta-core's) exposes `nuqta_hnsw::contract::hnsw_store` and
 `nuqta_hnsw::assert_hnsw_store_contract!(name, async { log_factory })`, where the factory returns a closure that opens
@@ -1646,6 +1656,53 @@ only on the fetch path), asserted as a failure, never as a skip):
     never merely because it is tombstoned (a reviewer's "move the entry whenever it is not live" was not adopted:
     tombstoned slots keep their edges and stay valid waypoints).
 36. The int8 Euclidean approximation is clamped at 0 (§9.2), so no score is NaN.
+37. Probe PE-1 (2026-12-03) settled the model manifests (§20.3) from downloads of the pinned commits:
+    `BAAI/bge-small-en-v1.5@5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`,
+    `minishlab/potion-retrieval-32M@6fc8051fab2a1e0ee76689cf08c853792ac285e7` and
+    `minishlab/blink-8M@54c84674b9493639220a4762db2ce261a61daa4d`, three files each (`config.json`, `tokenizer.json`,
+    `model.safetensors`), with sizes and SHA-256 in `nuqta_embed::manifest`. The resolve URL at a commit hash serves
+    that commit's bytes (the response names the commit; the large files' Hub LFS SHA-256 equals the local digest).
+    Small files redirect within `https://huggingface.co`; the `model.safetensors` files redirect to
+    `https://us.aws.cdn.hf.co`, so `MODEL_ORIGINS` holds both (observed from the dev machine; the pin, not the origin,
+    carries integrity, Decision 31). Model2Vec facts (§20.2): one F32 tensor `embeddings` (63,091 × 512 and
+    30,000 × 256), no `weights` or `mapping` tensor, a WordPiece tokenizer whose `[UNK]` has id 1 (potion) and 0
+    (blink), `"normalize": true`, and blink sets `"max_length": 8192` (potion none, so model2vec's default 512
+    applies); model2vec 0.11.0 tokenises without special tokens and drops the unknown-token id before the mean. Changed
+    from the text before: the golden vectors are not from the model2vec package, which is not installed on the dev
+    machine (step P installs nothing), but from an independent standard-library port of model2vec 0.11.0's encode
+    (tokenizer steps ported from tokenizers 0.23.2; `crates/nuqta-embed/testdata/probes/model2vec_golden.py`, run
+    with `python3 -I` on the pinned files); the Rust `StaticEmbedder` reproduces all 64 vectors at cosine
+    ≥ 0.9999 in the integration tier. model2vec 0.11.0's `encode` runs in its Rust backend, model2vec-rs 0.5.1, whose
+    source (read on 2026-12-03) tokenises without special tokens, truncates the ids to `max_length`, skips the
+    unknown-token id, averages the rows and L2-normalises, as the port does; for texts longer than
+    `max_length × median token length` characters it also cuts the text first, which none of the 32 texts reaches. A later run of the package itself may replace the file. `CandleBert` has no
+    golden vectors yet; its integration test checks shape, normalisation, the query prefix and a ranking sanity case.
+38. `F16` collections reject a stored component outside ±65,504 (§4) with `NonFinite { index, pos }`, because
+    `f16::from_f32` turns it into ±infinity, which breaks §6.1's finite scores (inf·0 is NaN) and makes every
+    snapshot of the index fail its checks. The other choice, saturating to ±65,504, was not taken: it would change
+    the stored vector silently. The rule is in `nuqta_core::validate`, so every backend, `ExactStore` included,
+    rejects the same points; query vectors are not affected (they stay f32). VS07 checks it.
+39. The graph path keeps the candidates tied with the k_eff-th before the final sort (§12.7). Heaps order by
+    (distance, slot) (§6.4), so cutting at exactly k_eff would cut a run of equal distances by slot, that is by
+    insertion order, while `HnswStore` declares `VectorStoreCaps::FULL` (`tie_cut_by_id`). With the ties kept, the
+    §6.4 sort cuts them by id. Ties beyond the beam (`ef`) stay out, as any approximate search may miss them. The
+    contract also runs once with the small-allowed and ratio rules of §13 step 2 turned off, so the graph path, not
+    only the exact scan, answers it (`nuqta-hnsw`'s `hnsw_index_graph_planner` run).
+40. `assert_vector_store_contract!(name, factory, caps)` takes an optional fourth argument, the `IndexKind` the cases
+    put into their specs (default `Hnsw(HnswParams::default())`), and an optional fifth, the `Quantization` (default
+    `F32`), because the run matrix (§21, §Tests) runs the `HnswStore` contract for Exact and Hnsw × {F32, F16, Int8
+    rescore, Int8 no-rescore} and the cases build their own specs (VS05 and VS07 still build their quantized specs
+    themselves). Under F16 and Int8 without rescoring the cases compare against stored-form fidelity instead of bit
+    equality: a vector component within half an f16 ulp or half an int8 code step of its input (VS05's bounds), a
+    score within the backend tolerance plus 2·10⁻³ (F16) or 0.25 (Int8 without rescoring, approximate by §9.3) times
+    max(1, |exact score|), a Cosine norm within 10⁻³ or 10⁻² of 1; VS22's exact queries there require every result
+    to be a matching point with its exact score within that tolerance and no point missing whose exact score beats
+    the worst result's by more than twice it. F32 and Int8 with rescoring keep the exact checks.
+41. §13 step 2's small-allowed rule (`|allowed| ≤ max(k_eff, exact_max_allowed)`) applies under `Auto` only, like
+    the ratio rule; the text marked only the ratio rule. `ForceGraph` exists so that the recall gate measures the
+    graph (§22 step 5), and §22's selective filter F3 leaves 500 allowed points, fewer than `exact_max_allowed`, so
+    with the rule on, its `ForceGraph` cells would measure the exact scan. `IndexKind::Exact`, `query.exact` and
+    `ForceExact` still choose the exact scan in every mode.
 
 ## Changes from the Gemini draft
 

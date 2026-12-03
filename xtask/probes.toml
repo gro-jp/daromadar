@@ -1468,11 +1468,11 @@ spec = "11"
 question = "nuqta-embed model manifests: pinned revision, SHA-256 and size of every file of each built-in model, the origins the resolve URL redirects to (`MODEL_ORIGINS`), and Model2Vec golden vectors for the 32 fixed texts (spec 02 §20.2, §20.3)"
 method = "download through the real `Fetcher` into a temp dir; no LLM. Used by: spec 02 manifests (a fast test fails while a manifest holds a placeholder), `m3-nuqta-core`."
 recipe = ""
-fixture = "crates/nuqta-embed/testdata/probes/models/PE-1"
+fixture = "crates/nuqta-embed/testdata/probes/model2vec_golden.json"
 turns = 0
-status = "pending"
+status = "changed"
 consumers = ["m3-nuqta-core"]
-result = ""
+result = "2026-12-03, resolve URLs at the commit hash (x-repo-commit echoed; LFS sha256 equal to the local SHA-256): bge-small-en-v1.5@5c38ec7c, potion-retrieval-32M@6fc8051f, blink-8M@54c84674 pinned in nuqta-embed's manifest.rs (config.json, tokenizer.json, model.safetensors each); small files redirect within https://huggingface.co, model.safetensors to https://us.aws.cdn.hf.co (MODEL_ORIGINS); both Model2Vec models hold one F32 tensor `embeddings`, a WordPiece tokenizer ([UNK] id 1 resp. 0, dropped before the mean as model2vec 0.11.0 does), normalize = true; changed: the golden vectors come from an independent standard-library port of model2vec 0.11.0's encode, not the package itself (nothing is installed), and StaticEmbedder reproduces all 64 at cosine >= 0.9999 (spec 02 decision 37)"
 
 # ==== group T ===================================================================================================
 
@@ -1600,9 +1600,9 @@ method = "Settle at the m3-nuqta-core close, when both crates have code and test
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["m3-nuqta-core"]
-result = ""
+result = "2026-12-03, cargo 1.100.1, cargo-llvm-cov 0.9.2, cargo-nextest 0.9.152, fast tier of nuqta-core, nuqta-hnsw and nuqta-embed (--lib, system modules excluded): the default dev profile (opt-level 2 for both crates) and `--cargo-profile coverage-o0` (rustc ran without -C opt-level for both crates, so opt-level 0) gave the same line coverage, nuqta-core 3940/3970 = 99.24 % and nuqta-hnsw 1830/1904 = 96.11 % (0.0 percentage points apart); spec 11 §6.3's fast commands keep the optimised profile, and [profile.coverage-o0] stays in the root manifest for a later re-measure"
 
 [[probe]]
 id = "PZ-00-3"
@@ -1860,9 +1860,9 @@ method = "Settle against the pinned version (spec 02, marker near line 1289)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["m3-nuqta-core"]
-result = ""
+result = "2026-12-03, README.md of BAAI/bge-small-en-v1.5 at 5c38ec7c: the query instruction is `Represent this sentence for searching relevant passages: ` (trailing space) and \"no instruction needs to be added to passages\"; nuqta-embed's BGE_QUERY_PREFIX and the empty passage prefix match"
 
 [[probe]]
 id = "PZ-02-10"
@@ -1873,9 +1873,9 @@ method = "Settle against the pinned version (spec 02, marker near line 1290)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["m3-nuqta-core"]
-result = ""
+result = "2026-12-03, candle 0.11.1 source: `candle_nn::VarBuilder::from_buffered_safetensors(Vec<u8>, DType, &Device)` (also `from_slice_safetensors(&[u8], …)`) loads weights from bytes; `candle_transformers::models::bert::BertModel::load(vb, &Config)` and `forward(&input_ids, &token_type_ids, Option<&attention_mask>) -> Tensor` of shape (batch, seq, hidden); candle's CPU thread count follows `RAYON_NUM_THREADS` (`candle_core::utils::get_num_threads`), so the host bounds it through the process environment. nuqta-embed's CandleBert uses these (crates/nuqta-embed/src/candle_bert.rs)."
 
 [[probe]]
 id = "PZ-02-11"
@@ -1886,9 +1886,9 @@ method = "Settle against the pinned version (spec 02, marker near line 1531)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["m3-nuqta-core"]
-result = ""
+result = "2026-12-03, candle-transformers 0.11.1 src/models/bert.rs: tensor names `embeddings.{word,position,token_type}_embeddings.weight`, `embeddings.LayerNorm.{weight,bias}` (aliases gamma/beta), `encoder.layer.<i>.attention.self.{query,key,value}.{weight,bias}`, `…attention.output.dense`, `…attention.output.LayerNorm`, `…intermediate.dense`, `…output.dense`, `…output.LayerNorm`, with an optional `bert.` prefix; `nuqta_embed::testkit::tiny_bert()` (hidden 8, one layer, WordLevel tokenizer JSON, SplitMix weights) loads and passes the shape, normalisation, prefix, truncation and batch-equality tests with feature `candle`."
 
 [[probe]]
 id = "PZ-03-1"

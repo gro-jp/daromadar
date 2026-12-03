@@ -14,12 +14,13 @@ workspace = true
 
 [dependencies]
 # Tooling only: xtask is outside the closure rules (spec 00 §9.1). Its one allowed workspace edge,
-# nuqta-embed (default features off), is added by `m3-nuqta-core` for the model cache (spec 00 row 33).
-# `sha2` (row 33) is used by step P for `recipe_sha256` and vendor-binary digests (spec 11 §9), and later by
-# the model cache.
+# nuqta-embed (default features off, set on the root entry), reads the pinned model manifests for the
+# model cache of `it-setup` (spec 00 row 33). `sha2` (row 33) is used by step P for `recipe_sha256` and
+# vendor-binary digests (spec 11 §9), and by the model cache.
 anyhow         = { workspace = true }
 cargo_metadata = { workspace = true }
 clap           = { workspace = true }
+nuqta-embed    = { workspace = true }
 regex          = { workspace = true }
 semver         = { workspace = true }
 serde          = { workspace = true }

@@ -281,7 +281,7 @@ mod tests {
         let root = workspace_root();
         let registry = real_registry();
         let resolver = registry.resolver();
-        let mut checked = 0;
+        let mut naming = 0;
         let mut problems = Vec::new();
         for spec in load_specs(&root.join(SPECS_DIR)).unwrap() {
             for marker in scan(&spec).0 {
@@ -297,9 +297,9 @@ mod tests {
                 if named.is_empty() {
                     continue;
                 }
+                naming += 1;
                 for id in answering {
                     let probe = resolver.get(id).unwrap();
-                    checked += 1;
                     if !probe.consumers.iter().any(|c| named.contains(c.as_str())) {
                         problems.push(format!(
                             "{id}: spec {} line {} names {named:?}, but consumers are {:?}",
@@ -310,8 +310,9 @@ mod tests {
             }
         }
         assert!(problems.is_empty(), "{}", problems.join("\n"));
-        // PZ-00-2's marker names `m3-nuqta-core`, so the check has at least that case to compare.
-        assert!(checked >= 1, "no pending Z marker names a milestone");
+        // PZ-00-2's marker names `m3-nuqta-core`, so the scan finds at least that marker; the entries it
+        // compares are the pending ones among them (none once each such probe is settled).
+        assert!(naming >= 1, "no Z marker names a milestone");
     }
 
     #[test]

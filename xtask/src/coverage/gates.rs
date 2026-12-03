@@ -30,13 +30,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_gated_active_crates_are_those_of_closed_milestones() {
+    fn the_gated_active_crates_are_those_of_closed_milestones_and_finished_m3_rows() {
         let active: Vec<&str> = CRATES
             .iter()
             .filter(|e| e.active && e.gate != Gate::None)
             .map(|e| e.name)
             .collect();
-        assert_eq!(active, ["zaamin-core", "zaamin-pg", "daromadar-types"]);
+        assert_eq!(
+            active,
+            [
+                "zaamin-core",
+                "zaamin-pg",
+                "nuqta-core",
+                "nuqta-hnsw",
+                "nuqta-embed",
+                "daromadar-types"
+            ]
+        );
         assert_eq!(find("xtask").map(|e| e.gate), Some(Gate::None));
         assert_eq!(find("nope"), None);
     }
