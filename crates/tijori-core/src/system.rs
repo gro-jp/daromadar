@@ -151,4 +151,83 @@ mod tests {
         OsEntropy.fill(&mut y).unwrap();
         assert_ne!(x, y);
     }
+
+    /// `checkpoint_never_lowered` (spec 04 Tests) on files: written atomically with mode 0600 in a 0700
+    /// directory, and a file is never replaced by one with a lower counter.
+    #[cfg(feature = "fs")]
+    #[tokio::test]
+    async fn file_checkpoint_store_never_lowered() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        use crate::ids::VaultId;
+        use crate::records::checkpoint_counter;
+        use crate::store::CheckpointStore;
+        use crate::testkit::{FixedClock, RecordingObserver, SeededEntropy, SeqIdGen};
+        use crate::{InlineKdf, MemVaultStore, NewSlot, NoGate, Vault, VaultConfig, VaultDeps};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("checkpoints");
+        let files = Arc::new(FileCheckpointStore::new(&dir).unwrap());
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(files.read(VaultId(uuid::Uuid::nil())).unwrap(), None);
+        let deps = VaultDeps {
+            store: Arc::new(MemVaultStore::new()),
+            checkpoints: files.clone(),
+            clock: Arc::new(FixedClock::new(1_767_225_600_000)),
+            entropy: Arc::new(SeededEntropy::new(3)),
+            ids: Arc::new(SeqIdGen::new(0x0190_f3c2_0000_0000)),
+            kdf: Arc::new(InlineKdf),
+            keychain: None,
+            observer: Arc::new(RecordingObserver::new()),
+            use_gate: Arc::new(NoGate),
+        };
+        let v = Vault::open(
+            VaultConfig {
+                kdf_policy: crate::KdfPolicy::TestOnly,
+                ..VaultConfig::default()
+            },
+            deps,
+        )
+        .await
+        .unwrap();
+        let report = v
+            .init(NewSlot::Passphrase {
+                label: "main".to_owned(),
+                passphrase: "correct horse battery".into(),
+                params: Some(crate::Argon2Params {
+                    m_kib: 8,
+                    t_cost: 1,
+                    p_cost: 1,
+                    salt: Vec::new(),
+                }),
+            })
+            .await
+            .unwrap();
+        let vid = report.vault_id;
+        let path = dir.join(format!("tijori-{vid}.ckpt"));
+        assert_eq!(mode(&path), 0o600);
+        let first = files.read(vid).unwrap().unwrap();
+        assert_eq!(checkpoint_counter(&first), Some(1));
+        v.write_checkpoint().await.unwrap();
+        v.add_slot(NewSlot::Passphrase {
+            label: "second".to_owned(),
+            passphrase: "another passphrase".into(),
+            params: Some(crate::Argon2Params {
+                m_kib: 8,
+                t_cost: 1,
+                p_cost: 1,
+                salt: Vec::new(),
+            }),
+        })
+        .await
+        .unwrap();
+        let second = files.read(vid).unwrap().unwrap();
+        assert_eq!(checkpoint_counter(&second), Some(2));
+        // An older file never replaces a newer one.
+        files.write(vid, &first).unwrap();
+        assert_eq!(files.read(vid).unwrap().unwrap(), second);
+        assert!(!dir.join(format!(".tijori-{vid}.ckpt.tmp")).exists());
+    }
 }

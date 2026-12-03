@@ -712,3 +712,146 @@ pub(crate) mod tests {
         assert!(!valid_env_name(&"A".repeat(129)));
     }
 }
+
+/// Slow tier (spec 04 §10.3): 100,000 generated target strings; any match has the pin's host (or exactly one
+/// non-empty label in front of a wildcard base), port and scheme on the parsed URL.
+#[cfg(test)]
+mod slow {
+    use proptest::prelude::*;
+    use url::Url;
+
+    use super::{PinSpec, canonical_pin, match_origin, parse_canonical};
+
+    const SCHEMES: &[&str] = &[
+        "https",
+        "http",
+        "HTTPS",
+        "wss",
+        "ftp",
+        "https:",
+        "javascript",
+    ];
+    const USERINFO: &[&str] = &[
+        "",
+        "",
+        "",
+        "user@",
+        "a:b@",
+        "api.stripe.com@",
+        "evil.com\\@",
+        "%40@",
+    ];
+    const LABELS: &[&str] = &[
+        "api",
+        "API",
+        "stripe",
+        "example",
+        "com",
+        "evil",
+        "a",
+        "b",
+        "login",
+        "xn--bcher-kva",
+        "bücher",
+        "pаypal",
+        "githubusercontent",
+        "co",
+        "uk",
+        "127",
+        "0",
+        "1",
+        "203",
+        "113",
+        "10",
+        "0xCB",
+        "%2e",
+        "",
+    ];
+    const SEPS: &[&str] = &[".", ".", ".", "%2e", "\\", "@", "..", "。"];
+    const PORTS: &[&str] = &[
+        "", "", ":443", ":8443", ":80", ":11434", ":0", ":65536", ":",
+    ];
+    const PATHS: &[&str] = &[
+        "",
+        "/",
+        "/auth",
+        "/auth/x",
+        "/authevil",
+        "/auth/../admin",
+        "/auth%2F..%2Fadmin",
+        "/v1?x=1",
+        "#@evil.com",
+        "/%2e%2e/auth",
+    ];
+
+    fn pins() -> Vec<String> {
+        let o = |url: &str, wild: bool, lo: bool| {
+            canonical_pin(&PinSpec::Origin {
+                url: url.to_owned(),
+                allow_subdomains: wild,
+                insecure_loopback: lo,
+            })
+            .unwrap()
+        };
+        vec![
+            o("https://api.stripe.com", false, false),
+            o("https://*.example.com", true, false),
+            o("https://login.example.com/auth", false, false),
+            o("https://203.0.113.10:8443", false, false),
+            o("http://127.0.0.1:11434", false, true),
+            o("https://xn--bcher-kva.example", false, false),
+            "env:GH_TOKEN".to_owned(),
+        ]
+    }
+
+    fn target() -> impl Strategy<Value = String> {
+        (
+            prop::sample::select(SCHEMES),
+            prop::sample::select(USERINFO),
+            prop::collection::vec(
+                (prop::sample::select(LABELS), prop::sample::select(SEPS)),
+                1..5,
+            ),
+            prop::sample::select(PORTS),
+            prop::sample::select(PATHS),
+        )
+            .prop_map(|(scheme, user, labels, port, path)| {
+                let mut host = String::new();
+                for (i, (l, sep)) in labels.iter().enumerate() {
+                    if i > 0 {
+                        host.push_str(sep);
+                    }
+                    host.push_str(l);
+                }
+                format!("{scheme}://{user}{host}{port}{path}")
+            })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 100_000, ..ProptestConfig::default() })]
+
+        #[test]
+        fn match_implies_same_host_port_scheme(t in target()) {
+            let pins = pins();
+            if let Ok(pin) = match_origin(&pins, &t) {
+                let url = Url::parse(&t).unwrap();
+                let p = parse_canonical(pin).unwrap();
+                prop_assert_eq!(url.scheme(), p.scheme);
+                prop_assert_eq!(url.port_or_known_default(), Some(p.port));
+                prop_assert!(url.username().is_empty() && url.password().is_none());
+                let host = url.host_str().unwrap();
+                if p.wildcard {
+                    let label = host.strip_suffix(p.host).and_then(|l| l.strip_suffix('.'));
+                    prop_assert!(label.is_some_and(|l| !l.is_empty() && !l.contains('.')), "{} vs {}", host, pin);
+                } else {
+                    prop_assert_eq!(host, p.host);
+                }
+                if let Some(prefix) = p.path {
+                    let path = url.path();
+                    let under = path.strip_prefix(prefix).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+                    prop_assert!(under, "{} under {}", path, prefix);
+                }
+            }
+        }
+    }
+}

@@ -361,3 +361,102 @@ mod tests {
         assert_eq!(r.str(3, 2).unwrap_err(), CanonError::Length);
     }
 }
+
+/// Slow tier (spec 04 Tests): every canon decoder over random bytes and over mutated valid records never panics.
+#[cfg(test)]
+mod slow {
+    use proptest::prelude::*;
+
+    use crate::kdf::Argon2Params;
+    use crate::material::{SecretMaterial, TotpAlgorithm, TotpConfig};
+    use crate::records::decode_checkpoint;
+    use crate::secret::SecretBytes;
+
+    /// Valid encodings of every record type the decoders accept.
+    fn valid() -> Vec<Vec<u8>> {
+        let params = Argon2Params {
+            m_kib: 8,
+            t_cost: 1,
+            p_cost: 1,
+            salt: vec![7; 32],
+        };
+        let web = SecretMaterial::WebLogin {
+            username: "alice".into(),
+            password: "password-1".into(),
+            totp: Some(TotpConfig {
+                seed: SecretBytes::from(&b"12345678901234567890"[..]),
+                algorithm: TotpAlgorithm::Sha256,
+                digits: 8,
+                period_s: 30,
+            }),
+        };
+        let oauth = SecretMaterial::OAuth2Refresh {
+            client_id: "client".into(),
+            client_secret: Some("secret".into()),
+            refresh_token: "refresh".into(),
+            access_token: None,
+            access_expires_at_ms: Some(5),
+        };
+        let mut ckpt = crate::canon::Writer::with_magic(
+            crate::canon::CHECKPOINT_MAGIC,
+            "tijori.checkpoint.v1",
+        );
+        ckpt.uuid(2, &uuid::Uuid::from_bytes([1; 16]))
+            .u64(3, 9)
+            .bytes(4, &[2; 32])
+            .bytes(5, &[3; 32])
+            .i64(6, 4)
+            .bytes(7, &[5; 32])
+            .bytes(8, &[6; 64]);
+        vec![
+            params.encode(),
+            web.encode().unwrap().to_vec(),
+            oauth.encode().unwrap().to_vec(),
+            ckpt.into_vec(),
+        ]
+    }
+
+    fn decode_all(bytes: &[u8]) {
+        let _ = Argon2Params::decode(bytes);
+        let _ = SecretMaterial::decode(bytes);
+        let _ = decode_checkpoint(bytes);
+        let _ = crate::records::checkpoint_counter(bytes);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 20_000, ..ProptestConfig::default() })]
+
+        #[test]
+        fn canon_decoders_never_panic_on_random_bytes(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+            decode_all(&bytes);
+            // The same bytes behind a valid header, so the field parser is reached.
+            let mut framed = b"TJRI\x01".to_vec();
+            framed.extend_from_slice(&bytes);
+            decode_all(&framed);
+        }
+
+        #[test]
+        fn canon_decoders_never_panic_on_mutated_records(
+            which in 0usize..4,
+            flips in prop::collection::vec((any::<usize>(), any::<u8>()), 0..8),
+            cut in any::<usize>(),
+        ) {
+            let mut v = valid()[which].clone();
+            for (pos, x) in flips {
+                let n = v.len();
+                v[pos % n] ^= x;
+            }
+            v.truncate(cut % (v.len() + 1));
+            decode_all(&v);
+        }
+    }
+
+    #[test]
+    fn valid_records_decode() {
+        let v = valid();
+        assert!(Argon2Params::decode(&v[0]).is_ok());
+        assert!(SecretMaterial::decode(&v[1]).is_ok());
+        assert!(SecretMaterial::decode(&v[2]).is_ok());
+        assert!(decode_checkpoint(&v[3]).is_ok());
+    }
+}

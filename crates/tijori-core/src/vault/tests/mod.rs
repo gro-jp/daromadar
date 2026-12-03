@@ -5,9 +5,12 @@ mod aad;
 mod listing;
 mod redteam;
 mod rekey;
+#[cfg(feature = "reveal")]
+mod reveal;
 mod rollback;
 mod scrub;
 mod slots;
+mod slow;
 mod state;
 mod use_path;
 
