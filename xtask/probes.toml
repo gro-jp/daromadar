@@ -3336,16 +3336,6 @@ probe = "P-API-04"
 
 [[marker]]
 spec = "05"
-contains = "P-CL-04. Until confirmed:"
-probe = "P-CL-04"
-
-[[marker]]
-spec = "05"
-contains = "P-CL-07. - Codex: error text"
-probe = "P-CL-07"
-
-[[marker]]
-spec = "05"
 contains = "P-API-05). - Prompt fallback,"
 probe = "P-API-05"
 
@@ -3567,18 +3557,8 @@ probe = "PZ-08-7"
 
 [[marker]]
 spec = "08"
-contains = "`inputTokens` excludes the"
-probe = "P-CL-14"
-
-[[marker]]
-spec = "08"
 contains = "decide from `total_tokens`"
 probe = "P-AG-11"
-
-[[marker]]
-spec = "08"
-contains = "P-CL-05 (listed in spec 05's"
-probe = "P-CL-05"
 
 [[marker]]
 spec = "08"
@@ -3609,11 +3589,6 @@ probe = "PZ-08-12"
 spec = "08"
 contains = "collector schema and grants."
 probe = "PZ-08-13"
-
-[[marker]]
-spec = "08"
-contains = "`utilization` is a 0..1 fraction"
-probe = "P-CL-04"
 
 [[marker]]
 spec = "08"
@@ -3868,11 +3843,6 @@ probe = "P-CX-11"
 
 [[marker]]
 spec = "11"
-contains = "P-CL-05 (entry PC-7). Two"
-probe = "P-CL-05"
-
-[[marker]]
-spec = "11"
 contains = "P-AG-07 (entry PA-5), one"
 probe = "P-AG-07"
 
@@ -3920,11 +3890,6 @@ probe = "PR-16-01"
 
 [[marker]]
 spec = "12"
-contains = "P-CL-05 (listed in spec 05"
-probe = "P-CL-05"
-
-[[marker]]
-spec = "12"
 contains = "`thread.started.thread_id`"
 probe = "P-CX-05"
 
@@ -3964,11 +3929,6 @@ probe = "PZ-13-5"
 spec = "13"
 contains = "a `STORED` generated column"
 probe = "PZ-13-6"
-
-[[marker]]
-spec = "13"
-contains = "P-CL-05 (spec 05 §15): run"
-probe = "P-CL-05"
 
 # ---- spec 14 ----
 

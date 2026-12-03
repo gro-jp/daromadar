@@ -1614,14 +1614,15 @@ pub fn delta(cumulative_now: &RawUsage, cumulative_prev: &RawUsage) -> Option<Ra
   partial records.
 - `Unavailable`: the field has no value. When every field is unavailable, this covers a killed process, or a crash
   result with zeroed usage, which Claude can emit [research: claude Q2b].
-- Normalisation never invents a value. A field the vendor does not report stays `Unavailable`. Claude reports no
-  reasoning-token field (brief §7).
+- Normalisation never invents a value. A field the vendor does not report stays `Unavailable`. Claude 2.1.332
+  reports `thinkingTokens` per model, already inside `outputTokens` (spec 05 §9.2, probe P-CL-14); the research record
+  had no such field (brief §7).
 - Budgets (spec 07 §12.4) charge from this type: `charged = uncached_input_tokens + cache_write_input_tokens +
   output_tokens`. Reasoning is already inside `output_tokens` after normalisation and is not added again.
 
 | provider | raw fields | cumulative? | accounting assumption |
 |---|---|---|---|
-| `claude` | `result.modelUsage[model]`: `inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens` [research: claude Q2b]; `result.total_cost_usd` → `cost_usd_micros` | tokens per process; take the latest, never sum [research: claude Q2b] (Probe P-CL-05 for `--resume`); `total_cost_usd` cumulative over the session on resume [research: claude Q5a] → `delta` on resumed turns | `InputExcludesCache` **Probe:** `inputTokens` excludes the cache counts (normalised input = input + cacheRead + cacheCreation) |
+| `claude` | `result.modelUsage[model]`: `inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens` [research: claude Q2b], `thinkingTokens` (P-CL-14); `result.total_cost_usd` → `cost_usd_micros` | the token counts and `total_cost_usd` are cumulative over the session on resume (P-CL-05, confirmed 2026-11-30; [research: claude Q5a]) → `delta` on resumed turns; take the latest, never sum [research: claude Q2b] | `InputExcludesCache` (P-CL-14, 2026-11-30: `inputTokens` excludes the cache counts, so normalised input = input + cacheRead + cacheCreation), `OutputIncludesReasoning` (`outputTokens` includes `thinkingTokens`) |
 | `codex` | `turn.completed.usage`: `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`, `reasoning_output_tokens` [research: codex Q6] | thread-cumulative total (a fresh exec thread = the turn; after resume, the difference against the stored same-thread snapshot, spec 05 §9.2 rule 2); all-zero usage stored as `Unavailable` (spec 05 §9.2 rule 4b) | `InputIncludesCache`, `OutputIncludesReasoning` **Probe** (both) |
 | `agy` | `result.usage`: `input_tokens`, `output_tokens`, `thinking_tokens`, `cache_read_tokens`, `total_tokens` [research: agy Q2c] | yes, cumulative over the session [research: agy Q3] → `delta` | **Probe:** decide from `total_tokens` whether `input_tokens` includes `cache_read_tokens` and `output_tokens` includes `thinking_tokens`; record the answer as a fixture |
 | `api:*` | adapter-specific | per request; summed per turn (`Derived` when summed) | declared per adapter (spec 05) |
@@ -1631,10 +1632,11 @@ tables and attributes. Each probe writes fixtures under `crates/daromadar-provid
 `normalise` and `delta` have a unit-test table per provider in `daromadar-types`; spec 05's adapters test their
 mapping into `RawUsage`.
 
-**Probe:** P-CL-05 (listed in spec 05's live-probe table, §17): run two `claude -p` turns, the second with `--resume <id>`, and compare
-`result.modelUsage[*]` token counts and `total_cost_usd` between the turns to decide whether each is cumulative
-across processes. Record the result as the fixture `claude_resume_cumulative_usage.jsonl`. Until it passes, Claude
-token fields stay `PerProcess`, meaning they are never differenced (fail closed: this can only over-count).
+P-CL-05 (spec 05 §17) ran two `claude -p` turns, the second with `--resume <id>`, and compared `result.modelUsage[*]`
+token counts and `total_cost_usd` between them. Confirmed on 2.1.332 (2026-11-30, two resumes of one session): both
+are cumulative across processes, so Claude's token fields are `CumulativeSession` and are differenced like its cost
+(spec 05 §9.2 rule 2). The capture is the fixture `claude_resume_cumulative_usage.jsonl`. An error result with an empty
+`modelUsage` gives no snapshot (spec 05 §9.2 rule 4).
 
 Cost: `Usage.cost_estimate_usd_micros`, stored in ClickHouse as `est_cost_usd_micros` with `est_cost_source` =
 `vendor_list_price` | `price_table` | `none`.
@@ -1714,7 +1716,7 @@ CREATE TABLE IF NOT EXISTS daromadar_analytics.llm_turns
     tool_calls                UInt32,
     est_cost_usd_micros       Nullable(UInt64),
     est_cost_source           LowCardinality(String),     -- vendor_list_price | price_table | none
-    rate_limit_status         LowCardinality(String),     -- '' | allowed | allowed_warning | rejected
+    rate_limit_status         LowCardinality(String),     -- '' | allowed | allowed_warning | rejected; the 3 rate_limit_* columns hold one observation of the turn's last event: the window with the worst status, ties by the highest utilization (one Claude event reports several windows, spec 05 §10.2)
     rate_limit_window         LowCardinality(String),     -- '' | spec 05 QuotaWindow: five_hour | seven_day | seven_day_model:<m> | overage | api | unknown
     rate_limit_utilization    Nullable(Float64),          -- 0..1
     rate_limit_resets_at      Nullable(DateTime64(3, 'UTC')),
@@ -2210,15 +2212,16 @@ pub fn forecast(points: &[QuotaPoint], now_ms: i64, reserve_utilization: &BTreeM
 ```
 
 - **Utilization method** (providers that report utilization, e.g. Claude `rate_limit_event`
-  `status`/`resetsAt`/`utilization`; `resetsAt` is in epoch seconds and normalised to ms by spec 05; window types
-  such as `five_hour`, `seven_day` [research: claude Q2c]). Take the points of the current window, i.e. those with
+  `status`/`resetsAt`/`utilization` per window of `unifiedWindows` (spec 05 §10.2); `resetsAt` is in epoch seconds
+  and normalised to ms by spec 05; window types such as `five_hour`, `seven_day` [research: claude Q2c] and the
+  `seven_day_model:<x>` windows of spec 05 §10.2). A point belongs to one window. Take the points of the current window, i.e. those with
   the latest `reset_ms` (within ±60 s). Fit a least-squares slope over (t, u) when there are ≥ 3 points spanning
   ≥ 10 min. The limit is the provider's `reserve_utilization` (`routing.toml`, spec 05 §10.4: unattended runs stop
   at `u ≥ reserve_utilization`). If `u_last ≥ limit` the verdict is `Exhausted` and `exhausts_at = t_last`.
   Otherwise, if `slope <= 0.0` (or it is not finite), the verdict is `Ok` and `exhausts_at = None`. Otherwise
   `exhausts_at = t_last + (limit − u_last) / slope`, and the verdict is `ExhaustsBeforeReset` if
-  `exhausts_at < reset`. **Probe:** `utilization` is a 0..1 fraction (spec 05 normalises percent to fraction if
-  not).
+  `exhausts_at < reset`. `utilization` is a 0..1 fraction (P-CL-04, 2026-11-30 and 2026-12-01; spec 05 §10.2
+  still reads a value above 1 as a percentage).
 - **Token-history method** (no utilization: codex, agy). From turns with `outcome = 'quota_exhausted'`, estimate the
   window capacity as the tokens consumed since the previous reset before that exhaustion, taking the median over the
   last 3 windows. The burn rate is the tokens per hour over the last 60 min. Fewer than one observed exhaustion →
@@ -2788,7 +2791,8 @@ and by `daromadar-store-pg` on PostgreSQL in its integration tier; spec 14 SEC-A
     genesis_hash`, so a restore to a database without a checkpoint (`N = 0`) can be accepted.
   - `RawUsage` gains `cost_usd_micros` (normalised to `cost_estimate_usd_micros`, differenced by `delta`); Claude's
     `total_cost_usd` is cumulative over a resumed session while its token fields stay per process until P-CL-05
-    passes. Codex usage is a thread-cumulative total (spec 05 §9.2 rules 2 and 4b).
+    passes (it passed on 2026-11-30: the token fields are cumulative too, spec 05 §9.2). Codex usage is a
+    thread-cumulative total (spec 05 §9.2 rules 2 and 4b).
   - The quota forecast limit is the provider's `reserve_utilization` itself (spec 05 §10.4), passed per provider;
     `1 − reserve` was wrong. Flat or negative slopes give `Ok`, `u_last ≥ limit` gives `Exhausted`.
   - Committed `before` / `after` and `sys` fan-out appends publish `AuditChanged { ws }` (spec 09 §8.3).

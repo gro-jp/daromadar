@@ -1904,35 +1904,45 @@ step P.
 
 | field | claude (`result`) | codex (`turn.completed.usage`) | agy (`result.usage`) | anthropic API | openai-compatible |
 |---|---|---|---|---|---|
-| input | Σ over `modelUsage[m]` of `inputTokens + cacheReadInputTokens + cacheCreationInputTokens` (exclusive semantics: **Probe** P-CL-14) | `input_tokens` (inclusive of `cached_input_tokens`: **Probe** P-CX-06) | `input_tokens` (+cache: **Probe** P-AG-11) | `input_tokens + cache_read + cache_creation` (P-API-01) | `prompt_tokens` |
+| input | Σ over `modelUsage[m]` of `inputTokens + cacheReadInputTokens + cacheCreationInputTokens` (`inputTokens` excludes the cache counts: P-CL-14, 2026-11-30) | `input_tokens` (inclusive of `cached_input_tokens`: **Probe** P-CX-06) | `input_tokens` (+cache: **Probe** P-AG-11) | `input_tokens + cache_read + cache_creation` (P-API-01) | `prompt_tokens` |
 | cache read | Σ `cacheReadInputTokens` | `cached_input_tokens` | `cache_read_tokens` | `cache_read_input_tokens` | `prompt_tokens_details.cached_tokens` |
 | cache write | Σ `cacheCreationInputTokens` | `cache_write_input_tokens` | Unavailable | `cache_creation_input_tokens` | Unavailable |
 | output | Σ `outputTokens` | `output_tokens` | `output_tokens` | `usage.output_tokens` (message_delta) | `completion_tokens` |
-| reasoning | Unavailable (no field; NULL [research: claude Q2b]) | `reasoning_output_tokens` | `thinking_tokens` | Unavailable | `completion_tokens_details.reasoning_tokens` |
+| reasoning | Σ `thinkingTokens` (2.1.332, P-CL-14; the research record had no such field [research: claude Q2b]); Unavailable when no model has the field | `reasoning_output_tokens` | `thinking_tokens` | Unavailable | `completion_tokens_details.reasoning_tokens` |
 | total | Derived (input + output) | Derived | `total_tokens` | Derived | `total_tokens` |
 | cost estimate | `total_cost_usd` (client-side estimate [research: claude Q2b]) | Derived from optional user price table, else Unavailable | same | same | same |
 | context window | `modelUsage[m].contextWindow` | Unavailable | Unavailable | Unavailable | Unavailable |
-| `UsageScope` (per field) | token fields `PerProcess` (cumulative per process, brief §7 = the turn, one process per turn) until P-CL-05 is confirmed cumulative, then `CumulativeSession`; `total_cost_usd` `CumulativeSession` [research: claude Q5a: on resume it reports the conversation's whole total] | all fields `PerTurn` (**Probe** P-CX-06; the pinned 0.172 producer copies the thread's total token usage, so a fresh `exec` thread = this turn, and if P-CX-06 confirms the total is thread-cumulative across `resume`, codex becomes `CumulativeSession` and rule 2 applies against the stored same-thread snapshot) | all fields `CumulativeSession` [research: agy Q3] | `PerTurn` (per response, summed) | `PerTurn` (per response, summed) |
-| `normalise` accounting | `InputExcludesCache` (**Probe** P-CL-14), `OutputIncludesReasoning` (no reasoning field) | `InputIncludesCache`, `OutputIncludesReasoning` (both **Probe** P-CX-06) | both decided from `total_tokens` (**Probe** P-AG-11) | `InputExcludesCache`, `OutputIncludesReasoning` (P-API-01) | `InputIncludesCache`, `OutputIncludesReasoning` (P-API-02..04) |
+| `UsageScope` (per field) | the token counts of `modelUsage` (`inputTokens`, `outputTokens`, `thinkingTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens`) and `total_cost_usd` `CumulativeSession` (P-CL-05 confirmed on 2.1.332, 2026-11-30, two resumes of one session [research: claude Q5a]); `contextWindow` and `maxOutputTokens` are limits, equal in every result, and never differenced | all fields `PerTurn` (**Probe** P-CX-06; the pinned 0.172 producer copies the thread's total token usage, so a fresh `exec` thread = this turn, and if P-CX-06 confirms the total is thread-cumulative across `resume`, codex becomes `CumulativeSession` and rule 2 applies against the stored same-thread snapshot) | all fields `CumulativeSession` [research: agy Q3] | `PerTurn` (per response, summed) | `PerTurn` (per response, summed) |
+| `normalise` accounting | `InputExcludesCache`, `OutputIncludesReasoning` (P-CL-14: `outputTokens` includes `thinkingTokens`, two turns with thinking, 2026-11-30 and 2026-12-01) | `InputIncludesCache`, `OutputIncludesReasoning` (both **Probe** P-CX-06) | both decided from `total_tokens` (**Probe** P-AG-11) | `InputExcludesCache`, `OutputIncludesReasoning` (P-API-01) | `InputIncludesCache`, `OutputIncludesReasoning` (P-API-02..04) |
 
 Rules:
 
 1. Accounting comes only from the terminal event (claude `result`, codex `turn.completed`, agy `result`) or, for API
    providers, from each response's final usage. Claude per-assistant-message `output_tokens` is a `message_start`
-   placeholder and is never used for accounting [research: claude Q2b].
+   placeholder and is never used for accounting [research: claude Q2b] (P-CL-14: 9 and 19 against 165 in the
+   result). Claude's `result.usage` is not used either: after a refusal fallback it was not the sum of `modelUsage`
+   (PC-9, 2026-11-30, one recording); `modelUsage` covers every model of the turn.
 2. A `CumulativeSession` field is never summed. When `TurnRequest.session` is `Resume` and `prior_usage_snapshot`
    is `Some` with the same `provider` and `vendor_session_id`, the per-turn value = `delta(current, prior.raw)` field
    by field (cost included), source `Derived`. If `session` is `Fresh`, the current value is the turn value, source
    `Reported`. If `session` is `Resume` but the snapshot is `None` or names another session, or any field
    decreased, the current value is taken as the turn value, source `Derived`, and `Warning{UsageCounterReset}` is
    emitted. That is an over-count, never an under-count. A `PerProcess` or `PerTurn` field is never differenced. The
-   harness always fills `TurnReceipt.usage_snapshot` (and `VendorSessionRef.usage_snapshot`) with the current
-   cumulative raw counters when any field of the provider is `CumulativeSession`.
+   harness fills `TurnReceipt.usage_snapshot` (and `VendorSessionRef.usage_snapshot`) with the current
+   cumulative raw counters when any field of the provider is `CumulativeSession`, except in the cases of rules 3 and 4,
+   which give no snapshot.
 3. Claude with no `result` (SIGTERM, crash): input/cache fields = Σ over distinct `message.id` of assistant
    `message.usage` input and cache counts (each is one API request), source `Derived`; output, reasoning and cost
-   `Unavailable`. Codex/agy without a terminal event: all `Unavailable`.
-4. `error_during_execution` results may carry zeroed usage [research: claude Q5b]: zero values in an error result are
-   stored as `Unavailable`, not `Reported(0)`.
+   `Unavailable`. These values are the turn's own, not cumulative: they are never differenced and give no
+   `usage_snapshot` (with `CumulativeSession` a difference against the prior snapshot would under-count). After a
+   refusal marker (§5.6) they are only a lower bound, because the refused requests and their retry gave no assistant
+   line (PC-9, 2026-11-30: the visible messages sum to 34 input and 17 516 cache-write tokens, `modelUsage` to 98 and
+   50 364; PC-2, PC-4 and PC-13 alike). Codex/agy without a terminal event: all `Unavailable`.
+4. An error result (`is_error`, whatever its subtype) may carry zeroed usage [research: claude Q5b], an empty
+   `modelUsage` and `total_cost_usd: 0`: all 8 limit, logged-out and missing-session results of 2026-12-01 did. Zero
+   values and an empty `modelUsage` in an error result are stored as `Unavailable`, not `Reported(0)`, and give no
+   `usage_snapshot`. An error result may also carry real usage (the SIGINT result of PC-10 did); non-zero values are
+   kept. Such a turn's usage is then unknown, so spec 07 §12.4 charges its reservation (fail closed).
 4b. A codex `turn.completed.usage` whose fields are all 0 is stored as `Unavailable`, not `Reported(0)`, because the
    producer defaults to zeros when no usage update arrived.
 5. A field the vendor does not have is `Unavailable` (NULL in PostgreSQL and ClickHouse, spec 08, spec 13), never 0.
@@ -2009,14 +2019,36 @@ moment when none of those rows still blocks it.
 ### 10.2 Signals per provider
 
 - Claude: `rate_limit_event.rate_limit_info{status: allowed|allowed_warning|rejected, resetsAt?, utilization?,
-  errorCode?, overageEnabled?}`; the Python SDK also models `rate_limit_type` in `five_hour, seven_day,
-  seven_day_opus, seven_day_sonnet, overage` [research: claude Q2c]. Wire names of the window type and overage
-  fields, the unit of `resetsAt` and the range of `utilization`: **Probe:** P-CL-04. Until confirmed: `resetsAt <
-  10^11` is seconds, else ms; `utilization > 1.0` is a percentage. `rejected` → `Exhausted{window}`; an `overage`
-  window or `errorCode: credits_required` is treated as `Exhausted` unless `allow_overage = true` (default false) —
-  daromadar never spends paid overage silently. Confirmation signals: `system/api_retry` category `rate_limit`,
-  assistant `error:"rate_limit"`, result `api_error_status == 429`. Behaviour of a plain `-p` run hitting the plan
-  limit mid-turn: **Probe:** P-CL-07.
+  rateLimitType?, unifiedWindows?, overageStatus?, overageDisabledReason?, isUsingOverage?, overageEnabled?,
+  errorCode?}`. The wire names, the unit of `resetsAt` and the range of `utilization` were measured on 2.1.332
+  (P-CL-04: 24 events of one account, 2026-11-30 and 2026-12-01, Fable 5.1 and Sonnet 5.5); `errorCode` and the
+  Python SDK's window list `five_hour, seven_day, seven_day_opus, seven_day_sonnet, overage` are from [research: claude
+  Q2c] and were not seen. `unifiedWindows` maps a window name to `{utilization, resetsAt, status,
+  surpassedThreshold?}`. One event gives one observation per entry of `unifiedWindows` and one for `rateLimitType`
+  from the top-level fields. For the same window the worse status wins (an `allowed_warning` event had `allowed` in
+  its entry), and the entry supplies a utilization or reset time that the top level lacks (only the 5
+  `allowed_warning` events had a top-level `utilization`, and only they had `overageEnabled`). A window name maps as
+  a whole: `five_hour` → `FiveHour`, `seven_day` → `SevenDay`, `overage` → `Overage`, `seven_day_<x>` →
+  `SevenDayModel(<x>)` when `<x>` matches spec 13's `quota_window` CHECK (`[A-Za-z0-9._-]{1,64}`), anything else or no
+  name → `Unknown` (such names share the `unknown` row, and the worst status wins). `<x>` is the vendor's label, not a
+  model id: `seven_day_overage_included` (in all 19 events with Fable 5.1, in none of the 5 with Sonnet 5.5) is
+  `SevenDayModel("overage_included")`, not `Overage`. `resetsAt` is epoch seconds (a value ≥ 10^11 is still read as
+  ms); `utilization` is 0..1, also as a JSON integer (`1`; a value > 1.0 is still read as a percentage). Only `status`
+  and an entry's `status` are window states: `overageStatus` was `rejected` in all 24 events, the allowed ones included,
+  and is never read as a rejection. `rejected` → `Exhausted{window}`. A window named exactly `overage` (as
+  `rateLimitType` or as an entry of `unifiedWindows`), `isUsingOverage: true` (neither seen) or `errorCode:
+  credits_required` is treated as `Exhausted` unless `allow_overage = true` (default false) — daromadar never spends
+  paid overage silently. Confirmation signals: `system/api_retry` category `rate_limit`, assistant `error:"rate_limit"`,
+  result `api_error_status == 429`. A limit that was reached before the turn's first answer ended the turn at once
+  (6 of 6 on 2026-12-01, one weekly limit of one account: a `rejected` event, an `assistant` line of the CLI's own with
+  `error: "rate_limit"`, a `result` with subtype `success`, `is_error: true` and `api_error_status: 429`, exit 1, 0.5 to
+  0.8 s after the prompt; no wait). A limit reached in the middle of a turn was not seen (P-CL-07, `not-run`: it
+  cannot be provoked; it is re-checked when it is first seen). Both outcomes are covered: an immediate error result
+  ends the turn as above, and a CLI that waits is ended by the idle timeout (§4.8) as `Timeout`, with the row set to
+  `Exhausted` by a `rejected` event if one came.
+  A `SevenDayModel` row blocks the whole `claude` provider until its reset, like every other row (§10.1, §12.2), although
+  another model of the same plan may still answer (Sonnet 5.5 did on 2026-12-01 while the Fable window was full). That is
+  safe and only under-uses the plan; routing other models around such a row is a later option (decision 69).
 - Codex: error text (§6.7); no utilization from exec (no rate-limit snapshot [research: codex Q5b]). With
   `quota_probe = "app_server"`, windows, utilization and reset times come from the read-only probe (§6.8).
 - agy: error text + `/usage` (§7.7); `useG1Credits: false` keeps paid AI credits off [research: agy Q1b].
@@ -2863,12 +2895,20 @@ tool-less init with a tool or an MCP server.
 - Usage: per-vendor conversion tables and per-field `UsageScope`; rule 2: `Resume` with a matching snapshot →
   `Derived` delta (claude cost and agy fields included); `Fresh` → `Reported`; `Resume` with `None`, a snapshot of
   another session, or a decreased field → current value, `Derived`, `Warning{UsageCounterReset}`; claude token
-  fields are never differenced (`PerProcess`) while P-CL-05 is unconfirmed; codex fields are never differenced;
+  fields and cost are differenced on resume (`claude_resume_cumulative_usage`, PC-7's capture: the delta equals
+  `model_usage_since_last_result`), `contextWindow` is not; codex fields are never differenced;
   `TurnReceipt.usage_snapshot` and `VendorSessionRef.usage_snapshot` are filled exactly when a provider field is
-  `CumulativeSession`; claude no-result path; zeroed error-result usage and an all-zero codex `turn.completed.usage`
-  stored as `Unavailable`; API per-request summation; raw object preserved.
-- Rate limits: claude `resetsAt` seconds/ms heuristic; utilization percent heuristic; overage treated as exhausted
-  unless `allow_overage`; codex/agy error-text tables; agy `/usage` parsing; API `retry-after` ≤ 60 retried once.
+  `CumulativeSession` and neither rule 3 nor rule 4 applies; claude no-result path (its sums are not differenced and
+  give no snapshot); claude `thinkingTokens` → `reasoning_output_tokens` and inside `output_tokens` (PC-6's capture);
+  zeroed error-result usage, an empty `modelUsage` with `total_cost_usd: 0` (a limit result) and an all-zero codex
+  `turn.completed.usage` stored as `Unavailable`, with no snapshot; API per-request summation; raw object preserved.
+- Rate limits: claude `resetsAt` seconds/ms heuristic; utilization percent heuristic and an integer `1`; one
+  observation per `unifiedWindows` entry plus one for `rateLimitType`, the worse status winning per window (PC-5's
+  captures: an `allowed` event with two windows, a `rejected` event whose `seven_day` entry is `allowed`, an
+  `allowed_warning` event whose entry says `allowed`); `seven_day_overage_included` → `seven_day_model:overage_included`,
+  a suffix outside the CHECK pattern → `unknown`; `overageStatus: "rejected"` in an allowed event changes nothing; an
+  `overage` window or `isUsingOverage: true` treated as exhausted unless `allow_overage`; codex/agy error-text tables;
+  agy `/usage` parsing; API `retry-after` ≤ 60 retried once.
 - Codex quota probe (§6.8): with `quota_probe = "none"` no `codex app-server` spawn ever happens; with
   `"app_server"`: argv is `codex app-server --listen stdio:// -c cli_auth_credentials_store="file"`; the probe sends
   exactly `initialize`, `initialized` and one `account/rateLimits/read` (no `jsonrpc` field), in that order, and
@@ -3178,7 +3218,8 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
 38. `daromadar_providers::scripted` (feature `scripted-cli`) holds the fake Claude-compatible CLI for spec 11 §3.4.
 39. Claude tokens are `PerProcess` and never differenced until P-CL-05 is confirmed. Claude cost is
     `CumulativeSession` and is differenced on resume. Differencing tokens before the probe confirms it could
-    under-count and bypass hard budgets.
+    under-count and bypass hard budgets. P-CL-05 was confirmed on 2026-11-30, so the tokens are `CumulativeSession`
+    too (decision 70).
 40. agy profile isolation stays **Probe** P-AG-01; if it fails, agy stays unroutable and the owner chooses then
     between the owner's own `HOME` and `auth = "api_key"` (sheet B5).
 41. `ToolExposure.expected_tools` and `catalog_digest` (and the `catalog_digest` copies in `VendorSessionRef` and
@@ -3276,6 +3317,25 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     is keyed to that directory (its `.credentials.json` and its macOS keychain entry [research: claude, skeptic gap 1]).
     `HOME` stays the owner's, as in every turn; a login kept elsewhere under it was not researched, so a turn that
     succeeds is reported as one that did not ask its question. Daromadar itself reads no credential.
+68. P-CL-04 (PC-5) is `changed`. Step P recorded 24 `rate_limit_event`s of one account (2026-11-30 and 2026-12-01, all
+    dates UTC): the wire names are camelCase, one event reports several windows in `unifiedWindows`, `resetsAt` is
+    epoch seconds and `utilization` is 0..1. §10.2 therefore reads one observation per window, takes the worse status
+    per window, maps a window name as a whole (`seven_day_<x>` → `SevenDayModel(<x>)` within spec 13's CHECK, else
+    `Unknown`), and never reads `overageStatus` as a rejection: it was `rejected` in every event, the allowed ones
+    included. The seconds-or-ms and percentage rules stay as a guard. Spec 08's turn row keeps the worst observation of
+    the turn's last event.
+69. Agent's choice (the lead, 2026-12-03; not an owner decision): a limit of one model keeps the whole `claude`
+    provider blocked until its reset (§10.2). The event does not name the model (`seven_day_overage_included` is a
+    vendor label), and a per-model rule would have to keep the windows apart in §10.3 (`turn ok`) and §10.4. Blocking
+    is safe and only under-uses the plan; routing to the other models is a later option.
+70. P-CL-05 (PC-7) is `confirmed` and P-CL-14 (PC-6) `changed` (claude 2.1.332, Fable 5.1, 2026-11-30; a second turn
+    with thinking on 2026-12-01, Sonnet 5.5). After `--resume` in a new process the token counts and `total_cost_usd`
+    include the restored totals (two resumes of one session), so Claude's token fields are `CumulativeSession` (§9.2,
+    decision 39). `inputTokens` excludes the cache counts. `modelUsage` has `thinkingTokens`, which `outputTokens`
+    already includes, so it fills `reasoning`; the research record had no such field. With differencing, the turn's own
+    sums of a turn without a result (§9.2 rule 3) and the empty usage of an error result (rule 4) give no snapshot,
+    because a difference against them would under-count; the empty usage makes the turn's usage unknown, which spec 07
+    §12.4 charges as its reservation.
 79. P-CL-02 had two questions. The first, whether an `initialize` control request is required, was answered by step P
     (2026-11-30): no. The second, whether such a request makes the CLI report its tools before it gets the prompt, was
     never tried, because PC-2 sends the request only when a start without it fails. It is P-CL-20 now, an entry of

@@ -454,8 +454,9 @@ Timeouts and the interrupt ladder belong to the harness (spec 05 §4.7–§4.9);
 **Stop order.** Every stop closes the attempt's `AttemptGate` in memory, synchronously, before its first signal. Spec 05
 §4.6a holds the one list of stops; the harness closes the gate in front of every signal it sends. The runtime does so
 itself on run cancel, lease loss and shutdown, in addition, and then calls `interrupt`. No database write stands in
-front of a signal. The reason is measured: 47–49 ms after our SIGTERM, Claude sent the running `tools/call` again with
-the same tool-use id and a new JSON-RPC id (step P, 2026-11-30).
+front of a signal. The reason is measured: at most 78 ms after our SIGTERM, Claude sent the running `tools/call` again
+with the same tool-use id and a new JSON-RPC id (step P, 2026-11-30, a read-only idempotent call; spec 11 decision 55
+F3).
 
 When the gate closes, whoever closed it, the supervisor
 1. calls `AttemptRevocations::attempt_ended(turn_id)` at once (cached lookups are evicted, in-flight calls get
@@ -2128,11 +2129,10 @@ session may then hold text daromadar did not write, or an answer it did not acce
 replays into a fresh session. A turn with a refusal marker ends as `ProviderError{Refusal}` → `Fail(Refused)` (9.1), also
 when calls wait for approval or an answer (4.4 rule 2); handlers that already started settle normally and the usage of
 every model the vendor reports is counted. `run_vendor_session.usage_snapshot` is
-`TurnReceipt.usage_snapshot`. **Probe:** P-CL-05 (listed in spec 05 §15): run two `claude -p` turns, the second with
-`--resume <id>`, and compare `result.modelUsage[*]` token counts and `total_cost_usd` between the turns to decide
-whether each is cumulative across processes; record the result as the fixture `claude_resume_cumulative_usage.jsonl`.
-Until it passes, Claude token fields stay `PerProcess`, meaning never differenced against the snapshot (fail closed:
-over-count only). `resume_enabled` is spec 05's per-provider resume switch (`[providers.<name>] resume`, B16): enabled for
+`TurnReceipt.usage_snapshot`. P-CL-05 (spec 05 §17) compared `result.modelUsage[*]` token counts and `total_cost_usd`
+between a `claude -p` turn and its `--resume`: confirmed on 2.1.332 (2026-11-30), both are cumulative across
+processes, so Claude's token fields are differenced against the snapshot like its cost (spec 05 §9.2 rule 2; fixture
+`claude_resume_cumulative_usage.jsonl`). `resume_enabled` is spec 05's per-provider resume switch (`[providers.<name>] resume`, B16): enabled for
 `claude`; `false` for `codex` and `agy` until spec 05's resume probes for them pass (among them the retention probes
 P-CX-05 and P-AG-11 and the session-id **Probe** in the table below). The idle limit is spec 05's single key (§4.11). `Resume` → `SessionDirective::Resume` and `TurnInput::Continue` with
 only B3 (if changed) and B5; `Replay` → `SessionDirective::Fresh` with the full context. A failed resume
@@ -3333,7 +3333,7 @@ and the `live` submodule `real_cli_paused_turn`.
   a running attempt pauses it `VaultSealed`.
 - D-68 `end_turn` writes `runs.vendor_session` from `AttemptEnd.run_vendor_session` (with the usage snapshot of
   `TurnReceipt`), so Claude resume (B16) has a `prior`; Claude token fields stay per-process until **Probe** P-CL-05
-  passes.
+  passes. It passed on 2026-11-30: they are differenced on resume (spec 05 §9.2).
 - D-69 Tribunal reviewers each get their own `ReviewerSlot.turn_id` (fresh per run of `reviews`), used for the scratch
   dir `<turn_no>-0-<turn_id>/` and as `llm_turns.turn_id`; `TribunalInput.providers` carries spec 09's override.
 - D-70 (F1 to F7: spec 11 decision 55) Each attempt has one in-memory `AttemptGate` (spec 00 §15.2), kept in the
