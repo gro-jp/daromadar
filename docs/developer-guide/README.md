@@ -274,9 +274,13 @@ Runs are started with `RunAdmin::start::<SendInvoice>(…)` and executed by a `W
 
 A `VectorStore` with Cosine, Dot and Euclidean metrics, payload filters and an own HNSW index that is deterministic
 for the same seed and insert order ([spec 02 §3, §5, §16](../../specs/02-NUQTA-VECTOR-ENGINE.md#5-vectorstore-trait)).
+The cores are implemented on the `m3-nuqta-core` branch (M3a, not closed yet): see the
+[nuqta-core](../../crates/nuqta-core/README.md), [nuqta-hnsw](../../crates/nuqta-hnsw/README.md) and
+[nuqta-embed](../../crates/nuqta-embed/README.md) READMEs. The sketch below uses those names; the redb and
+PostgreSQL logs follow in M3b.
 
 ```rust
-// Planned API (spec 02). Crates: nuqta-core, nuqta-hnsw; nuqta-pg or nuqta-redb for persistence.
+// nuqta-core and nuqta-hnsw (M3a); nuqta-pg or nuqta-redb for persistence (M3b).
 use nuqta_core::{CollectionName, CollectionSpec, Condition, Filter, HnswParams, IndexKind, MemPointLog, Metric,
                  PayloadValue, Point, PointId, Quantization, Query, ReadOptions, Scalar, Vector, VectorStore};
 use nuqta_hnsw::HnswStore;

@@ -101,3 +101,119 @@ async fn id_digest(
     }
     Ok(h.finalize().into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exact::ExactStore;
+    use crate::types::{
+        CollectionSpec, IndexKind, Metric, Payload, PayloadValue, PointId, Quantization, Vector,
+    };
+
+    fn spec() -> CollectionSpec {
+        CollectionSpec {
+            quantization: Quantization::F16,
+            ..CollectionSpec::new(
+                CollectionName::parse("c").unwrap(),
+                2,
+                Metric::Cosine,
+                IndexKind::Exact,
+            )
+        }
+    }
+
+    fn pts(r: std::ops::Range<u128>) -> Vec<Point> {
+        r.map(|i| {
+            let payload: Payload = [("i".to_owned(), PayloadValue::Int(i64::try_from(i).unwrap()))]
+                .into_iter()
+                .collect();
+            Point {
+                id: PointId::from_u128(i),
+                vector: Vector(vec![1.0, f32::from(u8::try_from(i).unwrap())]),
+                payload,
+            }
+        })
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn copies_with_parity_and_is_idempotent() {
+        let (src, dst) = (ExactStore::new(), ExactStore::new());
+        let s = spec();
+        src.ensure_collection(s.clone()).await.unwrap();
+        src.upsert(&s.name, pts(0..25)).await.unwrap();
+        let r = copy_collection(&src, &dst, &s.name, 7).await.unwrap();
+        assert_eq!(
+            r,
+            CopyReport {
+                copied: 25,
+                src_count: 25,
+                dst_count: 25,
+                parity: true
+            }
+        );
+        assert_eq!(
+            dst.collection(&s.name).await.unwrap(),
+            Some(s.clone()),
+            "the spec is copied unchanged"
+        );
+        let a = src
+            .get(&s.name, &[PointId::from_u128(3)], ReadOptions::ALL)
+            .await
+            .unwrap();
+        let b = dst
+            .get(&s.name, &[PointId::from_u128(3)], ReadOptions::ALL)
+            .await
+            .unwrap();
+        assert_eq!(a, b);
+        // A re-run after a crash upserts into the existing collection.
+        assert!(
+            copy_collection(&src, &dst, &s.name, 1000)
+                .await
+                .unwrap()
+                .parity
+        );
+    }
+
+    #[tokio::test]
+    async fn parity_false_when_the_destination_differs() {
+        let (src, dst) = (ExactStore::new(), ExactStore::new());
+        let s = spec();
+        src.ensure_collection(s.clone()).await.unwrap();
+        dst.ensure_collection(s.clone()).await.unwrap();
+        src.upsert(&s.name, pts(0..5)).await.unwrap();
+        dst.upsert(&s.name, pts(100..101)).await.unwrap();
+        let r = copy_collection(&src, &dst, &s.name, 2).await.unwrap();
+        assert_eq!(
+            (r.copied, r.src_count, r.dst_count, r.parity),
+            (5, 5, 6, false)
+        );
+        // copy_collection only adds, so a destination can only hold more points than the source.
+        assert_eq!(dst.count(&s.name, None).await.unwrap(), 6);
+    }
+
+    #[tokio::test]
+    async fn spec_mismatch_and_missing_source() {
+        let (src, dst) = (ExactStore::new(), ExactStore::new());
+        let s = spec();
+        assert!(matches!(
+            copy_collection(&src, &dst, &s.name, 10).await,
+            Err(NuqtaError::CollectionNotFound(_))
+        ));
+        src.ensure_collection(s.clone()).await.unwrap();
+        dst.ensure_collection(CollectionSpec {
+            dimension: 3,
+            ..s.clone()
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            copy_collection(&src, &dst, &s.name, 10).await,
+            Err(NuqtaError::SpecMismatch(_))
+        ));
+        assert!(matches!(
+            copy_collection(&src, &dst, &s.name, 0).await,
+            Err(NuqtaError::InvalidQuery("limit"))
+        ));
+    }
+}

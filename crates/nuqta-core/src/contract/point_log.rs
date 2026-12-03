@@ -461,9 +461,9 @@ pub async fn pl08_snapshots(log: &dyn PointLog) {
         ok(log.read_snapshot(c, Lsn(3)).await, "nothing stored"),
         None
     );
-    let big: Vec<u8> = (0..(4 * 1024 * 1024 + 17))
-        .map(|i: u32| (i.wrapping_mul(2_654_435_761) >> 24).to_le_bytes()[0])
-        .collect();
+    let mut big = vec![0xA5u8; 4 * 1024 * 1024 + 17];
+    big[0] = 1;
+    big[4 * 1024 * 1024] = 2;
     ok(
         log.put_snapshot(c, &meta(5, &big), &big).await,
         "multi-chunk",
