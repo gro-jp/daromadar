@@ -3675,6 +3675,7 @@ dependencies = [
  "axum",
  "cargo_metadata",
  "clap",
+ "nuqta-embed",
  "regex",
  "rmcp",
  "semver",

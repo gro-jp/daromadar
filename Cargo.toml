@@ -62,7 +62,7 @@ zaamin-pg          = { path = "crates/zaamin-pg",            version = "0.0.0" }
 zaamin-valkey      = { path = "crates/zaamin-valkey",        version = "0.0.0" }
 nuqta-core         = { path = "crates/nuqta-core",           version = "0.0.0" }
 nuqta-hnsw         = { path = "crates/nuqta-hnsw",           version = "0.0.0" }
-nuqta-embed        = { path = "crates/nuqta-embed",          version = "0.0.0" }
+nuqta-embed        = { path = "crates/nuqta-embed",          version = "0.0.0", default-features = false }   # xtask needs it without defaults (spec 00 row 33)
 nuqta-pg           = { path = "crates/nuqta-pg",             version = "0.0.0" }
 nuqta-redb         = { path = "crates/nuqta-redb",           version = "0.0.0" }
 nuqta-qdrant       = { path = "crates/nuqta-qdrant",         version = "0.0.0" }
