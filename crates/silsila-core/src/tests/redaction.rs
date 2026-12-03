@@ -524,7 +524,7 @@ async fn expansion_over_the_limit_is_batch_too_large() {
         })
         .collect();
     let first = batch.inserts[0].id;
-    arena.apply(&batch).unwrap();
+    arena.apply(batch.clone()).unwrap();
     let r = plan_redaction(
         &arena,
         &req(vec![first], Expand::SameObject, RedactFields::ALL),

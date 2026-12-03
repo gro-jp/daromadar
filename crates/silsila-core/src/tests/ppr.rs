@@ -72,7 +72,7 @@ fn random_graph(seed: u64) -> RandomGraph {
             redacted_rev: None,
         })
         .collect();
-    arena.apply(&b1).unwrap();
+    arena.apply(b1.clone()).unwrap();
     let linked = n - 1; // the last node stays isolated
     let mut next_id = 0usize;
     let mut edge = |rng: &mut SplitMix64, rev: u64, seen: &mut BTreeSet<(usize, usize, usize)>| {
@@ -116,7 +116,7 @@ fn random_graph(seed: u64) -> RandomGraph {
         .filter_map(|_| edge(&mut rng, 2, &mut seen))
         .collect();
     b2.inserts.sort_by_key(|v| v.id);
-    arena.apply(&b2).unwrap();
+    arena.apply(b2.clone()).unwrap();
     let mut b3 = RevisionBatch::empty(ns, info(3));
     b3.closes = b2
         .inserts
@@ -142,7 +142,7 @@ fn random_graph(seed: u64) -> RandomGraph {
         .filter_map(|_| edge(&mut rng, 3, &mut seen))
         .collect();
     b3.inserts.sort_by_key(|v| v.id);
-    arena.apply(&b3).unwrap();
+    arena.apply(b3.clone()).unwrap();
     RandomGraph { arena, nodes }
 }
 
@@ -220,10 +220,11 @@ fn check_bounds(g: &RandomGraph, req: &PprRequest) {
         res.residual_total
     );
     // Ranking guarantee (with a margin for float rounding).
-    for u in &support {
-        for w in &support {
-            if get(&pi, u) - res.residual_total > get(&pi, w) + 1e-9 {
-                assert!(get(&p, u) > get(&p, w), "ranking of {u} over {w}");
+    let pairs: Vec<(f64, f64)> = support.iter().map(|v| (get(&pi, v), get(&p, v))).collect();
+    for (pu, xu) in &pairs {
+        for (pw, xw) in &pairs {
+            if pu - res.residual_total > pw + 1e-9 {
+                assert!(xu > xw, "ranking guarantee");
             }
         }
     }
@@ -252,26 +253,28 @@ fn check_bounds(g: &RandomGraph, req: &PprRequest) {
     }
 }
 
-fn bounds(seeds: std::ops::Range<u64>) {
-    for seed in seeds {
-        let g = random_graph(seed);
-        let mut rng = SplitMix64::new(seed ^ 0xabcd);
-        for _ in 0..2 {
-            let req = random_request(&mut rng, &g);
-            check_bounds(&g, &req);
-        }
+/// One random graph with two random requests.
+fn bounds(seed: u64) {
+    let g = random_graph(seed);
+    let mut rng = SplitMix64::new(seed ^ 0xabcd);
+    for _ in 0..2 {
+        let req = random_request(&mut rng, &g);
+        check_bounds(&g, &req);
     }
 }
 
+/// 24 graphs with two requests each, one graph per test so that each stays inside the per-test budget.
 macro_rules! bounds_tests {
-    ($($name:ident $from:literal,)+) => {
-        $( #[test] fn $name() { bounds($from..$from + 3); } )+
+    ($($name:ident $seed:literal,)+) => {
+        $( #[test] fn $name() { bounds($seed); } )+
     };
 }
 
 bounds_tests!(
-    ppr_mass_and_bounds_0 0, ppr_mass_and_bounds_1 3, ppr_mass_and_bounds_2 6, ppr_mass_and_bounds_3 9,
-    ppr_mass_and_bounds_4 12, ppr_mass_and_bounds_5 15, ppr_mass_and_bounds_6 18, ppr_mass_and_bounds_7 21,
+    ppr_mass_and_bounds_00 0, ppr_mass_and_bounds_01 1, ppr_mass_and_bounds_02 2, ppr_mass_and_bounds_03 3, ppr_mass_and_bounds_04 4, ppr_mass_and_bounds_05 5,
+    ppr_mass_and_bounds_06 6, ppr_mass_and_bounds_07 7, ppr_mass_and_bounds_08 8, ppr_mass_and_bounds_09 9, ppr_mass_and_bounds_10 10, ppr_mass_and_bounds_11 11,
+    ppr_mass_and_bounds_12 12, ppr_mass_and_bounds_13 13, ppr_mass_and_bounds_14 14, ppr_mass_and_bounds_15 15, ppr_mass_and_bounds_16 16, ppr_mass_and_bounds_17 17,
+    ppr_mass_and_bounds_18 18, ppr_mass_and_bounds_19 19, ppr_mass_and_bounds_20 20, ppr_mass_and_bounds_21 21, ppr_mass_and_bounds_22 22, ppr_mass_and_bounds_23 23,
 );
 
 /// Rev 1: `link` and `other` (Multi, node) and `label` (literal); a directed chain a → b → c plus an isolated i.
@@ -616,7 +619,7 @@ mod slow {
         for b in &fx.batches {
             now += 1_000;
             match plan_write(&arena, b, now, &ids, &cfg).unwrap() {
-                Planned::Batch(rb, _) => arena.apply(&rb).unwrap(),
+                Planned::Batch(rb, _) => arena.apply(*rb).unwrap(),
                 Planned::NoChange(_) => {}
                 Planned::Dedup(_) => unreachable!("fixture batches have no keys"),
             }
@@ -653,11 +656,16 @@ mod slow {
             assert!(*x <= get(&pi, v) + 1e-12, "p > pi at {v}");
         }
         // Ranking guarantee over the returned top and the reference's top 200.
-        let top: Vec<NodeId> = reference.scores.iter().take(200).map(|x| x.0).collect();
-        for u in &top {
-            for w in &top {
-                if get(&pi, u) - res.residual_total > get(&pi, w) + 1e-9 {
-                    assert!(get(&p, u) > get(&p, w));
+        let top: Vec<(f64, f64)> = reference
+            .scores
+            .iter()
+            .take(200)
+            .map(|x| (x.1, get(&p, &x.0)))
+            .collect();
+        for (pu, xu) in &top {
+            for (pw, xw) in &top {
+                if pu - res.residual_total > pw + 1e-9 {
+                    assert!(xu > xw, "ranking guarantee");
                 }
             }
         }

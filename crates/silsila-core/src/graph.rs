@@ -419,7 +419,7 @@ impl Space {
         };
         match outcome {
             Ok(AppendOutcome::Appended) => {
-                if let Err(e) = self.write_lock().apply(&rb) {
+                if let Err(e) = self.write_lock().apply(rb) {
                     self.needs_resync.store(true, Ordering::SeqCst);
                     return Err(e);
                 }
@@ -462,7 +462,7 @@ impl Space {
                     return Ok::<(), SilsilaError>(());
                 }
                 let mut a = self.write_lock();
-                for b in &batches {
+                for b in batches {
                     a.apply(b)?;
                 }
             }

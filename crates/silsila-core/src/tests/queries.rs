@@ -720,12 +720,12 @@ async fn apply_rejects_out_of_order_or_foreign_batches() {
         .unwrap();
     // Re-applying an old revision, or a batch of another namespace.
     assert!(matches!(
-        arena.apply(&batches[0]),
+        arena.apply(batches[0].clone()),
         Err(SilsilaError::Corrupt { .. })
     ));
     let mut foreign = batches[0].clone();
     foreign.namespace = crate::NamespaceId(uuid::Uuid::from_u128(1));
-    assert!(arena.apply(&foreign).is_err());
+    assert!(arena.apply(foreign.clone()).is_err());
     // A write batch carrying redactions, or a redaction carrying writes.
     let head = arena.head();
     let info = |kind| crate::RevisionInfo {
@@ -738,29 +738,29 @@ async fn apply_rejects_out_of_order_or_foreign_batches() {
     };
     let mut w = crate::RevisionBatch::empty(snap.record.id, info(crate::RevisionKind::Write));
     w.redacted_nodes = vec![snap.nodes[0].clone()];
-    assert!(arena.apply(&w).is_err());
+    assert!(arena.apply(w.clone()).is_err());
     let red = crate::RevisionKind::Redaction {
         ticket_id: "T".into(),
         reason: "r".into(),
     };
     let mut r = crate::RevisionBatch::empty(snap.record.id, info(red.clone()));
     r.closes = vec![snap.versions[0].0.id];
-    assert!(arena.apply(&r).is_err());
+    assert!(arena.apply(r.clone()).is_err());
     // Redaction of an unknown version or node, twice in one batch, or with a key already taken.
     let mut r = crate::RevisionBatch::empty(snap.record.id, info(red.clone()));
     let mut ghost = snap.versions[0].0.clone();
     ghost.id = crate::FactVersionId(uuid::Uuid::from_u128(999));
     r.redacted = vec![ghost];
-    assert!(arena.apply(&r).is_err());
+    assert!(arena.apply(r.clone()).is_err());
     let mut r = crate::RevisionBatch::empty(snap.record.id, info(red.clone()));
     let mut gnode = snap.nodes[0].clone();
     gnode.id = crate::NodeId(uuid::Uuid::from_u128(999));
     r.redacted_nodes = vec![gnode];
-    assert!(arena.apply(&r).is_err());
+    assert!(arena.apply(r.clone()).is_err());
     let mut r = crate::RevisionBatch::empty(snap.record.id, info(red.clone()));
     let body = snap.versions[0].0.clone();
     r.redacted = vec![body.clone(), body];
-    assert!(arena.apply(&r).is_err());
+    assert!(arena.apply(r.clone()).is_err());
     let mut r = crate::RevisionBatch::empty(snap.record.id, info(red.clone()));
     let mut taken = snap.nodes[0].clone();
     taken.key = snap.nodes[1].key.clone();
@@ -768,7 +768,7 @@ async fn apply_rejects_out_of_order_or_foreign_batches() {
     r.redacted_nodes = vec![taken];
     assert!(
         arena
-            .apply(&r)
+            .apply(r.clone())
             .unwrap_err()
             .to_string()
             .contains("not unique")
@@ -778,7 +778,7 @@ async fn apply_rejects_out_of_order_or_foreign_batches() {
     changed.kind = crate::NodeKind::new("Other").unwrap();
     changed.redacted_rev = Some(head.next());
     r.redacted_nodes = vec![changed];
-    assert!(arena.apply(&r).is_err());
+    assert!(arena.apply(r.clone()).is_err());
     // Inserts that break the shape rules.
     let mut bad = crate::RevisionBatch::empty(snap.record.id, info(crate::RevisionKind::Write));
     let mut v = snap.versions[0].0.clone();
@@ -786,24 +786,24 @@ async fn apply_rejects_out_of_order_or_foreign_batches() {
     v.tx_from = head.next();
     v.evidence_count = 0;
     bad.inserts = vec![v.clone()];
-    assert!(arena.apply(&bad).is_err());
+    assert!(arena.apply(bad.clone()).is_err());
     v.evidence_count = 1;
     v.valid = Interval {
         from: EpochMs(3),
         to: Some(EpochMs(3)),
     };
     bad.inserts = vec![v];
-    assert!(arena.apply(&bad).is_err());
+    assert!(arena.apply(bad.clone()).is_err());
     let mut dupn = crate::RevisionBatch::empty(snap.record.id, info(crate::RevisionKind::Write));
     let mut n = snap.nodes[0].clone();
     n.created_rev = head.next();
     dupn.nodes = vec![n];
-    assert!(arena.apply(&dupn).is_err());
+    assert!(arena.apply(dupn.clone()).is_err());
     let mut dupp = crate::RevisionBatch::empty(snap.record.id, info(crate::RevisionKind::Write));
     let mut p = snap.predicates[0].clone();
     p.defined_rev = head.next();
     dupp.predicates = vec![p];
-    assert!(arena.apply(&dupp).is_err());
+    assert!(arena.apply(dupp.clone()).is_err());
     // Nothing above changed the arena.
     assert_eq!(arena.head(), head);
     assert_eq!(

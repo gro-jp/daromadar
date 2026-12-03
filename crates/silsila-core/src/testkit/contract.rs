@@ -903,7 +903,7 @@ pub mod cases {
         assert_eq!(all[3], r4);
         let mut replay = crate::arena::Arena::new(ns.clone());
         for b in &all {
-            ok(replay.apply(b), "replay");
+            ok(replay.apply(b.clone()), "replay");
         }
         let snap = ok(env.store.load_namespace(ns.id).await, "load");
         let loaded = ok(crate::arena::Arena::load(snap), "arena load");

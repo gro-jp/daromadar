@@ -49,6 +49,9 @@ pub(crate) struct Arena {
     pub(crate) current_count: u64,
 }
 
+/// Per redacted version and node of a batch: the arena position to replace, or `None` when already equal.
+type RedactionPlan = (Vec<Option<usize>>, Vec<Option<usize>>);
+
 /// The query order of spec 03 §5.3: (predicate, valid.from, object, id).
 pub(crate) fn fact_order(a: &FactVersionBody, b: &FactVersionBody) -> Ordering {
     a.predicate
@@ -211,7 +214,7 @@ impl Arena {
 
     /// Applies one committed revision (§6.3). Every check runs before anything changes, so an error leaves the
     /// arena as it was.
-    pub(crate) fn apply(&mut self, b: &RevisionBatch) -> Result<(), SilsilaError> {
+    pub(crate) fn apply(&mut self, b: RevisionBatch) -> Result<(), SilsilaError> {
         if b.namespace != self.record.id {
             return Err(self.corrupt(format!("batch of namespace {}", b.namespace)));
         }
@@ -233,9 +236,8 @@ impl Arena {
                     b.info.rev.0
                 )));
             }
-            let plan = self.check_redaction(b).map_err(|d| self.corrupt(d))?;
-            self.push_revision(&b.info);
-            self.mutate_redaction(b, &plan);
+            let plan = self.check_redaction(&b).map_err(|d| self.corrupt(d))?;
+            self.mutate_redaction(b, plan);
         } else {
             if !(b.redacted.is_empty() && b.redacted_nodes.is_empty()) {
                 return Err(self.corrupt(format!(
@@ -243,19 +245,18 @@ impl Arena {
                     b.info.rev.0
                 )));
             }
-            self.check_write(b).map_err(|d| self.corrupt(d))?;
-            self.push_revision(&b.info);
+            self.check_write(&b).map_err(|d| self.corrupt(d))?;
             self.mutate_write(b);
         }
         Ok(())
     }
 
-    fn push_revision(&mut self, info: &RevisionInfo) {
+    fn push_revision(&mut self, info: RevisionInfo, closed: Vec<usize>) {
         if let Some(k) = &info.idempotency_key {
             self.idem.insert(k.clone(), info.rev);
         }
-        self.revisions.push(info.clone());
-        self.closed_at.push(Vec::new());
+        self.revisions.push(info);
+        self.closed_at.push(closed);
     }
 
     fn check_write(&self, b: &RevisionBatch) -> Result<(), String> {
@@ -345,26 +346,33 @@ impl Arena {
         Ok(())
     }
 
-    fn mutate_write(&mut self, b: &RevisionBatch) {
-        let rev = b.info.rev;
-        for p in &b.predicates {
+    /// Applies a checked write revision, moving its rows into the arena (no copy of the bodies).
+    fn mutate_write(&mut self, b: RevisionBatch) {
+        let RevisionBatch {
+            info,
+            predicates,
+            mut nodes,
+            closes,
+            mut inserts,
+            ..
+        } = b;
+        let rev = info.rev;
+        for p in predicates {
             let ix = self.predicates.len();
-            self.predicates.insert(p.name.clone(), (ix, p.clone()));
+            self.predicates.insert(p.name.clone(), (ix, p));
         }
-        let mut nodes: Vec<&NodeRecord> = b.nodes.iter().collect();
         nodes.sort_by_key(|n| n.id);
         for n in nodes {
             let ix = self.nodes.len();
-            self.nodes.push(n.clone());
             self.node_by_id.insert(n.id, ix);
             self.node_by_key.insert((n.kind.clone(), n.key.clone()), ix);
+            self.nodes.push(n);
             self.by_subject.push(Vec::new());
             self.by_object.push(Vec::new());
             self.cur_out.push(Vec::new());
             self.cur_in.push(Vec::new());
         }
-        let mut closed: Vec<usize> = b
-            .closes
+        let mut closed: Vec<usize> = closes
             .iter()
             .filter_map(|id| self.ver_by_id.get(id).copied())
             .collect();
@@ -373,17 +381,12 @@ impl Arena {
             self.tx_to[ix] = Some(rev);
             self.unindex_current(ix);
         }
-        if let Some(last) = self.closed_at.last_mut() {
-            *last = closed;
-        }
-        let mut inserts: Vec<&crate::model::FactVersionBody> = b.inserts.iter().collect();
+        self.push_revision(info, closed);
         inserts.sort_by_key(|v| v.id);
         // Inserts of one batch mostly share a few predicates: remember the last lookup.
         let mut last_pred: Option<(PredicateName, usize)> = None;
         for v in inserts {
             let ix = self.bodies.len();
-            self.bodies.push(Arc::new(v.clone()));
-            self.tx_to.push(None);
             self.ver_by_id.insert(v.id, ix);
             let si = self.node_by_id[&v.subject];
             self.by_subject[si].push(ix);
@@ -399,6 +402,8 @@ impl Arena {
                     pi
                 }
             };
+            self.bodies.push(Arc::new(v));
+            self.tx_to.push(None);
             self.index_current(ix, si, pi);
         }
     }
@@ -437,12 +442,13 @@ impl Arena {
         self.current_count = self.current_count.saturating_sub(1);
     }
 
-    /// Checks a redaction batch; returns the positions to replace (versions, nodes) — targets whose body already
-    /// equals the batch body are skipped.
-    fn check_redaction(&self, b: &RevisionBatch) -> Result<(Vec<usize>, Vec<usize>), String> {
+    /// Checks a redaction batch. Returns, aligned with `b.redacted` and `b.redacted_nodes`, the arena position to
+    /// replace, or `None` for a target whose arena row already equals the batch row (a batch reconstructed after
+    /// the redaction, §6.3 step 7).
+    fn check_redaction(&self, b: &RevisionBatch) -> Result<RedactionPlan, String> {
         let rev = b.info.rev;
-        let mut versions = Vec::new();
-        let mut seen = HashSet::new();
+        let mut versions = Vec::with_capacity(b.redacted.len());
+        let mut seen = IdSet::default();
         for v in &b.redacted {
             let Some(&ix) = self.ver_by_id.get(&v.id) else {
                 return Err(format!("redaction of unknown version {}", v.id));
@@ -451,19 +457,21 @@ impl Arena {
                 return Err(format!("version {} redacted twice", v.id));
             }
             if *self.bodies[ix] == *v {
+                versions.push(None);
                 continue;
             }
             check_redacted_body(&self.bodies[ix], v, rev)
                 .map_err(|what| format!("redaction of version {}: {what}", v.id))?;
-            versions.push(ix);
+            versions.push(Some(ix));
         }
-        let mut nodes = Vec::new();
+        let mut nodes = Vec::with_capacity(b.redacted_nodes.len());
         let mut keys = HashSet::new();
         for n in &b.redacted_nodes {
             let Some(&ix) = self.node_by_id.get(&n.id) else {
                 return Err(format!("redaction of unknown node {}", n.id));
             };
             if self.nodes[ix] == *n {
+                nodes.push(None);
                 continue;
             }
             check_redacted_node(&self.nodes[ix], n, rev)
@@ -472,28 +480,27 @@ impl Arena {
             if self.node_by_key.get(&key).is_some_and(|&j| j != ix) || !keys.insert(key) {
                 return Err(format!("redacted key of node {} is not unique", n.id));
             }
-            nodes.push(ix);
+            nodes.push(Some(ix));
         }
         Ok((versions, nodes))
     }
 
-    fn mutate_redaction(&mut self, b: &RevisionBatch, plan: &(Vec<usize>, Vec<usize>)) {
-        let by_id: HashMap<FactVersionId, &FactVersionBody> =
-            b.redacted.iter().map(|v| (v.id, v)).collect();
-        for &ix in &plan.0 {
-            if let Some(v) = by_id.get(&self.bodies[ix].id) {
-                self.bodies[ix] = Arc::new((*v).clone());
+    /// Applies a checked redaction revision: swaps the redacted bodies and node keys in place (SIL-1 b).
+    fn mutate_redaction(&mut self, b: RevisionBatch, plan: RedactionPlan) {
+        for (v, ix) in b.redacted.into_iter().zip(plan.0) {
+            if let Some(ix) = ix {
+                self.bodies[ix] = Arc::new(v);
             }
         }
-        let nodes: HashMap<NodeId, &NodeRecord> =
-            b.redacted_nodes.iter().map(|n| (n.id, n)).collect();
-        for &ix in &plan.1 {
-            if let Some(n) = nodes.get(&self.nodes[ix].id) {
-                let old = std::mem::replace(&mut self.nodes[ix], (*n).clone());
+        for (n, ix) in b.redacted_nodes.into_iter().zip(plan.1) {
+            if let Some(ix) = ix {
+                let key = (n.kind.clone(), n.key.clone());
+                let old = std::mem::replace(&mut self.nodes[ix], n);
                 self.node_by_key.remove(&(old.kind, old.key));
-                self.node_by_key.insert((n.kind.clone(), n.key.clone()), ix);
+                self.node_by_key.insert(key, ix);
             }
         }
+        self.push_revision(b.info, Vec::new());
     }
 
     /// Builds an arena from a snapshot (§6.4): sorts everything itself, replays it revision by revision through
@@ -577,7 +584,7 @@ impl Arena {
             b.redacted.sort_by_key(|x| x.id);
             b.redacted_nodes.sort_by_key(|x| x.id);
         }
-        for b in &batches {
+        for b in batches {
             arena.apply(b)?;
         }
         // Every mark names a Redaction revision (marks are checked against kinds only now that all are known).

@@ -237,9 +237,9 @@ impl<'a> PprGraph<'a> {
             && valid_visible(&self.a.bodies[ix].valid, &self.valid)
     }
 
-    /// `u`'s kept edges `(v, w)` in canonical order (Out list by version id, then In list by version id) and
-    /// their weight sum `W(u)`.
-    fn neighbours(&mut self, u: usize) -> &(Vec<(usize, f64)>, f64) {
+    /// Fills the cache with `u`'s kept edges `(v, w)` in canonical order (Out list by version id, then In list
+    /// by version id) and their weight sum `W(u)`; read them as `self.cache[&u]`.
+    fn cache_neighbours(&mut self, u: usize) {
         if !self.cache.contains_key(&u) {
             let a = self.a;
             let mut list = Vec::new();
@@ -276,7 +276,6 @@ impl<'a> PprGraph<'a> {
             let total = list.iter().map(|(_, w)| w).sum();
             self.cache.insert(u, (list, total));
         }
-        &self.cache[&u]
     }
 
     /// Seeds merged by id, visible at `r`, normalised: `(NodeIx, s)` in `NodeId` order, plus the unknown ones.
@@ -375,7 +374,9 @@ impl Arena {
             result.pushes += 1;
             r.insert(u, 0.0);
             *p.entry(u).or_insert(0.0) += alpha * ru;
-            let (nbrs, total) = g.neighbours(u).clone();
+            g.cache_neighbours(u);
+            let (nbrs, total) = &g.cache[&u];
+            let total = *total;
             let mut add = |g: &PprGraph<'_>, v: usize, x: f64| {
                 let rv = r.entry(v).or_insert(0.0);
                 *rv += x;
@@ -389,7 +390,7 @@ impl Arena {
                     add(&g, s, (1.0 - alpha) * ru * s_s);
                 }
             } else {
-                for (v, w) in nbrs {
+                for &(v, w) in nbrs {
                     add(&g, v, (1.0 - alpha) * ru * w / total);
                 }
             }
@@ -469,8 +470,8 @@ impl Arena {
             frontier.push_back(u);
         }
         while let Some(u) = frontier.pop_front() {
-            let nbrs = g.neighbours(u).0.clone();
-            for (v, _) in nbrs {
+            g.cache_neighbours(u);
+            for &(v, _) in &g.cache[&u].0 {
                 if let std::collections::hash_map::Entry::Vacant(e) = pos.entry(v) {
                     e.insert(order.len());
                     order.push(v);
@@ -486,8 +487,8 @@ impl Arena {
         let adj: Vec<(Vec<(usize, f64)>, f64)> = order
             .iter()
             .map(|&u| {
-                let (list, total) = g.neighbours(u).clone();
-                (list.into_iter().map(|(v, w)| (pos[&v], w)).collect(), total)
+                let (list, total) = &g.cache[&u];
+                (list.iter().map(|&(v, w)| (pos[&v], w)).collect(), *total)
             })
             .collect();
         let alpha = req.alpha;
