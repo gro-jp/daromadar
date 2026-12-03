@@ -1230,19 +1230,21 @@ are then:
 
    | evidence | end | process |
    |---|---|---|
-   | affirmative: an extra tool, server, plugin, skill or agent, `mcp_server_errors` that name another server, or a checked field with a wrong value (an `apiKeySource` that is neither the baseline value nor `none` included), whatever else is missing | §4.6 violation (rule 2 there): `LockdownViolation`, `uncertified` | SIGTERM (`Kill` ladder) |
+   | affirmative: an extra tool, server, plugin, skill or agent, `mcp_server_errors` that name another server, or a checked field with a wrong value (an `apiKeySource` that is neither the baseline value nor `none` included), whatever else is missing; a list that only lacks entries is the next row | §4.6 violation (rule 2 there): `LockdownViolation`, `uncertified` | SIGTERM (`Kill` ladder) |
+   | entries only missing: `agents`, `plugins`, `skills` or `slash_commands` lack entries of the baseline, nothing is extra, every other checked field is right (at most the faults of row 4 besides) | the gate stays closed and the next stdout message decides: the CLI's own `authentication_failed` line (`is_api_error_message`, model `<synthetic>`) → `AuthRequired`, not a violation; any other `assistant` line, a `tool_use` or a success `result` → row 1 (`LockdownViolation`); an error `result` → rule 5's class; nothing within the startup limit → `Timeout` | read on as in row 3 until that message, then the `Kill` ladder |
    | `apiKeySource` is `none` and the baseline value is not; otherwise at most the faults of the next row. A subscription login itself reports `none` (24 of 24 logged-in inits, P-CL-03), so in that mode this row never matches and a missing login is told by §5.6 | `AuthRequired` | read on until the terminal result, the exit or the startup limit (§4.8), then `Kill`; `assistant` and `result` lines are no violation, whatever the result says |
    | the only faults: `daromadar` is missing from `mcp_servers` or not connected, `mcp_server_errors` name only it, expected tools are absent | `ToolTransportFailed` | `Kill` ladder |
    | no init within the startup limit (§4.8) | `Timeout` | `Kill` ladder |
 
-   An absent or unparseable checked field, other than the faults of row 3, counts as a wrong value (row 1); row 3 needs
+   An absent or unparseable checked field, other than the faults of row 4, counts as a wrong value (row 1); row 4 needs
    readable `tools` and `mcp_servers` lists, and only `mcp_server_errors` and a field that the baseline lacks too may be
    absent. Only the first row is a
-   violation; the other three leave the provider certified and give `init_gate = NotReached`. A
+   violation (row 2 becomes row 1 when its next message is model output); the others leave the provider certified and
+   give `init_gate = NotReached`. A
    foreign `tool_use` is a violation at any time.
 3. Exactly one init per process start. While the gate is `Open`, a second `system/init` that differs from the first in
    `session_id` or in a field of the gate table below (`mcp_server_errors` included) is a §4.6 violation (`phase =
-   init_gate`); if the only difference is the third row of rule 2, it is `ToolTransportFailed` instead, with
+   init_gate`); if the only difference is the fourth row of rule 2, it is `ToolTransportFailed` instead, with
    `init_gate` still `Passed`. Other fields are
    not compared; a different `model` gives `Warning{InitModelChanged}`. An equal one is ignored and counted. Once the
    gate is `Closed`, §4.6a's closed-gate paragraph applies instead.
@@ -1261,10 +1263,10 @@ are then:
    each): a missing session gave exactly this, an `error_during_execution` result without init 0.5 s after the spawn,
    before a prompt was written, and exit 1 at 1.0 s; a logged-out profile gave init first and its error after it
    (§5.6), so it does not end by this rule. Both orders stay covered.
-   A logged-out init can also fail rule 2's first row: in a new, empty profile the `agents` lacked `web-fetch`
-   (P-CL-19, one run; why is not known). That is a checked field with a wrong value, so it stays a
-   `LockdownViolation` and decertifies the provider; the login of `providers login` runs a canary (§14), which
-   certifies again with the same baseline (decision 72). With equal agents the init passes, and §5.6 gives the end.
+   A logged-out init can also lack entries: in a new, empty profile the `agents` lacked `web-fetch` (P-CL-19, one run;
+   why is not known). That is rule 2's second row: the gate stays closed, and the CLI's own `authentication_failed`
+   line that followed makes it `AuthRequired`, stopped and not counted (decision 72, owner decision). With equal agents
+   the init passes, and §5.6 gives the end.
 
 The accepted risk is spec 14 R-01: if a Claude update brought back a built-in tool, the vendor would already have the
 prompt, and that tool could act with the owner's user rights until the kill that follows a failed init has ended the
@@ -2919,7 +2921,8 @@ Fast tier (`cargo nextest run -p daromadar-providers --lib`; no network, no real
   foreign `tool_use` a violation, and with another wrong value `api_key_source_mismatch`;
   `claude_logged_out_after_init` with a subscription baseline (`none`): with the baseline's agents the init passes and
   the turn ends `AuthRequired` with no `AssistantMessage`, no `final_text` and nothing stored; with `web-fetch` missing
-  from `agents` it is a `LockdownViolation` (decision 72); `claude_rate_limit_before_answer` ends `QuotaExhausted`
+  from `agents` and the CLI's own `authentication_failed` line next it is `AuthRequired`, not counted, while the same
+  init followed by an `assistant` text or a `tool_use` is a `LockdownViolation` (decision 72); `claude_rate_limit_before_answer` ends `QuotaExhausted`
   with no text stored and no usage snapshot; a `success` result with `is_error: true` and no class after a passed
   init is `Unknown`, never `Completed`;
   `init_already_buffered_when_startup_timer_fires_passes`; `claude_assistant_before_init` and
@@ -3427,11 +3430,15 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     class is `Unknown`. The new classes cover only the orders that were seen; the `other` case of rule 5 stays
     `ProcessFailed`, so SEC-LOCK-13 does not change. The limit turns of the same day (P-CL-07) had the same result
     shape, with 429.
-72. Agent's choice (the lead, 2026-12-03; the safe default the agent told the owner on 2026-12-02, not an owner
-    decision): a logged-out init whose `agents` differ from the baseline stays a `LockdownViolation` (§5.5 rule 5), and
-    spec 14 INV-06 is not changed. The login of `providers login` runs a canary, which certifies again with the same
-    baseline. Cost: the notice says lockdown where a login was the cause. Counting a list that only lacks names as no
-    violation would change INV-06's closed list of missing evidence, which is the owner's (spec 14 decision 58).
+72. Owner decision (2026-12-03). Question: when Claude starts logged out, its init lists one fewer agent (`web-fetch`)
+    than the certified profile, so the lockdown check counted it as a violation until the next `providers login`, against
+    the owner's rule of 2026-12-01 "not logged in: stop but don't count" (spec 14 decision 58); which should hold? Owner's
+    choice: "Stop but don't count (Recommended)". §5.5 rule 2 has a row for an init whose lists only lack entries, with
+    nothing extra: the gate stays closed and the next message decides. The CLI's own `authentication_failed` line makes it
+    `AuthRequired`, not counted; model output makes it a `LockdownViolation`, as an extra entry always is. This replaces
+    the agent's safe default of 2026-12-02 (a violation in every case). A missing entry grants no capability, and the gate
+    stays closed either way, so INV-06 holds; spec 14 INV-06's list of missing evidence gets this case (spec 14 decision
+    63).
 73. P-CL-01 and P-CL-03 (PC-1) are `changed` (2026-11-30, Fable 5.1, one run; 12 more sessions of that day had the
     same init). The gate passes under the recipe. Init comes only after the prompt, so P-CL-01's "before" is answered
     no, as decision 51 already follows. A subscription login reports `apiKeySource: none`. Agent's choice (the lead,

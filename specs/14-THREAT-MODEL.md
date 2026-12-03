@@ -316,7 +316,9 @@ A change that weakens an invariant needs an edit to this spec first.
   because a lost connection or a logged-out profile looks like that: no init within `defaults.startup_timeout` (`"25s"`,
   spec 05 §4.8) is the same kill with `Timeout`; only `daromadar` missing or failed is `ToolTransportFailed`; only
   `apiKeySource` `none` is `AuthRequired`, read to its terminal result or that limit with no output accepted (spec 05
-  §5.5 rule 2). There is exactly one init per process start; a second one that differs in a checked field while the gate
+  §5.5 rule 2); lists that only lack entries, with nothing extra, keep the gate closed until the next message, and the
+  CLI's own `authentication_failed` line makes them `AuthRequired` while model output makes them a violation (decision
+  63). There is exactly one init per process start; a second one that differs in a checked field while the gate
   is open is a violation, unless it only lost `daromadar`. These rules hold for agy too, with its own event names (spec
   05 §7.5). A gate that daromadar closed itself is no evidence against the vendor (it also closes before the MCP server
   refuses an expired token or stops answering at shutdown): from then on a missing server or tool, an MCP error and a
@@ -1509,10 +1511,17 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
     2026-12-01; "14 of 14" was a miscount) and so is the F3 time (at most 78 ms, so INV-09 says within 100 ms; the rule,
     close the gate before the signal, is unchanged). Decision 53's reason that a failed resume and a logged-out profile
     were not measured is out of date: P-CL-19 measured both on 2026-12-01 (spec 05 §5.5 rule 5, §5.6); an error result
-    before init stays no violation. A logged-out init whose `agents` lack a name of the baseline stays a violation,
-    because INV-06's list of missing evidence is not widened (spec 05 decision 72, the agent's safe default told to the
-    owner on 2026-12-02). A Claude principal gets no `structuredContent` on the wire (spec 16 §6.1); the untrusted
+    before init stays no violation. A logged-out init whose `agents` lack a name of the baseline is decided by
+    decision 63. A Claude principal gets no `structuredContent` on the wire (spec 16 §6.1); the untrusted
     markers are in the text view, so INV-12 holds as before.
+
+63. Owner decision (2026-12-03). Question: when Claude starts logged out, its init lists one fewer agent than the
+    certified profile; count it as a lockdown violation, or stop but don't count (decision 58)? Owner's choice: "Stop but
+    don't count (Recommended)". INV-06's list of missing evidence gains one case: lists (`agents`, `plugins`, `skills`,
+    `slash_commands`) that only lack entries, with nothing extra and every other checked field right. The gate stays
+    closed; the CLI's own `authentication_failed` line next makes the turn `AuthRequired`, any model output makes it a
+    violation (spec 05 §5.5 rule 2, decision 72). A missing entry grants no capability and no tool call runs while the
+    gate is closed, so INV-06 is not weakened. SEC-LOCK-01 is unchanged.
 
 ## Changes from the Gemini draft
 
