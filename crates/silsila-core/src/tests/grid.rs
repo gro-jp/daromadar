@@ -870,9 +870,10 @@ async fn grid_case(d: Domain, s: Seq) -> Result<(), TestCaseError> {
         answers(&e.space, &e, TxView::AsOfRev(Rev(0))),
         answers(&e.space, &e, TxView::AsOfRev(Rev(1))),
     ];
+    // The rows after one batch are the rows before the next: building a batch only reads.
+    let mut before = all_rows(&e.space);
     for (adv, gops) in &s {
         let (ops, oops) = b.batch(gops);
-        let before = all_rows(&e.space);
         let versions: HashMap<FactVersionId, (usize, usize, usize, Interval, bool)> = before
             .versions
             .iter()
@@ -905,7 +906,9 @@ async fn grid_case(d: Domain, s: Seq) -> Result<(), TestCaseError> {
         prop_assert_eq!(r.rev, head.next());
         times.push(now.max(*times.last().unwrap()));
         prop_assert_eq!(e.space.time_of_rev(r.rev), times.last().copied());
-        check_sil1(&before, &all_rows(&e.space), r.rev, false)?;
+        let after = all_rows(&e.space);
+        check_sil1(&before, &after, r.rev, false)?;
+        before = after;
         // The new head, served from the current index.
         check_head_cells(&e, d, &next)?;
         recorded.push(answers(&e.space, &e, TxView::AsOfRev(r.rev)));

@@ -191,11 +191,13 @@ impl Arena {
             .iter()
             .copied()
             .filter(|&ix| {
+                // The cheap integer checks of the view first: a historical read scans every version of the
+                // subject, and most fail on tx or valid time before a name or object comparison is needed.
                 let v = &self.bodies[ix];
-                q.subject.is_none_or(|s| v.subject == s)
+                self.vis(ix, r, &q.view.valid)
+                    && q.subject.is_none_or(|s| v.subject == s)
                     && q.predicate.as_ref().is_none_or(|p| v.predicate == *p)
                     && q.object.as_ref().is_none_or(|o| v.same_object(o))
-                    && self.vis(ix, r, &q.view.valid)
             })
             .collect();
         self.sort_facts(&mut ixs);
