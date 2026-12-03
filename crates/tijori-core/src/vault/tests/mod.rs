@@ -3,8 +3,10 @@
 
 mod aad;
 mod listing;
+mod redteam;
 mod rekey;
 mod rollback;
+mod scrub;
 mod slots;
 mod state;
 mod use_path;

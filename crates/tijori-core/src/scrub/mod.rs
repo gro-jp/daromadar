@@ -135,23 +135,33 @@ impl ScrubSet {
 
 /// Accumulates hits by label.
 #[derive(Debug, Default)]
-pub(crate) struct Hits(BTreeMap<String, u32>);
+#[cfg_attr(test, derive(Clone))]
+pub(crate) struct Hits(BTreeMap<Arc<str>, u32>);
 
 impl Hits {
-    fn add(&mut self, label: &str) {
-        *self.0.entry(label.to_owned()).or_insert(0) += 1;
+    fn add(&mut self, label: &Arc<str>) {
+        match self.0.get_mut(label) {
+            Some(n) => *n = n.saturating_add(1),
+            None => {
+                self.0.insert(label.clone(), 1);
+            }
+        }
     }
 
     fn merge(&mut self, other: Vec<ScrubHit>) {
         for h in other {
-            *self.0.entry(h.label).or_insert(0) += h.count;
+            let n = self.0.entry(Arc::from(h.label)).or_insert(0);
+            *n = n.saturating_add(h.count);
         }
     }
 
     fn into_vec(self) -> Vec<ScrubHit> {
         self.0
             .into_iter()
-            .map(|(label, count)| ScrubHit { label, count })
+            .map(|(label, count)| ScrubHit {
+                label: label.to_string(),
+                count,
+            })
             .collect()
     }
 }
@@ -581,6 +591,24 @@ impl ScrubStream {
     /// Bytes held back (≤ longest pattern − 1 after `push`).
     pub fn held(&self) -> usize {
         self.buf.len()
+    }
+}
+
+#[cfg(test)]
+impl ScrubStream {
+    /// A copy of this stream's state.
+    pub(crate) fn fork(&self) -> Self {
+        ScrubStream {
+            scrubber: self.scrubber.clone(),
+            buf: Zeroizing::new(self.buf.to_vec()),
+            hits: self.hits.clone(),
+        }
+    }
+
+    /// Whether `other` is in the same state: the held bytes and hits, everything a later `push` or `finish`
+    /// depends on besides the pattern set.
+    pub(crate) fn same_state(&self, other: &Self) -> bool {
+        self.buf.as_slice() == other.buf.as_slice() && self.hits.0 == other.hits.0
     }
 }
 

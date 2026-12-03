@@ -99,12 +99,25 @@ pub(crate) fn scan(
     patterns: &[&[u8]],
     start_limit: usize,
 ) -> Vec<(usize, usize, usize)> {
+    // Positions whose byte starts no pattern are skipped without comparing.
+    let mut first = [false; 256];
+    for p in patterns {
+        if let Some(&b) = p.first() {
+            first[b as usize] = true;
+        }
+    }
+    let end = hay.len().min(start_limit);
     let mut out = Vec::new();
     let mut i = 0;
-    while i < hay.len() && i < start_limit {
+    while i < end {
+        if !first[hay[i] as usize] {
+            i += 1;
+            continue;
+        }
         let mut best: Option<(usize, usize)> = None;
         for (idx, p) in patterns.iter().enumerate() {
-            if !p.is_empty() && hay[i..].starts_with(p) && best.is_none_or(|(_, l)| p.len() > l) {
+            // Strictly longer than the best so far: empty patterns never match, ties keep the first.
+            if p.len() > best.map_or(0, |(_, l)| l) && hay[i..].starts_with(p) {
                 best = Some((idx, p.len()));
             }
         }

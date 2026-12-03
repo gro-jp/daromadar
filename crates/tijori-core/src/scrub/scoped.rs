@@ -16,10 +16,21 @@ use crate::error::{LimitWhat, TijoriError};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ScopedId(u64);
 
-#[derive(Default)]
 struct ScopedSet {
     patterns: BTreeMap<u64, (Zeroizing<Vec<u8>>, i64)>,
     next: u64,
+    /// The earliest expiry among the patterns (or later), so `prune` scans only when one may have expired.
+    next_expiry: i64,
+}
+
+impl Default for ScopedSet {
+    fn default() -> Self {
+        ScopedSet {
+            patterns: BTreeMap::new(),
+            next: 0,
+            next_expiry: i64::MAX,
+        }
+    }
 }
 
 /// A pattern set private to one host session. Clones share one list; the patterns are zeroized when removed,
@@ -27,8 +38,8 @@ struct ScopedSet {
 #[derive(Clone)]
 pub struct ScopedScrubber {
     base: Scrubber,
-    label: String,
-    marker_label: String,
+    label: Arc<str>,
+    marker_label: Arc<str>,
     set: Arc<Mutex<ScopedSet>>,
 }
 
@@ -43,9 +54,6 @@ impl std::fmt::Debug for ScopedScrubber {
     }
 }
 
-/// A snapshot of the live patterns, read once per `push`.
-type Live = Vec<Zeroizing<Vec<u8>>>;
-
 impl ScopedScrubber {
     pub(crate) fn new(base: Scrubber, label: &str) -> Result<Self, TijoriError> {
         if !valid_label(label) {
@@ -53,8 +61,8 @@ impl ScopedScrubber {
         }
         Ok(ScopedScrubber {
             base,
-            label: label.to_owned(),
-            marker_label: format!("scoped:{label}"),
+            label: Arc::from(label),
+            marker_label: Arc::from(format!("scoped:{label}")),
             set: Arc::new(Mutex::new(ScopedSet::default())),
         })
     }
@@ -65,16 +73,25 @@ impl ScopedScrubber {
 
     fn prune(&self, s: &mut ScopedSet) {
         let now = self.base.now_ms();
+        if s.next_expiry > now {
+            return;
+        }
         s.patterns.retain(|_, (_, exp)| *exp > now);
+        s.next_expiry = s
+            .patterns
+            .values()
+            .map(|(_, e)| *e)
+            .min()
+            .unwrap_or(i64::MAX);
     }
 
-    fn live(&self) -> Live {
+    /// Runs `f` over the live patterns, read once, under the set's lock: the scan works on the zeroizing buffers
+    /// themselves, so no further copy of a value is made.
+    fn with_live<R>(&self, f: impl FnOnce(&[&[u8]]) -> R) -> R {
         let mut s = self.lock();
         self.prune(&mut s);
-        s.patterns
-            .values()
-            .map(|(v, _)| Zeroizing::new(v.to_vec()))
-            .collect()
+        let pats: Vec<&[u8]> = s.patterns.values().map(|(v, _)| v.as_slice()).collect();
+        f(&pats)
     }
 
     /// The set's label.
@@ -103,6 +120,7 @@ impl ScopedScrubber {
         }
         let id = s.next;
         s.next += 1;
+        s.next_expiry = s.next_expiry.min(expires_at_ms);
         s.patterns
             .insert(id, (Zeroizing::new(value.to_vec()), expires_at_ms));
         Ok(ScopedId(id))
@@ -130,11 +148,10 @@ impl ScopedScrubber {
         self.len() == 0
     }
 
-    fn scoped_pass(&self, live: &Live, input: &[u8], hits: &mut Hits) -> Vec<u8> {
-        let pats: Vec<&[u8]> = live.iter().map(|v| v.as_slice()).collect();
+    fn scoped_pass(&self, pats: &[&[u8]], input: &[u8], hits: &mut Hits) -> Vec<u8> {
         let mut out = Vec::with_capacity(input.len());
         let mut pos = 0;
-        for (start, end, _) in scan(input, &pats, input.len()) {
+        for (start, end, _) in scan(input, pats, input.len()) {
             out.extend_from_slice(&input[pos..start]);
             marker(&mut out, &self.marker_label);
             hits.add(&self.marker_label);
@@ -149,8 +166,7 @@ impl ScopedScrubber {
         let global = self.base.scrub(input);
         let mut hits = Hits::default();
         hits.merge(global.hits);
-        let live = self.live();
-        let bytes = self.scoped_pass(&live, &global.bytes, &mut hits);
+        let bytes = self.with_live(|pats| self.scoped_pass(pats, &global.bytes, &mut hits));
         ScrubOutput {
             bytes,
             hits: hits.into_vec(),
@@ -192,38 +208,67 @@ impl ScopedStream {
     /// Adds a chunk; returns the bytes safe to emit now.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         let g = self.global.push(chunk);
-        let live = self.owner.live();
         self.buf.extend_from_slice(&g);
-        let longest = live.iter().map(|v| v.len()).max().unwrap_or(0);
-        let e = self.buf.len().saturating_sub(longest.saturating_sub(1));
-        let pats: Vec<&[u8]> = live.iter().map(|v| v.as_slice()).collect();
-        let mut out = Vec::with_capacity(e);
-        let mut pos = 0;
-        let mut cut = e;
-        for (start, end, _) in scan(&self.buf, &pats, e) {
-            out.extend_from_slice(&self.buf[pos..start]);
-            marker(&mut out, &self.owner.marker_label);
-            self.hits.add(&self.owner.marker_label);
-            pos = end;
-            cut = cut.max(end);
-        }
-        out.extend_from_slice(&self.buf[pos..cut]);
+        let ScopedStream {
+            owner, buf, hits, ..
+        } = self;
+        let (out, cut) = owner.with_live(|pats| {
+            let longest = pats.iter().map(|v| v.len()).max().unwrap_or(0);
+            let e = buf.len().saturating_sub(longest.saturating_sub(1));
+            let mut out = Vec::with_capacity(e);
+            let mut pos = 0;
+            let mut cut = e;
+            for (start, end, _) in scan(buf, pats, e) {
+                out.extend_from_slice(&buf[pos..start]);
+                marker(&mut out, &owner.marker_label);
+                hits.add(&owner.marker_label);
+                pos = end;
+                cut = cut.max(end);
+            }
+            out.extend_from_slice(&buf[pos..cut]);
+            (out, cut)
+        });
         self.buf.drain(..cut);
         out
     }
 
     /// Flushes both stages at end of stream.
-    pub fn finish(mut self) -> (Vec<u8>, Vec<ScrubHit>) {
-        let (g, ghits) = self.global.finish();
-        self.buf.extend_from_slice(&g);
-        let live = self.owner.live();
-        let out = self.owner.scoped_pass(&live, &self.buf, &mut self.hits);
-        self.hits.merge(ghits);
-        (out, std::mem::take(&mut self.hits).into_vec())
+    pub fn finish(self) -> (Vec<u8>, Vec<ScrubHit>) {
+        let ScopedStream {
+            owner,
+            global,
+            mut buf,
+            mut hits,
+        } = self;
+        let (g, ghits) = global.finish();
+        buf.extend_from_slice(&g);
+        let out = owner.with_live(|pats| owner.scoped_pass(pats, &buf, &mut hits));
+        hits.merge(ghits);
+        (out, hits.into_vec())
     }
 
     /// Bytes held back by both stages.
     pub fn held(&self) -> usize {
         self.global.held() + self.buf.len()
+    }
+}
+
+#[cfg(test)]
+impl ScopedStream {
+    /// A copy of this stream's state (tests of the chunking property).
+    pub(crate) fn fork(&self) -> Self {
+        ScopedStream {
+            owner: self.owner.clone(),
+            global: self.global.fork(),
+            buf: Zeroizing::new(self.buf.to_vec()),
+            hits: self.hits.clone(),
+        }
+    }
+
+    /// Whether `other` is in the same state: both stages' held bytes and hits.
+    pub(crate) fn same_state(&self, other: &Self) -> bool {
+        self.global.same_state(&other.global)
+            && self.buf.as_slice() == other.buf.as_slice()
+            && self.hits.0 == other.hits.0
     }
 }

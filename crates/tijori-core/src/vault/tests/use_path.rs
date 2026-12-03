@@ -774,45 +774,49 @@ async fn browser_fill_checks() {
     }
 }
 
-#[tokio::test]
-async fn oauth2_cas() {
-    let fx = Fx::new();
+/// An OAuth2 secret at version 3 (two rotations after the put), and a bearer secret.
+async fn oauth_v3(fx: &Fx) -> Vault {
     let a = fx.init().await;
-    put_all(&a).await;
-    a.rotate(
-        sc(1),
-        &h("oauth"),
-        SecretMaterial::OAuth2Refresh {
-            client_id: "client-1".into(),
-            client_secret: None,
-            refresh_token: "refresh-token-2".into(),
-            access_token: None,
-            access_expires_at_ms: None,
-        },
-        None,
-    )
+    put_bearer(&a, "bearer", "bearer-token-1", "https://a.example").await;
+    let material = |refresh: &str| SecretMaterial::OAuth2Refresh {
+        client_id: "client-1".into(),
+        client_secret: None,
+        refresh_token: refresh.into(),
+        access_token: None,
+        access_expires_at_ms: None,
+    };
+    a.put(PutRequest {
+        scope: sc(1),
+        handle: h("oauth"),
+        kind: SecretKind::OAuth2Refresh,
+        material: material("refresh-token-1"),
+        pins: pins(),
+        label: String::new(),
+    })
     .await
     .unwrap();
-    a.rotate(
-        sc(1),
-        &h("oauth"),
-        SecretMaterial::OAuth2Refresh {
-            client_id: "client-1".into(),
-            client_secret: None,
-            refresh_token: "refresh-token-3".into(),
-            access_token: None,
-            access_expires_at_ms: None,
-        },
-        Some(2),
-    )
-    .await
-    .unwrap();
-    let b = fx.reopen().await;
-    let upd = |t: &str, refresh: Option<&str>| OAuth2Update {
+    a.rotate(sc(1), &h("oauth"), material("refresh-token-2"), None)
+        .await
+        .unwrap();
+    a.cas_replace(sc(1), &h("oauth"), 2, material("refresh-token-3"))
+        .await
+        .unwrap();
+    a
+}
+
+fn upd(t: &str, refresh: Option<&str>) -> OAuth2Update {
+    OAuth2Update {
         access_token: t.into(),
         access_expires_at_ms: Some(T0 + 1000),
         refresh_token: refresh.map(SecretString::from),
-    };
+    }
+}
+
+#[tokio::test]
+async fn oauth2_cas() {
+    let fx = Fx::new();
+    let a = oauth_v3(&fx).await;
+    let b = fx.reopen().await;
     let oauth = h("oauth");
     let (ra, rb) = tokio::join!(
         a.oauth2_commit_refresh(
@@ -830,22 +834,46 @@ async fn oauth2_cas() {
         TijoriError::VersionConflict { current: 4 }
     );
     // The loser re-reads and uses the winner's access token.
-    let tok = a
-        .use_secret(
-            HttpHeaderSink,
-            req("oauth", http_t()),
-            async |d: crate::sinks::HeaderDelivery| d.value.expose().to_owned(),
-        )
+    for v in [&a, &b] {
+        let tok = v
+            .use_secret(
+                HttpHeaderSink,
+                req("oauth", http_t()),
+                async |d: crate::sinks::HeaderDelivery| d.value.expose().to_owned(),
+            )
+            .await
+            .unwrap();
+        assert!(tok == "Bearer access-from-a" || tok == "Bearer access-from-b");
+    }
+    assert!(matches!(
+        a.oauth2_commit_refresh(sc(1), &h("bearer"), 1, upd("x", None))
+            .await,
+        Err(TijoriError::KindMismatch { .. })
+    ));
+}
+
+#[tokio::test]
+async fn oauth2_access_expiry_and_kept_refresh_token() {
+    let fx = Fx::new();
+    let a = oauth_v3(&fx).await;
+    // No access token yet: the header sink refuses before the use gate runs.
+    let gate_calls = fx.gate.seen.lock().unwrap().len();
+    assert_eq!(
+        try_sink(&a, "http_header", "oauth").await.unwrap_err(),
+        TijoriError::AccessTokenExpired
+    );
+    assert_eq!(fx.gate.seen.lock().unwrap().len(), gate_calls);
+    a.oauth2_commit_refresh(sc(1), &h("oauth"), 3, upd("access-4", None))
         .await
         .unwrap();
-    assert!(tok == "Bearer access-from-a" || tok == "Bearer access-from-b");
+    assert!(try_sink(&a, "http_header", "oauth").await.unwrap());
     // Access token expiry.
     fx.clock.set_ms(T0 + 1000);
     assert_eq!(
         try_sink(&a, "http_header", "oauth").await.unwrap_err(),
         TijoriError::AccessTokenExpired
     );
-    // A None refresh token keeps the old one.
+    // A None refresh token keeps the old one; the delivery names the version it belongs to.
     a.oauth2_commit_refresh(sc(1), &h("oauth"), 4, upd("access-5", None))
         .await
         .unwrap();
@@ -859,13 +887,25 @@ async fn oauth2_cas() {
         )
         .await
         .unwrap();
-    assert_eq!(rt.0, 5);
-    assert!(rt.1 == "refresh-from-a" || rt.1 == "refresh-token-3");
-    assert!(matches!(
-        a.oauth2_commit_refresh(sc(1), &h("bearer"), 1, upd("x", None))
-            .await,
-        Err(TijoriError::KindMismatch { .. })
-    ));
+    assert_eq!(rt, (5, "refresh-token-3".to_owned()));
+    // A new refresh token replaces it.
+    a.oauth2_commit_refresh(
+        sc(1),
+        &h("oauth"),
+        5,
+        upd("access-6", Some("refresh-token-6")),
+    )
+    .await
+    .unwrap();
+    let rt = a
+        .use_secret(
+            OAuth2RefreshSink,
+            req("oauth", http_t()),
+            async |d: crate::sinks::OAuth2RefreshDelivery| d.refresh_token.expose().to_owned(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rt, "refresh-token-6");
 }
 
 #[tokio::test]

@@ -195,10 +195,16 @@ async fn pin_check_states() {
     let fx = Fx::new();
     let v = fx.init().await;
     let rows = crate::pins::tests::match_vectors();
-    // One secret per distinct pin; env pins get an EnvVar secret.
+    // One secret per distinct pin (rows sharing a pin share it); env pins get an EnvVar secret.
     let mut names = Vec::new();
+    let mut made: Vec<(&str, String)> = Vec::new();
     for (i, (pin, _, _)) in rows.iter().enumerate() {
+        if let Some((_, name)) = made.iter().find(|(p, _)| p == pin) {
+            names.push(name.clone());
+            continue;
+        }
         let name = format!("p{i}");
+        made.push((pin, name.clone()));
         let spec = if let Some(n) = pin.strip_prefix("env:") {
             PinSpec::EnvVar { name: n.to_owned() }
         } else {
@@ -260,21 +266,21 @@ async fn pin_check_states() {
     // A row changed after the last unseal is shown unverified.
     let vid = Fx::vid(&v);
     fx.store
-        .tamper_version(vid, sc(1), &h(&names[1]), 1, |r| {
+        .tamper_version(vid, sc(1), &h(&names[16]), 1, |r| {
             r.as_mut().unwrap().label = "x".to_owned()
         })
         .await;
     assert!(
-        !v.pin_check(sc(1), &h(&names[1]), rows[1].1)
+        !v.pin_check(sc(1), &h(&names[16]), rows[16].1)
             .await
             .unwrap()
             .verified
     );
     fx.store
-        .tamper_version(vid, sc(1), &h(&names[1]), 1, |r| *r = None)
+        .tamper_version(vid, sc(1), &h(&names[16]), 1, |r| *r = None)
         .await;
     assert_eq!(
-        v.pin_check(sc(1), &h(&names[1]), rows[1].1)
+        v.pin_check(sc(1), &h(&names[16]), rows[16].1)
             .await
             .unwrap_err(),
         TijoriError::Integrity(IntegrityWhat::VersionRow)
