@@ -14,7 +14,7 @@ future mobile client can use it without breaking changes.
 
 | crate | depends on (normal deps) | never depends on |
 |---|---|---|
-| `daromadar-console` | `daromadar-types`, axum, tower, tower-http, maud (`axum` feature), serde, serde_json, sha2, base64, zeroize, async-trait, thiserror, tokio (`net`, `sync`, `time`), tracing | any adapter crate (`*-pg`, `*-redb`, `daromadar-store-pg`), `daromadar-runtime` internals, engine crates |
+| `daromadar-console` | `daromadar-types`, axum, tower, tower-http (adds the `sensitive-headers` feature, §2.2), maud (`axum` feature), serde, serde_json, sha2, base64, zeroize, async-trait, thiserror, tokio (`net`, `sync`, `time`), tracing | any adapter crate (`*-pg`, `*-redb`, `daromadar-store-pg`), `daromadar-runtime` internals, engine crates |
 | `daromadar-cli` | workspace crates: exactly `daromadar-types`, `daromadar-console` (only for the `wire` module: DTOs + SSE decoder), `daromadar-daemon` (for `serve` and every offline command through `daromadar_daemon::offline`, below) and, optional and enabled only by feature `scripted-cli`, `daromadar-providers` (module `daromadar_providers::scripted`, for the `daromadar-scripted-cli` binary target, `required-features = ["scripted-cli"]`, spec 11 §3.4 and decision 7); this is the set spec 00 §2 row 32 allows (spec 00 also permits adapter crates under rule R5; this spec uses none directly). Feature `age` (in `default`) forwards `daromadar-daemon/age`, which enables tijori-core's optional `age` feature for `backup create` encryption and `restore` (spec 04, spec 10); external: clap, reqwest (the workspace line of spec 00: no default features, `rustls-no-provider`, `json`, `stream`; plain HTTP to loopback only), rustls (the workspace line: `ring` provider, no aws-lc-rs; used only by `system::tls`, below), rpassword, tokio, serde_json, jiff | `daromadar-audit`, `daromadar-policy`, `daromadar-store-pg` and every other library crate directly (they are reached only through `daromadar-daemon`); `daromadar-providers` in any build without `scripted-cli` |
 
 The offline commands (spec 10's `init`, `doctor`, `db`, `service`, `backup`, `restore`, `uninstall`, `infra`,
@@ -103,7 +103,9 @@ No CORS headers are ever sent, so cross-origin scripts cannot read any response.
 capped at 64 KiB; `/api/v1/memory/import` alone may take up to 16 MiB. Request tracing
 records method, matched route template, status and latency. It never records bodies or query strings.
 `Authorization`, `Cookie`, `Set-Cookie` and `X-Daromadar-Reauth` are marked sensitive (**Probe:** the exact tower-http
-0.6 layer name for sensitive headers).
+0.6 layer name for sensitive headers — settled `changed` 2026-12-04, PZ-09-1, decision 56: the layer is
+`tower_http::sensitive_headers::SetSensitiveHeadersLayer::new(headers)`, applied to requests and responses, and it
+exists only with tower-http's `sensitive-headers` feature, which `daromadar-console` adds in its own manifest).
 
 ## 3. Authentication and sessions
 
@@ -2011,6 +2013,13 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
     served. On shutdown the turns drain for `daemon.shutdown_grace` before the MCP server and zaamin stop: a lost lease
     would kill turns that still have time, and an MCP server that stopped first would look to the vendor client like a
     failed server (spec 05 §4.6a).
+56. PZ-09-1 is `changed` (2026-12-04, tower-http 0.6.11 source, the newest 0.6 release; spec 11 decision 63). The
+    sensitive headers of §2.2 are marked with `tower_http::sensitive_headers::SetSensitiveHeadersLayer::new(headers)`
+    (request and response; `SetSensitiveRequestHeadersLayer` and `SetSensitiveResponseHeadersLayer` exist for one
+    side). The module is compiled only with tower-http's `sensitive-headers` feature, which the workspace line (`trace`,
+    `set-header`, `limit`) does not enable. `daromadar-console` adds it in its own manifest, because a member adds the
+    features it needs and the workspace list stays a minimal floor (spec 00 §4). The feature has no dependencies, so no
+    crate is added.
 
 ## Changes from the Gemini draft
 

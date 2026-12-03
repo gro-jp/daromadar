@@ -222,8 +222,8 @@ Tooling (in xtask, M0/P):
   turns are never ignored. Captures stay under `target/probes/raw/`. Before spawning, `probes run` refuses with exit 1
   if the count plus the probe's `turns` value would exceed `--max-turns` (default 40 per milestone); only the owner
   raises it, explicitly on the command line. `--milestone` takes only `P`, `M0` to `M8`, or a branch name that a
-  registry entry lists in `consumers`. A probe never starts more prompt-bearing children than its `turns`, and a
-  ledger whose count is below its recorded runs is an error.
+  registry entry lists in `consumers` (bare or as `<branch>:close`). A probe never starts more prompt-bearing
+  children than its `turns`, and a ledger whose count is below its recorded runs is an error.
 - `cargo xtask fixtures scrub <raw-dir> --out <fixture-dir>` (§9) then a human-readable result line in
   `xtask/probes.toml`.
 
@@ -291,11 +291,11 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 | PS-7 | pinned `@playwright/mcp` `tools/list` with the chosen `--caps`, and whether `browser_type` results echo typed text [research: sandbox Q9b, Q9c] | M5 entry | daromadar-sandbox | 0 | spec 06 allowlist |
 | PS-8 | does a Playwright trace store the `value` argument of `fill` [research: sandbox open questions] | M5 entry | daromadar-sandbox | 0 | spec 06 capture rules |
 | PS-9 | direct egress (TCP to a public IP, DNS to a public resolver, UDP, IPv6) fails from workspace and browser containers on both platforms | M5 entry | daromadar-egress | 0 | SEC-BOX-02 |
-| PE-1 | nuqta-embed model manifests: pinned revision, SHA-256 and size of every file of each built-in model, the origins the resolve URL redirects to (`MODEL_ORIGINS`), and Model2Vec golden vectors for the 32 fixed texts (spec 02 §20.2, §20.3) | download through the real `Fetcher` into a temp dir; no LLM | nuqta-embed | 0 | spec 02 manifests (a fast test fails while a manifest holds a placeholder), `m3-nuqta-core` |
+| PE-1 | nuqta-embed model manifests: pinned revision, SHA-256 and size of every file of each built-in model, the origins the resolve URL redirects to (`MODEL_ORIGINS`), and Model2Vec golden vectors for the 32 fixed texts (spec 02 §20.2, §20.3) | download through the real `Fetcher` into a temp dir; no LLM | nuqta-embed | 0 | spec 02 manifests (a fast test fails while a manifest holds a placeholder), `m3-nuqta-core:close` |
 
-Groups: C = PC-*, M = PM-*, X = PX-*, A = PA-*, API = P-API-* (spec 05, M6 entry), H = PH-*, K = PK-1, S = PS-*,
-E = PE-* (before `m3-nuqta-core` closes), T = toolchain (M0), CI = CI-* (§8), Z = PZ-* (markers without an owning
-id, below).
+Groups: C = PC-*, M = PM-*, X = PX-*, A = PA-*, API = P-API-* (spec 05, M6 entry), H = PH-*, K = PK-1, S = PS-*, E =
+PE-* (before `m3-nuqta-core` closes: consumer `m3-nuqta-core:close`), T = toolchain (M0), CI = CI-* (§8), Z = PZ-*
+(markers without an owning id, below).
 Quota for P: about 16 Claude, 15 Codex and 14 agy turns for the rows above, each prompt under 200 characters, plus
 the turns of the owning-spec entries below. Every turn counts against `probes run --max-turns` (default 40 per
 milestone label); if P needs more, the owner raises the cap explicitly (G4). The owner is told the count before the
@@ -404,10 +404,14 @@ owning id gets a `PZ-<spec>-<n>` entry with `status = "pending"` at M0, in regis
 same change that adds the marker. So `probes list --check` passes from M0 on, and P only runs entries and records
 results. A probe's `status` is `pending | confirmed | refuted | changed | not-run`; a milestone
 whose consumers include a probe cannot start while that probe is `pending`. A consumer written `<milestone>:close`
-(`M2:close`, also for a branch: `m6-codex:close`) lets that milestone start but not close while the probe is
-`pending`; `probes list` prints `blocked: M2 cannot close while pending: …` for it, and the close checklist (§7.3,
-item 5) needs that line gone (decision 62). `refuted`/`changed` results update the
-owning spec before code depends on it (with an entry in that spec's "Decisions taken").
+(`M2:close`, also for a branch: `m6-codex:close`) lets that milestone start but not close until the probe has run:
+`pending` blocks the close, and so does `not-run`, because such a probe must actually be run (leaving it out needs an
+owner decision that also removes the consumer). `probes list` prints `blocked: M2 cannot close while pending: …` (or
+`… while not run: …`) for it, and `cargo xtask invariants --milestone <Mn>` exits 1 while any probe that names `<Mn>`
+or one of its branches is `pending`, or one named with `:close` is `not-run` (the close checklist, §7.3 item 5;
+decision 62). `refuted`/`changed` results update the
+owning spec before code depends on it (with an entry in that spec's "Decisions taken"); one that changes an exit test
+goes back to the owner first (G3).
 
 Probe entry format (`xtask/probes.toml`):
 
@@ -427,12 +431,12 @@ result = ""                              # one line, filled after the run
 
 Exit: every probe of groups C, M, X, A has a status other than `pending`; fixtures committed and passing
 `cargo xtask fixtures check`; refuted/changed items folded into specs 05, 14, 16. Group E is not part of P's exit; it
-must be settled before `m3-nuqta-core` closes.
+must be settled before `m3-nuqta-core` closes (consumer `m3-nuqta-core:close`, decision 63).
 
 Parallelism: P runs on its own branch and lands through pull requests like any other change (§4; one per group is
 fine). It touches only xtask, `xtask/probes.toml` and `testdata/probes/`, while M1 and M3a run in worktrees. Groups X,
 A and API may finish later than C and M, but before M6 starts. PC-4, PC-8, PC-9 and PR-16-08 may finish after M2
-started, but before M2 closes (consumer `M2:close`, decision 62).
+started, but they must be run before M2 closes (consumer `M2:close`, decision 62).
 
 ### 3.3 M1 — zaamin-core and contract macro, then zaamin-pg
 
@@ -476,10 +480,16 @@ M2), 01 (context API).
 
 Entry: M1 merged; P groups C and M not `pending` (PC-13 and the Codex and agy entries PR-16-02, PR-16-03 and PR-16-09
 wait for M6), except four Claude probes that the owner let M2 start without (decision 62): PC-4, PC-8, PC-9 and
-PR-16-08 (consumer `M2:close`). They run again after the plan's weekly reset and must be settled before M2 closes. Until then M2 builds on the cautious side of each: tool results stay at the default
-`max_result_chars` (45 000), below the 49 000 characters of PC-9, and nothing uses the 50 000 cap (spec 16 §6.4);
-nothing relies on Claude honouring the per-server `timeout` (PC-8, spec 05 §4.8); the schemas that M2 publishes use
-neither `propertyNames` nor `format` (PR-16-08, spec 16 §5.3); SEC-LOCK-12 keeps every canary (PC-4, exit below).
+PR-16-08 (consumer `M2:close`). They run again after the plan's weekly reset and must be run before M2 closes: the
+owner wants them actually run, so `not-run` needs a new owner decision, and a `refuted` or `changed` result that changes
+an M2 exit test goes back to the owner first (G3). The group Z entries with the consumer `M2` (crate API names,
+PostgreSQL behaviour, the managed settings of spec 14 R-16) are settled before code depends on them, from crate
+sources, documentation and a local PostgreSQL test, with no vendor quota (CLAUDE.md rule 5); the 11 that were still
+`pending` were settled on 2026-12-04 (decision 63). Until the four Claude probes have run, M2 builds on the cautious
+side of each: tool results stay at the default `max_result_chars` (45 000), below the 49 000 characters of PC-9, and
+nothing uses the 50 000 cap (spec 16 §6.4); nothing relies on Claude honouring the per-server `timeout` (PC-8, spec 05
+§4.8); the schemas that M2 publishes use neither `propertyNames` nor `format` (PR-16-08, spec 16 §5.3); SEC-LOCK-12
+keeps every canary (PC-4, exit below).
 
 Deliverables:
 - `daromadar-types`: `AttemptGate` in the `dispatch` module (spec 00 §15.2), the per-attempt gate that the harness opens
@@ -663,8 +673,11 @@ Exit:
   the names that the owning specs give them: `AttemptGate` states (closed is final, `open()` after `close()` does
   nothing; spec 00 §15.2); a call that arrives before init is held, served after the gate opens, and answered
   `unavailable` without a ledger row on timeout or close, model output before init is a violation and an
-  error result, a missing init, a lost `daromadar` server and a logged-out init with the baseline's inventory are not
-  (one whose `agents` lack a name of the baseline is; spec 05 §4.6, §5.5, decision 72, spec 16); a
+  error result, a missing init, a lost `daromadar` server and a logged-out init with the baseline's inventory are not;
+  an init whose `agents`, `plugins`, `skills` or `slash_commands` only lack entries keeps the gate closed until the
+  next `assistant` or `result` line: the CLI's own `authentication_failed` line makes it `AuthRequired`, not counted,
+  model output a violation, and an extra entry is a violation at once (spec 05 §4.6, §5.5 rule 2, decision 72, spec 14
+  decision 63, spec 16); a
   gate closed before or during startup sends no prompt and is no violation (spec 05 §4.4, §4.6a); the gate is closed
   before every stop signal, with no database write in front of it (spec 05 §4.6a, §4.7); the dispatcher's gate checks
   before the ledger insert, at each admitting CAS and before the handler starts (spec 12 §6.2); the Claude duplicate
@@ -692,9 +705,10 @@ Exit:
 - live (milestone close, quota ~12 turns): A1, B1 and D with the real `claude`; SEC-LOCK-12 for `claude`, with every
   canary of its spec 14 row: PC-4's result drops none (decision 62). They need a
   certified `claude` provider; the model its canary runs on is spec 05 open question 1 (Fable 5.1 refused the canary
-  prompt, spec 05 decision 75). Before the live close, PC-4, PC-8, PC-9 and PR-16-08 are settled (step P, 4 turns
-  after the plan's weekly reset, ledger 35 to 39 of 40; decision 62), and a `refuted` or `changed` result has updated
-  its owning spec first.
+  prompt, spec 05 decision 75). Before the live close, PC-4, PC-8, PC-9 and PR-16-08 have run and are settled
+  (step P, 4 turns after the plan's weekly reset, ledger 35 to 39 of 40; decision 62; `cargo xtask invariants
+  --milestone M2` fails while one is `pending` or `not-run`), and a `refuted` or `changed` result has updated its
+  owning spec first and, if it changes an M2 exit test, has gone back to the owner (G3).
 
 Parallelism: worktree `m2-slice`; M3a and M3b continue in their worktrees.
 
@@ -1365,8 +1379,10 @@ both spec 00 checks run here as well as in CI.
 3. `xtask/src/crates.rs` entries of the milestone's crates set `active = true`; ratchet floors written;
    `cargo xtask invariants --milestone <Mn>` green, then `<Mn>` appended to `closed` in `xtask/redteam.toml`.
 4. Code review of the milestone diff, consult codex + agy on it, fixes applied, loop re-run.
-5. Probe registry and fixtures current for any CLI version change seen during the milestone, and no probe with the
-   consumer `<Mn>:close` still `pending` (`cargo xtask probes list` prints no `blocked: <Mn> cannot close` line; §3.2).
+5. Probe registry and fixtures current for any CLI version change seen during the milestone, and no probe that keeps
+   `<Mn>` from closing: `cargo xtask invariants --milestone <Mn>` (item 3) exits 1 while a probe whose consumers name
+   `<Mn>` or one of its branches is `pending`, or one named with `:close` is `not-run`, and prints each; `cargo xtask
+   probes list` then prints no `blocked: <Mn> cannot close` line either (§3.2).
 6. The milestone's closing pull request, titled `M<n>: <summary>`, self-reviewed, CI green, squash-merged into
    `main` (§4); the next release (§8.2) covers its merge.
 
@@ -1748,10 +1764,12 @@ credential tables and the complete `/api/v1` auth) at M7.
 Rows added after step P (2026-11-30, decision 55), all at M2 in `m2-slice`: LOCK-13 (a call before `system/init` is
 held and never executed before the gate passed; affirmative evidence in init and model output before init are
 violations; no init in time, a lost `daromadar`, a logged-out init with the baseline's inventory, an error result before
-init and what our own closed gate causes are not; spec 05 decision 72), EFF-07 (the gate is closed before the stop
-signal: a repeat with the same id and a call with a fresh id are refused, an `executing` Effect keeps its receipt or is
-repaired after a crash, a stalled database changes nothing) and INJ-11 (a success after a vendor refusal marker, also
-with a pending approval, and injected user lines).
+init and what our own closed gate causes are not; an init whose lists only lack entries keeps the gate closed until the
+next `assistant` or `result` line, and is `AuthRequired` before the CLI's own `authentication_failed` line but a
+violation before model output or with an extra entry; spec 05 decision 72, spec 14 decision 63), EFF-07 (the gate is
+closed before the stop signal: a repeat with the same id and a call with a fresh id are refused, an `executing` Effect
+keeps its receipt or is repaired after a crash, a stalled database changes nothing) and INJ-11 (a success after a vendor
+refusal marker, also with a pending approval, and injected user lines).
 EFF-03 is widened by the Claude duplicate matrix and keeps its place.
 TNT-07 exercises both `m7-console`'s re-auth and `m5-sandbox`'s volume records, so its test is written in the M7
 follow-up branch for M5 pages (§3.9), and `invariants --milestone M7` passes only once M5 has merged.
@@ -1797,9 +1815,9 @@ milestone being closed. Checks (text only, no build), each a failure:
 `--listed` (in `verify --full`) adds: every test found by check 3 appears in `cargo nextest list --workspace
 --all-features --message-format json` or, for doctests, in the output of the two doctest commands of §7.1, each with
 `-- --list` (`cargo test --workspace --doc --exclude tijori-cli --locked -- --list`, then `cargo test -p tijori-cli
---doc --locked -- --list`), so a test hidden
-by a `cfg` fails. Before M2 the subcommand is a stub; M3a, if it closes before M2, enters `closed` at M2's close,
-when the check first runs.
+--doc --locked -- --list`), so a test hidden by a `cfg` fails. Before M2 the subcommand is a stub, except for the probe
+part of a close: with `--milestone <Mn>` it already exits 1 while a probe keeps `<Mn>` from closing (§3.2, §7.3 item 5).
+M3a, if it closes before M2, enters `closed` at M2's close, when the check first runs.
 
 ## 11. Using these specs as a coding agent
 
@@ -1896,7 +1914,11 @@ Fast tier:
   `--latest=false`; pull-request text never reaches stdout or stderr.
 - `probes list --check`: marker without mapping fails; mapping to unknown probe id fails; `pending` probe blocks
   the milestone named in `consumers`; an id used in a spec that is neither an entry nor an alias fails; an alias
-  claimed by two entries fails; a letter-suffixed sub-item id resolves to its base entry.
+  claimed by two entries fails; a letter-suffixed sub-item id resolves to its base entry. A `<Mn>:close` consumer
+  (also `<branch>:close`) lets the milestone start, blocks only its close, and is listed as `cannot close while
+  pending`, or `cannot close while not run` for a `not-run` probe; a label with `:close` whose milestone part is bad
+  (`M9:close`, `M2:Close`, `:close`) fails; `probes run --milestone` accepts a branch that a registry entry names only
+  as `<branch>:close`, and refuses the `:close` form itself (decision 62).
 - `it-setup` models step with a fake spawner and a temp dir: a missing file is fetched and verified; a wrong size or
   SHA-256 exits 1 and leaves no `.partial`; a complete verified directory spawns nothing; `it-clean` leaves the
   directory in place.
@@ -1933,7 +1955,11 @@ Fast tier:
   passes until `--milestone M8`; a suffixed id (`SEC-INJ-02b`) parses, its test `sec_inj_02b_…` satisfies it and
   does not satisfy `SEC-INJ-02`; a `compile_fail` doctest on an item `sec_<area>_<nn>_…` inside a
   `#[cfg(doctest)] pub mod redteam` satisfies its row, and an F-tier test under `xtask/src/` in a `redteam` file
-  counts.
+  counts. The probe part of `--milestone <Mn>` (fast, from step P on, §7.3 item 5): a probe whose consumer is
+  `<Mn>:close` or `<branch>:close` of that milestone fails the close while `pending` or `not-run`; one whose consumer
+  is `<Mn>` fails it while `pending` and not while `not-run`; `confirmed`, `refuted` and `changed` pass; probes of
+  another milestone or of another milestone's branch do not count; `--milestone` with a branch name, a `:close` form or
+  `M9` fails; on the repository the command fails exactly while the registry holds such a probe.
 - `verify --release` feature check: a recorded `cargo tree` fixture in which `daromadar-daemon` has `dev-tools`
   enabled fails; one for `tijori-cli` with `tijori-core/testkit` fails; each name of `TEST_FEATURES` is detected; a
   clean fixture passes; the command list `xtask` emits for the release build contains no cargo invocation naming
@@ -2473,7 +2499,9 @@ Integration tier:
       approved repeat.
     - Choices of the lead, not of the owner, each marked in its spec: Claude gets no `structuredContent` (spec 16
       decision 62); a limit of one model blocks the whole `claude` provider until its reset (spec 05 decision 69); a
-      logged-out init with fewer agents stays a violation and spec 14 INV-06 is unchanged (spec 05 decision 72);
+      logged-out init with fewer agents stays a violation and spec 14 INV-06 is unchanged (spec 05 decision 72;
+      replaced by the owner on 2026-12-03: such an init is stopped and not counted, spec 05 decision 72, spec 14
+      decision 63);
       P-CL-03 is narrowed to the subscription login, and the `apiKeySource` of the other auth modes is recorded by
       their first canary (spec 05 decision 73; fail closed); a refused canary certifies nothing (spec 05 decision 75:
       Fable 5.1 refused the canary prompt in 2 of 2 turns; the model the canary runs on is spec 05 open question 1,
@@ -2558,18 +2586,47 @@ Integration tier:
       was not reached. PC-4, PC-8 and PC-9 got no answer. These four stay `pending`. P-SYS-01 needed no turn: the
       nightly slow job of the same day recorded its Linux half, and it is `changed` (spec 05 decision 81).
     - The four run again after the reset: `--only PC-4 --only PC-8 --only PC-9 --only PR-16-08` reserves 4 turns (35
-      to 39 of 40). They must be settled before M2 closes (§3.4 Entry and live exit row). A `refuted` or `changed`
-      result updates its owning spec first, as always, and what M2 built on the cautious side then follows that spec.
+      to 39 of 40). They must actually be run before M2 closes (§3.4 Entry and live exit row): the owner wants them
+      run, so marking one `not-run` needs a new owner decision. A `refuted` or `changed` result updates its owning
+      spec first, as always, and what M2 built on the cautious side then follows that spec; if it changes an M2 exit
+      test (PC-4 a canary of SEC-LOCK-12, PC-9 the result limit, PR-16-08 a published schema), it goes back to the
+      owner first (G3).
     - Their consumer is `M2:close`. A consumer could only say "cannot start", so `probes list` learned the form
-      `<milestone>:close`, with fast tests (§3.2): the milestone may start, `probes list` prints `blocked: M2 cannot
-      close while pending: …`, and §7.3 item 5 needs that line gone. This keeps the block in the registry, where
-      the tooling sees it, instead of in prose only.
+      `<milestone>:close`, with fast tests (§3.2, Tests): the milestone may start, and `probes list` prints `blocked:
+      M2 cannot close while pending: …`. The close is machine-checked (the lead, 2026-12-04, from the review of this
+      change): `cargo xtask invariants --milestone <Mn>`, which the close checklist runs (§7.3 items 3 and 5), exits 1
+      while a probe that names `<Mn>` or one of its branches is `pending`, or one named with `:close` is `not-run`,
+      and prints each, with fast tests (Tests). Before M2 that probe part is the only working part of `invariants`
+      (§10.3). This keeps the block in the registry, where the tooling enforces it, instead of in prose only.
     - The cautious choices, each written where it belongs: tool results stay at the default `max_result_chars` of
       45 000, below the 49 000 characters that PC-9 checks, and nothing uses the 50 000 cap until PC-9 passes (spec
       16 §6.4, decision 68); nothing relies on Claude honouring the per-server `timeout` until PC-8 passes (spec 05
       §4.8, §5.3, decision 82); the schemas that M2 publishes use neither `propertyNames` nor `format` until PR-16-08
       passes, with spec 16 §5.4.18's fallback for `propertyNames` (spec 16 §5.3, decision 68); SEC-LOCK-12 at M2's
       live close keeps every canary of its spec 14 row (§3.4, PC-4).
+63. Review of the step P results (2026-12-04): the group Z entries that blocked M2's start, and the `:close`
+    consumers of `m3-nuqta-core`. Agent's choices (the lead), each marked where it applies; no vendor turn was used.
+    - The 11 group Z entries with the consumer `M2` that were still `pending` (PZ-00-7, PZ-07-2, PZ-07-3, PZ-09-1,
+      PZ-09-11, PZ-13-2 … PZ-13-5, PZ-14-2, PZ-16-1) asked about crate APIs, PostgreSQL and the Claude Code
+      documentation, so each was answered from a primary source without quota: the crate source of the locked or
+      newest version, the PostgreSQL 16 documentation and a local test on the PostgreSQL 18.7 integration server (a
+      throwaway database and roles, dropped afterwards), rustc 1.94.1, and the Claude Code documentation. Each result
+      line in `xtask/probes.toml` names its source. `confirmed`: PZ-07-2, PZ-07-3 (cedar-policy 4.15.0), PZ-09-11
+      (`File::try_lock` at 1.94), PZ-13-2 … PZ-13-5, PZ-16-1. `changed`, with the owning spec updated first: PZ-00-7
+      (reqwest panics, rather than failing, when no rustls provider is installed; sqlx never reads the process
+      default; spec 00 §13), PZ-09-1 (the layer needs tower-http's `sensitive-headers` feature; spec 09 decision 56) and
+      PZ-14-2 (where managed settings live; spec 14 decision 64). None needed M2 code, so none moved to `M2:close`.
+      §3.4 Entry now says that these entries are settled before code depends on them.
+    - PE-1 and PZ-00-2 must be settled before `m3-nuqta-core` closes (§3.2 Exit, spec 00 §9.2), not before
+      it starts, and that branch had already started. Their consumer is now `m3-nuqta-core:close`, so `probes list`
+      no longer says that the branch cannot start, and `invariants --milestone M3` holds M3's close until they are
+      settled. PZ-02-9, PZ-02-10 and PZ-02-11 keep the start consumer: their spec 02 markers say nothing about the
+      close. The `m3-nuqta-core` branch edits the same entries, so each change here is one line.
+    - Spec 05 §5.5 rule 2's row for lists that only lack entries reads past `user` acknowledgements,
+      `rate_limit_event` and `system` lines to the next `assistant` or `result` line (the recordings of P-CL-19 and
+      of 2026-12-03 have such lines first), and with row 3's fault (`apiKeySource` `none` against another baseline)
+      the end is `AuthRequired` under row 3 (spec 05 decision 72, spec 14 decision 63). SEC-LOCK-13 (e) gains the
+      three cases of that row; this adds tests and weakens none.
 
 ## Changes from the Gemini draft
 

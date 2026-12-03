@@ -925,9 +925,10 @@ without a terminal event → `ProcessFailed`.
   (default 540 s, not configurable), and per-tool limits sit below it (spec 16 §4.5). This crate has no MCP timeout
   key of its own. Approval waits stay ≤ `approval.inline_wait` (brief §1) and correctness never depends on the
   raised timeouts. For Claude, whether the per-server `timeout` is honoured at all is P-CL-08 (PC-8), which the owner
-  let M2 start without and which must be settled before M2 closes (spec 11 decision 62, decision 82). Until it
+  let M2 start without and which must be run and settled before M2 closes (spec 11 decision 62, decision 82). Until it
   passes, nothing relies on it: every Claude call that M2 serves is a `Fast` tool that answers within the 60 s
-  default, an inline approval of at most 20 s and the init-gate hold of at most 10 s included (spec 16 §3.5), and a
+  default, an inline approval below 50 s (`approval.inline_wait`, default 20 s) and the init-gate hold of at most
+  10 s included (`mcp.init_gate_wait`; spec 16 §3.5, §10), and a
   call that took longer would end on the client side, with the ledger keeping the server's outcome (spec 16 §4.5).
 - An in-flight dispatch suspends the idle timer, so a long tool call is bounded by spec 16's `max_call`, not by the
   idle timeout; it still counts against the turn deadline.
@@ -1248,17 +1249,16 @@ are then:
    | evidence | end | process |
    |---|---|---|
    | affirmative: an extra tool, server, plugin, skill or agent, `mcp_server_errors` that name another server, or a checked field with a wrong value (an `apiKeySource` that is neither the baseline value nor `none` included), whatever else is missing; a list that only lacks entries is the next row | §4.6 violation (rule 2 there): `LockdownViolation`, `uncertified` | SIGTERM (`Kill` ladder) |
-   | entries only missing: `agents`, `plugins`, `skills` or `slash_commands` lack entries of the baseline, nothing is extra, every other checked field is right (at most the faults of row 4 besides) | the gate stays closed and the next stdout message decides: the CLI's own `authentication_failed` line (`is_api_error_message`, model `<synthetic>`) → `AuthRequired`, not a violation; any other `assistant` line, a `tool_use` or a success `result` → row 1 (`LockdownViolation`); an error `result` → rule 5's class; nothing within the startup limit → `Timeout` | read on as in row 3 until that message, then the `Kill` ladder |
-   | `apiKeySource` is `none` and the baseline value is not; otherwise at most the faults of the next row. A subscription login itself reports `none` (24 of 24 logged-in inits, P-CL-03), so in that mode this row never matches and a missing login is told by §5.6 | `AuthRequired` | read on until the terminal result, the exit or the startup limit (§4.8), then `Kill`; `assistant` and `result` lines are no violation, whatever the result says |
+   | entries only missing: `agents`, `plugins`, `skills` or `slash_commands` lack entries of the baseline, nothing is extra, every other checked field is right (at most the faults of row 4 besides; with row 3's fault as well, row 3 decides) | the gate stays closed and the next `assistant` or `result` line decides (`user` lines such as the replay acknowledgement, `rate_limit_event`, `system/*` and `command_lifecycle` lines before it are read past, as in row 3; a foreign `tool_use` stays a violation at any time): the CLI's own `authentication_failed` line (`is_api_error_message`, model `<synthetic>`) → `AuthRequired`, not a violation; any other `assistant` line, a `tool_use` or a success `result` → row 1 (`LockdownViolation`); an error `result` → rule 5's class; none within the startup limit → `Timeout` | read on as in row 3 until that line, then the `Kill` ladder |
+   | `apiKeySource` is `none` and the baseline value is not; otherwise at most the faults of row 2 (lists that only lack entries) and row 4. A subscription login itself reports `none` (24 of 24 logged-in inits, P-CL-03), so in that mode this row never matches and a missing login is told by §5.6 | `AuthRequired` | read on until the terminal result, the exit or the startup limit (§4.8), then `Kill`; `assistant` and `result` lines are no violation, whatever the result says |
    | the only faults: `daromadar` is missing from `mcp_servers` or not connected, `mcp_server_errors` name only it, expected tools are absent | `ToolTransportFailed` | `Kill` ladder |
    | no init within the startup limit (§4.8) | `Timeout` | `Kill` ladder |
 
    An absent or unparseable checked field, other than the faults of row 4, counts as a wrong value (row 1); row 4 needs
    readable `tools` and `mcp_servers` lists, and only `mcp_server_errors` and a field that the baseline lacks too may be
-   absent. Only the first row is a
-   violation (row 2 becomes row 1 when its next message is model output); the others leave the provider certified and
-   give `init_gate = NotReached`. A
-   foreign `tool_use` is a violation at any time.
+   absent. Only the first row is a violation (row 2 becomes row 1 when its next `assistant` or `result` line is model
+   output); the others leave the provider certified and give `init_gate = NotReached`. A foreign `tool_use` is a
+   violation at any time.
 3. Exactly one init per process start. While the gate is `Open`, a second `system/init` that differs from the first in
    `session_id` or in a field of the gate table below (`mcp_server_errors` included) is a §4.6 violation (`phase =
    init_gate`); if the only difference is the fourth row of rule 2, it is `ToolTransportFailed` instead, with
@@ -2782,8 +2782,8 @@ P-CX-14 and P-AG-17 are new in this revision.
 | P-CL-05 | Is `modelUsage` after `--resume` cumulative across processes? Yes, token counts and cost (2026-11-30, two resumes; §9.2) |
 | P-CL-06 | SIGINT: is a `result` emitted, and the exit code (§4.7 stop mapping). Yes: `error_during_execution` / `aborted_tools`, exit 0 after stdin was closed (one run, 2026-11-30); SIGTERM: no result, exit 143 (twice) |
 | P-CL-07 | Plan limit hit mid-turn without the retry watchdog: immediate error result or wait. Not run (owner decision 2026-12-02): it cannot be provoked; a limit at the start of a turn ended it at once (6 of 6, §10.2), and both outcomes are covered. Re-checked when it is first seen |
-| P-CL-08 | Per-server `timeout` honoured in a `--mcp-config` file; MCP revision negotiated. Not answered yet: the run of 2026-12-03 met the plan's weekly limit before the call. Must be settled before M2 closes; until then nothing relies on it (§4.8, decision 82) |
-| P-CL-09 | Seed the profile with a CLAUDE.md, a skill, a plugin, a hook and an MCP server: none load. Not answered yet: the run of 2026-12-03 met the plan's weekly limit before the model answered. Must be settled before M2 closes (decision 82) |
+| P-CL-08 | Per-server `timeout` honoured in a `--mcp-config` file; MCP revision negotiated. Not answered yet: the run of 2026-12-03 met the plan's weekly limit before the call. Must be run and settled before M2 closes; until then nothing relies on it (§4.8, decision 82) |
+| P-CL-09 | Seed the profile with a CLAUDE.md, a skill, a plugin, a hook and an MCP server: none load. Not answered yet: the run of 2026-12-03 met the plan's weekly limit before the model answered. Must be run and settled before M2 closes (decision 82) |
 | P-CL-10 | `--resume <id>` from a different cwd; after the original turn dir was deleted. Works (one run, 2026-11-30): same session id, the earlier calls restored |
 | P-CL-11 | Tool-less `--json-schema` turn: `tools == []`, structured output field name. Step P refuted `tools == []` (PC-14: `["StructuredOutput"]`); the field is `structured_output`; the flag is never passed (§5.1) |
 | P-CL-12 | Does the binary self-update in the background; how a version change shows up. Not run (owner decision 2026-12-02): an update cannot be provoked. Seen so far (one change, cause unknown): `~/.local/bin/claude` is a symlink to `versions/<version>` and moved from 2.1.332 to 2.1.333 between two probe runs, the old file stayed; the recipe sets no updater switch. daromadar runs the resolved file (§4.3). Re-checked when a change is first seen during a run |
@@ -2940,10 +2940,12 @@ Fast tier (`cargo nextest run -p daromadar-providers --lib`; no network, no real
   foreign `tool_use` a violation, and with another wrong value `api_key_source_mismatch`;
   `claude_logged_out_after_init` with a subscription baseline (`none`): with the baseline's agents the init passes and
   the turn ends `AuthRequired` with no `AssistantMessage`, no `final_text` and nothing stored; with `web-fetch` missing
-  from `agents` and the CLI's own `authentication_failed` line next it is `AuthRequired`, not counted, while the same
-  init followed by an `assistant` text or a `tool_use` is a `LockdownViolation` (decision 72); `claude_rate_limit_before_answer` ends `QuotaExhausted`
-  with no text stored and no usage snapshot; a `success` result with `is_error: true` and no class after a passed
-  init is `Unknown`, never `Completed`;
+  from `agents` and the CLI's own `authentication_failed` line next it is `AuthRequired`, not counted, also with a
+  `user` acknowledgement, a `rate_limit_event` and a `system` line before that line, and with `apiKeySource: "none"`
+  against an `api_key` baseline as well (row 3), while the same init followed by an `assistant` text or a `tool_use`,
+  or with an extra agent as well, is a `LockdownViolation` (decision 72); `claude_rate_limit_before_answer` ends
+  `QuotaExhausted` with no text stored and no usage snapshot; a `success` result with `is_error: true` and no class
+  after a passed init is `Unknown`, never `Completed`;
   `init_already_buffered_when_startup_timer_fires_passes`; `claude_assistant_before_init` and
   `claude_result_before_init` are violations with no content-bearing event and no `final_text`;
   `claude_error_result_before_init_*` end as `SessionUnavailable`, `AuthRequired` and `ProcessFailed` with a closed
@@ -3457,7 +3459,12 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     `AuthRequired`, not counted; model output makes it a `LockdownViolation`, as an extra entry always is. This replaces
     the agent's safe default of 2026-12-02 (a violation in every case). A missing entry grants no capability, and the gate
     stays closed either way, so INV-06 holds; spec 14 INV-06's list of missing evidence gets this case (spec 14 decision
-    63).
+    63). Two details were settled by the lead on 2026-12-04, from the review of this change (spec 11 decision 63):
+    "the next message" is the next `assistant` or `result` line, because in the P-CL-19 recording a `user` replay
+    acknowledgement came between init and the `authentication_failed` line, and in the captures of 2026-12-03 a
+    `rate_limit_event` as well; those lines, `system/*` and `command_lifecycle` are read past as in row 3. And when
+    `apiKeySource` is also `none` against another baseline, row 3 decides: `AuthRequired`, the end the owner chose
+    for a logged-out start.
 73. P-CL-01 and P-CL-03 (PC-1) are `changed` (2026-11-30, Fable 5.1, one run; 12 more sessions of that day had the
     same init). The gate passes under the recipe. Init comes only after the prompt, so P-CL-01's "before" is answered
     no, as decision 51 already follows. A subscription login reports `apiKeySource: none`. Agent's choice (the lead,
@@ -3528,13 +3535,15 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     differs from the recorded one never signals a process (§4.4 boot reaper, steps 2 and 3), so at worst an orphan ends
     by itself, and its token is revoked at startup (spec 16 §4.3). The probe no longer blocks M2.
 82. Owner decision (2026-12-04, spec 11 decision 62): M2 starts while P-CL-08 (PC-8) and P-CL-09 (PC-4) are still
-    `pending`, and both must be settled before M2 closes. Owner's choice: "Start M2 now, verify later
+    `pending`, and both must be run and settled before M2 closes. Owner's choice: "Start M2 now, verify later
     (Recommended)". In the run of 2026-12-03 both turns met the plan's weekly limit after init, before any tool call.
     Until P-CL-08 passes, nothing relies on Claude honouring the per-server `timeout` (§4.8, §5.3): M2 serves only
-    `Fast` tools, which answer within the 60 s default even with an inline approval and the init-gate hold, so the
-    design is the same whether the `timeout` is honoured or not. Until P-CL-09 passes, nothing is narrowed for it: the
-    init gate still compares skills, plugins and agents with the baseline (§5.5), and SEC-LOCK-12 at M2's live close
-    keeps every canary (spec 11 §3.4).
+    `Fast` tools, which answer within the 60 s default even with an inline approval (below 50 s, default 20 s) and the
+    init-gate hold (at most 10 s; spec 16 §3.5, §10), so the design is the same whether the `timeout` is honoured or
+    not. Both probes must actually be run before M2 closes (`not-run` needs a new owner decision), and a `refuted` or
+    `changed` result that changes an M2 exit test goes back to the owner first (spec 11 decision 62, G3). Until P-CL-09
+    passes, nothing is narrowed for it: the init gate still compares skills, plugins and agents with the baseline
+    (§5.5), and SEC-LOCK-12 at M2's live close keeps every canary (spec 11 §3.4).
 
 ## Changes from the Gemini draft
 

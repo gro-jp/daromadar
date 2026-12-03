@@ -1665,9 +1665,9 @@ method = "Settle against the pinned version (spec 00, marker near line 1341)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "changed"
 consumers = ["M2"]
-result = ""
+result = "2026-12-04, source of reqwest 0.13.5 (newest 0.13) and sqlx-core 0.9.1 (locked): with `rustls-no-provider` (no `__rustls-aws-lc-rs`) `ClientBuilder::build` takes `rustls::crypto::CryptoProvider::get_default()` and otherwise calls `default_rustls_crypto_provider()`, which panics (\"No rustls crypto provider is configured\"), so no provider means a panic at client construction, not an error; sqlx's `tls-rustls-ring-native-roots` (= `sqlx-core/_tls-rustls-ring-native-roots`) builds its `ClientConfig` with `builder_with_provider(rustls::crypto::ring::default_provider())` and never reads the process default, so it works with or without the installed provider; spec 00 §13 and its decisions updated"
 
 [[probe]]
 id = "PZ-00-8"
@@ -2081,9 +2081,9 @@ method = "Settle against the pinned version (spec 07, marker near line 348)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-12-04, cedar-policy 4.15.0 source (newest 4.x on crates.io, MSRV 1.89): `Entities::from_entities(impl IntoIterator<Item = Entity>, Option<&Schema>) -> Result<Entities, EntitiesError>` (schema-checked; adds the schema's action entities), `Entity::new(EntityUid, HashMap<String, RestrictedExpression>, HashSet<EntityUid>) -> Result<Entity, EntityAttrEvaluationError>` (`Entity::new_no_attrs` cannot fail), `Request::new(principal: EntityUid, action: EntityUid, resource: EntityUid, context: Context, schema: Option<&Schema>) -> Result<Request, RequestValidationError>` and `Authorizer::is_authorized(&Request, &PolicySet, &Entities) -> Response`; spec 07 §4.3 and §5.1 use these names"
 
 [[probe]]
 id = "PZ-07-3"
@@ -2094,9 +2094,9 @@ method = "Settle against the pinned version (spec 07, marker near line 387)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-12-04, cedar-policy 4.15.0 source: `Response::diagnostics() -> &Diagnostics`, `Diagnostics::errors() -> impl Iterator<Item = &AuthorizationError>` (\"the errors that occurred during authorization\", unordered) and `Diagnostics::reason() -> impl Iterator<Item = &PolicyId>`; spec 07 §5.1 step 3's accessor is right"
 
 [[probe]]
 id = "PZ-07-4"
@@ -2328,9 +2328,9 @@ method = "Settle against the pinned version (spec 09, marker near line 105)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "changed"
 consumers = ["M2"]
-result = ""
+result = "2026-12-04, tower-http 0.6.11 source (newest 0.6): `tower_http::sensitive_headers::SetSensitiveHeadersLayer::new(impl IntoIterator<Item = HeaderName>)` marks the headers sensitive on requests and responses (`SetSensitiveRequestHeadersLayer`, `SetSensitiveResponseHeadersLayer` do one side); the module exists only with the feature `sensitive-headers` (no dependencies), which the workspace line (`trace`, `set-header`, `limit`) lacks, so `daromadar-console` adds it in its own manifest; spec 09 §2.2 and decision 56 updated"
 
 [[probe]]
 id = "PZ-09-2"
@@ -2458,9 +2458,9 @@ method = "Settle against the pinned version (spec 09, marker near line 1445)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-12-04, rustc 1.94.1 (the MSRV toolchain): a crate that calls `std::fs::File::try_lock(&self) -> Result<(), std::fs::TryLockError>` and matches `TryLockError::WouldBlock` and `TryLockError::Error(io::Error)` type-checks with no feature gate (`rustc +1.94 --edition 2024 --crate-type lib --emit=metadata`), so the API is stable at the MSRV"
 
 [[probe]]
 id = "PZ-10-1"
@@ -2822,9 +2822,9 @@ method = "Settle against the pinned version (spec 13, marker near line 284)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-12-04, local test on PostgreSQL 18.7 (the it server; a throwaway database and two NOLOGIN roles, dropped afterwards): as a role with `DELETE` only on the parent tables, deleting a run cascaded into a child table on which it has no `DELETE`, and deleting an artifact ran `ON DELETE SET NULL (artifact_id)` on a table on which it has no `UPDATE`, while that role's own `DELETE` and `UPDATE` there failed with permission denied: referential actions run with the privileges of the referencing table's owner, so no grant is added"
 
 [[probe]]
 id = "PZ-13-3"
@@ -2835,9 +2835,9 @@ method = "Settle against the pinned version (spec 13, marker near line 286)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-12-04, local test on PostgreSQL 18.7: a role without any privilege on the identity sequence (`has_sequence_privilege` USAGE and UPDATE both false) inserted two rows into a `GENERATED ALWAYS AS IDENTITY` table and got ids 1 and 2, while its insert into a `bigserial` table failed with \"permission denied for sequence\": an identity column needs no sequence grant; spec 13 §4.3 keeps its sequence grant anyway"
 
 [[probe]]
 id = "PZ-13-4"
@@ -2848,9 +2848,9 @@ method = "Settle against the pinned version (spec 13, marker near line 943)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-12-04, PostgreSQL 16 documentation (CREATE TABLE: `SET NULL [ ( column_name [, ... ] ) ]` sets \"a specified subset of the referencing columns\" to null, ON DELETE only) and a local test on PostgreSQL 18.7: `FOREIGN KEY (workspace_id, artifact_id) REFERENCES … (workspace_id, artifact_id) ON DELETE SET NULL (artifact_id)` is accepted, and deleting the referenced row clears only `artifact_id` and keeps `workspace_id`; no PostgreSQL 16 server was run here, M2's integration tier runs the migrations on 16 and 18"
 
 [[probe]]
 id = "PZ-13-5"
@@ -2861,9 +2861,9 @@ method = "Settle against the pinned version (spec 13, marker near line 1806)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-12-04, PostgreSQL 16 keyword appendix (`ROW`: non-reserved, cannot be function or type) and a local test on PostgreSQL 18.7: an unquoted column `row` works in `CREATE TABLE` with `CHECK (jsonb_typeof(row) = 'object')`, an `INSERT` column list, `RETURNING id, row`, the outbox claim of spec 08 §15.2 (`UPDATE … WHERE id IN (… FOR UPDATE SKIP LOCKED) RETURNING id, event_id, target, entity_id, row, attempts`), `SELECT`, `WHERE row ? 'a'` and `UPDATE … SET row = …`; no quoting is needed"
 
 [[probe]]
 id = "PZ-13-6"
@@ -2900,9 +2900,9 @@ method = "Settle against the pinned version (spec 14, marker near line 798)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "changed"
 consumers = ["M2"]
-result = ""
+result = "2026-12-04, Claude Code documentation (code.claude.com/docs/en/managed-settings.md, server-managed-settings.md): files `managed-settings.json`, `managed-settings.d/*.json` and `managed-mcp.json` in `/Library/Application Support/ClaudeCode/` (macOS) and `/etc/claude-code/` (Linux); on macOS also a configuration profile in the managed preferences domain `com.anthropic.claudecode`; server-managed settings are fetched from api.anthropic.com for a Team or Enterprise login, an OAuth token or an API key and cached in the configuration directory (`remote-settings.json`); spec 14 R-16 and decision 64 updated"
 
 [[probe]]
 id = "PZ-15-1"
@@ -2939,9 +2939,9 @@ method = "Settle against the pinned version (spec 16, marker near line 170)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-12-04, rmcp 3.12.0 source and cargo 1.100.1: the features `server` and `transport-streamable-http-server` exist, and chrono comes only through the default feature `chrono` (default = base64, chrono, macros, server); with the workspace line (`default-features = false` and those two features, used by xtask's probe server) `cargo tree --workspace -i chrono -e normal --target all` and the same with `-e all` print nothing"
 
 # ==== marker mappings ================================================================================
 # One per **Probe:** marker of specs/*.md, in spec and line order. `contains` is a substring of the
