@@ -762,7 +762,7 @@ CREATE TABLE daromadar.turns (
     cache_read_input_tokens  bigint  CHECK (cache_read_input_tokens >= 0),  -- subset of input_tokens
     cache_write_input_tokens bigint  CHECK (cache_write_input_tokens >= 0), -- subset of input_tokens
     output_tokens            bigint  CHECK (output_tokens >= 0),
-    reasoning_output_tokens  bigint  CHECK (reasoning_output_tokens >= 0),  -- NULL for claude [research: claude Q2b]
+    reasoning_output_tokens  bigint  CHECK (reasoning_output_tokens >= 0),  -- claude: Σ thinkingTokens (spec 05 §9.2); NULL when not reported
     usage_source             text    NOT NULL DEFAULT 'unavailable' CHECK (usage_source IN ('reported','derived','unavailable')),
     usage_field_sources      jsonb   NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(usage_field_sources) = 'object'),  -- field -> source (spec 05 UsageField)
     usage_raw                jsonb,                                  -- vendor usage object(s), verbatim (spec 05 §9.1)
@@ -3240,11 +3240,10 @@ Vendor session (spec 12 §13, owner decision B16). `runs.vendor_session` is the 
 `VendorSessionRef` (including its usage snapshot) and has exactly one writer: `end_turn`, from
 `AttemptEnd.run_vendor_session`, under the run lock. There is no `RunStore::set_vendor_session` (and none in
 `MemControlStore`). `turns.vendor_session_id` is the attempt's own `AttemptEnd.vendor_session.vendor_session_id`.
-**Probe:** P-CL-05 (spec 05 §15): run two `claude -p` turns, the second with `--resume <id>`, and compare
-`result.modelUsage[*]` token counts and `total_cost_usd` between the turns to decide whether each is cumulative
-across processes; the result is recorded as the fixture `claude_resume_cumulative_usage.jsonl`. Until it passes,
-Claude token fields stay `PerProcess`, meaning the stored usage snapshot is never differenced against the next turn
-(fail closed: usage can only be over-counted).
+P-CL-05 (spec 05 §17) compared `result.modelUsage[*]` token counts and `total_cost_usd` between a `claude -p` turn and
+its `--resume`: confirmed on 2.1.332 (2026-11-30), both are cumulative across processes, so the stored usage snapshot
+is differenced against the next turn for the token fields too (spec 05 §9.2 rule 2; fixture
+`claude_resume_cumulative_usage.jsonl`).
 
 MCP token verification (resolution A2): the per-attempt token (spec 16 format `dmcp_` + base64url of 32 bytes from
 `Entropy`, TTL per spec 16) is minted by the runtime and passed to `begin_turn`; only its SHA-256 is stored. The MCP
@@ -3735,7 +3734,8 @@ Integration tier (`tests/pg_*.rs` in `daromadar-store-pg`, gated by `DAROMADAR_I
   and required for every started `finished` attempt, so recovery (spec 12 §10.1 step 4a) returns it for an attempt
   that already finished instead of running the turn a second time.
 - `runs.vendor_session` has one writer, `end_turn` (`AttemptEnd.run_vendor_session`, spec 05 `VendorSessionRef`);
-  `RunStore::set_vendor_session` is removed. Claude token fields stay `PerProcess` until probe P-CL-05 passes.
+  `RunStore::set_vendor_session` is removed. Claude token fields stay `PerProcess` until probe P-CL-05 passes (it
+  passed on 2026-11-30: they are `CumulativeSession`, spec 05 §9.2).
 - Redaction is repeatable: `messages`, `tool_calls` and `notifications` carry `redaction_no`, and content changes
   only together with `redaction_no + 1`; `audit_payloads` may be purged again with a larger `purge_seq` (spec 08
   §5.4). `redact_matches` takes value-free `RedactRow`s (byte ranges plus a SHA-256 CAS of the scanned string) and

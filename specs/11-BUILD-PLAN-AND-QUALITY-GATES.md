@@ -339,10 +339,10 @@ Probe questions added by the round-2 review (each belongs to the entry named; th
   `codex app-server -c cli_auth_credentials_store="file"` both find the device-auth login stored in
   `<data>/providers/codex/home/auth.json`, and no macOS Keychain item is created during login, status or the
   app-server probe (P-CX-13).
-- **Probe:** P-CL-05 (entry PC-7). Two `claude -p` turns, the second with `--resume <id>`; compare
+- P-CL-05 (entry PC-7). Two `claude -p` turns, the second with `--resume <id>`; compare
   `result.modelUsage[*]` token counts and `total_cost_usd` between the turns to decide whether each is cumulative
-  across processes; fixture `claude_resume_cumulative_usage.jsonl`. Until it passes, Claude token fields stay
-  `PerProcess` and are never differenced (fail closed: over-count only).
+  across processes; fixture `claude_resume_cumulative_usage.jsonl`. Confirmed on 2026-11-30 (decision 60): Claude
+  token fields are `CumulativeSession` and are differenced on resume (spec 05 §9.2).
 - **Probe:** P-AG-07 (entry PA-5), one agy 1.5.18 `-p` turn under the recipe with the `type: command` hook and
   matcher `.*`, recording: (a) the hook fires for a built-in (`run_command`, `view_file`) and for
   `mcp_daromadar_<tool>`; (b) the exact stdin JSON, including `toolCall.name`, `toolCall.args` and the server-name
@@ -2127,7 +2127,8 @@ Integration tier:
     certified. The owner logs codex in with `codex login --device-auth -c cli_auth_credentials_store="file"` in
     `<data>/providers/codex/home`, and every codex auth command carries the same `-c` pin.
 37. PC-7 (P-CL-05) decides whether Claude's `result` usage is cumulative across `--resume`; until it is confirmed,
-    spec 05 §9.2's Claude token fields stay `PerProcess` and are never differenced.
+    spec 05 §9.2's Claude token fields stay `PerProcess` and are never differenced. Confirmed on 2026-11-30
+    (decision 60): they are `CumulativeSession`.
 38. M1's cancel exit covers the race between `cancel_run` and a parking transition in both commit orders (spec 01).
     M2's runtime exit includes `call_factory_reinvocable` for spec 12 §9's `call!`, and M2's fast tier includes
     spec 13's `check_regex_bounds_within_re_dupmax` over every migration of the workspace. `m7-ops` exits on spec 10

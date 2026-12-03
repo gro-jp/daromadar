@@ -1771,7 +1771,8 @@ fixes the semantics) with GenAI semantic-convention field names (brief §10): `i
 - `uncached_input = input_tokens − cache_read_input_tokens − cache_write_input_tokens` (saturating at 0);
   `charged_tokens = uncached_input + cache_write_input_tokens + output_tokens`, which equals
   `input_tokens − cache_read_input_tokens + output_tokens`. Reasoning is inside `output_tokens` and is not added again;
-  Claude reports no reasoning field (brief §7), which changes nothing here. Cache reads are not charged against
+  Claude's `thinkingTokens` are already inside its `outputTokens` (spec 05 §9.2, probe P-CL-14), which changes nothing
+  here. Cache reads are not charged against
   `max_run_tokens`; they are limited per turn by §12.5.
 - Field sources: if `input_tokens` or `output_tokens` is `Unavailable`, the turn's usage is unknown (next bullet). A
   `cache_read_input_tokens` or `cache_write_input_tokens` that is `Unavailable` while `input_tokens` is known counts as
