@@ -154,7 +154,8 @@ The fast tier (`cargo nextest run -p silsila-core --lib`) covers spec 03 fast it
   holds it, a random suffix, compared with a twin engine that never redacted (SIL-9), and a byte search of every read,
   batch and snapshot for the canary. The suffix draws fresh literals and sources: a later write that named a
   redacted literal again would merge with the twin's original but not with the redacted copy (`same_object`,
-  D-03-17), so the two engines would rightly differ;
+  D-03-17), so the two engines would rightly differ. SIL-9 promises equal ids only until a write names redacted
+  content (D-03-27); `tests/redaction.rs` covers the writes that do;
 - worked examples, per-op rules and batch semantics (`tests/examples.rs`), the commit protocol under faults,
   concurrent writers and namespace isolation (`tests/protocol.rs`), queries and loader validation
   (`tests/queries.rs`), redaction rules and semantics (`tests/redaction.rs`), PPR bounds against the reference on

@@ -1075,6 +1075,8 @@ fn answers_match(old: &Answers, new: &Answers) -> bool {
 /// with fresh literals and sources, so that nothing reintroduces the canary and no later op can tell a redacted
 /// version from its original: a later op that named a prefix literal would merge with the twin's original but not
 /// with the redacted copy (`same_object`, spec 03 §4.3), and the twin comparison of SIL-9 would no longer hold.
+/// SIL-9 scopes that comparison to writes that name no redacted content (D-03-27); `tests/redaction.rs` covers
+/// the writes that do (fast items 16 and 17).
 async fn redaction_case(d: Domain, prefix: Seq, later: Seq) -> Result<(), TestCaseError> {
     let npred = 4;
     let red = Engine::new(d, npred, true).await;

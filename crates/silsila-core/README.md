@@ -74,7 +74,9 @@ The invariants of [spec 03 §2](../../specs/03-SILSILA-BITEMPORAL-GRAPH.md#2-con
   close revision. PPR at `AsOfRev(r)` or `AsOfTime` is reproducible too, down to its `work` count.
 - **Referential closure (SIL-7)** and **determinism (SIL-8):** the same store contents give bit-identical answers and
   PPR scores, whether the arena was built by live writes or loaded from a store.
-- **Redaction (SIL-9)** changes content only, never which versions or nodes are visible.
+- **Redaction (SIL-9)** changes content only, never which versions or nodes are visible. A later write that names
+  the redacted content again (the old literal, source or node key) is planned against the marker, so it can create
+  versions or nodes that an engine without the redaction would not (spec 03 D-03-27).
 
 What silsila does not do: delete rows or namespaces, merge entities, search content, or remove bytes a storage back
 end keeps physically (old PostgreSQL row versions, WAL, backups; see spec 03 §9.3 and §10.3).

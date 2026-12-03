@@ -79,10 +79,16 @@ Invariants (each is a test oracle in §Tests; numbering is stable for cross-spec
 - **SIL-8 Determinism.** Given the same store contents, every query and PPR call returns bit-identical results, whether
   the arena was built by live writes or by loading from any `GraphStore`.
 - **SIL-9 Redaction.** A redaction revision changes only content fields (the literal object value, `source_id`,
-  selected provenance attribute values, a node key) and the redaction mark. For every revision r and every view, the
-  set of visible version ids and node ids is the same with or without the redaction. After revision k redacts content,
-  no read API, no `revisions_since` batch and no `load_namespace` snapshot returns that content, for any revision.
-  Versions copied later from a redacted version (`Trimmed`, `Ended` remainders) carry the marker and the mark.
+  selected provenance attribute values, a node key) and the redaction mark. For every view, the set of visible version
+  ids and node ids is the same with or without the redaction at every revision before the first later write that
+  names redacted content, and at every revision if no such write follows. A write names redacted content when an op
+  on a `(subject, predicate)` that holds a redacted version uses a replaced value or the marker as its object,
+  selector value or `source_id`, or when an op uses a replaced node key or a `<marker>:<node id>` key. Such a write
+  plans against the replacement, not the old value: a redacted object equals nothing (D-03-17) and the old key no
+  longer resolves (§4.8), so it may create versions or nodes that an engine without the redaction would not
+  (D-03-27). After revision k redacts content, no read API, no `revisions_since` batch and no `load_namespace`
+  snapshot returns that content, for any revision. Versions copied later from a redacted version (`Trimmed`, `Ended`
+  remainders) carry the marker and the mark.
 
 ## 3. Data model (`silsila-core::model`)
 
@@ -1565,7 +1571,10 @@ coverage for `silsila-core` and `silsila-redb` (spec 11 §6.1 `Fast95`, `silsila
 18. **Redaction property test** (`proptest`, 128 cases fast / 2,000 slow): a random sequence as in item 6 with text
     literals drawn from a small set that contains one canary string. At a random point, redact every version whose
     text or provenance holds the canary (found by `scan_versions`) and every node whose key holds it (found by
-    `scan_nodes`), with `Expand::SameObject`. The sequence then continues. Assertions: (a) SIL-9: for every
+    `scan_nodes`), with `Expand::SameObject`. The sequence then continues without naming redacted content (SIL-9):
+    its text literals and the sources of its text facts come from a second small set, disjoint from the first and
+    from the marker; nodes are named by id; its duplicates repeat only ops made after the redaction (D-03-27); facts
+    of the other predicates keep their pools, since none of them holds the canary. Assertions: (a) SIL-9: for every
     revision r and grid cell, the visible version ids equal those of a twin engine that ran the same sequence without
     the redaction (the twin's revisions after the redaction point shift by one, and the test maps revisions
     accordingly); (b) no read API at any revision, no `revisions_since` batch and no `load_namespace` snapshot holds the
@@ -1703,6 +1712,16 @@ tests need no variable):
   Counting only the versions visible in the view was rejected: an as-of push could then scan any number of closed
   versions without charging them to `work_cap`. `Current` keeps its current indexes, so a run at `AsOfRev(head)` may
   differ from the same run at `Current`; both are deterministic (SIL-8).
+- D-03-27 SIL-9's twin equality (same visible version and node ids with or without a redaction) is scoped to the
+  revisions before the first later write that names redacted content, and fast item 18 continues its sequence without
+  naming any; agent's choice (the lead, 2026-12-03), from the M3a review. As first written, SIL-9 promised equal ids
+  at every revision, which D-03-17 and §4.8 rule out: after a redaction a re-asserted literal no longer merges with
+  or matches the redacted version, a re-used source no longer makes a contained re-assertion a no-op (§4.3,
+  D-03-8), and an `Ensure` with the old key creates a new node. Keeping equal ids would mean keeping the old value
+  to compare against, which is what redaction exists to remove (INV-02). No engine code or test assertion changes:
+  item 18 already used a disjoint suffix, items 16 and 17 test the re-assertion and old-key cases themselves, and
+  every content guarantee of SIL-9 (no read, batch or snapshot returns redacted content, at any revision, including
+  later remainders) holds without a scope.
 
 ## Changes from the Gemini draft
 
