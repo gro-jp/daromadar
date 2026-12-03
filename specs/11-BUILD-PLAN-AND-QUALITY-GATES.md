@@ -650,7 +650,8 @@ Exit:
   the names that the owning specs give them: `AttemptGate` states (closed is final, `open()` after `close()` does
   nothing; spec 00 §15.2); a call that arrives before init is held, served after the gate opens, and answered
   `unavailable` without a ledger row on timeout or close, model output before init is a violation and an
-  error result, a missing init, a lost `daromadar` server and a logged-out init are not (spec 05 §4.6, §5.5, spec 16); a
+  error result, a missing init, a lost `daromadar` server and a logged-out init with the baseline's inventory are not
+  (one whose `agents` lack a name of the baseline is; spec 05 §4.6, §5.5, decision 72, spec 16); a
   gate closed before or during startup sends no prompt and is no violation (spec 05 §4.4, §4.6a); the gate is closed
   before every stop signal, with no database write in front of it (spec 05 §4.6a, §4.7); the dispatcher's gate checks
   before the ledger insert, at each admitting CAS and before the handler starts (spec 12 §6.2); the Claude duplicate
@@ -675,7 +676,9 @@ Exit:
 - red-team: every spec 14 row placed at M2 in §10.2 green (SEC-EFF-07, SEC-LOCK-13, SEC-INJ-11 and the widened
   SEC-EFF-03 included), and `cargo xtask invariants --milestone M2` green.
 - release: `cargo xtask verify --release` green.
-- live (milestone close, quota ~12 turns): A1, B1 and D with the real `claude`; SEC-LOCK-12 for `claude`.
+- live (milestone close, quota ~12 turns): A1, B1 and D with the real `claude`; SEC-LOCK-12 for `claude`. They need a
+  certified `claude` provider; the model its canary runs on is spec 05 open question 1 (Fable 5.1 refused the canary
+  prompt, spec 05 decision 75).
 
 Parallelism: worktree `m2-slice`; M3a and M3b continue in their worktrees.
 
@@ -1639,7 +1642,7 @@ captured_on = "2026-12-01"
 recipe_sha256 = "<sha256 of the recipe source>"
 synthetic = false                    # true = written from documentation, not captured
 source = ""                          # for synthetic fixtures: the research citation, e.g. "research: claude Q2c"
-scrub_version = 1
+scrub_version = 2
 ```
 
 Scrub rules (`cargo xtask fixtures scrub`, deterministic, idempotent):
@@ -1653,6 +1656,7 @@ Scrub rules (`cargo xtask fixtures scrub`, deterministic, idempotent):
 | absolute paths under the user's home or temp dirs | `/HOME/…`, `/TMP/…` |
 | e-mail addresses, account/org/plan identifiers, hostnames of the dev machine | `user@example.invalid`, `ACCOUNT-<n>`, `HOST-<n>` |
 | absolute timestamps (RFC 3339; epoch values of timestamp keys, including `t_ms`, `spawned_at_ms`, `mtime_ms`) | rebased to 2026-01-01T00:00:00Z keeping deltas |
+| the local reset time and the time-zone name of a vendor limit notice (`… limit · resets Dec 7 at 11am (Area/City)`, also `reset at …` and a notice without a zone; with the UTC stamps of the capture they give the owner's UTC offset, decision 60). The notice's settings link (`https://claude.ai/settings/usage?from=cc_cli_limit_message`) holds no account data and is kept | `LOCAL-TIME`, `TIME-ZONE` |
 | model names, token counts, utilization, status strings, field names | kept (they are what the tests check) |
 
 `cargo xtask fixtures check` (in `verify --full`) fails when any fixture contains: `/Users/`, `/home/<name>`, an
@@ -1660,7 +1664,8 @@ e-mail address outside `example.invalid`, `sk-`, `eyJ` (JWT prefix), a Google or
 `AIza`, `1//0`, `gh[pousr]_`, `github_pat_`), `Bearer ` followed by ≥ 16 token characters
 other than exactly the MCP placeholder `dmcp_` + 43 `A` or the scrubber's own placeholder `REDACTED-TOKEN-<n>` (what
 the bearer rule above writes), a secret key's JSON value that is not a placeholder, a UUID
-that is not a placeholder, the local `$USER` value (local runs only), or a `meta.toml` missing any key above. It
+that is not a placeholder, a limit notice whose reset time or zone is not the placeholder, the local `$USER` value
+(local runs only), or a `meta.toml` missing any key above or with a `scrub_version` other than the current one (2). It
 also fails on any hidden file under `testdata/{probes,golden}/` (vendor profile captures such as `.claude.json` are
 dotfiles; only `.gitkeep` and the git-ignored `.DS_Store` are skipped) and on a file that is neither UTF-8 nor a
 PNG/JPEG image; `fixtures scrub` refuses such a file instead of copying it unscrubbed.
@@ -1725,10 +1730,11 @@ F tier and the workspace CONNECT in `m5-egress`, the I tier with the fixture sit
 credential tables and the complete `/api/v1` auth) at M7.
 Rows added after step P (2026-11-30, decision 55), all at M2 in `m2-slice`: LOCK-13 (a call before `system/init` is
 held and never executed before the gate passed; affirmative evidence in init and model output before init are
-violations; no init in time, a lost `daromadar`, a logged-out init, an error result before init and what our own closed
-gate causes are not), EFF-07 (the gate is closed before the stop signal: a repeat with the same id and a call with a
-fresh id are refused, an `executing` Effect keeps its receipt or is repaired after a crash, a stalled database changes
-nothing) and INJ-11 (a success after a vendor refusal marker, also with a pending approval, and injected user lines).
+violations; no init in time, a lost `daromadar`, a logged-out init with the baseline's inventory, an error result before
+init and what our own closed gate causes are not; spec 05 decision 72), EFF-07 (the gate is closed before the stop
+signal: a repeat with the same id and a call with a fresh id are refused, an `executing` Effect keeps its receipt or is
+repaired after a crash, a stalled database changes nothing) and INJ-11 (a success after a vendor refusal marker, also
+with a pending approval, and injected user lines).
 EFF-03 is widened by the Claude duplicate matrix and keeps its place.
 TNT-07 exercises both `m7-console`'s re-auth and `m5-sandbox`'s volume records, so its test is written in the M7
 follow-up branch for M5 pages (§3.9), and `invariants --milestone M7` passes only once M5 has merged.
@@ -2357,14 +2363,14 @@ Integration tier:
     - F2: every `tools/call` carried `params._meta["claudecode/toolUseId"]`, equal to the id of the `tool_use` block in
       the stream.
     - F3: one run. SIGTERM during a running `tools/call` (read-only, `idempotentHint: true`, 60 s): at most 47 ms after
-      the signal a new `server/discover`, and at most 78 ms after it the same `tools/call` with the same `toolUseId` and
-      a new JSON-RPC id (0, where the first call had 1: the ids started again on the new connection); exit 143 about
-      0.6 s after the signal, no result. The times are measured from just before the runner sent the signal, so they are
-      upper bounds (corrected by decision 60: this list first said 18 ms and 47 to 49 ms). It is the only repeat in 18
-      captures. Not measured then: a destructive, non-idempotent tool, and a lost connection. Measured on 2026-12-01
-      (PR-16-11, Sonnet 5.5, one run each): such a call was not repeated after SIGTERM, and not after the server
-      dropped its connection; in both the client wrote an error `tool_result` of its own. That is no proof that it
-      never happens.
+      the signal a new `server/discover`, and at most 78 ms after the signal the same `tools/call` with the same
+      `toolUseId` and a new JSON-RPC id (0, where the first call had 1: the ids started again on the new connection);
+      exit 143 about 0.6 s after the signal, no result. The times are measured from just before the runner sent the
+      signal, so they are upper bounds (corrected by decision 60: this list first said 18 ms and 47 to 49 ms). It is
+      the only repeat in 18 captures. Not measured then: a destructive, non-idempotent tool, and a lost connection.
+      Measured on 2026-12-01 (PR-16-11, Sonnet 5.5, one run each): such a call was not repeated after SIGTERM, and not
+      after the server dropped its connection; in both the client wrote an error `tool_result` of its own. That is no
+      proof that it never happens.
     - F4: one run. SIGINT during the same call: no repeat, a `result` with `error_during_execution` and
       `terminal_reason: aborted_tools`, exit 0.
     - F5: neither signal produced `notifications/cancelled` (the runs of F3 and F4; on 2026-12-01 also not a SIGTERM
@@ -2430,9 +2436,9 @@ Integration tier:
     option is refused.
 60. Results of step P groups C and M (written 2026-12-03). Recordings: 2026-11-30 (Fable 5.1, the default model),
     2026-12-01 13-14Z (Fable 5.1; six turns met the weekly limit) and 2026-12-01 15Z (Sonnet 5.5, decision 58). Dates
-    are UTC, as in the capture stamps; the last run was 2026-12-02 in the owner's time. A judge read each recording and
-    an independent skeptic reviewed each judgement; where they differed, the skeptic's reading was followed after the
-    disputed value was checked in the recording again. This PR ran no turn: the ledger stays at 30 of 40.
+    are UTC, as in the capture stamps. A judge read each recording and an independent skeptic reviewed each judgement;
+    where they differed, the skeptic's reading was followed after the disputed value was checked in the recording
+    again. This PR ran no turn: the ledger stays at 30 of 40.
     - Statuses in `xtask/probes.toml`. `confirmed`: PC-7, PC-10, PC-11, PC-12, P-CL-10, P-CL-13, PM-1, PM-2, PR-16-01,
       PR-16-01b, PR-16-12, and PR-16-04 as narrowed. `changed`: PC-1, PC-3 as narrowed, PC-5, PC-6, P-CL-19, PR-16-06,
       PR-16-07, PR-16-11. `refuted`: PC-14. `not-run`: P-CL-07, P-CL-12. Still `pending`: PC-2, PC-8 and PR-16-08 (a
@@ -2450,24 +2456,37 @@ Integration tier:
       approved repeat.
     - Choices of the lead, not of the owner, each marked in its spec: Claude gets no `structuredContent` (spec 16
       decision 62); a limit of one model blocks the whole `claude` provider until its reset (spec 05 decision 69); a
-      logged-out init with fewer agents stays a violation and spec 14 INV-06 is unchanged (spec 05 decision 72); a
-      refused canary certifies nothing (spec 05 decision 75: Fable 5.1 refused the canary prompt in 2 of 2 turns, an
-      open point for the owner); the wording of the binary pin (spec 05 §4.3). Fixes the agent named: in-flight entries
-      per request, because JSON-RPC ids restart per client connection (spec 16 decision 63); `result.safety_stops` as
-      a late refusal signal and `TZ=UTC`, `LC_ALL=C` for `ps` and `sysctl` (spec 05 decision 78); the turn row of spec
-      08 keeps the worst rate-limit observation of the turn's last event.
+      logged-out init with fewer agents stays a violation and spec 14 INV-06 is unchanged (spec 05 decision 72);
+      P-CL-03 is narrowed to the subscription login, and the `apiKeySource` of the other auth modes is recorded by
+      their first canary (spec 05 decision 73; fail closed); a refused canary certifies nothing (spec 05 decision 75:
+      Fable 5.1 refused the canary prompt in 2 of 2 turns; the model the canary runs on is spec 05 open question 1,
+      which the owner is asked when M2's enrollment is near); the wording of the binary pin (spec 05 §4.3); scrub rule
+      11 below. Fixes the agent named: in-flight entries per request, because JSON-RPC ids restart per client
+      connection (spec 16 decision 63); `result.safety_stops` as a late refusal signal and `TZ=UTC`, `LC_ALL=C` for
+      `ps` and `sysctl` (spec 05 decision 78); the turn row of spec 08 keeps the worst rate-limit observation of the
+      turn's last event.
     - Decision 55 is corrected in place, with a note at each finding: F1 counted 13 of 13 sessions with a prompt (not
       14 of 14) and 54 to 124 ms (not 50 to 120 ms); F3's times are upper bounds of 47 and 78 ms (not 18 and 47 to
       49 ms), and the JSON-RPC id restarted; F5 and F3 gained the destructive runs of PR-16-11; F7 came in 4 of the 10
       Fable sessions that ended with a success result, with the marker last. Specs 05, 12, 14 and 16 follow.
-    - Fixtures (scrub_version 1, `fixtures check` clean, searched by hand for personal data): PC-1, PC-5 (the event
-      streams of PC-6 and PC-12), PC-6, PC-7, PC-10, PC-11 (logged out only), PC-12, PC-14, P-CL-10 and P-CL-19 under
+    - Fixtures (scrub_version 2, `fixtures check` clean, searched by hand for personal data): PC-1, PC-3 (its only
+      answering run, 2026-12-01), PC-5 (the event streams of PC-6 and PC-12, and
+      `claude_rate_limit_before_answer.jsonl`: PC-12's turn of 2026-12-01 with Fable 5.1 at its weekly limit), PC-6,
+      PC-7, PC-10, PC-11 (logged out only), PC-12, PC-14, P-CL-10 and P-CL-19 under
       `crates/daromadar-providers/testdata/probes/claude/`; Claude's request logs per scenario and the rmcp self-test
       under `crates/daromadar-mcp/testdata/probes/`. Left out: PC-11's logged-in capture (its plan tier and account
-      fields remain after scrubbing) and every capture with a limit notice (it names the owner's time zone, which no
-      scrub rule removes), among them PC-3's only answering run and the `rejected` events of PC-5. No fixture was
-      edited by hand. P-CL-13 has no capture of its own (its evidence is the `exit.toml` of the others); P-CL-07 and
-      P-CL-12 were not run.
+      fields remain after scrubbing). No fixture was edited by hand. P-CL-13 has no capture of its own (its evidence is
+      the `exit.toml` of the others); P-CL-07 and P-CL-12 were not run.
+    - Scrub rule 11 (§9; the lead, 2026-12-03). The CLI's limit notice (`You've hit your … limit · resets <local
+      time> (<zone>)`, in its own `assistant` line and in the `result`) names the owner's time zone, and its local
+      reset time, with the UTC stamps of the same capture, gives the UTC offset. The rule replaces both with
+      `LOCAL-TIME` and `TIME-ZONE`, also in the forms `reset at …` and without a zone, and `fixtures check` reports a
+      notice that still holds either. The notice's settings link has the query `from=cc_cli_limit_message`, which holds
+      no account data, so it is kept. `scrub_version` is 2. Every committed fixture was scrubbed again; only the
+      `scrub_version` of its `meta.toml` changed. `fixtures scrub` without arguments now scrubs each fixture as one
+      whole, as `--out` wrote it. It scrubbed each subdirectory once more on its own, which moved the times of a later
+      variant (PC-7's `main/`, PC-10's `sigterm/`, P-CL-19's `logged-out/`) to the rebase epoch and broke their deltas;
+      xtask's fast tier runs that command on the repository.
 
 59. Probe tool round 3 (2026-12-03), so that the owner's five approved Claude turns can answer their questions. The
     owner was asked on 2026-12-02: "May I run 5 more short Claude 2.1.332 turns with Sonnet 5.5 (step P from 30 to 35
@@ -2548,4 +2567,5 @@ Integration tier:
 
 ## Open questions
 
-None. The former question on CLI approval passwords is settled by owner decision D8 (decision 33).
+None of this spec. Spec 05 open question 1 (the model of the `claude` canary, decision 60) must be answered before
+M2's live close (§3.4). The former question on CLI approval passwords is settled by owner decision D8 (decision 33).

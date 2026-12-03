@@ -1716,7 +1716,7 @@ CREATE TABLE IF NOT EXISTS daromadar_analytics.llm_turns
     tool_calls                UInt32,
     est_cost_usd_micros       Nullable(UInt64),
     est_cost_source           LowCardinality(String),     -- vendor_list_price | price_table | none
-    rate_limit_status         LowCardinality(String),     -- '' | allowed | allowed_warning | rejected; the 3 rate_limit_* columns hold one observation of the turn's last event: the window with the worst status, ties by the highest utilization (one Claude event reports several windows, spec 05 §10.2)
+    rate_limit_status         LowCardinality(String),     -- '' | allowed | allowed_warning | rejected; the 4 rate_limit_* columns hold one observation of the turn's last event: the window with the worst status, ties by the highest utilization (one Claude event reports several windows, spec 05 §10.2)
     rate_limit_window         LowCardinality(String),     -- '' | spec 05 QuotaWindow: five_hour | seven_day | seven_day_model:<m> | overage | api | unknown
     rate_limit_utilization    Nullable(Float64),          -- 0..1
     rate_limit_resets_at      Nullable(DateTime64(3, 'UTC')),
