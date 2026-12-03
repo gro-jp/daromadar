@@ -688,7 +688,7 @@ pattern).
 |---|---|---|
 | `m3-tijori-core` | `tijori-core` (key slots, envelope crypto, AAD encoding, authenticated heads, origin pins, typed sinks, TOTP, stream scrubber, `MemVaultStore`, `assert_vault_store_contract!`) | contract on mem; RFC 6238 test vectors; AEAD tamper (each AAD field changed → decrypt error); head MAC rollback and `min_version` rejection; pin matching table (exact origin, port, path prefix, opt-in wildcard, built-in shared-hosting suffix refusal); scrubber over raw, base64 (standard and URL-safe, three alignments), percent and JSON-escaped forms split at every byte boundary (bounded proptest); test-config KDF parameters. Slow: real Argon2id parameters; scrubber proptest ≥ 2,048 cases |
 | `m3-silsila-core` | `silsila-core` (fact versions on two axes, arena, temporal queries, predicate registry, forward-push PPR, `MemGraphStore`, `assert_graph_store_contract!`) | contract on mem; bi-temporal grid vs a naive oracle on a small grid (retroactive, future-dated, bounded, duplicate assertions [consult: codex Q6]); the only in-place writes are closing `tx_to` once and one ticketed redaction per version or node (spec 03 SIL-1, SIL-9); redaction property test (spec 03 fast item 18) green. Slow: full grid; PPR top-k agreement with a power-iteration reference; benchmark target recorded, not gated |
-| `m3-nuqta-core` | `nuqta-core` (types, filter AST + evaluator, distance kernels, scalar quantizers, `ExactStore`, `PointLog` + `MemPointLog`, both contract macros), `nuqta-hnsw` (f32 storage, seeded construction, tombstones, compaction, snapshots, filter planner with exact fallback), `nuqta-embed` (`HashEmbedder`, candle BERT, model2vec, SHA-256 pinning via injected `Fetcher`) | both contracts on mem; `HnswStore<MemPointLog>` passes `assert_vector_store_contract!`; same seed + same insert order → identical graph; recall smoke 300 × 32 vs `ExactStore` [consult: agy Q4]; planner falls back to exact below the threshold; tombstoned points never returned; quantizer encode/decode error bounds; model digest mismatch rejected via fake `Fetcher`; fast tier never reads a real model file |
+| `m3-nuqta-core` | `nuqta-core` (types, filter AST + evaluator, distance kernels, scalar quantizers, `ExactStore`, `PointLog` + `MemPointLog`, both contract macros), `nuqta-hnsw` (f32, f16 and int8 storage with rescoring (decision 61), seeded construction, tombstones, compaction, snapshots, filter planner with exact fallback), `nuqta-embed` (`HashEmbedder`, candle BERT, model2vec, SHA-256 pinning via injected `Fetcher`) | both contracts on mem; `HnswStore<MemPointLog>` passes `assert_vector_store_contract!`; same seed + same insert order → identical graph; recall smoke 300 × 32 vs `ExactStore` [consult: agy Q4]; planner falls back to exact below the threshold; tombstoned points never returned; quantizer encode/decode error bounds; model digest mismatch rejected via fake `Fetcher`; fast tier never reads a real model file |
 | `m3-tijori-adapters` (M3b) | `tijori-pg` (schema `tijori`), `tijori-redb`, `tijori-cli` | fast: `assert_vault_store_contract!` on `tijori-redb` over redb's `InMemoryBackend` [research: deps Q3-redb]. integration: contract on pg and on redb in a temp file; SEC-VLT-03 (restore an older database snapshot, keep `<data>/checkpoints/` → rollback detected at unseal); `tijori-cli` `init`, `status`, `put`, `list`, `rotate`, `verify`, `unseal-check` over redb (spec 04 §18 commands and exit codes) |
 | `m3-silsila-adapters` (M3b) | `silsila-pg` (schema `silsila`), `silsila-redb` | fast: `assert_graph_store_contract!` on `silsila-redb` over `InMemoryBackend`. integration: contract on pg and on redb in a temp file; reload from store equals in-memory arena on the oracle grid; pg redaction guards and `pg_redaction_physical` / `redb_redaction_physical` probes recorded (spec 03 integration 3, 3a) |
 | `m3-nuqta-adapters` (M3b) | `nuqta-pg` (schema `nuqta`), `nuqta-redb` | fast: `assert_point_log_contract!` on `nuqta-redb` over `InMemoryBackend`. integration: `assert_point_log_contract!` on pg and on redb in a temp file; `HnswStore` rebuilt from each log returns the same top-k as before restart |
@@ -698,7 +698,7 @@ Exit: all rows green; Fast95 active for `tijori-core`, `silsila-core`, `nuqta-co
 pg adapters and `tijori-cli` ≥ 80 % merged, then ratcheted; spec 14 rows placed at M3 in §10.2 green; the engine
 migrations pass `check_regex_bounds_within_re_dupmax` (§3.4; an adapter branch that merges before M2 is checked
 when that test lands, and every later verify keeps checking it). Quantized HNSW
-storage with rescoring and the recall matrix are M8.
+storage with rescoring lands with `m3-nuqta-core` (decision 61); the quantization recall matrix is M8.
 
 Parallelism: three core worktrees run together and alongside M1/M2; adapter worktrees follow per engine. Engines
 never depend on each other, so any merge order works; each branch rebases on `main` before merging (§4).
@@ -891,7 +891,7 @@ Entry: M5, M6, M7 merged.
 |---|---|
 | `m8-qdrant` | `nuqta-qdrant`; integration: `assert_vector_store_contract!` against Qdrant (`DAROMADAR_IT_QDRANT_URL`) |
 | `m8-valkey` | `zaamin-valkey` `WakeSignal`; integration: wake latency measured (benchmark target, not gate); Valkey stopped mid-run → poll fallback still completes runs |
-| `m8-quant` | quantized storage (f16, int8) with rescoring in `nuqta-hnsw`; slow: recall matrix {Cosine, Dot, Euclidean} × {f32, f16, int8} × filter-selectivity buckets, recall@10 vs `ExactStore` at spec 02's thresholds, seeded synthetic set plus a small real-embedding fixture [research: vector Q7a, Q7b] |
+| `m8-quant` | the quantized storage (f16, int8 with rescoring) itself landed in `m3-nuqta-core` (decision 61); slow: recall matrix {Cosine, Dot, Euclidean} × {f32, f16, int8} × filter-selectivity buckets, recall@10 vs `ExactStore` at spec 02's thresholds, seeded synthetic set plus a small real-embedding fixture [research: vector Q7a, Q7b] |
 | `m8-redteam` | the full spec 14 §10 catalogue (§10 here), including every L row and the live prompt-injection corpus SEC-INJ-10 (quota ~30 turns spread over the providers); `cargo xtask invariants --milestone M8` with no pending row |
 | `m8-docs` | README, CLAUDE.md refresh, operator runbook (spec 10), per-engine README and crate metadata for standalone publishing, CHANGELOG |
 
@@ -2456,6 +2456,15 @@ Integration tier:
       file name as its command. A green run is the Linux record of those formats; no vendor CLI runs and no turn is
       counted. On macOS the test returns at once.
     - No probe status changes here. Spec 05 decision 79 records the split of P-CL-02.
+
+61. Agent's choice (the lead, 2026-12-03): quantized storage moves from m8-quant to m3-nuqta-core to meet VS05;
+    m8-quant keeps the recall matrix. Two specs disagreed: §3.5 put quantized HNSW storage with rescoring at M8,
+    while the M3a exit test "`HnswStore<MemPointLog>` passes `assert_vector_store_contract!`" includes VS05 (roundtrip
+    per metric × quantization, spec 02 §21), and spec 02's fast tier runs the `nuqta-hnsw` contract for F32, F16 and
+    Int8 with and without rescoring. `nuqta-hnsw` therefore stores F16 and Int8 (per-vector absmax codes, f32
+    originals kept for rescoring, spec 02 §9) from M3a, and VS05 passes as written; no spec 02 type changes. The
+    `m8-quant` row keeps the slow-tier recall matrix of spec 02 §22 with its thresholds and the real-embedding
+    fixture. The choice moves work earlier and weakens no gate; the owner is told in the lead's report.
 
 ## Changes from the Gemini draft
 

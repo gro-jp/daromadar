@@ -24,8 +24,8 @@ Non-goals:
 
 Name: `nuqta` was chosen by the owner (brief §1 D3). Known collision: an active ML project "Nuqta OCR" (PyPI
 `nuqta-ocr`) uses the name, and the "nukta" spelling variant splits search; crates.io `nuqta` and `nuqta-core` were
-free on 2026-11-29 [research: names Q3]. Publish the crates promptly once M3 lands (spec 11); `nuqta-qdrant` and the
-quantization recall matrix land in M8 (spec 11).
+free on 2026-11-29 [research: names Q3]. Publish the crates promptly once M3 lands (spec 11); quantized storage lands
+with M3 (spec 11 decision 61), while `nuqta-qdrant` and the quantization recall matrix land in M8 (spec 11).
 
 ## 2. Crates and dependency rules
 
@@ -1378,12 +1378,16 @@ point_log}` (one `pub async fn` per case) and two macros that expand to a module
 
 ```rust
 nuqta_core::assert_vector_store_contract!(hnsw_mem, async { HnswStore::open(MemPointLog::new(), clock(), cfg()).await.unwrap().0 }, VectorStoreCaps::FULL);
+nuqta_core::assert_vector_store_contract!(hnsw_mem_exact, async { /* same */ }, VectorStoreCaps::FULL, IndexKind::Exact);
 nuqta_core::assert_point_log_contract!(mem, async { MemPointLog::new() });
 
 pub struct VectorStoreCaps { pub prefix_filter: bool, pub null_and_has_key_exact: bool,
     pub tie_cut_by_id: bool, pub scroll_by_id: bool, pub score_tolerance: f32 }
 // FULL = all true, tolerance 1e-5;  QDRANT = prefix/null_has_key/tie_cut false, scroll per probe, tolerance 1e-4
 ```
+
+The optional fourth argument of `assert_vector_store_contract!` is the `IndexKind` the cases put into their specs
+(default `IndexKind::Hnsw(HnswParams::default())`), so a backend runs the contract once per index kind (Decision 40).
 
 Feature `testkit` of `nuqta-hnsw` (dev edges only, like nuqta-core's) exposes `nuqta_hnsw::contract::hnsw_store` and
 `nuqta_hnsw::assert_hnsw_store_contract!(name, async { log_factory })`, where the factory returns a closure that opens
@@ -1680,6 +1684,12 @@ only on the fetch path), asserted as a failure, never as a skip):
     §6.4 sort cuts them by id. Ties beyond the beam (`ef`) stay out, as any approximate search may miss them. The
     contract also runs once with the small-allowed and ratio rules of §13 step 2 turned off, so the graph path, not
     only the exact scan, answers it (`nuqta-hnsw`'s `hnsw_index_graph_planner` run).
+40. `assert_vector_store_contract!(name, factory, caps)` takes an optional fourth argument, the `IndexKind` the cases
+    put into their specs (default `Hnsw(HnswParams::default())`), because the run matrix (§21, §Tests) runs the
+    `HnswStore` contract "for Exact and Hnsw" and the cases build their own specs. Quantization is not an argument
+    yet: VS05 and VS07 build their quantized specs themselves (spec 11 decision 61). Running every case once per
+    quantization, as §Tests lists, needs stored-form tolerances in the cases that compare scores or vectors exactly
+    (VS06, VS12, VS13, VS15, VS21, VS22) and is still open.
 
 ## Changes from the Gemini draft
 
