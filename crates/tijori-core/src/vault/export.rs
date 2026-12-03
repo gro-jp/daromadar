@@ -163,7 +163,9 @@ impl Vault {
     /// a passphrase. Requires Unsealed. The rows are read consistently and verified again under the keys in
     /// memory before any payload is opened; a version that fails its check refuses the export (`Integrity(_)`):
     /// delete or rotate it first. An export emits no event and passes no `UseGate`: a host that offers it records
-    /// it itself. The bytes are the binary age format; the caller writes them with mode 0600.
+    /// it itself. The bytes are the binary age format; the caller writes them with mode 0600. The age work runs on
+    /// the calling thread after the vault lock is released; a passphrase costs about one second of scrypt work
+    /// (age tunes it to the machine), so an async host calls this where blocking is acceptable.
     ///
     /// # Errors
     ///
@@ -232,7 +234,9 @@ impl Vault {
 
     /// Imports an export (spec 04 §17.1): decrypts it, validates every entry (handle, kind and material, label,
     /// pins canonicalised again under this vault's rules), then applies all entries as ONE commit
-    /// (`CommitOp::Import`) as new versions; version numbers are not preserved. Requires Unsealed.
+    /// (`CommitOp::Import`) as new versions; version numbers are not preserved. Requires Unsealed. Decryption
+    /// runs on the calling thread before the vault lock is taken; a passphrase bundle costs about one second of
+    /// scrypt work.
     ///
     /// # Errors
     ///
