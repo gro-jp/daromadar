@@ -11,3 +11,23 @@ publish = true
 
 [lints]
 workspace = true
+
+[features]
+# `nuqta_hnsw::contract` and `assert_hnsw_store_contract!` (the HS cases of spec 02 §21). Only dev edges may enable
+# it (spec 00 R8).
+testkit = ["nuqta-core/testkit"]
+
+# Spec 00 §2 row 5 and spec 02 §2. tokio with `sync` only (spec 00 R3).
+[dependencies]
+async-trait = { workspace = true }
+half        = { workspace = true }
+nuqta-core  = { workspace = true }
+roaring     = { workspace = true }
+sha2        = { workspace = true }
+tokio       = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+futures    = { workspace = true }
+nuqta-core = { workspace = true, features = ["testkit"] }
+proptest   = { workspace = true }
+tokio      = { workspace = true, features = ["sync", "rt", "macros"] }
