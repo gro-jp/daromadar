@@ -346,13 +346,15 @@ With the `testkit` feature (enable it only in `[dev-dependencies]`; `cargo xtask
 on the 100,000-node / 500,000-edge fixture:
 
 ```sh
-cargo bench -p silsila-core --features testkit --bench silsila          # full fixture
-cargo bench -p silsila-core --features testkit --bench silsila -- 10    # 10 % of it
+cargo bench -p silsila-core --features testkit --bench silsila -- --machine "<machine>"   # full fixture
+cargo bench -p silsila-core --features testkit --bench silsila -- 10                      # 10 % of it
 ```
 
-The targets (PPR push p95 ≤ 20 ms, one subject and predicate at `Current` p95 ≤ 50 µs, 100 asserts p95 ≤ 5 ms on
-the dev machine) are targets to confirm, not guarantees. A slow-tier test runs every workload once at 1 % so the
-bench code keeps working.
+The binary prints a Markdown section with p50, p95 and the target of each benchmark. A full-fixture run also
+appends that section to [docs/bench/silsila.md](../../docs/bench/silsila.md), where every measurement is recorded
+with the machine named (decision D-03-25); `--record` appends a smaller run too. The targets (PPR push p95 ≤ 20 ms,
+one subject and predicate at `Current` p95 ≤ 50 µs, 100 asserts p95 ≤ 5 ms on the dev machine) are targets to
+confirm, not guarantees. A slow-tier test runs every workload once at 1 % so the bench code keeps working.
 
 ## Limitations
 

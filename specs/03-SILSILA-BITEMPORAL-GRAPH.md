@@ -1457,7 +1457,9 @@ facts later ended or corrected (so history and closed versions exist). Bench bin
 `crates/silsila-core/benches/` with `harness = false` and time with `std::time::Instant` under
 `#[allow(clippy::disallowed_methods)]` (no bench framework dependency, decision D-03-9). Machine: the dev machine
 (Intel Mac, macOS 26.7.3, brief §4c). Every target below is a benchmark target to be confirmed or revised after the
-first measurement; none is a promise.
+first measurement; none is a promise. `cargo bench -p silsila-core --features testkit --bench silsila` runs them and
+prints a Markdown section; a full-fixture release run appends it, with the machine named
+(`-- --machine "<name>"`), to `docs/bench/silsila.md`, the record of every measurement (decision D-03-25).
 
 | benchmark | target |
 |---|---|
@@ -1675,6 +1677,13 @@ tests need no variable):
 - D-03-24 View-scoped reads project `tx_to` to `None` so that as-of answers are reproducible (SIL-6). Stored close
   revisions are exposed only through `history`, `scan_versions` and `revision_changes`. An explicit `Unknown` marker
   was rejected because it would still differ from the answer recorded at r. [consult: codex round2 #13]
+- D-03-25 Benchmark results are recorded in `docs/bench/silsila.md`, as spec 02 §23 records nuqta's in
+  `docs/bench/nuqta.md`; §13 named the targets but not where a measurement goes (M3a review, 2026-12-03). The bench
+  binary appends one Markdown section per full-fixture release run (`--record` for a smaller run): the machine as
+  named by `--machine`, the build profile, the fixture size, p50 and p95 per benchmark with its p95 target and
+  whether the run met it, and the `truncated` rate and top-20 agreement of both `ppr_push_*` benches. A target that
+  a recorded run confirms or revises is updated in §13. `load_redb` and `load_pg` (integration item 6) go to the
+  same file.
 
 ## Changes from the Gemini draft
 

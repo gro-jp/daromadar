@@ -698,7 +698,13 @@ mod slow {
             assert!(reference.converged);
             let overlap = bench::top_k_overlap(&cur.scores, &reference.scores, 20);
             assert!((0.0..=1.0).contains(&overlap));
-            println!("bench smoke: top-20 agreement {overlap:.2}");
+            let reference_as_of = bench::ppr_reference_as_of(&env).unwrap();
+            assert!(reference_as_of.converged);
+            let overlap_as_of = bench::top_k_overlap(&as_of.scores, &reference_as_of.scores, 20);
+            assert!((0.0..=1.0).contains(&overlap_as_of));
+            println!(
+                "bench smoke: top-20 agreement {overlap:.2} (current), {overlap_as_of:.2} (as of)"
+            );
             bench::facts_current_sp(&env, 3).unwrap();
             bench::facts_as_of(&env, 3).unwrap();
             let w = bench::write_100_asserts(&env, 0).await.unwrap();

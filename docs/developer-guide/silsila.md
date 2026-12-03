@@ -155,7 +155,8 @@ The fast tier (`cargo nextest run -p silsila-core --lib`) covers spec 03 fast it
 
 The slow tier (`--profile slow`) runs 10,000 grid cases on a bigger domain, 2,000 redaction cases, PPR and
 `verify_history` on the full 100k-node fixture, and every benchmark once at 1 %. The benchmarks themselves are
-`cargo bench -p silsila-core --features testkit --bench silsila`.
+`cargo bench -p silsila-core --features testkit --bench silsila -- --machine "<machine>"`; a full run appends its
+results to [docs/bench/silsila.md](../bench/silsila.md), the record of every measurement.
 
 ## 7. Design decisions worth knowing
 

@@ -584,6 +584,10 @@ async fn bench_workloads_run_on_a_tiny_fixture() {
     assert_eq!(bench::ppr_push_as_of(&env).unwrap().rev, env.half_head());
     let reference = bench::ppr_reference(&env).unwrap();
     assert!(reference.converged);
+    assert_eq!(
+        bench::ppr_reference_as_of(&env).unwrap().rev,
+        env.half_head()
+    );
     let overlap = bench::top_k_overlap(&cur.scores, &reference.scores, 5);
     assert!((0.0..=1.0).contains(&overlap));
     assert_eq!(bench::top_k_overlap(&[], &[], 5), 1.0);
@@ -597,4 +601,41 @@ async fn bench_workloads_run_on_a_tiny_fixture() {
     };
     assert!(format!("{ce:?}").contains("n1"));
     crate::testkit::contract::run_case(None, |_env| async { panic!("must not run") }).await;
+}
+
+#[test]
+fn bench_report_lists_every_timing_against_its_target() {
+    use std::time::Duration;
+    let ms = Duration::from_millis;
+    let timings = vec![
+        bench::Timing {
+            name: "ppr_push_current",
+            target_p95: Some(ms(20)),
+            samples: (1..=100).map(ms).collect(),
+        },
+        bench::Timing {
+            name: "write_100_asserts",
+            target_p95: Some(ms(5)),
+            samples: vec![ms(1)],
+        },
+        bench::Timing {
+            name: "facts_as_of",
+            target_p95: None,
+            samples: vec![],
+        },
+    ];
+    let run = bench::RunInfo {
+        machine: "test box".into(),
+        profile: "release",
+        percent: 1,
+        fixture: "10 nodes".into(),
+        notes: vec!["note a".into()],
+    };
+    let md = bench::report(&run, &timings);
+    assert!(md.starts_with(
+        "### Run on test box\n\n- build: release; fixture: 1 % of `FixtureSpec::BENCH`, 10 nodes\n- note a\n\n"
+    ));
+    assert!(md.contains("| `ppr_push_current` | 100 | 51ms | 96ms | ≤ 20ms | no |\n"));
+    assert!(md.contains("| `write_100_asserts` | 1 | 1ms | 1ms | ≤ 5ms | yes |\n"));
+    assert!(md.contains("| `facts_as_of` | 0 | 0ns | 0ns | report only | - |\n"));
 }
