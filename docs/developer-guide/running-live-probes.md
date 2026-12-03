@@ -54,9 +54,10 @@ turns count against your plan's limits.
 | group M (13 probes) | 6 |
 | `--only PC-4 --only PC-8 --only PC-9 --only PR-16-08 --only P-CL-20` | 5 |
 
-`system/init` needs a prompt: in 14 of 14 sessions of the first run (2026-11-30) `claude` 2.1.332 printed nothing before
-it got its first message. So PC-3 and PC-12 are one short turn each and PM-2 is two (spec 11 decision 57). Only PR-16-01b
-still starts without a prompt and ends without `system/init`: the request log answers its question.
+`system/init` needs a prompt: in all 13 sessions of the first run (2026-11-30) that got a prompt, `claude` 2.1.332
+printed nothing before its first message, and the 5 started without one printed nothing for a minute. So PC-3 and PC-12
+are one short turn each and PM-2 is two (spec 11 decision 57). Only PR-16-01b still starts without a prompt and ends
+without `system/init`: the request log answers its question.
 
 Every turn is counted in `<data>/probes/turns.toml` under a milestone label (`--milestone`, default `P`). `<data>` is
 daromadar's data directory (step 1), so the count stays with the profile whose quota it counts: every worktree uses
@@ -129,6 +130,9 @@ does not look into the profile directory. Read the output and check:
 
 - the first word of each `argv:` line is the `claude` you expect. By default it is the first `claude` on your `PATH`;
   `--cli-bin <file>` names another one. A path that is missing or not executable is an error. Nothing else is tried.
+  Name the versioned file with `--cli-bin` (for example `~/.local/share/claude/versions/2.1.332`): `~/.local/bin/claude`
+  is a symlink that the installer moves to a new version, and once moved between two runs (spec 05 §4.3, P-CL-12).
+  daromadar itself runs the resolved file for the same reason.
 - `CLAUDE_CONFIG_DIR` is the dedicated profile.
 - the last line reads `20 turn(s) to reserve`.
 
@@ -162,6 +166,8 @@ cargo xtask probes run --milestone P --cli-bin <versioned claude 2.1.332 file> -
 
 If your plan's limit for the default model is used up, every turn ends in a limit error. `--model <model>` (for example
 `--model claude-sonnet-5-5`) names another one for all turns of the run. Run PC-6, PC-7 and P-CL-10 with the same model.
+The same helps when the default model refuses a prompt: on 2026-11-30 a vendor safety classifier stopped Fable 5.1 in 4
+of 10 turns (`system/model_refusal_fallback` in `stdout.jsonl`), and the fallback model's reply then answers nothing.
 
 PC-7 and P-CL-10 need a PC-6 run with a session id and a result. They take the newest one that ended well; a run that
 failed, was stopped or left an empty directory does not hide an earlier good one. If there is none, the command refuses
@@ -305,8 +311,16 @@ cargo xtask fixtures scrub target/probes/raw/mcp-claude \
 The request log holds `REDACTED` instead of the bearer. The scrubber writes the fixed placeholder bearer (`dmcp_` and
 43 `A`) on the requests that authenticated, so that a replay of the fixture authenticates too.
 
+For the rmcp self-test of PR-16-06 the directory is `crates/daromadar-mcp/testdata/probes/rmcp-<version>/`, with the
+self-test's `stdout.jsonl` and the server log. PC-5 has no capture of its own: its fixture holds the whole streams of
+other probes that carry `rate_limit_event`s.
+
 Read every scrubbed file before you commit it. The check finds known shapes of personal data; it cannot know everything.
-Never edit a captured file by hand: if something is left in it, fix the scrub rule and scrub again.
+Never edit a captured file by hand: if something is left in it, fix the scrub rule and scrub again, or leave the capture
+out. Two things the rules of `scrub_version` 1 leave in place, so step P left those captures out (spec 11 decision 60):
+- a limit notice (`You've hit your … limit · resets …`) names your time zone, in the `assistant` line and the `result`;
+- `claude auth status --json` when logged in holds your plan tier, subscription type and an organisation name built
+  from your e-mail address.
 
 ## Step 6: write the result down
 
@@ -331,11 +345,16 @@ Things a verdict does not cover:
   evidence. For the profile's MCP server and a plugin there is no canary at all: write in `result` that these two were not
   proven (owner decision, spec 11 decision 53).
 - PC-3: the summary says whether `--safe-mode` drops the `--mcp-config` server. Whether it drops `--settings` hooks is not
-  tested.
+  tested; the owner narrowed the question to the server (2026-12-02), so this half stays unmeasured.
 - PC-8: the call is 75 s, answered in one JSON body. Without the per-server `timeout` the client would give up after
   60 s, so a `pass` shows that the `timeout` is honoured, and also that a call above the inline wait completes. A call
   of another length, or one answered as a stream, only shows the second part (the 25 s call of 2026-11-30 did that).
-- PC-13: only `--effort low` is run.
+- PC-13: only `--effort low` is run. The probe stays pending until M6, which is the first milestone that sets an effort
+  for Claude (owner decision 2026-12-02).
+- PR-16-04: a 90 s streamed call that succeeds answers the question as the owner narrowed it (2026-12-02). Whether a
+  keep-alive comment counts as the first byte is not measured.
+- P-CL-07 (a plan limit in the middle of a turn) and P-CL-12 (an update in the background) are `not-run`: neither can be
+  provoked. Look at them again when you first see such an event during a run.
 - PC-14: with `--json-schema` a tool-less turn lists the tool `StructuredOutput`, so a `fail` is expected. Claude never
   gets the flag (spec 05 §13).
 - PR-16-11: read the two variants in the evidence. `sigterm` is a SIGTERM during a destructive call, `dropped` a
