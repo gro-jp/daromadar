@@ -461,21 +461,30 @@ pub async fn pl08_snapshots(log: &dyn PointLog) {
         ok(log.read_snapshot(c, Lsn(3)).await, "nothing stored"),
         None
     );
-    let mut big = vec![0xA5u8; 4 * 1024 * 1024 + 17];
-    big[0] = 1;
-    big[4 * 1024 * 1024] = 2;
-    ok(
-        log.put_snapshot(c, &meta(5, &big), &big).await,
-        "multi-chunk",
-    );
-    assert_eq!(
-        ok(log.read_snapshot(c, Lsn(5)).await, "read big"),
-        Some(big)
-    );
     assert_err(
         log.list_snapshots(&coll_name("pl08", 9)).await,
         |e| matches!(e, NuqtaError::CollectionNotFound(_)),
         "missing",
+    );
+}
+
+/// PL08 (multi-chunk part): a snapshot larger than the 4 MiB chunk size (§17) is stored and read back exactly. A
+/// case of its own so that each stays inside the fast tier's per-test budget.
+pub async fn pl08_snapshots_multi_chunk(log: &dyn PointLog) {
+    let s = spec("pl08", 1, 1);
+    let inc = created(log, &s).await;
+    let c = &s.name;
+    ok(log.append(c, inc, &[up(1, &[1.0])]).await, "append");
+    let mut big = vec![0xA5u8; 4 * 1024 * 1024 + 17];
+    big[0] = 1;
+    big[4 * 1024 * 1024] = 2;
+    ok(
+        log.put_snapshot(c, &meta(1, &big), &big).await,
+        "multi-chunk",
+    );
+    assert_eq!(
+        ok(log.read_snapshot(c, Lsn(1)).await, "read big"),
+        Some(big)
     );
 }
 

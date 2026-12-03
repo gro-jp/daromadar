@@ -213,6 +213,44 @@ fn row_vector_components() {
 }
 
 #[test]
+fn row_vector_components_f16_range() {
+    let f16 = |metric| CollectionSpec {
+        metric,
+        quantization: Quantization::F16,
+        ..base()
+    };
+    for metric in [Metric::Dot, Metric::Euclidean] {
+        let r = points(
+            &f16(metric),
+            vec![
+                pt(1, vec![65_504.0, -65_504.0, 0.0]),
+                pt(2, vec![0.0, -65_505.0, 1.0]),
+            ],
+            MAX_BATCH,
+        );
+        assert!(matches!(r, Err(NuqtaError::NonFinite { index: 1, pos: 1 })));
+    }
+    // Cosine stores normalised components, and other quantizations keep f32 or int8 with a finite scale.
+    assert!(
+        points(
+            &f16(Metric::Cosine),
+            vec![pt(1, vec![1e6, 0.0, 0.0])],
+            MAX_BATCH
+        )
+        .is_ok()
+    );
+    let int8 = CollectionSpec {
+        metric: Metric::Dot,
+        quantization: Quantization::Int8 {
+            rescore: false,
+            oversampling: 2.0,
+        },
+        ..base()
+    };
+    assert!(points(&int8, vec![pt(1, vec![1e6, 0.0, 0.0])], MAX_BATCH).is_ok());
+}
+
+#[test]
 fn row_vector_norm() {
     let cos = base();
     assert!(matches!(

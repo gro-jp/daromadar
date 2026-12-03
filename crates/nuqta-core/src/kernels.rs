@@ -9,6 +9,10 @@
 
 use half::f16;
 
+/// Whether this build runs the `wide::f32x8` kernels (feature `simd-wide`). Snapshots record it as bit 0 of their
+/// informational `kernel_flags` byte (§15).
+pub const SIMD_WIDE: bool = cfg!(feature = "simd-wide");
+
 #[inline]
 fn reduce8(acc: [f32; 8]) -> f32 {
     ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))

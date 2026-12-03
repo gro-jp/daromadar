@@ -35,6 +35,9 @@ pub const MAX_K: u32 = 1000;
 pub const MAX_EF: u32 = 10_000;
 /// Largest scroll page.
 pub const MAX_SCROLL_LIMIT: u32 = 1000;
+/// Largest component magnitude of a vector stored in an F16 collection (`half::f16::MAX`); a larger one would be
+/// stored as ±infinity (§4, §9.1, Decision 38).
+pub const F16_MAX_COMPONENT: f32 = 65_504.0;
 
 /// Validates a spec and returns it normalised (`indexed_keys` sorted by key).
 ///
@@ -147,8 +150,8 @@ pub fn payload(index: usize, p: &Payload) -> Result<(), NuqtaError> {
     Ok(())
 }
 
-/// Validates an upsert batch for `spec` (batch size, then each point in order: vector, payload, duplicate id) and
-/// returns it with Cosine vectors L2-normalised (§6.2), ready for storage.
+/// Validates an upsert batch for `spec` (batch size, then each point in order: vector, the F16 range, payload,
+/// duplicate id) and returns it with Cosine vectors L2-normalised (§6.2), ready for storage.
 ///
 /// # Errors
 ///
@@ -162,6 +165,13 @@ pub fn points(
     let mut seen = BTreeSet::new();
     for (i, p) in points.iter().enumerate() {
         vector(i, &p.vector.0, spec.dimension, spec.metric)?;
+        // Cosine vectors are stored normalised (components ≤ 1), so only Dot and Euclidean can exceed f16's range.
+        if spec.quantization == Quantization::F16
+            && spec.metric != Metric::Cosine
+            && let Some(pos) = p.vector.0.iter().position(|x| x.abs() > F16_MAX_COMPONENT)
+        {
+            return Err(NuqtaError::NonFinite { index: i, pos });
+        }
         payload(i, &p.payload)?;
         if !seen.insert(p.id) {
             return Err(NuqtaError::DuplicateId { index: i });

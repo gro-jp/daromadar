@@ -238,6 +238,7 @@ macro_rules! assert_point_log_contract {
                 pl06_bit_exact_roundtrip,
                 pl07_drop_and_recreate,
                 pl08_snapshots,
+                pl08_snapshots_multi_chunk,
                 pl09_prune_and_floor
             );
 

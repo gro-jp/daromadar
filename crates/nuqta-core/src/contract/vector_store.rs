@@ -558,6 +558,25 @@ pub async fn vs07_invalid_vectors_reject_batch(s: &dyn VectorStore, ctx: &Ctx) {
             .await,
         "zero dot",
     );
+    // F16 collections reject a component that f16 cannot hold (§4, Decision 38); 65,504 itself is fine.
+    let f16 = CollectionSpec {
+        quantization: Quantization::F16,
+        ..ctx.spec("vs07", 2, 3, Metric::Euclidean)
+    };
+    create(s, &f16).await;
+    assert_err(
+        s.upsert(
+            &f16.name,
+            vec![
+                point(1, &[65_504.0, 0.0, 0.0], Payload::new()),
+                point(2, &[0.0, 0.0, -7e4], Payload::new()),
+            ],
+        )
+        .await,
+        |e| matches!(e, NuqtaError::NonFinite { index: 1, pos: 2 }),
+        "f16 range",
+    );
+    assert_eq!(ok(s.count(&f16.name, None).await, "count f16"), 0);
 }
 
 /// VS08: duplicate id in a batch → `DuplicateId{index}`; a batch over the limit → `BatchTooLarge`; an empty batch is
