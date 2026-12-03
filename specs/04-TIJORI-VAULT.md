@@ -1935,3 +1935,11 @@ The three earlier questions (`tijori reveal`, wildcard depth, `age` duplicates) 
    with `VaultMacInvalid` (fail closed); leaving that quarantine needs a passphrase or age unseal with an accept
    flag, so an unattended keychain-only daemon stays stopped. §5 does not say whether a foreign rekey should seal
    (re-unseal with any slot) or quarantine. Until decided, it quarantines.
+3. Export proof and record (owner or lead, raised 2026-12-04 by the third M3a review round). `Vault::export` (§17.1)
+   releases a plaintext-equivalent copy of every secret to any recipient or passphrase the caller names. It needs no
+   fresh passphrase (decision 19's `reveal` does), passes no `UseGate` and emits no `VaultEvent`, and
+   `daromadar-cli` turns the `age` feature on by default (decision 11). Options: (a) require a freshly typed
+   passphrase proof and a `UseGate` record with sink name `"export"`; (b) move export and import behind a feature
+   that only `tijori-cli` enables, as `reveal` is (spec 00 R8(d)); (c) keep today's API and record the accepted
+   risk, with the host recording exports itself. Until decided, export behaves as §17.1 says (no proof, no gate, no
+   event).
