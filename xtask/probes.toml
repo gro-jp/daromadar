@@ -336,7 +336,7 @@ fixture = "crates/daromadar-providers/testdata/probes/claude/P-CL-19"
 turns = 2
 status = "changed"
 consumers = ["M2"]
-result = "2026-12-01, claude 2.1.332, n=1 each. Missing session: no init, result error_during_execution (is_error, errors[0] and stderr `No conversation found with session ID: <uuid>`), exit 1, 0.5 s after the spawn, no prompt written. Logged out (empty profile): init 69 ms after the prompt, apiKeySource none as in all 24 logged-in inits, agents without web-fetch, then an assistant line of the CLI (error authentication_failed, is_api_error_message) and a result success with is_error true, api_error_status null, exit 1. Spec 05 §5.5 rule 5, §5.6, decisions 71 and 72."
+result = "2026-12-01, claude 2.1.332, n=1 each. Missing session: no init, result error_during_execution (is_error, errors[0] and stderr `No conversation found with session ID: <uuid>`) 0.5 s after the spawn, no prompt written, exit 1 at 1.0 s. Logged out (empty profile): init 69 ms after the prompt, apiKeySource none as in all 24 logged-in inits, agents without web-fetch, then an assistant line of the CLI (error authentication_failed, is_api_error_message) and a result success with is_error true, api_error_status null, exit 1. Spec 05 §5.5 rule 5, §5.6, decisions 71 and 72."
 
 [[probe]]
 id = "P-CL-20"
