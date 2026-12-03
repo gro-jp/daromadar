@@ -113,9 +113,9 @@ use Gate::{Fast95, Ratchet};
 use Kind::{Adapter, Binary, Core, CoreIsh, Lib, Pure, Root};
 use Milestone::{M0, M1, M2, M3, M4, M5, M8};
 
-/// Crates of a milestone that has not closed yet whose worktree passed its exit rows and set `active` (spec 11
-/// §3, §6.2). One per line, sorted, so parallel worktrees each add their own line; the tests check it against
-/// `CRATES`.
+/// Crates of a milestone that has not closed yet whose worktree already meets its Fast95 gate and set `active`
+/// (spec 11 §3, §6.2). Other exit rows of that worktree may still be open until the milestone closes. One per
+/// line, sorted, so parallel worktrees each add their own line; the tests check it against `CRATES`.
 #[cfg(test)]
 pub(crate) const ACTIVATED_BEFORE_CLOSE: &[&str] = &[
     "silsila-core", // M3a, worktree m3-silsila-core
@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn closed_milestones_and_finished_worktrees_activate_their_crates_only() {
-        // Active exactly when the milestone closed (M0, M1) or the crate's worktree passed its exit rows.
+        // Active exactly when the milestone closed (M0, M1) or the crate's worktree activated its gate early.
         assert!(CRATES.iter().all(|e| e.active
             == (matches!(e.milestone, Milestone::M0 | Milestone::M1)
                 || super::ACTIVATED_BEFORE_CLOSE.contains(&e.name))));
