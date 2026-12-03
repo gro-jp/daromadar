@@ -178,7 +178,10 @@ Tooling (in xtask, M0/P):
   `probe_sleep {seconds}` (read-only), `probe_big {chars}` (read-only) and `probe_effect {line}`
   (destructive, not idempotent, closed world), with all four annotations explicit. Only `probes run` can switch on, for
   one variant (PR-16-11), a fifth tool `probe_slow_effect {line, seconds}` (annotated like `probe_effect`; it appends the
-  line and then waits) and the drop of one running call's connection without an answer. It logs every HTTP request
+  line and then waits) and the drop of one running call's connection without an answer, and, for PR-16-08's variant,
+  the schema tools: every input schema of spec 16 §5.4, copied with its macros expanded, as a read-only tool
+  `probe_schema_<tool>` (all four annotations explicit) that does nothing and returns a fixed text (decision 59). It
+  logs every HTTP request
   (method, path, headers with `Authorization` replaced by `REDACTED`, body) as JSONL, each response, and how the
   bearer was classified (`missing`, `malformed`, `wrong`, `valid`; never its value), which PM-2 and PR-16-06 read.
   The token and every credential-like value (secret-named headers, query parameters, form fields and JSON keys,
@@ -247,7 +250,7 @@ Probe registry (fixtures land in `crates/<crate>/testdata/probes/<cli>/<id>/`):
 | PC-5 | `rate_limit_event` wire field names incl. window type [research: claude Q2c] | record any event seen in PC-*; if none, fixture is synthetic from the documented type | daromadar-providers | 0 | spec 05 quota parser |
 | PC-6 | `result.modelUsage` shape; per-message `output_tokens` placeholder [research: claude Q2b] | two-tool turn | daromadar-providers | 1 | spec 05 usage, spec 08 |
 | PC-7 | after `--resume <id>` in a new process, do `modelUsage`/`total_cost_usd` include restored totals [research: claude Q5a] | resume PC-6 session, one turn; compare each `result.modelUsage[*]` token count and `total_cost_usd` between the two turns; fixture `claude_resume_cumulative_usage.jsonl` | daromadar-providers | 1 | spec 05 usage deltas: confirmed cumulative → spec 05 §9.2 claude token fields switch from `PerProcess` to `CumulativeSession`; until then they are never differenced (fail closed: over-count only) |
-| PC-8 | per-server `timeout` in a `--mcp-config` file is honoured; a 25 s `probe_sleep` (above `approval.inline_wait` = 20 s) completes [research: claude Q6c, open questions] | one call | daromadar-providers | 1 | spec 16 inline wait |
+| PC-8 | per-server `timeout` in a `--mcp-config` file is honoured; a 25 s `probe_sleep` (above `approval.inline_wait` = 20 s) completes [research: claude Q6c, open questions] | one call of 75 s, answered in one JSON body: longer than the 60 s default first-byte timer, so that it shows the `timeout` too (a 25 s call completed in step P, 2026-11-30, and shows nothing about the `timeout`; decision 59) | daromadar-providers | 1 | spec 16 inline wait |
 | PC-9 | a 49,000-character `probe_big` result reaches the model intact (no file spill) [research: claude Q6b] | one call; model reports last 8 chars | daromadar-providers | 1 | spec 16 result limit |
 | PC-10 | SIGINT ends the turn with a `result`; SIGTERM exits 143 with none [research: claude Q3b] | start a `probe_sleep`, signal | daromadar-providers | 2 | spec 05 `Interrupted` |
 | PC-11 | `claude auth status` in the dedicated `CLAUDE_CONFIG_DIR` (authMethod) [research: claude Q7e] | no model turn | daromadar-providers | 0 | spec 05 preflight |
@@ -369,6 +372,19 @@ Probe questions added by the round-2 review (each belongs to the entry named; th
   variable is passed. `HOME` stays the owner's, as in every turn; whether the CLI finds a login kept elsewhere under it
   was not researched, and a turn that succeeds is reported as "did not ask its question". Not
   measured yet; until then spec 05 §5.5 rule 5 covers both orders.
+- P-CL-20 (own group C entry, decision 59; until then the second question of P-CL-02): does an `initialize` control
+  request, written as the first stdin line before any user message, make the CLI report its tools (`system/init`, or a
+  `control_response` that lists them) before it gets the prompt? One short turn with the normal recipe: the request of
+  PC-2's second variant first, then up to the init wait for `system/init` or a `control_response` (after a
+  `control_response`, up to 2 s more for init), then the one-line prompt of spec 05 §4.10's canary turn. It records
+  which came before the prompt and what each lists, and is always `needs-human`. A check before the prompt would
+  replace the rule of spec 14 INV-06 (spec 05 §5.5).
+- PR-16-08 (own entry, group M) gets one short turn of its own (decision 59): the probe server also offers the schema
+  tools (Tooling above), and the prompt asks for one call of `probe_schema_workspace_exec` with an `env` object
+  (`propertyNames`) and one of `probe_schema_artifact_read` (`format`). It passes when init lists every tool the server
+  listed, the turn succeeds with exit status 0, and both calls reach the server with those arguments; it fails when a
+  listed tool is missing from init, or when the error result, `system/init`, stderr or a stdout line that is not JSON
+  names a schema or a tool and no login, limit, overload or network problem explains it.
 - **Probe:** P-SBX-09 extension (group S, M5 entry). `browser_evaluate` with an element target runs the v3 inspector
   and a submit evaluate (with the bound values as embedded JSON constants); `HTMLElement.prototype.click.call(def)`
   inside it submits the form with the submitter's `formaction`; `browser_type{submit:false}` on a stale ref after
@@ -2397,6 +2413,49 @@ Integration tier:
     PR-16-11 (5 turns), the owner answered "Yes, Sonnet 5.5 (Recommended)". These probes ask about the CLI and the MCP
     connection. The argv of the recording and `system/init` name the model, and a name that could be read as another
     option is refused.
+
+59. Probe tool round 3 (2026-12-03), so that the owner's five approved Claude turns can answer their questions. The
+    owner was asked on 2026-12-02: "May I run 5 more short Claude 2.1.332 turns with Sonnet 5.5 (step P from 30 to 35
+    of 40) to settle PC-4, PC-8, PC-9, PR-16-08 and a new question (P-CL-20), and move PC-13 (--effort) from M2 to M6?"
+    Owner's choice: "Yes, 5 turns; PC-13 to M6 (Recommended)". The selection `--only PC-4 --only PC-8 --only PC-9
+    --only PR-16-08 --only P-CL-20` reserves exactly 5 turns, one each (step P from 30 to 35 of 40). PC-4 and PC-9
+    run as before, with `--model claude-sonnet-5-5` (decision 58). PC-13's move to M6 is not part of this change; the
+    change that records the step P results makes it. What changes in the tool:
+    - PC-8: a 25 s call completes with or without the per-server `timeout`, because the default first-byte timer is
+      60 s (decision 53). The call is now 75 s, answered in one JSON body (PC-8 has no SSE tool), so only an honoured
+      `timeout` lets it complete. The evaluator already passed only on such a call: a JSON call longer than 60 s that
+      completed, and a successful turn. Every wait allows it (the generated `timeout` is 600 s, the probe server
+      sleeps up to 600 s, the runner waits 15 min for the result). The question of the row stays; decision 53's
+      sentence about PC-8 no longer describes its method.
+    - PR-16-08 asked about every published schema, but no run offered one: the probe tools use only `type`,
+      `properties`, `required`, `description`, `additionalProperties: false`, `pattern`, `maxLength`, `minimum` and
+      `maximum`. It gets one turn of its own in which the server also offers the schema tools (§3.2 Tooling): a copy of
+      every schema of spec 16 §5.4, which a fast test compares with the spec (so a change of §5.4 fails it until the
+      copy follows), under names that start with `probe_schema_`. The prompt asks for a call that uses
+      `propertyNames` (`env` of `workspace_exec`) and one that uses `format` (`artifact_id` of `artifact_read`). It
+      passes when init lists every tool the server listed, the turn succeeds with exit status 0, and both calls reach
+      the server with those arguments. It fails when init leaves out a tool that the server listed, or when the error
+      result, `system/init`, stderr or a stdout line that is not JSON names a schema or a tool and no login, limit,
+      overload or network problem explains the failure. An API error that refuses a schema is the probed fact, so here
+      it is a `fail`, unlike the rule of decision 53. The switch is off in every other variant, so the other probes
+      and the goldens keep the four normal tools. PC-1's reading of the four probe tools stays as evidence; the verdict
+      comes from the new turn. Registry `turns` 0 → 1, with `cli` and `recipe` of a Claude turn.
+    - P-CL-20 is new (spec 05 §17, decision 79 there): spec 05 §17 P-CL-02 also asked whether the `initialize` control
+      request makes the CLI report its tools before the prompt, and no run tried it (PC-2 sends the request only when
+      a start without it fails). Its own entry asks it with one turn and records the answer, always `needs-human`.
+      Spec 05 §5.5 and spec 14 INV-06 point to P-CL-20; their meaning is unchanged. The runner's wait for
+      `system/init` after an `initialize` request also ends at its `control_response`, init then gets 2 s more, and
+      the capture records whether each came before the prompt. PC-2's rerun waits the same way. Consumer M2, as the
+      owner chose that M2 starts after the five turns.
+    - P-SYS-01's Linux half has no recording, and the development machine is an Intel Mac. Its recipe now also runs
+      `ps -o lstart=` and `ps -o comm=` on Linux, with `TZ=UTC` and `LC_ALL=C`, besides `/proc/<pid>/stat`,
+      `/proc/sys/kernel/random/boot_id` and `/proc/<pid>/exe`. A slow-tier test runs the recipe through the real
+      runner on Linux (the nightly slow job on `ubuntu-24.04`, which can also be started by hand) and fails, with every
+      record in its message, unless field 22 of the stat line is a number, the boot id is a UUID, the exe link is the
+      wrapper's resolved interpreter, `ps` prints the start as `Www Mmm dd hh:mm:ss yyyy` in UTC and the wrapper's
+      file name as its command. A green run is the Linux record of those formats; no vendor CLI runs and no turn is
+      counted. On macOS the test returns at once.
+    - No probe status changes here. Spec 05 decision 79 records the split of P-CL-02.
 
 ## Changes from the Gemini draft
 

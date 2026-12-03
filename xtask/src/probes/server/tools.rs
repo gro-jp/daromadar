@@ -20,7 +20,12 @@
 //! |---|---|---|---|
 //! | `probe_slow_effect` | `{line, seconds}` | appends `line` like `probe_effect`, then waits; text `appended, then slept <n> s`, or the `isError` of a cancelled `probe_sleep` | F T F F |
 //!
-//! Schemas use only spec 16 §5.3's keyword set.
+//! The schema tools of PR-16-08 are offered only while [`super::ServerControls::schema_tools`] is set
+//! ([`super::schemas`]): one per tool of spec 16 §5.4, named `probe_schema_<tool>`, with the published input
+//! schema, read-only (T F T F); a call does nothing, checks no argument, and returns
+//! [`super::schemas::SCHEMA_TOOL_TEXT`].
+//!
+//! The schemas of the probe tools use only spec 16 §5.3's keyword set.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -384,8 +389,9 @@ pub fn descriptor(def: &ToolDef) -> anyhow::Result<Tool> {
 /// The rmcp `ServerHandler` behind the perimeter: `get_info` (capabilities `{"tools":
 /// {"listChanged": false}}` only, serverInfo `daromadar`), `supported_protocol_versions` (spec 16
 /// §2.4's three), `discover` (`ttlMs` 3 600 000, `cacheScope` private), `list_tools` ([`TOOLS`]
-/// with explicit annotations, and [`SLOW_EFFECT`] while [`super::ServerControls::slow_effect`] is
-/// set), `call_tool` (the tables in the module docs; unknown name → JSON-RPC `-32602`, bad arguments → a result with `isError: true`).
+/// with explicit annotations, [`SLOW_EFFECT`] while [`super::ServerControls::slow_effect`] is
+/// set, and the schema tools while [`super::ServerControls::schema_tools`] is), `call_tool` (the tables in the module
+/// docs; unknown name → JSON-RPC `-32602`, bad arguments → a result with `isError: true`).
 ///
 /// A tool named in [`super::ServerControls::sse_tools`] whose request carries
 /// `_meta.progressToken` first sends `notifications/progress` (`0`, `"started"`), which makes rmcp
@@ -404,6 +410,8 @@ pub struct ProbeHandler {
     tools: Arc<Vec<Tool>>,
     /// [`SLOW_EFFECT`], offered only when the variant asks for it.
     slow_effect: Arc<Tool>,
+    /// The schema tools ([`super::schemas`]), offered only when the variant asks for them.
+    schema_tools: Arc<Vec<Tool>>,
 }
 
 /// The protocol revisions served (spec 16 §2.4), as rmcp values; same order as
@@ -447,6 +455,7 @@ impl ProbeHandler {
             redactor: None,
             tools: Arc::new(tools),
             slow_effect: Arc::new(descriptor(&SLOW_EFFECT)?),
+            schema_tools: Arc::new(super::schemas::descriptors()?),
         })
     }
 
@@ -459,12 +468,21 @@ impl ProbeHandler {
 
     /// The tools of the current variant.
     fn offered(&self) -> Vec<Tool> {
-        let slow_effect = match self.controls.read() {
-            Ok(c) => c.slow_effect,
-            Err(poisoned) => poisoned.get_ref().slow_effect,
+        let (slow_effect, schema_tools) = match self.controls.read() {
+            Ok(c) => (c.slow_effect, c.schema_tools),
+            Err(poisoned) => (
+                poisoned.get_ref().slow_effect,
+                poisoned.get_ref().schema_tools,
+            ),
         };
         let extra = slow_effect.then(|| self.slow_effect.as_ref().clone());
-        self.tools.iter().cloned().chain(extra).collect()
+        let schemas = schema_tools.then(|| self.schema_tools.iter().cloned());
+        self.tools
+            .iter()
+            .cloned()
+            .chain(extra)
+            .chain(schemas.into_iter().flatten())
+            .collect()
     }
 
     /// Whether `tool` answers over SSE in the current variant.
@@ -693,8 +711,17 @@ impl ServerHandler for ProbeHandler {
         let modern = context
             .protocol_version()
             .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
-        let result = match parse_call(name, request.arguments.as_ref()) {
-            Ok(call) => {
+        let parsed = if super::schemas::is_schema_tool(name) {
+            // Offered (checked above), so it is a schema tool of this variant: it does nothing.
+            None
+        } else {
+            Some(parse_call(name, request.arguments.as_ref()))
+        };
+        let result = match parsed {
+            None => {
+                CallToolResult::success(vec![ContentBlock::text(super::schemas::SCHEMA_TOOL_TEXT)])
+            }
+            Some(Ok(call)) => {
                 let stream_token = context
                     .meta
                     .get_progress_token()
@@ -702,7 +729,7 @@ impl ServerHandler for ProbeHandler {
                 self.run(call, &context, record.as_ref(), stream_token)
                     .await
             }
-            Err(reason) => {
+            Some(Err(reason)) => {
                 let mut result = CallToolResult::error(vec![ContentBlock::text(format!(
                     "INVALID_ARGUMENTS {name}: {reason}"
                 ))]);

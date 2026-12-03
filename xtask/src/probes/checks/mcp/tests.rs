@@ -4,7 +4,9 @@
 use serde_json::json;
 
 use super::*;
-use crate::probes::checks::testkit::{Inputs, capture, data, evidence_text, log, run_of};
+use crate::probes::checks::testkit::{
+    Inputs, capture, data, evidence_text, log, run_of, schema_turn,
+};
 use crate::probes::run::capture::SentSignal;
 use crate::probes::run::spawn::ExitInfo;
 
@@ -671,32 +673,157 @@ fn pr_16_07_reads_the_view_the_model_got() {
     );
 }
 
+/// PR-16-08's turn with its first result replaced by `result`.
+fn schema_turn_ending(result: serde_json::Value) -> Capture {
+    let mut c = schema_turn();
+    let last = c.stdout.len() - 1;
+    c.stdout[last] = result.to_string();
+    c
+}
+
+fn pr_16_08_of(c: Capture) -> Verdict {
+    pr_16_08(&run_of("PR-16-08", vec![c]), &Inputs::new().get())
+}
+
 #[test]
-fn pr_16_08_is_always_a_recording() {
-    let i = Inputs::new().with(pc1_run());
-    let v = pr_16_08(&run_of("PR-16-08", vec![]), &i.get());
-    assert_eq!(v.status, Status::NeedsHuman);
-    assert!(v.summary.contains("all four probe tools"), "{}", v.summary);
+fn pr_16_08_passes_when_every_schema_tool_is_listed_and_both_calls_arrive() {
+    let v = pr_16_08_of(schema_turn());
+    assert_eq!(v.status, Status::Pass, "{v:#?}");
+    assert!(v.summary.contains("all 31 schema tools"), "{}", v.summary);
     let text = evidence_text(&v);
-    for keyword in [
-        "additionalProperties",
-        "pattern",
-        "maxLength",
-        "minimum",
-        "maximum",
-    ] {
-        assert!(text.contains(keyword), "{keyword}: {text}");
-    }
-    let mut missing = pc1_run();
-    missing.captures[0].stdout[0] =
-        missing.captures[0].stdout[0].replace(r#""mcp__daromadar__probe_effect","#, "");
-    let i = Inputs::new().with(missing);
-    let v = pr_16_08(&run_of("PR-16-08", vec![]), &i.get());
     assert!(
-        v.summary.contains("does not list probe_effect"),
+        text.contains("tools the server listed: 35 (31 schema tools of 31)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("env as asked: true") && text.contains("artifact_id as asked: true"),
+        "{text}"
+    );
+    // The old reading of PC-1 stays as evidence, and decides nothing.
+    let i = Inputs::new().with(pc1_run());
+    let v = pr_16_08(&run_of("PR-16-08", vec![schema_turn()]), &i.get());
+    assert_eq!(v.status, Status::Pass);
+    let text = evidence_text(&v);
+    assert!(
+        text.contains("PC-1: probe tools missing from init.tools: none"),
+        "{text}"
+    );
+    assert!(
+        text.contains("pattern") && text.contains("additionalProperties"),
+        "{text}"
+    );
+}
+
+#[test]
+fn pr_16_08_fails_when_init_leaves_out_a_tool_that_the_server_listed() {
+    let mut c = schema_turn();
+    c.stdout[0] = c.stdout[0].replace(r#""mcp__daromadar__probe_schema_workspace_exec","#, "");
+    let v = pr_16_08_of(c.clone());
+    assert_eq!(v.status, Status::Fail, "{v:#?}");
+    assert!(
+        v.summary.contains("probe_schema_workspace_exec"),
         "{}",
         v.summary
     );
+    // Init proves it, however the turn ended.
+    let last = c.stdout.len() - 1;
+    c.stdout[last] = json!({"type": "result", "subtype": "success", "is_error": true,
+        "api_error_status": 429, "result": "synthetic"})
+    .to_string();
+    assert_eq!(pr_16_08_of(c).status, Status::Fail);
+}
+
+#[test]
+fn pr_16_08_fails_when_an_error_names_a_schema_and_nothing_else_explains_it() {
+    let refused = json!({"type": "result", "subtype": "success", "is_error": true, "api_error_status": 400,
+        "result": "API Error: 400 tools.20.custom.input_schema: JSON schema is invalid"});
+    let v = pr_16_08_of(schema_turn_ending(refused.clone()));
+    assert_eq!(v.status, Status::Fail, "{v:#?}");
+    assert!(v.summary.contains("the error result"), "{}", v.summary);
+    let mut on_stderr = schema_turn_ending(
+        json!({"type": "result", "subtype": "error_during_execution",
+        "is_error": true}),
+    );
+    on_stderr.stderr =
+        "Error: tool mcp__daromadar__probe_schema_workspace_exec: invalid input schema\n".into();
+    on_stderr.exit = Some(ExitInfo {
+        code: Some(1),
+        signal: None,
+    });
+    assert_eq!(pr_16_08_of(on_stderr).status, Status::Fail);
+    // A tool named by its place in the request is named too; a number after another word is not.
+    let mut by_place = refused.clone();
+    by_place["result"] = json!("API Error: 400 tools.20: Input is invalid");
+    assert_eq!(
+        pr_16_08_of(schema_turn_ending(by_place.clone())).status,
+        Status::Fail
+    );
+    by_place["result"] = json!("API Error: 400 messages.2: Input is invalid; tools. 3");
+    assert_eq!(
+        pr_16_08_of(schema_turn_ending(by_place)).status,
+        Status::NeedsHuman
+    );
+    // A limit or an outage explains a failure, also when the text names a schema.
+    for status in [401, 429, 529] {
+        let mut limited = refused.clone();
+        limited["api_error_status"] = json!(status);
+        assert_eq!(
+            pr_16_08_of(schema_turn_ending(limited)).status,
+            Status::NeedsHuman,
+            "{status}"
+        );
+    }
+    let mut logged_out = schema_turn_ending(refused);
+    logged_out.stderr = "Not logged in · Please run /login\n".into();
+    assert_eq!(pr_16_08_of(logged_out).status, Status::NeedsHuman);
+}
+
+#[test]
+fn pr_16_08_needs_a_human_for_another_variant_a_missing_call_or_a_failed_turn() {
+    // The four probe tools alone: not PR-16-08's variant, even when an error names a schema.
+    let plain = capture("PR-16-08", "main", data::ECHO_STDOUT, data::ECHO_SERVER);
+    let v = pr_16_08_of(plain.clone());
+    assert_eq!(v.status, Status::NeedsHuman);
+    assert!(
+        v.summary.contains("not PR-16-08's variant"),
+        "{}",
+        v.summary
+    );
+    let mut named = plain;
+    named.stderr = "the JSON schema of --json-schema is invalid\n".into();
+    assert_eq!(pr_16_08_of(named).status, Status::NeedsHuman);
+    // The model left out a call, or sent an empty env.
+    let mut one_call = schema_turn();
+    one_call
+        .server_log
+        .retain(|e| e.seq != 22 && e.request_seq != Some(22));
+    let v = pr_16_08_of(one_call);
+    assert_eq!(v.status, Status::NeedsHuman);
+    assert!(
+        v.summary
+            .contains("did not call probe_schema_artifact_read"),
+        "{}",
+        v.summary
+    );
+    let mut empty_env = schema_turn();
+    empty_env.server_log[8].body["params"]["arguments"]["env"] = json!({});
+    assert_eq!(pr_16_08_of(empty_env).status, Status::NeedsHuman);
+    // An error without a word about schemas, and an exit status other than 0.
+    let failed = schema_turn_ending(
+        json!({"type": "result", "subtype": "error_during_execution", "is_error": true}),
+    );
+    assert_eq!(pr_16_08_of(failed).status, Status::NeedsHuman);
+    let mut exit_1 = schema_turn();
+    exit_1.exit = Some(ExitInfo {
+        code: Some(1),
+        signal: None,
+    });
+    assert_eq!(pr_16_08_of(exit_1).status, Status::NeedsHuman);
+    assert_eq!(pr_16_08_of_none().status, Status::NeedsHuman);
+}
+
+fn pr_16_08_of_none() -> Verdict {
+    pr_16_08(&run_of("PR-16-08", vec![]), &Inputs::new().get())
 }
 
 #[test]

@@ -24,7 +24,9 @@ A probe run does four things:
 
 1. It starts a small MCP server on 127.0.0.1 with a fresh token. The server offers four test tools (`probe_echo`,
    `probe_sleep`, `probe_big`, `probe_effect`) and logs every request. PR-16-11 alone gets a fifth one,
-   `probe_slow_effect`, and in one of its turns the server drops the connection of that call.
+   `probe_slow_effect`, and in one of its turns the server drops the connection of that call. PR-16-08 alone gets the
+   schema tools: every input schema that [spec 16 §5.4](../../specs/16-MCP-SERVER-AND-TOOLS.md) publishes, as a tool
+   named `probe_schema_<tool>` that does nothing and returns a fixed text.
 2. It starts the CLI with the exact command line, environment and files that
    [spec 05 §4 and §5](../../specs/05-PROVIDERS-AND-ROUTING.md) prescribe, sends one short prompt and records
    everything.
@@ -48,8 +50,9 @@ turns count against your plan's limits.
 
 | selection | turns reserved |
 |---|---|
-| group C (20 probes) | 19 |
-| group M (13 probes) | 5 |
+| group C (21 probes) | 20 |
+| group M (13 probes) | 6 |
+| `--only PC-4 --only PC-8 --only PC-9 --only PR-16-08 --only P-CL-20` | 5 |
 
 `system/init` needs a prompt: in 14 of 14 sessions of the first run (2026-11-30) `claude` 2.1.332 printed nothing before
 it got its first message. So PC-3 and PC-12 are one short turn each and PM-2 is two (spec 11 decision 57). Only PR-16-01b
@@ -127,15 +130,15 @@ does not look into the profile directory. Read the output and check:
 - the first word of each `argv:` line is the `claude` you expect. By default it is the first `claude` on your `PATH`;
   `--cli-bin <file>` names another one. A path that is missing or not executable is an error. Nothing else is tried.
 - `CLAUDE_CONFIG_DIR` is the dedicated profile.
-- the last line reads `19 turn(s) to reserve`.
+- the last line reads `20 turn(s) to reserve`.
 
 Tokens are shown as `REDACTED`.
 
 ## Step 3: run
 
 ```bash
-cargo xtask probes run C --milestone P      # at most 19 turns, about 20 minutes
-cargo xtask probes run M --milestone P      # reads group C's captures, so run it second; at most 5 turns
+cargo xtask probes run C --milestone P      # at most 20 turns, about 20 minutes
+cargo xtask probes run M --milestone P      # reads group C's captures, so run it second; at most 6 turns
 ```
 
 One probe alone, or a few:
@@ -144,6 +147,17 @@ One probe alone, or a few:
 cargo xtask probes run --only PC-1 --milestone P
 cargo xtask probes run --only PC-6 --only PC-7 --milestone P     # PC-7 resumes PC-6's session
 cargo xtask probes run --only PC-7 --milestone P                 # the session of an earlier PC-6 run
+```
+
+The five turns that the owner approved on 2026-12-02 (spec 11 decision 59) are one command. Check it with `--dry-run`
+first: each probe must say `1 turn(s) reserved`, and with the count of that day (30 of 40) the last line reads
+`dry run: 5 probe(s), 5 turn(s) to reserve under milestone P, 30 of 40 used: would fit; nothing was spawned`. Name the
+versioned file, the target of the `claude` link on your `PATH`, and not the link itself, so that an update of the link
+during the run cannot change the binary (owner decision of 2026-12-02).
+
+```bash
+cargo xtask probes run --milestone P --cli-bin <versioned claude 2.1.332 file> --model claude-sonnet-5-5 \
+  --only PC-4 --only PC-8 --only PC-9 --only PR-16-08 --only P-CL-20 --dry-run
 ```
 
 If your plan's limit for the default model is used up, every turn ends in a limit error. `--model <model>` (for example
@@ -318,14 +332,26 @@ Things a verdict does not cover:
   proven (owner decision, spec 11 decision 53).
 - PC-3: the summary says whether `--safe-mode` drops the `--mcp-config` server. Whether it drops `--settings` hooks is not
   tested.
-- PC-8: a 25 s call shows that a call above the inline wait completes. It does not show that the per-server `timeout` is
-  honoured, because the default timer is 60 s.
+- PC-8: the call is 75 s, answered in one JSON body. Without the per-server `timeout` the client would give up after
+  60 s, so a `pass` shows that the `timeout` is honoured, and also that a call above the inline wait completes. A call
+  of another length, or one answered as a stream, only shows the second part (the 25 s call of 2026-11-30 did that).
 - PC-13: only `--effort low` is run.
 - PC-14: with `--json-schema` a tool-less turn lists the tool `StructuredOutput`, so a `fail` is expected. Claude never
   gets the flag (spec 05 §13).
 - PR-16-11: read the two variants in the evidence. `sigterm` is a SIGTERM during a destructive call, `dropped` a
   connection that the server closed during one. A variant whose precondition was not met (no call, or nothing interrupted
   it) says nothing. A second call with another `toolUseId` is the model's own, not a repeat of the client.
+- P-CL-20: the `initialize` control request is the first stdin line, then the runner waits for `system/init` or the
+  request's `control_response` (and 2 s more for init after the `control_response`), and then writes the prompt. The
+  summary starts with the answer: `tools reported before the prompt: yes, via …` or `no`. It is always `needs-human`:
+  read which came before the prompt and what each lists. The evidence names the keys of the `control_response`, never
+  their values. The raw `stdout.jsonl` keeps the whole answer, which can name your account: read it before a fixture
+  is made from it.
+- PR-16-08: the turn offers the 31 schema tools besides the four probe tools, and the prompt asks for one call that
+  uses `propertyNames` (`env` of `workspace_exec`) and one that uses `format` (`artifact_id` of `artifact_read`). A
+  `pass` needs every listed tool in `system/init`, both calls in the server log, a successful result and exit status 0.
+  A `fail` is a listed tool missing from init, or an error that names a schema or a tool (for example
+  `tools.20.custom.input_schema`) without a login, limit, overload or network problem to explain it.
 - P-CL-19: `missing-session` resumes a session id that was made up. In `logged-out`, `CLAUDE_CONFIG_DIR` is a new, empty
   directory that the run makes under `<data>/run/` and removes, and no auth variable is passed. `HOME` stays yours, as in
   every turn; whether the CLI finds a login kept elsewhere under `HOME` was not researched. A turn that succeeds is
@@ -339,6 +365,11 @@ Things a verdict does not cover:
   about Codex and Antigravity are the entries PX-10 and PA-10, which wait for those groups (before M6).
 - PR-16-02, PR-16-03 and PR-16-09 stay `needs-human` until the Codex and Antigravity captures exist.
 - PC-5, PC-11, P-CL-07, P-CL-12 and P-SYS-01 record formats or events. Read the evidence in `verdict.toml`.
+- P-SYS-01 on Linux: nobody needs to run it by hand. The slow test `p_sys_01_records_the_linux_formats` runs its recipe
+  in the nightly slow tier on `ubuntu-24.04` (or start the nightly workflow by hand). A green run means that field 22
+  of `/proc/<pid>/stat` is a number, `/proc/<pid>/exe` is the wrapper's interpreter, the boot id is a UUID, and `ps`
+  with `TZ=UTC LC_ALL=C` prints the start in UTC as `Www Mmm dd hh:mm:ss yyyy` and the wrapper's name as its command.
+  A red run prints every record.
 - P-CL-13 measures only captures whose turn succeeded and whose CLI did not exit before stdin was closed. How many it left out is in the evidence.
 
 Then run the checks and open a pull request with the fixtures, the registry entries and any spec changes:

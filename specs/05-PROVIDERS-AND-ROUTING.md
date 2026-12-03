@@ -1227,7 +1227,7 @@ The accepted risk is spec 14 R-01: if a Claude update brought back a built-in to
 prompt, and that tool could act with the owner's user rights until the kill that follows a failed init has ended the
 process. Every stop before a passed init is the `Kill` ladder (§4.7), so this lasts at most `defaults.startup_timeout +
 defaults.kill_grace` = 30 s after the prompt while the daemon runs (§4.8), also when init does not come. A gate before the prompt would be
-better, and this spec adopts one if a certified version offers it; P-CL-02 (PC-2, the `initialize` control request) is
+better, and this spec adopts one if a certified version offers it; P-CL-20 (the `initialize` control request) is
 where that is found out.
 
 Pass only if:
@@ -2657,7 +2657,8 @@ P-CX-14 and P-AG-17 are new in this revision.
 | id | question |
 |---|---|
 | P-CL-01 | Is `system/init` emitted before the first stdin line (gate before prompt)? Step P found no, in 14 of 14 sessions; §5.5 follows that: the prompt comes first, and init precedes any assistant message |
-| P-CL-02 | Is an `initialize` control request required as the first stdin line on 2.1.332? Also the place to find out whether it makes the CLI report its tools before it gets the prompt (§5.5) |
+| P-CL-02 | Is an `initialize` control request required as the first stdin line on 2.1.332? Step P (2026-11-30): no |
+| P-CL-20 | Does an `initialize` control request, sent as the first stdin line before any user message, make the CLI report its tools (`system/init`, or a `control_response` that lists them) before it gets the prompt (a check before the prompt, §5.5)? One short turn: the request, then the prompt of the canary turn (§4.10). Not measured yet |
 | P-CL-03 | Exact `system/init` under the recipe: tools, skills, slash_commands, plugins, agents, `apiKeySource` per auth mode, `permissionMode`, `capabilities` → `init_baseline` |
 | P-CL-04 | `rate_limit_event` wire names (window type, overage), `resetsAt` unit, `utilization` range |
 | P-CL-05 | Is `modelUsage` after `--resume` cumulative across processes? |
@@ -3275,6 +3276,12 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     is keyed to that directory (its `.credentials.json` and its macOS keychain entry [research: claude, skeptic gap 1]).
     `HOME` stays the owner's, as in every turn; a login kept elsewhere under it was not researched, so a turn that
     succeeds is reported as one that did not ask its question. Daromadar itself reads no credential.
+79. P-CL-02 had two questions. The first, whether an `initialize` control request is required, was answered by step P
+    (2026-11-30): no. The second, whether such a request makes the CLI report its tools before it gets the prompt, was
+    never tried, because PC-2 sends the request only when a start without it fails. It is P-CL-20 now, an entry of
+    its own with one short turn (spec 11 decision 59, where the owner approved the turn). §5.5 and spec 14 INV-06 name
+    P-CL-20 instead of P-CL-02; what they say is unchanged: a check before the prompt is preferred, and it replaces the
+    gate after the prompt (spec 14 R-01) if a certified version offers one.
 
 ## Changes from the Gemini draft
 

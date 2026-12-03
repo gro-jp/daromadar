@@ -2,3 +2,5 @@
 {"record":"file","path":"/proc/4242/stat","content":"4242 (wrapper.sh) S 1 4242 4242 0 -1 4194304 100 0 0 0 0 0 0 0 20 0 1 0 123456 1000000 100 18446744073709551615"}
 {"record":"file","path":"/proc/sys/kernel/random/boot_id","content":"00000000-0000-7000-8000-000000000042\n"}
 {"record":"link","path":"/proc/4242/exe","target":"/usr/bin/dash"}
+{"record":"command","argv":["/bin/ps","-o","lstart=","-p","4242"],"exit":{"code":0,"signal":null},"stdout":"Fri Jan 15 08:00:00 2027","stderr":"","env":{"LC_ALL":"C","TZ":"UTC"}}
+{"record":"command","argv":["/bin/ps","-o","comm=","-p","4242"],"exit":{"code":0,"signal":null},"stdout":"wrapper.sh","stderr":"","env":{"LC_ALL":"C","TZ":"UTC"}}

@@ -31,6 +31,7 @@ use crate::probes::run::selftest::{self, SSE_SLEEP_SECONDS};
 use crate::probes::run::spawn::Signal;
 use crate::probes::server::PROTOCOL_VERSIONS;
 use crate::probes::server::log::{AuthSeen, Direction, LogEntry, SseMechanism};
+use crate::probes::server::schemas;
 use crate::probes::server::tools::{
     PROBE_ECHO, PROBE_SLEEP, PROBE_SLOW_EFFECT, SLEEP_CANCELLED, SLEEP_DONE, TOOLS,
 };
@@ -1638,23 +1639,154 @@ fn probe_schema_keywords() -> BTreeSet<String> {
     out
 }
 
-/// PR-16-08: Claude (Codex, agy: PX-10, PA-10) accepts every published schema. Partial in P: the probe tools use
-/// `additionalProperties: false`, `pattern`, `maxLength`, `minimum`/`maximum`; the evidence says
-/// whether all four tools appear in PC-1's `init.tools` with no `mcp_server_errors`. Always
-/// NeedsHuman overall: the real catalog's schemas (`propertyNames`, `format`) exist only from M2.
-pub fn pr_16_08(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
-    let mut r = Report::of(run, inputs);
+/// The tools that the server listed in its successful `tools/list` answers of a log slice (bare names, in order,
+/// each once).
+fn listed_tools(log: &[LogEntry]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for request in requests_with_method(log, "tools/list") {
+        let id = request.body.get("id").cloned().unwrap_or(Value::Null);
+        let Some(response) = response_to(log, request.seq).filter(|r| r.status == Some(200)) else {
+            continue;
+        };
+        let tools = rpc_reply(response, &id)
+            .and_then(|reply| reply.pointer("/result/tools"))
+            .and_then(Value::as_array);
+        for name in tools
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+        {
+            if !out.iter().any(|seen| seen == name) {
+                out.push(name.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Whether a text of the CLI or the API names a schema or a tool: the word `schema` (`input_schema`, `JSON schema`,
+/// every `probe_schema_` tool), or a tool by its place in the API request (`tools.20`, `tools[20]`).
+fn names_a_schema(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("schema")
+        || ["tools.", "tools["].iter().any(|start| {
+            lower
+                .match_indices(start)
+                .any(|(at, m)| lower[at + m.len()..].starts_with(|c: char| c.is_ascii_digit()))
+        })
+}
+
+/// Where the CLI or the API said that it refused a schema, and the text: an error result, `mcp_server_errors` or a
+/// server entry of `system/init`, stderr, or a stdout line that is not JSON ([`names_a_schema`]).
+fn schema_refusal(c: &Capture, s: &Stream) -> Option<(&'static str, String)> {
+    if let Some(result) = s
+        .first_result()
+        .filter(|r| !stream::result_success(&r.value))
+    {
+        for key in ["result", "errors"] {
+            let text = match result.value.get(key) {
+                Some(Value::String(text)) => text.clone(),
+                Some(other) if !other.is_null() => compact(other),
+                _ => continue,
+            };
+            if names_a_schema(&text) {
+                return Some(("the error result", text));
+            }
+        }
+    }
+    if let Some(init) = s.init() {
+        for key in ["mcp_server_errors", "mcp_servers"] {
+            let text = init.value.get(key).map(compact).unwrap_or_default();
+            if names_a_schema(&text) {
+                return Some(("system/init", text));
+            }
+        }
+    }
+    let other = s
+        .non_json_lines
+        .iter()
+        .filter_map(|n| n.checked_sub(1).and_then(|i| c.stdout.get(i)));
+    c.stderr
+        .lines()
+        .map(|l| ("stderr", l))
+        .chain(other.map(|l| ("stdout", l.as_str())))
+        .find(|(_, l)| names_a_schema(l))
+        .map(|(source, l)| (source, l.to_owned()))
+}
+
+/// Why a PR-16-08 turn failed for a reason that has nothing to do with a schema: a login, a limit, an overload, a
+/// retry, or the network. A request that the API refused for what it holds (another 4xx status, an
+/// `invalid_request` error) is not one: that can be the answer. A turn that succeeded has no such reason.
+fn not_about_schemas(c: &Capture, s: &Stream) -> Option<String> {
+    if turn_succeeded(s) {
+        return None;
+    }
+    for m in &s.messages {
+        let why = match &m.kind {
+            stream::Kind::Result => match m.value.get("api_error_status").and_then(Value::as_i64) {
+                Some(401 | 403) => Some("an authentication error"),
+                Some(429) => Some("a quota or rate limit"),
+                Some(500..=599) => Some("an API overload or outage"),
+                _ => None,
+            },
+            stream::Kind::Assistant => match stream::str_of(&m.value, "error") {
+                "" | "invalid_request" => None,
+                _ => Some("an API error of the model's message"),
+            },
+            stream::Kind::RateLimitEvent => {
+                let status = m
+                    .value
+                    .pointer("/rate_limit_info/status")
+                    .or_else(|| m.value.get("status"));
+                (status.and_then(Value::as_str) == Some("rejected"))
+                    .then_some("a quota or rate limit")
+            }
+            stream::Kind::System(sub) if sub == "api_retry" => Some("an API retry"),
+            _ => None,
+        };
+        if let Some(why) = why {
+            return Some(format!("turn not completed: {why}"));
+        }
+    }
+    // The generic "API error" of a refused request is no outside reason here; a login, a limit or the network is.
+    let outside =
+        |text: &str| stream::outside_words(&text.to_ascii_lowercase().replace("api error", ""));
+    let result_text = s.first_result().map(|r| {
+        ["result", "errors"]
+            .iter()
+            .filter_map(|key| r.value.get(*key))
+            .map(compact)
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    let other = s
+        .non_json_lines
+        .iter()
+        .filter_map(|n| n.checked_sub(1).and_then(|i| c.stdout.get(i)));
+    let said = result_text
+        .iter()
+        .map(String::as_str)
+        .chain([c.stderr.as_str()])
+        .chain(other.map(String::as_str))
+        .any(outside);
+    said.then(|| {
+        "turn not completed: the CLI names a login, plan-limit or network problem".to_owned()
+    })
+}
+
+/// PC-1's reading of the four probe tools (the derived reading PR-16-08 had before it got a turn of its own): which
+/// of them are missing from PC-1's `init.tools`, and `mcp_server_errors`. Evidence only.
+fn pc1_reading(r: &mut Report, inputs: &CheckInputs<'_>) {
     r.add("probe schema keywords", join(probe_schema_keywords()), "");
     let Some(c) = inputs.runs.get("PC-1").and_then(main_capture) else {
-        return r.finish(Status::NeedsHuman, "no PC-1 capture: run PC-1 first");
+        return;
     };
     let s = Stream::parse(&c.stdout);
     let Some(init) = s.init() else {
-        r.add_exit(c);
-        return r.finish(Status::NeedsHuman, "PC-1 has no system/init");
+        return;
     };
     let tools = stream::init_tools(&init.value);
-    let missing: Vec<String> = TOOLS
+    let missing: Vec<&str> = TOOLS
         .iter()
         .map(|t| t.name)
         .filter(|name| {
@@ -1662,24 +1794,186 @@ pub fn pr_16_08(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
                 .iter()
                 .any(|t| t == &format!("{}{name}", stream::DAROMADAR_TOOL_PREFIX))
         })
-        .map(str::to_owned)
         .collect();
     let src = r.stdout_src(c, init.line);
     r.add(
-        "probe tools missing from init.tools",
+        "PC-1: probe tools missing from init.tools",
         join(&missing),
         src.clone(),
     );
     if let Some(errors) = init.value.get("mcp_server_errors") {
-        r.add("init.mcp_server_errors", compact(errors), src);
+        r.add("PC-1: init.mcp_server_errors", compact(errors), src);
     }
-    let summary = if missing.is_empty() {
-        "claude lists all four probe tools; propertyNames/format are checked with the real catalog at M2"
-            .to_owned()
+}
+
+/// Whether one asked-for call of PR-16-08 carries its argument in the form that tries the keyword: a non-empty
+/// object for `propertyNames`, a string for `format`.
+fn carries(arguments: &Value, argument: &str, keyword: &str) -> bool {
+    let value = arguments.get(argument);
+    if keyword == "propertyNames" {
+        value
+            .and_then(Value::as_object)
+            .is_some_and(|o| !o.is_empty())
     } else {
-        format!("claude does not list {} (schema rejected?)", join(&missing))
+        value.is_some_and(Value::is_string)
+    }
+}
+
+/// PR-16-08: Claude accepts every published schema (spec 16 §5.3, §5.4), in particular `propertyNames` and `format`
+/// (Codex and agy: PX-10, PA-10).
+///
+/// A turn of its own (spec 11 decision 59): the server also offers the schema tools ([`schemas`]), one per tool of
+/// spec 16 §5.4 with the published input schema, and the prompt asks for one call of each tool of
+/// [`plan::PR_16_08_CALLS`](super::plan::PR_16_08_CALLS). Pass: the server listed every schema tool,
+/// `system/init` shows `daromadar` connected and lists every tool the server listed, the turn ended with a success
+/// result and exit status 0, and each asked-for call reached the server with its argument ([`carries`]). Fail (only
+/// when the server offered every schema tool): a tool that the server listed is missing from an init that shows
+/// `daromadar` connected (init and the log prove it, however the turn ended), or the CLI or the API refused a schema
+/// ([`schema_refusal`]) and nothing else explains the failure ([`not_about_schemas`]). NeedsHuman otherwise: the
+/// server did not offer every schema tool (another variant), no init, a call that the model did not make or made with other arguments, an outside reason. Evidence:
+/// how many tools the server listed and init lists, the missing ones, each asked-for call's argument keys, the
+/// result and the exit, and PC-1's reading of the four probe tools when its run is there ([`pc1_reading`]).
+pub fn pr_16_08(run: &ProbeRun, inputs: &CheckInputs<'_>) -> Verdict {
+    let mut r = Report::of(run, inputs);
+    pc1_reading(&mut r, inputs);
+    let Some(c) = main_capture(run) else {
+        return r.finish(Status::NeedsHuman, "no capture: the probe did not run");
     };
-    r.finish(Status::NeedsHuman, summary)
+    let log = &c.server_log;
+    let listed = listed_tools(log);
+    let wanted = schemas::schema_tool_names();
+    let offered = !wanted.is_empty() && wanted.iter().all(|n| listed.contains(n));
+    let src = r.src(c, crate::probes::run::capture::files::SERVER, None);
+    r.add(
+        "tools the server listed",
+        format!(
+            "{} ({} schema tools of {})",
+            listed.len(),
+            listed.iter().filter(|t| schemas::is_schema_tool(t)).count(),
+            wanted.len()
+        ),
+        src,
+    );
+    let s = Stream::parse(&c.stdout);
+    let init = s.init();
+    if let Some(init) = init {
+        let tools = stream::init_tools(&init.value);
+        let missing: Vec<&String> = listed
+            .iter()
+            .filter(|n| !tools.contains(&format!("{}{n}", stream::DAROMADAR_TOOL_PREFIX)))
+            .collect();
+        let connected = stream::daromadar_connected(&init.value);
+        let src = r.stdout_src(c, init.line);
+        r.add(
+            "init",
+            format!(
+                "daromadar connected: {connected}, {} daromadar tool(s)",
+                tools
+                    .iter()
+                    .filter(|t| t.starts_with(stream::DAROMADAR_TOOL_PREFIX))
+                    .count()
+            ),
+            src.clone(),
+        );
+        r.add("listed tools missing from init.tools", join(&missing), src);
+        if offered && connected && !missing.is_empty() {
+            return r.refuted(format!(
+                "claude leaves out {} of the {} tools that the server listed: {}",
+                missing.len(),
+                listed.len(),
+                join(&missing)
+            ));
+        }
+    }
+    let mut not_made = Vec::new();
+    for (tool, argument, keyword) in super::plan::PR_16_08_CALLS {
+        let name = format!("{}{tool}", schemas::SCHEMA_TOOL_PREFIX);
+        let calls = tool_calls(log, &name);
+        let made = calls
+            .iter()
+            .any(|call| carries(&call_outcome(log, call).arguments, argument, keyword));
+        let keys = calls
+            .first()
+            .and_then(|call| call.body.pointer("/params/arguments"))
+            .and_then(Value::as_object)
+            .map_or_else(|| "no call".to_owned(), |o| join(o.keys()));
+        let src = calls
+            .first()
+            .map_or_else(String::new, |call| r.server_src(c, line_of(log, call)));
+        r.add(
+            &format!("{name} ({keyword})"),
+            format!(
+                "{} call(s), argument keys: {keys}, {argument} as asked: {made}",
+                calls.len()
+            ),
+            src,
+        );
+        if !made {
+            not_made.push(format!("{name} with {argument}"));
+        }
+    }
+    let result = s.first_result();
+    if let Some(m) = result {
+        let src = r.stdout_src(c, m.line);
+        r.add("result", stream::result_class(&m.value), src);
+    }
+    r.add_exit(c);
+    r.add_stderr_head(c);
+    if !offered {
+        return r.finish(
+            Status::NeedsHuman,
+            "the server did not offer every schema tool: this is not PR-16-08's variant",
+        );
+    }
+    if let Some((place, text)) = schema_refusal(c, &s) {
+        let src = r.src(c, crate::probes::run::capture::files::STDOUT, None);
+        r.add(&format!("a schema named in {place}"), &text, src);
+        if not_about_schemas(c, &s).is_none() {
+            return r.finish(
+                Status::Fail,
+                format!("claude or the API refused a schema ({place})"),
+            );
+        }
+    }
+    if let Some(why) = not_about_schemas(c, &s).or_else(|| outside_reason(c, &s)) {
+        return r.finish(Status::NeedsHuman, why);
+    }
+    let Some(init) = init else {
+        return r.finish(Status::NeedsHuman, "no system/init");
+    };
+    if !stream::daromadar_connected(&init.value) {
+        return r.finish(
+            Status::NeedsHuman,
+            "daromadar is not connected in system/init",
+        );
+    }
+    let exit_ok = c.exit.and_then(|e| e.code) == Some(0);
+    if !turn_succeeded(&s) || !exit_ok {
+        return r.finish(
+            Status::NeedsHuman,
+            format!(
+                "init lists every tool, but the turn did not succeed (result {}, {})",
+                result.map_or_else(|| "none".to_owned(), |m| stream::result_class(&m.value)),
+                crate::probes::checks::evidence::exit_text(c)
+            ),
+        );
+    }
+    if !not_made.is_empty() {
+        return r.finish(
+            Status::NeedsHuman,
+            format!(
+                "init lists every tool and the turn succeeded, but the model did not call {}",
+                join(&not_made)
+            ),
+        );
+    }
+    r.finish(
+        Status::Pass,
+        format!(
+            "claude lists all {} schema tools of spec 16 §5.4 and sent propertyNames and format arguments to the server",
+            wanted.len()
+        ),
+    )
 }
 
 /// PR-16-09: Codex delivers a 45 000-character result untruncated. NeedsHuman "no codex capture"

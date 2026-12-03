@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 
 use super::{Case, Kind, World};
 use crate::probes::checks::Status;
-use crate::probes::checks::testkit::{TURN_DIR, capture, data, run_of};
+use crate::probes::checks::testkit::{
+    TURN_DIR, capture, data, initialize_turn, run_of, schema_turn,
+};
 use crate::probes::run::capture::{Capture, ProbeRun, SentSignal, Timings};
 use crate::probes::run::spawn::{ExitInfo, Signal};
 use crate::probes::server::log::{AuthSeen, Direction, LogEntry, SseMechanism};
@@ -678,6 +680,7 @@ pub(super) fn group_c() -> Vec<Case> {
             NeedsHuman,
             World::from([failed_start("missing-session"), failed_start("logged-out")]),
         ),
+        right("P-CL-20", NeedsHuman, initialize_turn().into()),
         Case::right("P-SYS-01", Records, NeedsHuman, processes().into()),
         Case::fails(
             "P-SYS-01",
@@ -789,7 +792,22 @@ pub(super) fn group_m() -> Vec<Case> {
             NeedsHuman,
             over_pc1("PR-16-07", pc1()).with(run_of("PC-6", vec![pc6()])),
         ),
-        right("PR-16-08", NeedsHuman, over_pc1("PR-16-08", pc1())),
+        right("PR-16-08", Pass, schema_turn().into()),
+        fails(
+            "PR-16-08",
+            "a tool missing from init",
+            schema_turn()
+                .but(|c| {
+                    c.stdout[0] =
+                        c.stdout[0].replace(r#""mcp__daromadar__probe_schema_artifact_read","#, "");
+                })
+                .into(),
+        ),
+        fails(
+            "PR-16-08",
+            "an error names a schema",
+            schema_refused().into(),
+        ),
         right("PR-16-11", NeedsHuman, over_pc1("PR-16-11", pc1())),
         right(
             "PR-16-12",
@@ -806,6 +824,20 @@ pub(super) fn group_m() -> Vec<Case> {
         out.push(right(id, NeedsHuman, world));
     }
     out
+}
+
+/// PR-16-08: the API refused the request for a schema it holds, before any call.
+fn schema_refused() -> Capture {
+    schema_turn().but(|c| {
+        c.server_log.truncate(8);
+        c.stdout.truncate(1);
+        c.stdout.push(
+            json!({"type": "result", "subtype": "success", "is_error": true, "api_error_status": 400,
+                "result": "API Error: 400 tools.20.custom.input_schema: JSON schema is invalid"})
+            .to_string(),
+        );
+        c.exit = code(1);
+    })
 }
 
 /// Two entries of the log from `from` on, again and with new numbers.
@@ -933,6 +965,32 @@ pub(super) fn wrong_parameters_of_turns() -> Vec<Wrong> {
             "PC-14",
             "a tool, without --json-schema",
             with_a_tool(pc14()).without("--json-schema").into(),
+        ),
+        (
+            "PR-16-08",
+            "the server offered only the four probe tools",
+            echo("PR-16-08", "main").into(),
+        ),
+        (
+            "PR-16-08",
+            "a tool missing, and the server offered only the four probe tools",
+            echo("PR-16-08", "main")
+                .but(|c| c.stdout[0] = c.stdout[0].replace(r#""mcp__daromadar__probe_big","#, ""))
+                .into(),
+        ),
+        (
+            "PR-16-08",
+            "the model called no schema tool",
+            schema_turn()
+                .but(|c| c.server_log.drain(8..12).for_each(drop))
+                .into(),
+        ),
+        (
+            "PR-16-08",
+            "an empty env",
+            schema_turn()
+                .but(|c| c.server_log[8].body["params"]["arguments"]["env"] = json!({}))
+                .into(),
         ),
     ];
     // The server's own error, however it is written, is not the client's (PC-8, PR-16-04).
@@ -1759,10 +1817,10 @@ pub(super) const NO_PARAMETERS: &[(&str, &str)] = &[
     ("PC-5", "records the events of whatever captures exist"),
     ("P-CL-07", "records the signals of whatever captures exist"),
     ("P-CL-19", "records what a failed start printed"),
+    ("P-CL-20", "records what came before the prompt"),
     ("PR-16-02", "records another client's log"),
     ("PR-16-03", "records another client's log"),
     ("PR-16-07", "records what the model was handed"),
-    ("PR-16-08", "records what system/init lists"),
     ("PR-16-09", "records another client's log"),
     (
         "PR-16-11",

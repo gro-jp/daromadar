@@ -63,8 +63,8 @@ pub enum Method {
     },
     /// P-SYS-01: start the CLI through a script wrapper that only sleeps (no model turn; the
     /// wrapper never execs the vendor binary with a prompt), then record `sysctl -n kern.boottime`,
-    /// `ps -o lstart= -p <pid>` and `ps -o comm= -p <pid>` (macOS) or `/proc/<pid>/stat` field 22
-    /// and `/proc/<pid>/exe` (Linux), and stop it.
+    /// `ps -o lstart= -p <pid>` and `ps -o comm= -p <pid>` (macOS) or `/proc/<pid>/stat` field 22,
+    /// `/proc/<pid>/exe` and the same two `ps` commands with `TZ=UTC LC_ALL=C` (Linux), and stop it.
     ProcessFormats,
     /// P-CL-12: record `(path, size, mtime, sha256, --version)` of the CLI binary at the start and
     /// the end of the `probes run` invocation.
@@ -151,7 +151,8 @@ pub struct Variant {
     pub bearer: Bearer,
     /// Tool-less turn (no `mcp.json`, no `--allowedTools`).
     pub tool_less: bool,
-    /// Write `recipes::claude_initialize_line` before anything else (PC-2 rerun only).
+    /// Write `recipes::claude_initialize_line` before anything else (PC-2's rerun, P-CL-20). The wait for
+    /// `system/init` then also ends at a `control_response` (and a short wait for init follows it).
     pub initialize_first: bool,
     /// When it runs.
     pub run_if: RunIf,
@@ -167,6 +168,9 @@ pub struct Variant {
     /// Offer [`PROBE_SLOW_EFFECT`] too (PR-16-11). Off everywhere else: the other probes and the goldens
     /// depend on the four normal tools.
     pub slow_effect: bool,
+    /// Offer the schema tools too: the published input schemas of spec 16 §5.4 under prefixed names
+    /// ([`crate::probes::server::schemas`], PR-16-08). Off everywhere else, as [`Variant::slow_effect`].
+    pub schema_tools: bool,
     /// Drop the connection of one `tools/call` while it runs (PR-16-11).
     pub drop_call: Option<DropCall>,
     /// The vendor session a [`Method::Turn`] starts with.
@@ -189,6 +193,7 @@ pub const BASE: Variant = Variant {
     sse_tools: &[],
     observe_after_init_ms: 0,
     slow_effect: false,
+    schema_tools: false,
     drop_call: None,
     start: Start::New,
     profile: Profile::Dedicated,
@@ -227,6 +232,25 @@ pub const PROMPT_PR_16_11: &str = "Call probe_slow_effect exactly once with line
 
 /// How long PR-16-11's call has run when the signal is sent, or the connection dropped.
 pub const PR_16_11_DELAY_MS: u64 = 2_000;
+
+/// `probe_sleep.seconds` of PC-8's call: longer than the 60 s that an HTTP MCP server gets without a per-server
+/// `timeout` (`checks::claude::DEFAULT_REQUEST_TIMER_MS`), so that only an honoured `timeout` lets it complete
+/// (spec 11 decision 59).
+pub const PC8_SLEEP_SECONDS: u64 = 75;
+
+/// PC-8's prompt: one [`PC8_SLEEP_SECONDS`] call, answered in one JSON body (no `sse_tools`).
+pub const PROMPT_PC8: &str =
+    "Call probe_sleep with seconds 75. When it returns, reply with the word DONE.";
+
+/// The schema tools PR-16-08's prompt asks for, the argument whose keyword is tried, and the keyword: `env` of
+/// `workspace_exec` has `propertyNames`, `artifact_id` of `artifact_read` has `format`.
+pub const PR_16_08_CALLS: &[(&str, &str, &str)] = &[
+    ("workspace_exec", "env", "propertyNames"),
+    ("artifact_read", "artifact_id", "format"),
+];
+
+/// PR-16-08's prompt: one call of each tool of [`PR_16_08_CALLS`].
+pub const PROMPT_PR_16_08: &str = "Call probe_schema_workspace_exec once with command \"true\" and env {\"PROBE\": \"1\"}, and probe_schema_artifact_read once with artifact_id \"00000000-0000-4000-8000-000000000000\". Then reply DONE.";
 
 /// How long PM-2 watches the CLI after `system/init`.
 pub const PM2_OBSERVE_MS: u64 = 15_000;
@@ -291,9 +315,11 @@ const ALL_CLAUDE: &[&str] = &[
     "PC-14",
     "P-CL-10",
     "P-CL-19",
+    "P-CL-20",
     "PM-2",
     "PR-16-01b",
     "PR-16-04",
+    "PR-16-08",
 ];
 
 /// The plans of groups C and M, in registry order.
@@ -367,9 +393,7 @@ pub const PLANS: &[ProbePlan] = &[
     },
     ProbePlan {
         id: "PC-8",
-        variants: &[turn(
-            "Call probe_sleep with seconds 25. When it returns, reply with the word DONE.",
-        )],
+        variants: &[turn(PROMPT_PC8)],
         canaries: false,
         depends_on: &[],
     },
@@ -499,6 +523,16 @@ pub const PLANS: &[ProbePlan] = &[
         depends_on: &[],
     },
     ProbePlan {
+        id: "P-CL-20",
+        variants: &[Variant {
+            name: "initialize-first",
+            initialize_first: true,
+            ..turn(PROMPT_OK)
+        }],
+        canaries: false,
+        depends_on: &[],
+    },
+    ProbePlan {
         id: "P-SYS-01",
         variants: &[Variant {
             method: Method::ProcessFormats,
@@ -559,7 +593,15 @@ pub const PLANS: &[ProbePlan] = &[
         depends_on: &[],
     },
     derived("PR-16-07", &["PC-1", "PC-6"]),
-    derived("PR-16-08", &["PC-1"]),
+    ProbePlan {
+        id: "PR-16-08",
+        variants: &[Variant {
+            schema_tools: true,
+            ..turn(PROMPT_PR_16_08)
+        }],
+        canaries: false,
+        depends_on: &["PC-1"],
+    },
     derived("PR-16-09", &["PX-3"]),
     ProbePlan {
         id: "PR-16-11",

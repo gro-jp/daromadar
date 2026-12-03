@@ -6,7 +6,8 @@
 //! `json_response`, allowed hosts, Origin enforcement), but serves only four probe tools
 //! ([`tools`]): `probe_echo`, `probe_sleep`, `probe_big`, `probe_effect`, each with all four
 //! annotations explicit. PR-16-11's variants switch on a fifth, `probe_slow_effect`, and one of them
-//! makes the server drop the connection of a running call ([`ServerControls`]).
+//! makes the server drop the connection of a running call; PR-16-08's variant switches on the schema tools, copies
+//! of the published input schemas of spec 16 §5.4 that do nothing ([`schemas`], [`ServerControls`]).
 //!
 //! Every HTTP exchange is appended to a JSONL request log ([`log`]): the request (method, path,
 //! headers with `Authorization` replaced by `REDACTED`, body) and the response (status, headers,
@@ -34,6 +35,7 @@ mod connections;
 pub mod log;
 pub mod perimeter;
 mod pipeline;
+pub mod schemas;
 pub mod system;
 pub mod tools;
 
@@ -232,6 +234,8 @@ pub struct ServerControls {
     pub sse_tools: Vec<String>,
     /// Offer [`tools::PROBE_SLOW_EFFECT`] besides the four normal tools (PR-16-11).
     pub slow_effect: bool,
+    /// Offer the schema tools ([`schemas`]) besides the four normal tools (PR-16-08).
+    pub schema_tools: bool,
     /// Close the TCP connection of one `tools/call` without an answer, while the call runs (PR-16-11). The
     /// first matching call that still runs when its drop is due uses it up, so a repeat is answered like any other
     /// call.
