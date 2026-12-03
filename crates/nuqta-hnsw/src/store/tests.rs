@@ -649,3 +649,4 @@ async fn query_with_trace_reports_the_route() {
 }
 
 mod hooks;
+mod slow;
