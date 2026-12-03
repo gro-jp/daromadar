@@ -90,7 +90,7 @@ pub fn approx_l2sq_from_parts(norm_sq_a: f32, norm_sq_b: f32, dot: f32) -> f32 {
 
 /// An f64 rounded to the nearest f32 (the squared norm of a validated vector is <= 1e30 < f32::MAX).
 #[allow(clippy::cast_possible_truncation)]
-pub(crate) fn f64_to_f32(v: f64) -> f32 {
+pub fn f64_to_f32(v: f64) -> f32 {
     v as f32
 }
 

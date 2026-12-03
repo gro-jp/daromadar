@@ -1297,6 +1297,14 @@ dependencies = [
 [[package]]
 name = "nuqta-embed"
 version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "half",
+ "nuqta-core",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
 
 [[package]]
 name = "nuqta-hnsw"
