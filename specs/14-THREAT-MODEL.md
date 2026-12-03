@@ -324,8 +324,8 @@ A change that weakens an invariant needs an edit to this spec first.
   second init. A gate that is closed before the prompt was written stops the turn without a prompt (spec 05 §4.4). No
   throwaway first message is sent: it would cost a turn and still hand over the system prompt and resumed history. The
   prompt has reached the vendor when the gate runs; what that leaves open is R-01, accepted by the owner (decision 53).
-  A check before the prompt is preferred and replaces this rule if a Claude version offers one; spec 05 P-CL-02 (spec 11
-  PC-2, the `initialize` control request) is where that is found out.
+  A check before the prompt is preferred and replaces this rule if a Claude version offers one; spec 05 P-CL-20 (the
+  `initialize` control request) is where that is found out.
   The gate is one `AttemptGate` per turn attempt (`Waiting` → `Open` → `Closed`, spec 00 §15.2). It starts `Waiting`
   for providers that report a tool inventory at init (claude, agy) and `Open` for codex and `api:*`. Only the
   provider harness opens it, in its stdout reader, when the init gate passed. `Closed` is final: a late init never
@@ -1447,7 +1447,7 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
     design of 2026-12-01: until init passed, or at most `defaults.startup_timeout` (`"25s"`, spec 05 §4.8) plus
     `defaults.kill_grace` (`"5s"`) = 30 s, the prompt runs ungated; every stop before init is the `Kill` ladder. A
     throwaway first message was rejected (a turn of quota, and the system prompt and resumed history still go out before
-    the gate). A check before the prompt stays preferred (spec 05 P-CL-02, spec 11 PC-2). Early calls are held, not
+    the gate). A check before the prompt stays preferred (spec 05 P-CL-20, which was P-CL-02). Early calls are held, not
     refused, because stdout and HTTP are two channels and an early arrival proves nothing. New test SEC-LOCK-13;
     SEC-LOCK-01 changed; agy keeps its own init evidence and uses the same gate and the same rules for a missing, late
     or second init. An error result before init is not a violation, because what a failed resume or a logged-out profile
