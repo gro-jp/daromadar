@@ -68,3 +68,8 @@ pub use vault::{
     HandleDescriptor, InitReport, OAuth2Update, PinCheck, PutRequest, RefreshReport, RekeyOptions,
     RekeyReport, UnsealReport, UseRequest, Vault, VaultConfig, VaultDeps, VaultState, VersionMeta,
 };
+
+/// The README's example, compiled and run by `cargo test --doc`.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
