@@ -1,0 +1,3 @@
+# Test identity for tijori-core's fast tier (spec 04 Tests). It protects nothing; never use it for real data.
+# public key: age1k6f865alhahn0mrluk8y6cm5t8p5ke06vp0lrj7uq526pg962dzq2tglpg
+AGE-SECRET-KEY-1EG0NQZSM6DNMMQ56G3CWFYLHMMT6KNFFYDG3RP69CWVQR8GAYJ9S6UEE82

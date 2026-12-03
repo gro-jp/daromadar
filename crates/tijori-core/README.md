@@ -25,8 +25,7 @@ This crate holds all of it and does no network, database, process or file I/O:
   contract macro `assert_vault_store_contract!` with deterministic test doubles.
 
 - **Status:** implemented (milestone M3a, [spec 11 §3.5](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)); the
-  PostgreSQL and redb stores and the `tijori` command-line tool follow in M3b. The `age` feature (age key slots,
-  export/import, backup streams) is not built yet. Pre-1.0: the API may change.
+  PostgreSQL and redb stores and the `tijori` command-line tool follow in M3b. Pre-1.0: the API may change.
 - **Defined by:** [spec 04](../../specs/04-TIJORI-VAULT.md), the normative text; this README explains it.
 - **Licence:** MIT OR Apache-2.0. **MSRV:** Rust 1.94.
 - **Standalone:** tijori never depends on daromadar or on another engine. The daromadar host passes its workspace id
@@ -199,7 +198,31 @@ and vault isolation, concurrent commits and 64 KiB values (spec 04 §14).
 | `fs` | `system::FileCheckpointStore` (atomic file per vault, never lowered) | `tijori-cli`, `daromadar-daemon` |
 | `reveal` | `Vault::reveal`, the only plaintext-returning call; needs a freshly typed passphrase | `tijori-cli` only |
 | `testkit` | the test doubles and the contract macro above | dev-dependencies only |
-| `age` | age slots, export/import, backup streams | planned (not built yet) |
+| `age` | age key slots, `Vault::export` / `Vault::import`, the backup stream helpers `age_encrypt_to` / `age_decrypt_with` (see below) | `tijori-cli`; `daromadar-daemon`'s feature `age` |
+
+## age: key slots, export and backups (feature `age`)
+
+tijori uses the [age](https://age-encryption.org/) file format (crate `age` 0.13) with native X25519 keys only:
+`age1…` recipients and `AGE-SECRET-KEY-1…` identities. Plugin and SSH recipients, plugin identities and age's
+post-quantum keys (`age1pq1…`) are refused; age's plugin feature is never built, so no plugin program can run.
+
+- `AgeRecipient::parse(text)` and `AgeIdentity::parse(&identity_file_contents)` check keys. Errors carry an
+  `AgeErrorKind` only, never the input. `AgeIdentity` has no `Clone`, prints only its public recipient, and its
+  secret key is wiped on drop.
+- **Age key slot:** `add_slot(NewSlot::Age { label, recipient })` stores the master key age-encrypted to the
+  recipient, together with the vault and slot ids; `unseal(UnsealInput::Age { slot, identity })` opens it. A wrong
+  identity is `BadCredential` and counts towards the unseal throttle; identity text that does not parse is
+  `Age(_)` and does not count. `rekey` re-encrypts age slots (the recipient is public).
+- **Export and import:** `export(ExportTarget::Recipient(..) | ExportTarget::Passphrase(..))` returns an age file
+  holding every live secret in plaintext form; whoever has the identity or passphrase has the secrets, so write it
+  with mode 0600. `import(bundle, ImportKey::Identity(..) | ImportKey::Passphrase(..), ImportPolicy { on_conflict })`
+  checks every entry and applies them all in one commit (`OnConflict::Skip`, `Replace` or `Fail`); version numbers
+  start again. A passphrase export takes about a second to write and to read (age tunes its scrypt cost to the
+  machine).
+- **Backup streams:** `age_encrypt_to(&recipient, &mut reader, &mut writer)` and
+  `age_decrypt_with(&identity, &mut reader, &mut writer)` encrypt and decrypt any stream in 64 KiB chunks without a
+  vault. They are synchronous: run them on a blocking thread in async code. Decryption checks each chunk as it goes,
+  so on any `Err` throw the output away, even if some bytes were already written.
 
 ## Working on this crate
 

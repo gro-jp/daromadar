@@ -1990,9 +1990,9 @@ method = "Settle against the pinned version (spec 04, marker near line 237)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "changed"
 consumers = ["m3-tijori-core"]
-result = ""
+result = "2026-12-03, m3-tijori-core, from the age 0.13.0 source (age moved from 0.12 for RUSTSEC-2026-0387/0620; spec 04 decision 39): the line is `default-features = false` plus feature `legacy` in tijori-core, because 0.13 puts `x25519::Recipient`'s FromStr and its `Recipient` impl behind `legacy` (decryption behind `legacy-decrypt`, which `legacy` includes) and deprecates it in favour of `pq::Recipient`; plugin support is feature `plugin`, never enabled. Spec 04 §4.4 and spec 00 §12 updated."
 
 [[probe]]
 id = "PZ-04-5"
@@ -2042,9 +2042,9 @@ method = "Settle against the pinned version (spec 04, marker near line 1374)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["m3-tijori-core"]
-result = ""
+result = "2026-12-03, m3-tijori-core, from the age 0.13.0 and x25519-dalek 3.0.0 sources: age 0.13 depends on x25519-dalek 3 with features `static_secrets` and `zeroize`; `StaticSecret` (inside `age::x25519::Identity`) zeroizes its bytes in `Drop` under `zeroize`. Spec 04 §17.2 records it."
 
 [[probe]]
 id = "PZ-04-9"
@@ -2055,9 +2055,9 @@ method = "Settle against the pinned version (spec 04, marker near line 1413)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["m3-tijori-core"]
-result = ""
+result = "2026-12-03, m3-tijori-core, from the age 0.13.0 source and tijori-core's age_crypt tests: `x25519::Recipient::from_str` (feature `legacy`, deprecated), `x25519::Identity::from_str`, `Encryptor::with_recipients(impl Iterator<Item = &dyn Recipient>) -> Result<_, EncryptError>`, `wrap_output` + `StreamWriter::finish`, `Decryptor::new` + `decrypt(impl Iterator<Item = &dyn Identity>)` exist; `DecryptError::NoMatchingKeys` is apart from `InvalidHeader` / `InvalidMac` / `UnknownFormat`, payload failures come from the stream reader as io::Error, and a wrong passphrase on a scrypt stanza is `DecryptionFailed` (mapped to NoMatchingIdentity)."
 
 [[probe]]
 id = "PZ-07-1"

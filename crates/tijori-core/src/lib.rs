@@ -8,6 +8,8 @@
 //! process I/O; the feature `fs` adds a file checkpoint store.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "age")]
+mod age_crypt;
 mod canon;
 mod crypto;
 mod encode;
@@ -31,6 +33,8 @@ pub mod testkit;
 mod totp;
 mod vault;
 
+#[cfg(feature = "age")]
+pub use age_crypt::{AgeIdentity, AgeRecipient, age_decrypt_with, age_encrypt_to};
 pub use error::{
     AgeErrorKind, FieldRejectReason, IntegrityWhat, KeychainErrorKind, LimitWhat, PinError,
     QuarantineReason, StoreError, TargetRejectReason, TijoriError, UseGateError,
@@ -64,6 +68,8 @@ pub use slots::{
 };
 pub use store::{CheckpointStore, CommitBatch, RewrapVersion, VaultStore};
 pub use totp::{TotpCode, base32_decode, parse_otpauth, totp_at};
+#[cfg(feature = "age")]
+pub use vault::{ExportTarget, ImportKey, ImportPolicy, ImportReport, OnConflict};
 pub use vault::{
     HandleDescriptor, InitReport, OAuth2Update, PinCheck, PutRequest, RefreshReport, RekeyOptions,
     RekeyReport, UnsealReport, UseRequest, Vault, VaultConfig, VaultDeps, VaultState, VersionMeta,

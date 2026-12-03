@@ -14,6 +14,9 @@ workspace = true
 
 [features]
 default = []
+# age key slots, age-encrypted export/import and the X25519 backup stream helpers (spec 04 §4.4, §17). Enabled by
+# tijori-cli and daromadar-daemon's feature `age`; it brings age's older RustCrypto line (spec 00 §6 skips).
+age = ["dep:age"]
 # `system::FileCheckpointStore` (std::fs, atomic rename; spec 04 §9.5). Enabled by tijori-cli and daromadar-daemon.
 fs = []
 # `Vault::reveal`, the only plaintext-returning API (spec 04 §11.1). Only tijori-cli may enable it (spec 00 R8(d)).
@@ -24,6 +27,7 @@ testkit = ["tokio/rt", "tokio/macros"]
 
 # Spec 00 §2 row 13 and spec 04 §1. No sqlx, redb, keyring, tokio net/process/fs (spec 00 R2, R3).
 [dependencies]
+age              = { workspace = true, optional = true, features = ["legacy"] }  # feature `age` only; `legacy` = X25519 (PZ-04-4); never `plugin`
 aho-corasick     = { workspace = true }
 arc-swap         = { workspace = true }
 argon2           = { workspace = true, features = ["zeroize"] }

@@ -63,9 +63,9 @@ pub(crate) struct Plan {
     pub version: Option<u32>,
     pub previous: Option<u32>,
     pub rekey: Option<RekeyPart>,
-    /// The scrub values the commit gives one handle (`None`: the handle has none left), applied directly when the
-    /// reload after the commit fails.
-    pub scrub: Option<(Key, Option<ScrubList>)>,
+    /// The scrub values the commit gives each handle it changes (`None`: the handle has none left), applied
+    /// directly when the reload after the commit fails.
+    pub scrub: Vec<(Key, Option<ScrubList>)>,
 }
 
 /// The scrub values of one handle.
@@ -163,7 +163,7 @@ fn verified_meta(snap: &Snap, head: &HeadRecord) -> Result<super::Meta, TijoriEr
     }
 }
 
-fn new_head(scope: ScopeId, handle: &Handle, version: u32, kind: u8) -> HeadRecord {
+pub(super) fn new_head(scope: ScopeId, handle: &Handle, version: u32, kind: u8) -> HeadRecord {
     HeadRecord {
         scope,
         handle: handle.clone(),
@@ -246,10 +246,10 @@ impl Vault {
                     scope: Some(req.scope),
                     handle: Some(req.handle.clone()),
                     version: Some(version),
-                    scrub: Some((
+                    scrub: vec![(
                         (req.scope, req.handle.clone()),
                         Some(req.material.scrub_values()),
-                    )),
+                    )],
                     ..Plan::default()
                 })
             }
@@ -326,7 +326,7 @@ impl Vault {
                     handle: Some((*handle).clone()),
                     version: Some(v + 1),
                     previous: Some(v),
-                    scrub: Some(((*scope, (*handle).clone()), Some(material.scrub_values()))),
+                    scrub: vec![((*scope, (*handle).clone()), Some(material.scrub_values()))],
                     ..Plan::default()
                 })
             }
@@ -362,7 +362,7 @@ impl Vault {
                     handle: Some((*handle).clone()),
                     version: Some(v + 1),
                     previous: Some(v),
-                    scrub: Some(((*scope, (*handle).clone()), Some(material.scrub_values()))),
+                    scrub: vec![((*scope, (*handle).clone()), Some(material.scrub_values()))],
                     ..Plan::default()
                 })
             }
@@ -392,7 +392,7 @@ impl Vault {
                     scope: Some(*scope),
                     handle: Some((*handle).clone()),
                     previous: Some(head.current_version),
-                    scrub: Some(((*scope, (*handle).clone()), None)),
+                    scrub: vec![((*scope, (*handle).clone()), None)],
                     ..Plan::default()
                 })
             }
@@ -512,7 +512,7 @@ impl Vault {
                 // The store failed after the commit. Keep the committed values scrubbed now, and make the next
                 // sync reload, so the verified metadata and the scrub set catch up with the rows.
                 let _ = self.with_live_mut(|l| l.stale = true);
-                if let Some((key, values)) = plan.scrub {
+                for (key, values) in plan.scrub {
                     self.scrubber.set_vault_value(key, values);
                 }
             }
@@ -549,7 +549,7 @@ impl Vault {
         }
     }
 
-    fn check_label(label: &str) -> Result<(), TijoriError> {
+    pub(super) fn check_label(label: &str) -> Result<(), TijoriError> {
         if label.len() > MAX_LABEL {
             Err(TijoriError::Limits(LimitWhat::Label))
         } else {

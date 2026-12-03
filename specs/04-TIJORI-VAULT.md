@@ -22,7 +22,7 @@ them on):
 
 | feature | adds | why gated | enabled by |
 |---|---|---|---|
-| `age` | age key slots (§4.4), age-encrypted export/import (§17.1) and the X25519 backup stream helpers `age_encrypt_to` / `age_decrypt_with` (§17.2) | `age` 0.12 still requires `chacha20poly1305` 0.10, `hkdf` 0.12, `hmac` 0.12, `sha2` 0.10, `rand` 0.8, so it duplicates the RustCrypto line [research: deps Q1-rustcrypto]; those duplicates are cargo-deny `[bans]` skips with a reason each (spec 00 `deny.toml`) | `tijori-cli` (default features of the binary) and `daromadar-daemon` (its default-off feature `age` = `["tijori-core/age"]`), which `daromadar-cli` turns on by default (`age` = `["daromadar-daemon/age"]`): age slots at `init`, encrypted `daromadar backup` / `restore` (spec 00 rows 31–32, spec 10 §10.2–§10.3) |
+| `age` | age key slots (§4.4), age-encrypted export/import (§17.1) and the X25519 backup stream helpers `age_encrypt_to` / `age_decrypt_with` (§17.2) | `age` 0.13 brings a large tree (i18n-embed, hpke, ml-kem, the NIST curves) and one build-time advisory that spec 00 §6 ignores with a reason (basic-toml, unmaintained); a host that needs none of these features should not build it. It is on the workspace's RustCrypto line, so it adds no duplicate RustCrypto versions (decision 39; age 0.12 did) | `tijori-cli` (default features of the binary) and `daromadar-daemon` (its default-off feature `age` = `["tijori-core/age"]`), which `daromadar-cli` turns on by default (`age` = `["daromadar-daemon/age"]`): age slots at `init`, encrypted `daromadar backup` / `restore` (spec 00 rows 31–32, spec 10 §10.2–§10.3) |
 | `fs` | `system::FileCheckpointStore` (std::fs, atomic rename) | file I/O | `tijori-cli`, `daromadar-daemon` |
 | `reveal` | `Vault::reveal` (§11.1), the only plaintext-returning API | owner-only CLI command | `tijori-cli` only; never a daromadar crate |
 | `testkit` | `KdfPolicy::TestOnly`, `SeededEntropy`, `FixedClock`, `SeqIdGen`, `MemCheckpointStore`, `RecordingObserver` and `assert_vault_store_contract!` for other crates' tests | must never reach a release build of a host (spec 00 rule R8) | dev-dependencies only (`tijori-pg`, `tijori-redb`, daromadar crates' tests) |
@@ -234,7 +234,10 @@ Params: `1 "tijori.age-slot-params.v1"`, `2 recipient (age1… string)`. Wrapped
 recipient of `canon(1 "tijori.age-slot.v1", 2 vault_id, 3 slot_id, 4 MK)`. On unseal the identity file decrypts it;
 vault_id and slot_id inside must equal the row's, else `Integrity(SlotBinding)`. age plugins are not enabled
 (RUSTSEC-2024-0433 concerned plugin binary execution in ≤ 0.11; 0.12 is unaffected [research: deps
-Q6-advisories]). **Probe:** the age 0.12 feature names needed for X25519 recipients without plugin support.
+Q6-advisories]). **Probe:** the age 0.12 feature names needed for X25519 recipients without plugin support —
+settled `changed` 2026-12-03 on age 0.13 (PZ-04-4, decision 39): `default-features = false` plus feature `legacy`,
+because age 0.13 puts the X25519 recipient's parser and its encryption behind `legacy` (decryption behind
+`legacy-decrypt`, which `legacy` includes); plugin support is the feature `plugin`, which is never enabled.
 
 ### 4.5 Slot row and slot AAD
 
@@ -1372,6 +1375,8 @@ impl AgeRecipient {
 /// X25519 identity. No Clone, no Serialize; Debug prints `AgeIdentity(<recipient>)` only; the secret key is
 /// zeroized on drop (the text copy is a Zeroizing buffer; the parsed key is age's x25519 identity, whose
 /// StaticSecret zeroizes on drop — **Probe:** that age 0.12 enables x25519-dalek's `zeroize` feature).
+/// Settled `confirmed` 2026-12-03 on age 0.13 (PZ-04-8): age 0.13 depends on x25519-dalek 3 with the features
+/// `static_secrets` and `zeroize`, and `StaticSecret`'s `Drop` zeroizes its 32 bytes under `zeroize`.
 pub struct AgeIdentity(/* age::x25519::Identity */);
 impl AgeIdentity {
     /// Parses the CONTENTS of an age identity file (the host reads the file and checks its mode; spec 10 requires
@@ -1412,7 +1417,13 @@ or a dedicated thread, as with `KdfRunner`. They emit no `VaultEvent` and need n
 on a machine whose vault is still sealed). Hashing (spec 10's `sha256` and `plain_sha256`) is the host's: it wraps `input` or `output` in a hashing adapter.
 **Probe:** the age 0.12 calls (`age::x25519::Recipient::from_str`, `age::x25519::Identity::from_str`,
 `Encryptor::with_recipients`, `wrap_output` + `finish`, `Decryptor::new` + `decrypt`) and that the error type
-distinguishes "no matching keys" from header and payload failures.
+distinguishes "no matching keys" from header and payload failures — settled `confirmed` 2026-12-03 on age 0.13
+(PZ-04-9, from the crate source and tijori-core's `age_crypt` tests): every call exists with that name;
+`with_recipients` takes an iterator of `&dyn Recipient` and returns `Result<_, EncryptError>`, `decrypt` an iterator
+of `&dyn Identity`. `DecryptError::NoMatchingKeys` is apart from `InvalidHeader`, `InvalidMac` and `UnknownFormat`;
+payload failures come from the stream reader as `std::io::Error`. A passphrase identity whose key does not open the
+scrypt stanza returns `DecryptionFailed`, which tijori also maps to `Age(NoMatchingIdentity)` (decision 39).
+`x25519::Recipient` is deprecated in 0.13 (PZ-04-4).
 
 ```rust
 pub enum AgeErrorKind { InvalidRecipient, PluginRecipient, UnsupportedRecipient, InvalidIdentity, PluginIdentity,
@@ -1686,7 +1697,9 @@ Fast tier (`cargo nextest run -p tijori-core --lib`, `KdfPolicy::TestOnly` with 
   `Age(Io(kind))`); `age_errors_never_contain_keys` (Display/Debug of every `AgeErrorKind` and of `AgeIdentity`
   contain no secret-key text).
 
-Slow tier (`::slow::` module filter): real Argon2id defaults unseal; proptest of §10.2 with 100,000 generated URLs;
+Slow tier (`::slow::` module filter): real Argon2id defaults unseal; passphrase export and import (feature `age`:
+age calibrates the scrypt work factor to about one second, for encryption and decryption alike); proptest of §10.2
+with 100,000 generated URLs;
 proptest of scrubber split equivalence with random secrets, random chunkings and up to 1,000 patterns; scrub set
 build benchmark with 10,000 secrets (benchmark target, dev machine); fuzz-style decode of every canon record type
 with random bytes (no panics).
@@ -1736,7 +1749,8 @@ Integration tier:
 11. `age`, `fs`, `reveal`, `testkit` are default-off features of `tijori-core` instead of extra crates (`testkit`
     is the engine-wide test-utility feature name, resolution A10). `age` is enabled by `tijori-cli` and by
     `daromadar-daemon`'s feature `age`, which `daromadar-cli` turns on by default (backups, resolution B4/B10;
-    spec 00 rows 31–32); its duplicate RustCrypto versions are `[bans]` skips with reasons.
+    spec 00 rows 31–32); its duplicate RustCrypto versions were `[bans]` skips with reasons until decision 39
+    moved `age` to 0.13.
     There is no
     `keychain` feature: `tijori-core` holds only the `KeychainBackend` trait (async, `async_trait`) and
     `MemKeychain`; `OsKeychain` (`keyring`) lives in the `system` modules of `tijori-cli` and `daromadar-daemon`,
@@ -1828,6 +1842,19 @@ Integration tier:
     named-property lookup; an empty `ancestor_urls` is accepted only on the host's assertion that the frame is
     top-level (§11.3). tijori cannot observe the page, so these are host duties stated in the contract.
 
+39. `age` moved from 0.12 to 0.13 (agent's choice on the lead's instruction, 2026-12-03, branch `m3-tijori-core`;
+    the spec 00 §12 row is the lead's spec 00 decision). age 0.12.1 pulled RUSTSEC-2026-0387 (crypto-bigint 0.5
+    timing) and RUSTSEC-2026-0620 (curve25519-dalek 4), which are never ignored; 0.13.0 clears both, sits on the
+    workspace's RustCrypto line (so the `[bans]` skips of decision 11 are gone), and leaves only RUSTSEC-2026-0374
+    (basic-toml, unmaintained, build time only), ignored in spec 00 §6 with a reason and a review date. age 0.13
+    deprecates the classic X25519 recipient in favour of its hybrid post-quantum one (`age1pq1…`); tijori keeps
+    native X25519 keys as §4.4 and §17.2 specify: tijori-core enables age's feature `legacy` (PZ-04-4) and allows
+    the deprecation lint at one type alias. A post-quantum recipient has the `age1<name>1…` form, so
+    `AgeRecipient::parse` refuses it as `PluginRecipient`, and an `AGE-SECRET-KEY-PQ-1…` line is `InvalidIdentity`
+    (open question 1). A wrong export passphrase opens no stanza and is `Age(NoMatchingIdentity)`, like a wrong
+    identity. A passphrase export uses age's scrypt recipient with the work factor age calibrates to about one second
+    on the exporting machine; import accepts up to age's limit (that factor plus four).
+
 ## Changes from the Gemini draft
 
 - "Zero-knowledge" → "LLM-blind"; the daemon holds plaintext while unsealed and the scrubber keeps patterns in
@@ -1866,5 +1893,10 @@ Integration tier:
 
 ## Open questions
 
-None. The three earlier questions (`tijori reveal`, wildcard depth, `age` duplicates) are settled by resolution B4
+The three earlier questions (`tijori reveal`, wildcard depth, `age` duplicates) are settled by resolution B4
 (Decisions 11, 15, 19). No pending-owner item (resolution sheet section C) touches this spec.
+
+1. Post-quantum age keys (owner, raised 2026-12-03 with decision 39). age 0.13 recommends its hybrid post-quantum
+   recipients (`age1pq1…`, ML-KEM-768 with X25519) for new keys and deprecates X25519 ones. Should age slots,
+   exports and the backup helpers accept them, and should new keys be post-quantum by default? Until decided, tijori
+   accepts X25519 only (§4.4, §17.2).

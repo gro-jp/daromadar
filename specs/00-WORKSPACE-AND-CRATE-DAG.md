@@ -892,15 +892,8 @@ deny = [
   { crate = "age",           wrappers = ["tijori-core"], reason = "age key slot (optional feature)" },
   { crate = "cargo_metadata", wrappers = ["xtask"], reason = "tooling only" },
 ]
-# Duplicate RustCrypto lines forced by age 0.12 (chacha20poly1305 ^0.10, hkdf ^0.12, hmac ^0.12, sha2 ^0.10, rand ^0.8)
-# while sqlx-postgres 0.9 needs the 0.11/0.13/0.10 lines [research: deps Q1-rustcrypto].
-skip = [
-  { crate = "chacha20poly1305:<0.11", reason = "age 0.12" },
-  { crate = "hkdf:<0.13",             reason = "age 0.12" },
-  { crate = "hmac:<0.13",             reason = "age 0.12" },
-  { crate = "sha2:<0.11",             reason = "age 0.12" },
-  { crate = "rand:<0.10",             reason = "age 0.12; must resolve >= 0.8.6 (RUSTSEC-2026-0097)" },
-]
+# No `skip` entries: age 0.13 is on the RustCrypto line of the rest of the workspace (chacha20poly1305 0.11, hkdf and
+# hmac 0.13, sha2 0.11, rand 0.10), so the age 0.12 duplicates are gone (spec 04 decision 39).
 
 [sources]
 unknown-registry = "deny"
@@ -915,14 +908,19 @@ yanked = "deny"
 # Every entry needs an id, a reason and an expiry (review) date (key name per the installed cargo-deny).
 ignore = [
   { id = "RUSTSEC-2024-0436", reason = "paste (unmaintained, archived, no patched version; proc-macro only) is a normal dependency of gemm 0.19 (candle-core) and tokenizers 0.23, both under nuqta-embed features candle/model2vec; review by 2027-06-01 or when candle/tokenizers move to pastey" },
+  { id = "RUSTSEC-2026-0374", reason = "basic-toml (unmaintained, no patched version) is read only at build time by i18n-config, under the proc-macros i18n-embed-fl and i18n-embed-impl of age 0.13 (tijori-core feature age); it parses age's own i18n.toml, never input; review by 2027-06-01 or when i18n-config drops it" },
 ]
 ```
 
-`multiple-versions` stays `"warn"` (resolution B1). The `skip` entries document that these duplicates are known and
-why; they come from the optional `age` feature, which only `tijori-cli` and (through `daromadar-daemon/age`)
-`daromadar-cli` enable (resolution B4), and `all-features = true` makes cargo-deny see them in every run. They are
-removed when `age` moves to the 0.11 RustCrypto line. The setting is revisited once, after the first real
-`Cargo.lock` exists: if the duplicate list is short and stable, it moves to `"deny"` with the `skip` list kept.
+`multiple-versions` stays `"warn"` (resolution B1). The `skip` entries for the duplicate RustCrypto line of the
+optional `age` feature (age 0.12) were removed when `age` moved to 0.13, which is on the same RustCrypto line as the
+rest of the workspace (spec 04 decision 39). The setting is revisited once, after the first real `Cargo.lock` exists: if the
+duplicate list is short and stable, it moves to `"deny"` with a `skip` list for what remains.
+
+The `RUSTSEC-2026-0374` entry (basic-toml, unmaintained) is the one advisory age 0.13 brings: basic-toml runs only at
+build time, inside the proc-macros that compile age's own `i18n.toml`. Only an `unmaintained` advisory with no fixed
+version is ignored this way, with a reason and a review date; a timing, memory-safety or other vulnerability
+advisory is never ignored.
 
 The `[licenses]` allowlist covers Rust crates only and does not list `0BSD`. Vendored front-end files (htmx 2.0.11 and
 its SSE extension, 0BSD) are outside cargo-deny's view. Owner decision D9 accepts 0BSD for those files only; they are
@@ -1364,7 +1362,7 @@ recorded here in the M0 review.
 | hkdf / hmac | 0.13 / 0.13 | MIT OR Apache-2.0 | 1.85 | digest ^0.11.2 |
 | rand (transitive only) | 0.10 (≥ 0.10.1) | MIT OR Apache-2.0 | 1.85 | RUSTSEC-2026-0097 fixed ≥ 0.10.1 / ≥ 0.8.6 |
 | getrandom | 0.4 | MIT OR Apache-2.0 | 1.85 | 0.4.3 |
-| age | 0.12 | MIT OR Apache-2.0 | — | 0.12.1; still requires chacha20poly1305 ^0.10, hkdf ^0.12, hmac ^0.12, sha2 ^0.10, rand ^0.8 → duplicate RustCrypto line (§6 skip); 0.12 unaffected by RUSTSEC-2024-0433 |
+| age | 0.13 | MIT OR Apache-2.0 | 1.87 | 0.13.0 (moved from 0.12 on 2026-12-03: 0.12.1 pulled RUSTSEC-2026-0387 via crypto-bigint 0.5 and RUSTSEC-2026-0620 via curve25519-dalek 4); on chacha20poly1305 0.11, hkdf / hmac 0.13, sha2 0.11, rand 0.10, x25519-dalek 3, so no duplicate RustCrypto line; `default-features = false` plus feature `legacy` in tijori-core (X25519 recipients, deprecated in 0.13 in favour of post-quantum ones; PZ-04-4); never `plugin`; RUSTSEC-2026-0374 (basic-toml, build time only) ignored in §6; unaffected by RUSTSEC-2024-0433 |
 | zeroize | 1 | Apache-2.0 OR MIT | — | 1.9.2 |
 | aho-corasick | 1 | Unlicense OR MIT | — | 1.1.5 |
 | subtle (direct: daromadar-mcp, spec 16) | **Probe** | BSD-3-Clause | — | licence from [research: deps Q2-license-sweep]; line and features at scaffold |

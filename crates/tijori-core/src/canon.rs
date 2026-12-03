@@ -227,6 +227,48 @@ impl<'a> Reader<'a> {
         std::str::from_utf8(v).map_err(|_| CanonError::Value)
     }
 
+    /// Whether the next field carries `tag` (a repeated tag ends where this turns false).
+    #[cfg(feature = "age")]
+    pub(crate) fn next_is(&self, tag: u8) -> bool {
+        self.peek_tag() == Some(tag)
+    }
+
+    /// A list written by [`Writer::str_list`]: at most `max_items` UTF-8 strings of at most `max_len` bytes.
+    #[cfg(feature = "age")]
+    pub(crate) fn str_list(
+        &mut self,
+        tag: u8,
+        max_items: usize,
+        max_len: usize,
+    ) -> Result<Vec<String>, CanonError> {
+        let v = self.field(tag)?;
+        let take = |at: usize, n: usize| v.get(at..at + n).ok_or(CanonError::Truncated);
+        let count =
+            u32::from_be_bytes(<[u8; 4]>::try_from(take(0, 4)?).map_err(|_| CanonError::Length)?);
+        let count = count as usize;
+        if count > max_items {
+            return Err(CanonError::Length);
+        }
+        let mut at = 4;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let n = u32::from_be_bytes(
+                <[u8; 4]>::try_from(take(at, 4)?).map_err(|_| CanonError::Length)?,
+            );
+            let n = n as usize;
+            if n > max_len {
+                return Err(CanonError::Length);
+            }
+            let s = std::str::from_utf8(take(at + 4, n)?).map_err(|_| CanonError::Value)?;
+            out.push(s.to_owned());
+            at += 4 + n;
+        }
+        if at != v.len() {
+            return Err(CanonError::Trailing);
+        }
+        Ok(out)
+    }
+
     /// Fails unless every byte was consumed.
     pub(crate) fn finish(self) -> Result<(), CanonError> {
         if self.pos == self.data.len() {

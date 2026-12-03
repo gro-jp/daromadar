@@ -128,7 +128,7 @@ getrandom        = { version = "0.4" }       # called only in `system` modules
 base64           = { version = "0.23" }      # daromadar-types (hash_presented), daromadar-audit, daromadar-mcp, daromadar-runtime; not tijori-core (spec 04); Probe: line
 ring             = { version = "0.17.12" }   # rustls provider only; Probe: default features
 aho-corasick     = { version = "1" }
-age              = { version = "0.12", default-features = false }  # tijori-core feature "age"; never the plugin feature (Probe: name)
+age              = { version = "0.13", default-features = false }  # tijori-core feature "age"; never the plugin feature (Probe: name)
 url              = { version = "2.5.9" }     # >= 2.5.9 (RUSTSEC-2026-0592)
 
 # ---- storage ----

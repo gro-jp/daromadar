@@ -372,3 +372,52 @@ async fn listing_while_quarantining_returns_unverified_descriptors() {
             .verified
     );
 }
+
+#[cfg(feature = "age")]
+#[tokio::test]
+async fn export_detects_a_rollback_between_its_reads() {
+    let fx = Fx::new();
+    let store = HookStore::new(fx.store.clone());
+    let a = on(&fx, store.clone()).await;
+    a.init(pass_slot(PASS)).await.unwrap();
+    let snap = fx.store.snapshot().await;
+    put_bearer(&a, "a", "secret-token-a1", "https://a.example").await;
+    // The refresh inside export sees the current counter; then a T3 writer restores the older database.
+    let mem = fx.store.clone();
+    store.hook(
+        At::ListHeads,
+        Box::new(move || {
+            Box::pin(async move {
+                mem.restore_snapshot(snap).await;
+            })
+        }),
+    );
+    let recipient = crate::age_crypt::tests::public_comment(crate::age_crypt::tests::ID1);
+    assert_eq!(
+        a.export(crate::vault::ExportTarget::Recipient(recipient.to_owned()))
+            .await
+            .unwrap_err(),
+        TijoriError::Quarantined(QuarantineReason::RollbackDetected)
+    );
+    assert_state(
+        &a,
+        VaultState::Quarantined(QuarantineReason::RollbackDetected),
+    );
+}
+
+#[cfg(feature = "age")]
+#[tokio::test]
+async fn export_reports_a_store_error() {
+    let fx = Fx::new();
+    let store = HookStore::new(fx.store.clone());
+    let a = on(&fx, store.clone()).await;
+    a.init(pass_slot(PASS)).await.unwrap();
+    store.fail_reads.store(1, Ordering::SeqCst);
+    let recipient = crate::age_crypt::tests::public_comment(crate::age_crypt::tests::ID1);
+    assert!(matches!(
+        a.export(crate::vault::ExportTarget::Recipient(recipient.to_owned()))
+            .await,
+        Err(TijoriError::Store(StoreError::Backend(_)))
+    ));
+    assert_state(&a, VaultState::Unsealed);
+}

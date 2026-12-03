@@ -101,15 +101,8 @@ deny = [
   { crate = "age",           wrappers = ["tijori-core"], reason = "age key slot (optional feature)" },
   { crate = "cargo_metadata", wrappers = ["xtask"], reason = "tooling only" },
 ]
-# Duplicate RustCrypto lines forced by age 0.12 (chacha20poly1305 ^0.10, hkdf ^0.12, hmac ^0.12, sha2 ^0.10, rand ^0.8)
-# while sqlx-postgres 0.9 needs the 0.11/0.13/0.10 lines [research: deps Q1-rustcrypto].
-skip = [
-  { crate = "chacha20poly1305:<0.11", reason = "age 0.12" },
-  { crate = "hkdf:<0.13",             reason = "age 0.12" },
-  { crate = "hmac:<0.13",             reason = "age 0.12" },
-  { crate = "sha2:<0.11",             reason = "age 0.12" },
-  { crate = "rand:<0.10",             reason = "age 0.12; must resolve >= 0.8.6 (RUSTSEC-2026-0097)" },
-]
+# No `skip` entries: age 0.13 is on the RustCrypto line of the rest of the workspace (chacha20poly1305 0.11, hkdf and
+# hmac 0.13, sha2 0.11, rand 0.10), so the age 0.12 duplicates are gone (spec 04 decision 39).
 
 [sources]
 unknown-registry = "deny"
@@ -124,4 +117,5 @@ yanked = "deny"
 # Every entry needs an id, a reason and an expiry (review) date (key name per the installed cargo-deny).
 ignore = [
   { id = "RUSTSEC-2024-0436", reason = "paste (unmaintained, archived, no patched version; proc-macro only) is a normal dependency of gemm 0.19 (candle-core) and tokenizers 0.23, both under nuqta-embed features candle/model2vec; review by 2027-06-01 or when candle/tokenizers move to pastey" },
+  { id = "RUSTSEC-2026-0374", reason = "basic-toml (unmaintained, no patched version) is read only at build time by i18n-config, under the proc-macros i18n-embed-fl and i18n-embed-impl of age 0.13 (tijori-core feature age); it parses age's own i18n.toml, never input; review by 2027-06-01 or when i18n-config drops it" },
 ]

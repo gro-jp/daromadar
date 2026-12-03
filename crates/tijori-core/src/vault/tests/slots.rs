@@ -264,6 +264,7 @@ async fn slot_keychain_none_is_unavailable_but_passphrase_opens() {
     );
 }
 
+#[cfg(not(feature = "age"))]
 #[tokio::test]
 async fn slot_age_needs_the_feature() {
     let fx = Fx::new();

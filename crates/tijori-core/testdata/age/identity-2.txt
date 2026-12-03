@@ -1,0 +1,3 @@
+# Second test identity for tijori-core's fast tier (the wrong identity). It protects nothing.
+# public key: age1rsf38cvpth3q9zhjwqnerw22lrgcve3zakh5k657fp3zsvh4ccus5m8mfk
+AGE-SECRET-KEY-19W4W6HXYEJGMASZKFQQD9WFSNWYCC847YHLLYCZQC3UD4F7S5T8QHD46P4

@@ -292,7 +292,7 @@ impl Vault {
     /// (every commit raises the counter, so no commit fell between the calls). A read that another process's
     /// commit tore is repeated; after `LOAD_ATTEMPTS` torn reads the load fails with a store error, never with a
     /// quarantine, because nothing was found to be tampered with.
-    pub(crate) async fn read_rows(&self, vault_id: VaultId) -> Result<Rows, LoadFail> {
+    pub(crate) async fn read_rows(&self, vault_id: VaultId) -> Result<Rows, TijoriError> {
         let store = &self.deps.store;
         for _ in 0..LOAD_ATTEMPTS {
             let vault = store.load_vault(vault_id).await?;
@@ -317,9 +317,9 @@ impl Vault {
                 });
             }
         }
-        Err(LoadFail::Error(TijoriError::Store(StoreError::Backend(
+        Err(TijoriError::Store(StoreError::Backend(
             "the vault changed during every read".to_owned(),
-        ))))
+        )))
     }
 
     /// Verifies a consistent read under `mk` (spec 04 §5 unseal row): vault MAC, host root, checkpoint key, slot
@@ -426,7 +426,7 @@ impl Vault {
         vault_id: VaultId,
         checkpoint_written: u64,
     ) -> Result<(Live, ScrubValues), LoadFail> {
-        let rows = self.read_rows(vault_id).await?;
+        let rows = self.read_rows(vault_id).await.map_err(LoadFail::Error)?;
         let keys = Self::verify_rows(mk, vault_id, &rows).map_err(LoadFail::Quarantine)?;
         self.open_rows(keys, rows, checkpoint_written)
     }

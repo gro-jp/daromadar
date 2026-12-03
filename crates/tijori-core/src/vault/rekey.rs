@@ -161,6 +161,15 @@ impl Vault {
                     upsert_slots.push(self.rewrap_keychain_slot(&vid, s, &keys2.mk).await?);
                     slots_kept.push(s.slot_id);
                 }
+                #[cfg(feature = "age")]
+                SlotKind::Age => {
+                    let recipient = crate::slots::age_slot_recipient(&s.params)?;
+                    let mut n = s.clone();
+                    n.wrapped_mk = self.wrap_age(&vid, &s.slot_id, &keys2.mk, &recipient)?;
+                    upsert_slots.push(n);
+                    slots_kept.push(s.slot_id);
+                }
+                #[cfg(not(feature = "age"))]
                 SlotKind::Age => return Err(TijoriError::FeatureDisabled("age")),
             }
         }

@@ -243,10 +243,7 @@ mod tests {
         assert!(open(&key, &nonce, b"aad", &bad).is_none());
         let wrapped = seal(&key, &nonce, b"k", &[1u8; 32]).unwrap();
         assert_eq!(wrapped.len(), 48);
-        assert_eq!(
-            open_key(&key, &nonce, b"k", &wrapped).unwrap().as_ref(),
-            &[1u8; 32]
-        );
+        assert_eq!(*open_key(&key, &nonce, b"k", &wrapped).unwrap(), [1u8; 32]);
         let short = seal(&key, &nonce, b"k", &[1u8; 31]).unwrap();
         assert!(open_key(&key, &nonce, b"k", &short).is_none());
     }
@@ -281,8 +278,8 @@ mod tests {
         let a = argon2id(8, 1, 1, &[1u8; 16], b"pw").unwrap();
         let b = argon2id(8, 1, 1, &[1u8; 16], b"pw").unwrap();
         let c = argon2id(8, 1, 1, &[2u8; 16], b"pw").unwrap();
-        assert_eq!(a.as_ref(), b.as_ref());
-        assert_ne!(a.as_ref(), c.as_ref());
+        assert_eq!(*a, *b);
+        assert_ne!(*a, *c);
         assert!(matches!(
             argon2id(1, 1, 1, &[1u8; 16], b"pw"),
             Err(TijoriError::KdfParamsOutOfBounds)

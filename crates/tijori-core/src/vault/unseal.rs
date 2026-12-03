@@ -163,6 +163,23 @@ impl Vault {
                 .map_err(TijoriError::Keychain)?;
                 (SlotKind::Keychain, label, Vec::new(), key)
             }
+            #[cfg(feature = "age")]
+            NewSlot::Age { label, recipient } => {
+                if label.len() > MAX_SLOT_LABEL {
+                    return Err(TijoriError::Limits(LimitWhat::Label));
+                }
+                let recipient = crate::age_crypt::AgeRecipient::parse(&recipient)?;
+                return Ok(KeySlotRecord {
+                    slot_id,
+                    kind: SlotKind::Age,
+                    label,
+                    params: crate::slots::age_slot_params(&recipient),
+                    wrap_nonce: None,
+                    wrapped_mk: self.wrap_age(vault, &slot_id, mk, &recipient)?,
+                    created_at_ms: self.now(),
+                });
+            }
+            #[cfg(not(feature = "age"))]
             NewSlot::Age { .. } => return Err(TijoriError::FeatureDisabled("age")),
         };
         if label.len() > MAX_SLOT_LABEL {
@@ -183,6 +200,40 @@ impl Vault {
             wrap_nonce: Some(nonce),
             wrapped_mk,
             created_at_ms: self.now(),
+        })
+    }
+
+    /// The age file of an age slot: the slot plaintext encrypted to `recipient` (spec 04 §4.4).
+    #[cfg(feature = "age")]
+    pub(crate) fn wrap_age(
+        &self,
+        vault: &VaultId,
+        slot: &SlotId,
+        mk: &Key32,
+        recipient: &crate::age_crypt::AgeRecipient,
+    ) -> Result<Vec<u8>, TijoriError> {
+        let pt = crate::slots::age_slot_plaintext(vault, slot, mk);
+        crate::age_crypt::seal_to(recipient, &pt)
+    }
+
+    /// Opens an age slot with an identity: a decrypt failure is a bad credential; a plaintext that names another
+    /// vault or slot is `Integrity(SlotBinding)` (spec 04 §4.4).
+    #[cfg(feature = "age")]
+    fn open_age_slot(
+        vault: &VaultId,
+        slot: &KeySlotRecord,
+        identity: &crate::secret::SecretString,
+    ) -> Result<Key32, SlotFail> {
+        let bad = || SlotFail {
+            reason: UnsealFailReason::AgeDecrypt,
+            err: TijoriError::BadCredential,
+        };
+        let id = crate::age_crypt::AgeIdentity::parse(identity).map_err(|_| bad())?;
+        let pt =
+            crate::age_crypt::open_with(id.inner(), &slot.wrapped_mk, 256).map_err(|_| bad())?;
+        crate::slots::age_slot_mk(&pt, vault, &slot.slot_id).ok_or(SlotFail {
+            reason: UnsealFailReason::SlotCorrupt,
+            err: TijoriError::Integrity(IntegrityWhat::SlotBinding),
         })
     }
 
@@ -331,6 +382,18 @@ impl Vault {
     ) -> Result<Key32, SlotFail> {
         let fail = |reason, err| SlotFail { reason, err };
         let bad = || fail(UnsealFailReason::BadCredential, TijoriError::BadCredential);
+        if let UnsealInput::Age { identity, .. } = input {
+            #[cfg(feature = "age")]
+            return Self::open_age_slot(vault, slot, identity);
+            #[cfg(not(feature = "age"))]
+            {
+                let _ = identity;
+                return Err(fail(
+                    UnsealFailReason::AgeDecrypt,
+                    TijoriError::FeatureDisabled("age"),
+                ));
+            }
+        }
         let Some(nonce) = slot.wrap_nonce else {
             return Err(fail(
                 UnsealFailReason::SlotCorrupt,
@@ -377,12 +440,7 @@ impl Vault {
                 let key: [u8; 32] = item.as_slice().try_into().map_err(|_| bad())?;
                 Zeroizing::new(key)
             }
-            UnsealInput::Age { .. } => {
-                return Err(fail(
-                    UnsealFailReason::AgeDecrypt,
-                    TijoriError::FeatureDisabled("age"),
-                ));
-            }
+            UnsealInput::Age { .. } => return Err(bad()),
         };
         crypto::open_key(
             &kek,
@@ -453,6 +511,11 @@ impl Vault {
             inner.vault_id.ok_or(TijoriError::Uninitialized)?
         };
         self.throttle()?;
+        // An identity text that does not parse never reaches a slot: no failure is counted.
+        #[cfg(feature = "age")]
+        if let UnsealInput::Age { identity, .. } = &input {
+            crate::age_crypt::AgeIdentity::parse(identity)?;
+        }
         let slots = self.deps.store.list_slots(vid).await?;
         let kind = input.kind();
         let mut candidates: Vec<&KeySlotRecord> = slots
@@ -506,11 +569,7 @@ impl Vault {
         self.inner().failures = 0;
         // Verify every MAC and digest, then compare the checkpoint, and only then decrypt payloads: a rolled-back
         // or tampered database is quarantined without opening any of its secrets (spec 04 §5, spec 14 INV-04).
-        let rows = match self.read_rows(vid).await {
-            Ok(r) => r,
-            Err(LoadFail::Error(e)) => return Err(e),
-            Err(LoadFail::Quarantine(r)) => return Err(self.quarantine(r, 0, 0)),
-        };
+        let rows = self.read_rows(vid).await?;
         let keys = match Self::verify_rows(mk, vid, &rows) {
             Ok(k) => k,
             Err(r) => return Err(self.quarantine(r, 0, 0)),

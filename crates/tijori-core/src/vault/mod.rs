@@ -5,6 +5,8 @@
 //! async mutex) serialises every commit, unseal and refresh. Neither is held while the host's `UseGate` or sink
 //! closure runs.
 
+#[cfg(feature = "age")]
+mod export;
 mod load;
 mod rekey;
 mod unseal;
@@ -17,6 +19,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use zeroize::Zeroizing;
 
+#[cfg(feature = "age")]
+pub use export::{ExportTarget, ImportKey, ImportPolicy, ImportReport, OnConflict};
 pub use rekey::{RekeyOptions, RekeyReport};
 pub use unseal::{InitReport, RefreshReport, UnsealReport};
 pub use use_path::{HandleDescriptor, PinCheck, UseRequest, VersionMeta};

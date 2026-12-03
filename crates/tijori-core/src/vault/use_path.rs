@@ -137,7 +137,7 @@ impl Vault {
         e
     }
 
-    fn integrity(
+    pub(super) fn integrity(
         &self,
         scope: ScopeId,
         handle: &Handle,

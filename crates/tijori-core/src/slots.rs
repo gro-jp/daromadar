@@ -17,7 +17,7 @@ pub enum SlotKind {
     Passphrase = 1,
     /// KEK = 32 random bytes in the OS keychain.
     Keychain = 2,
-    /// age-encrypted MK (feature `age`, not built in this crate version).
+    /// age-encrypted MK (feature `age`).
     Age = 3,
 }
 
@@ -42,11 +42,12 @@ pub struct KeySlotRecord {
     pub kind: SlotKind,
     /// Owner label (≤ 64 bytes).
     pub label: String,
-    /// Kind params (canon Argon2 params for passphrase slots; empty for keychain slots).
+    /// Kind params (canon Argon2 params for passphrase slots; empty for keychain slots; the recipient for age
+    /// slots).
     pub params: Vec<u8>,
-    /// Nonce of the MK wrap (passphrase and keychain slots).
+    /// Nonce of the MK wrap (passphrase and keychain slots; `None` for age slots).
     pub wrap_nonce: Option<[u8; 24]>,
-    /// `XChaCha20-Poly1305(KEK, wrap_nonce, MK, AAD_slot)` (48 bytes).
+    /// `XChaCha20-Poly1305(KEK, wrap_nonce, MK, AAD_slot)` (48 bytes), or the binary age file of an age slot.
     pub wrapped_mk: Vec<u8>,
     /// Creation time.
     pub created_at_ms: i64,
@@ -82,7 +83,7 @@ pub enum NewSlot {
         /// Label.
         label: String,
     },
-    /// age slot (feature `age`, not built in this crate version).
+    /// age slot (feature `age`): the MK is age-encrypted to an X25519 recipient.
     Age {
         /// Label.
         label: String,
@@ -106,7 +107,7 @@ pub enum UnsealInput {
         /// The slot, if known.
         slot: Option<SlotId>,
     },
-    /// An age identity (feature `age`, not built in this crate version).
+    /// An age identity (feature `age`): the contents of an identity file, parsed with `AgeIdentity::parse`.
     Age {
         /// The slot, if known.
         slot: Option<SlotId>,
@@ -144,6 +145,54 @@ pub struct UnsealOptions {
 
 /// The keychain item service name.
 pub(crate) const KEYCHAIN_SERVICE: &str = "tijori";
+
+/// Age slot params: `canon(1 "tijori.age-slot-params.v1", 2 recipient)` (spec 04 §4.4).
+#[cfg(feature = "age")]
+pub(crate) fn age_slot_params(recipient: &crate::age_crypt::AgeRecipient) -> Vec<u8> {
+    let mut w = crate::canon::Writer::new("tijori.age-slot-params.v1");
+    w.str(2, recipient.as_str());
+    w.into_vec()
+}
+
+/// The recipient of age slot params.
+#[cfg(feature = "age")]
+pub(crate) fn age_slot_recipient(
+    params: &[u8],
+) -> Result<crate::age_crypt::AgeRecipient, crate::error::TijoriError> {
+    let corrupt = || crate::error::TijoriError::Integrity(crate::error::IntegrityWhat::SlotBinding);
+    let mut r = crate::canon::Reader::open(params, "tijori.age-slot-params.v1", 1024)
+        .map_err(|_| corrupt())?;
+    let recipient = r.str(2, 512).map_err(|_| corrupt())?;
+    r.finish().map_err(|_| corrupt())?;
+    crate::age_crypt::AgeRecipient::parse(recipient).map_err(|_| corrupt())
+}
+
+/// The age slot plaintext: `canon(1 "tijori.age-slot.v1", 2 vault_id, 3 slot_id, 4 MK)` (spec 04 §4.4).
+#[cfg(feature = "age")]
+pub(crate) fn age_slot_plaintext(
+    vault: &crate::ids::VaultId,
+    slot: &SlotId,
+    mk: &[u8; 32],
+) -> Zeroizing<Vec<u8>> {
+    let mut w = crate::canon::Writer::new("tijori.age-slot.v1");
+    w.uuid(2, &vault.0).uuid(3, &slot.0).bytes(4, mk);
+    w.finish()
+}
+
+/// The MK of an age slot plaintext, when it names this vault and slot.
+#[cfg(feature = "age")]
+pub(crate) fn age_slot_mk(
+    plaintext: &[u8],
+    vault: &crate::ids::VaultId,
+    slot: &SlotId,
+) -> Option<Zeroizing<[u8; 32]>> {
+    let mut r = crate::canon::Reader::open(plaintext, "tijori.age-slot.v1", 256).ok()?;
+    let v = r.uuid(2).ok()?;
+    let s = r.uuid(3).ok()?;
+    let mk = Zeroizing::new(r.array::<32>(4).ok()?);
+    r.finish().ok()?;
+    (v == vault.0 && s == slot.0).then_some(mk)
+}
 
 /// OS keychain access (spec 04 §4.3). Implementations: [`MemKeychain`] here, and `OsKeychain` (crate `keyring`) in
 /// the `system` modules of tijori-cli and daromadar-daemon. Async so an implementation can move blocking OS IPC off

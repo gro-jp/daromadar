@@ -2,6 +2,8 @@
 //! `MemVaultStore`.
 
 mod aad;
+#[cfg(feature = "age")]
+mod age;
 mod concurrency;
 mod listing;
 mod redteam;

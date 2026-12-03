@@ -12,8 +12,8 @@ for two readers:
   before touching code.
 
 > **Status:** `tijori-core` is available from milestone M3a. The PostgreSQL and redb stores (`tijori-pg`,
-> `tijori-redb`) and the `tijori` command-line tool (`tijori-cli`) are planned for M3b, and the `age` feature (age key
-> slots, export/import, backup streams) is not built yet. The [tijori-core README](../../crates/tijori-core/README.md)
+> `tijori-redb`) and the `tijori` command-line tool (`tijori-cli`) are planned for M3b. The `age` feature (age key
+> slots, export/import, backup streams) is in `tijori-core`. The [tijori-core README](../../crates/tijori-core/README.md)
 > is the API reference and has a complete, runnable example. Spec 04 is the normative text when anything here
 > disagrees.
 
@@ -97,6 +97,10 @@ let you play the database writer; `assert_vault_store_contract!` checks your own
 - The fast tier has a 100 ms budget per test. The exhaustive scrubber split tests are one test per corpus input for
   that reason (spec 04 Tests, `scrub_split_exhaustive_*`).
 - `tijori-core` is under the `Fast95` coverage gate. Only `src/system.rs` reads the OS clock or random source.
+  The `age` crate draws its own randomness (file keys, ephemeral X25519 keys) and times its scrypt calibration
+  inside the dependency; tijori's age tests therefore check round trips and errors, not fixed bytes. The age tests
+  need `--features age` (or `--all-features`); a passphrase export test sits in the slow tier because age's
+  scrypt cost is tuned to about one second.
 - Every value that may be secret lives in a zeroizing buffer; plaintext types have no `Clone`, `Display` or
   `Serialize`, and their `Debug` prints `<redacted len=N>`.
 
