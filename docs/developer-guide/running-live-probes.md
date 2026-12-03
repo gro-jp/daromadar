@@ -20,6 +20,10 @@ cargo xtask probes list            # every probe, and which milestones pending p
 cargo xtask probes list --check    # is every marker in the specs mapped to a probe?
 ```
 
+The milestones that wait for a probe are its `consumers`. A consumer `M2` means that M2 cannot start while the probe is
+`pending`. A consumer `M2:close` means that M2 may start, but cannot close until the probe is settled; `probes list`
+prints `blocked: M2 cannot close while pending: …` for it. This works for branch names too (`m6-codex:close`).
+
 A probe run does four things:
 
 1. It starts a small MCP server on 127.0.0.1 with a fresh token. The server offers four test tools (`probe_echo`,
