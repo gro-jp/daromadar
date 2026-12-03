@@ -837,7 +837,7 @@ Per query (`n_slots` = graph nodes including tombstones):
 | step | rule |
 |---|---|
 | 1 | `allowed` = live if no filter, else `evaluate(filter) ∧ live` (§7.4). |allowed| = 0 → return `[]`. |
-| 2 | Exact scan if any of: `IndexKind::Exact`, `query.exact`, mode `ForceExact`, `|allowed| ≤ max(k_eff, exact_max_allowed)`, `|allowed| / n_slots < exact_max_ratio` (Auto only). These defaults are hannoy's `linear_below` 1000 / ratio 0.01 [research: vector Q2-arroy-hannoy, Q2-qdrant-lucene]. |
+| 2 | Exact scan if any of: `IndexKind::Exact`, `query.exact`, mode `ForceExact`, and under `Auto` only (Decision 41) `|allowed| ≤ max(k_eff, exact_max_allowed)` or `|allowed| / n_slots < exact_max_ratio`. These defaults are hannoy's `linear_below` 1000 / ratio 0.01 [research: vector Q2-arroy-hannoy, Q2-qdrant-lucene]. |
 | 3 | Otherwise graph search; layer-0 mode `Acorn` if a filter is present and `|allowed| / n_slots < acorn_below_ratio`, else `Navigate`. |
 | 4 | Budget = `|allowed| + 1` distance evaluations (Lucene's visited limit [research: vector Q2-qdrant-lucene]). Exceeded → abandon, run exact scan over `allowed`. |
 | 5 | Graph returned fewer than `min(k, |allowed|)` results → run exact scan over `allowed`. |
@@ -1671,7 +1671,10 @@ only on the fetch path), asserted as a failure, never as a skip):
     machine (step P installs nothing), but from an independent standard-library port of model2vec 0.11.0's encode
     (tokenizer steps ported from tokenizers 0.23.2; `crates/nuqta-embed/testdata/probes/model2vec_golden.py`, run
     with `python3 -I` on the pinned files); the Rust `StaticEmbedder` reproduces all 64 vectors at cosine
-    ≥ 0.9999 in the integration tier. A later run of the package itself may replace the file. `CandleBert` has no
+    ≥ 0.9999 in the integration tier. model2vec 0.11.0's `encode` runs in its Rust backend, model2vec-rs 0.5.1, whose
+    source (read on 2026-12-03) tokenises without special tokens, truncates the ids to `max_length`, skips the
+    unknown-token id, averages the rows and L2-normalises, as the port does; for texts longer than
+    `max_length × median token length` characters it also cuts the text first, which none of the 32 texts reaches. A later run of the package itself may replace the file. `CandleBert` has no
     golden vectors yet; its integration test checks shape, normalisation, the query prefix and a ranking sanity case.
 38. `F16` collections reject a stored component outside ±65,504 (§4) with `NonFinite { index, pos }`, because
     `f16::from_f32` turns it into ±infinity, which breaks §6.1's finite scores (inf·0 is NaN) and makes every
@@ -1690,6 +1693,11 @@ only on the fetch path), asserted as a failure, never as a skip):
     yet: VS05 and VS07 build their quantized specs themselves (spec 11 decision 61). Running every case once per
     quantization, as §Tests lists, needs stored-form tolerances in the cases that compare scores or vectors exactly
     (VS06, VS12, VS13, VS15, VS21, VS22) and is still open.
+41. §13 step 2's small-allowed rule (`|allowed| ≤ max(k_eff, exact_max_allowed)`) applies under `Auto` only, like
+    the ratio rule; the text marked only the ratio rule. `ForceGraph` exists so that the recall gate measures the
+    graph (§22 step 5), and §22's selective filter F3 leaves 500 allowed points, fewer than `exact_max_allowed`, so
+    with the rule on, its `ForceGraph` cells would measure the exact scan. `IndexKind::Exact`, `query.exact` and
+    `ForceExact` still choose the exact scan in every mode.
 
 ## Changes from the Gemini draft
 
