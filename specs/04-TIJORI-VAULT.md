@@ -1861,13 +1861,21 @@ Integration tier:
     slots, the heads and the current versions in separate calls and counts the read only when the store counter
     after it equals the vault row's counter; a read torn by another process's commit is repeated up to three times,
     then fails with `Store(Backend(_))`, never with a quarantine. Unseal verifies every MAC and digest and compares
-    the checkpoint before it decrypts any payload (§5 unseal row). A use whose step 4, 7 or 8 check fails while the
-    counter moved re-runs from step 1 instead of marking the handle `Corrupt`. When the reload after a successful
-    commit fails, the committed values enter the scrub set at once and the next sync reloads although the counters
-    agree. Sink checks that could fail after the `UseGate` (TOTP config, header name, a non-UTF-8 `Opaque` value for
-    `EnvVarSink`) run before it. `list`, `describe`, `history` and `pin_check` fall back to unverified rows when the
-    sync inside them fails (decision 23). (Agent's choice, 2026-12-03, from the M3a review; no adapter needs a
-    snapshot read.)
+    the checkpoint before it decrypts any payload (§5 unseal row). Everything unseal compares comes from one settled
+    view, within the same three attempts: the slot it opened from its first slot list must be byte-identical in the
+    consistent read, or else (a rekey, passphrase change or slot removal committed in between) it opens a slot again
+    from that read's slots; and a failed checkpoint comparison counts only when the store counter, read again after
+    the checkpoint file, still equals the read's counter, or else the read is repeated. The file is written only
+    after its commit (§9.5), so a checkpoint newer than the read always comes with a higher counter. A MAC or digest
+    failure on such a read, and a comparison failure on a settled counter, still quarantine (an accept flag
+    re-baselines only such a settled failure); a view that never settles fails with `Store(Backend(_))` and leaves
+    the vault as it was. A use whose step 4, 7 or 8 check fails while the counter moved re-runs from step 1 instead
+    of marking the handle `Corrupt`. When the reload after a successful commit fails, the committed values enter the
+    scrub set at once and the next sync reloads although the counters agree. Sink checks that could fail after the
+    `UseGate` (TOTP config, header name, a non-UTF-8 `Opaque` value for `EnvVarSink`) run before it. `list`,
+    `describe`, `history` and `pin_check` fall back to unverified rows when the sync inside them fails (decision
+    23). (Agent's choice, 2026-12-03, from the M3a review and, for the settled unseal view, its third round; no
+    adapter needs a snapshot read.)
 
 ## Changes from the Gemini draft
 

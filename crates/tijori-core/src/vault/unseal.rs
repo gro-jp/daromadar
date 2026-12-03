@@ -5,10 +5,12 @@ use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
-use super::load::LoadFail;
+use super::load::{LOAD_ATTEMPTS, LoadFail, Rows};
 use super::{Keys, Live, State, Vault};
 use crate::crypto::{self, Key32};
-use crate::error::{IntegrityWhat, KeychainErrorKind, LimitWhat, QuarantineReason, TijoriError};
+use crate::error::{
+    IntegrityWhat, KeychainErrorKind, LimitWhat, QuarantineReason, StoreError, TijoriError,
+};
 use crate::events::{CommitOp, UnsealFailReason, VaultEvent};
 use crate::ids::{SlotId, VaultId};
 use crate::kdf::Argon2Params;
@@ -517,6 +519,54 @@ impl Vault {
             crate::age_crypt::AgeIdentity::parse(identity)?;
         }
         let slots = self.deps.store.list_slots(vid).await?;
+        let (mut mk, mut slot) = self.open_any_slot(vid, &slots, &input).await?;
+        // Verify every MAC and digest, then compare the checkpoint, and only then decrypt payloads: a rolled-back
+        // or tampered database is quarantined without opening any of its secrets (spec 04 §5, spec 14 INV-04).
+        // Everything compared comes from one settled view (decision 41): the slot that opened must be in the
+        // consistent row read unchanged, and a failed checkpoint comparison counts only while the store counter
+        // still equals the read's. A commit of another process in between is read again, never quarantined.
+        for _ in 0..LOAD_ATTEMPTS {
+            let rows = self.read_rows(vid).await?;
+            if !rows.slots.contains(&slot) {
+                // A rekey, passphrase change or slot removal committed after the slot list: open the slot again
+                // from this read, so the key and the rows belong to the same state.
+                (mk, slot) = self.open_any_slot(vid, &rows.slots, &input).await?;
+            }
+            let keys = match Self::verify_rows(Zeroizing::new(*mk), vid, &rows) {
+                Ok(k) => k,
+                Err(r) => return Err(self.quarantine(r, 0, 0)),
+            };
+            let Some(db) = rows.vault.as_ref() else {
+                return Err(self.quarantine(QuarantineReason::VaultMacInvalid, 0, 0));
+            };
+            let file = self
+                .deps
+                .checkpoints
+                .read(vid)
+                .map_err(TijoriError::Store)?;
+            let verdict = compare_checkpoint(db, file.as_deref());
+            // A checkpoint file is written only after its commit (§9.5), so a file newer than the read comes with
+            // a higher store counter.
+            if verdict.is_err() && self.deps.store.counter(vid).await? != Some(db.counter) {
+                continue;
+            }
+            return self
+                .settled_unseal(vid, &slot, opts, keys, rows, verdict)
+                .await;
+        }
+        Err(TijoriError::Store(StoreError::Backend(
+            "the vault changed during every read".to_owned(),
+        )))
+    }
+
+    /// Opens the first slot of `slots` that the input opens (spec 04 §5: slots of the input's kind in
+    /// `created_at_ms` order, at most four passphrase slots unless one is named); the MK and the slot row.
+    async fn open_any_slot(
+        &self,
+        vid: VaultId,
+        slots: &[KeySlotRecord],
+        input: &UnsealInput,
+    ) -> Result<(Key32, KeySlotRecord), TijoriError> {
         let kind = input.kind();
         let mut candidates: Vec<&KeySlotRecord> = slots
             .iter()
@@ -531,14 +581,13 @@ impl Vault {
                 "more than four passphrase slots: name the slot",
             ));
         }
-        let mut opened = None;
         let mut last_err = TijoriError::BadCredential;
         let mut any_bad = false;
         for s in candidates {
-            match self.open_slot(&vid, s, &input).await {
+            match self.open_slot(&vid, s, input).await {
                 Ok(mk) => {
-                    opened = Some((mk, s.slot_id, s.kind));
-                    break;
+                    self.inner().failures = 0;
+                    return Ok((mk, s.clone()));
                 }
                 Err(f) => {
                     if f.reason == UnsealFailReason::BadCredential {
@@ -555,35 +604,31 @@ impl Vault {
                 }
             }
         }
-        let Some((mk, slot_id, slot_kind)) = opened else {
-            if matches!(last_err, TijoriError::FeatureDisabled(_)) {
-                return Err(last_err);
-            }
-            self.record_failure();
-            return Err(if any_bad {
-                TijoriError::BadCredential
-            } else {
-                last_err
-            });
-        };
-        self.inner().failures = 0;
-        // Verify every MAC and digest, then compare the checkpoint, and only then decrypt payloads: a rolled-back
-        // or tampered database is quarantined without opening any of its secrets (spec 04 §5, spec 14 INV-04).
-        let rows = self.read_rows(vid).await?;
-        let keys = match Self::verify_rows(mk, vid, &rows) {
-            Ok(k) => k,
-            Err(r) => return Err(self.quarantine(r, 0, 0)),
-        };
-        let Some(db) = rows.vault.clone() else {
-            return Err(self.quarantine(QuarantineReason::VaultMacInvalid, 0, 0));
-        };
-        let file = self
-            .deps
-            .checkpoints
-            .read(vid)
-            .map_err(TijoriError::Store)?;
-        let verdict = compare_checkpoint(&db, file.as_deref());
-        let db_counter = db.counter;
+        if matches!(last_err, TijoriError::FeatureDisabled(_)) {
+            return Err(last_err);
+        }
+        self.record_failure();
+        Err(if any_bad {
+            TijoriError::BadCredential
+        } else {
+            last_err
+        })
+    }
+
+    /// The rest of `unseal` on a settled view: quarantine or re-baseline per the checkpoint verdict, then open
+    /// every current version and arm the scrubber.
+    async fn settled_unseal(
+        &self,
+        vid: VaultId,
+        slot: &KeySlotRecord,
+        opts: UnsealOptions,
+        keys: Keys,
+        rows: Rows,
+        verdict: Result<(CkptOk, u64), (QuarantineReason, u64)>,
+    ) -> Result<UnsealReport, TijoriError> {
+        let (slot_id, slot_kind) = (slot.slot_id, slot.kind);
+        // `verify_rows` refused a read without a vault row.
+        let db_counter = rows.vault.as_ref().map_or(0, |v| v.counter);
         let rebaseline = match verdict {
             Ok((CkptOk::Current, c)) => Err((c, false)),
             Ok((CkptOk::CatchUp, c)) => Err((c, true)),

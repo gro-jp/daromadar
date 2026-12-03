@@ -18,11 +18,13 @@ use crate::vault::RekeyOptions;
 
 type Hook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
-/// Where a hook runs.
+/// Where a hook runs: before `list_heads` and `get_version` read, after `counter` and `list_slots` read.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum At {
     ListHeads,
     GetVersion,
+    Counter,
+    ListSlots,
 }
 
 /// A `MemVaultStore` wrapper that runs queued hooks inside a read (another writer committing at that moment) and
@@ -74,7 +76,9 @@ impl VaultStore for HookStore {
         self.inner.load_vault(v).await
     }
     async fn counter(&self, v: VaultId) -> Result<Option<u64>, StoreError> {
-        self.inner.counter(v).await
+        let c = self.inner.counter(v).await;
+        self.run(At::Counter).await?;
+        c
     }
     async fn create_vault(
         &self,
@@ -88,7 +92,9 @@ impl VaultStore for HookStore {
         self.inner.list_vaults().await
     }
     async fn list_slots(&self, v: VaultId) -> Result<Vec<KeySlotRecord>, StoreError> {
-        self.inner.list_slots(v).await
+        let s = self.inner.list_slots(v).await;
+        self.run(At::ListSlots).await?;
+        s
     }
     async fn list_heads(&self, v: VaultId) -> Result<Vec<HeadRecord>, StoreError> {
         self.run(At::ListHeads).await?;
@@ -185,6 +191,122 @@ async fn torn_read_during_unseal_is_retried() {
         header(&a, "y", "https://a.example/").await.unwrap(),
         "Bearer secret-token-y1"
     );
+}
+
+/// A hook in which another process (vault `b`) rekeys, keeping its passphrase slots.
+fn rekey_in(b: &Arc<Vault>) -> Hook {
+    let b = b.clone();
+    Box::new(move || {
+        Box::pin(async move {
+            let passphrases = keep(&b);
+            b.rekey(RekeyOptions {
+                passphrases,
+                ..RekeyOptions::default()
+            })
+            .await
+            .unwrap();
+        })
+    })
+}
+
+/// A sealed vault `a` on a hook store, beside `b`, an unsealed second process on the same rows and checkpoint
+/// files that holds secret "a".
+async fn sealed_beside(fx: &Fx) -> (Arc<HookStore>, Arc<Vault>, Arc<Vault>) {
+    let b = Arc::new(fx.init().await);
+    put_bearer(&b, "a", "secret-token-a1", "https://a.example").await;
+    let store = HookStore::new(fx.store.clone());
+    let a = on(fx, store.clone()).await;
+    (store, a, b)
+}
+
+/// `a` unsealed at the store's counter with no alarm and no rollback event, and "a" delivers.
+async fn assert_unsealed_cleanly(fx: &Fx, a: &Vault, r: &crate::vault::UnsealReport) {
+    assert!(!r.rebaselined);
+    assert_eq!(
+        r.counter,
+        fx.store.counter(Fx::vid(a)).await.unwrap().unwrap()
+    );
+    assert_state(a, VaultState::Unsealed);
+    assert!(
+        !fx.events().iter().any(|e| matches!(
+            e,
+            VaultEvent::IntegrityAlarm { .. } | VaultEvent::RollbackDetected { .. }
+        )),
+        "{:?}",
+        fx.events()
+    );
+    assert_eq!(
+        header(a, "a", "https://a.example/").await.unwrap(),
+        "Bearer secret-token-a1"
+    );
+}
+
+#[tokio::test]
+async fn commit_between_unseal_read_and_checkpoint_is_retried() {
+    let fx = Fx::new();
+    let (store, a, b) = sealed_beside(&fx).await;
+    // B commits, then writes the newer checkpoint, after A's row read settled and before A reads the file.
+    store.hook(At::Counter, put_in(&b, "y", "secret-token-y1"));
+    let kdf_runs = fx.kdf.0.load(Ordering::SeqCst);
+    fx.obs.clear();
+    let r = unseal(&a, PASS).await.unwrap();
+    assert_unsealed_cleanly(&fx, &a, &r).await;
+    // The slot A opened is unchanged in the second read, so its key is used again: one KDF run.
+    assert_eq!(fx.kdf.0.load(Ordering::SeqCst), kdf_runs + 1);
+    assert_eq!(
+        header(&a, "y", "https://a.example/").await.unwrap(),
+        "Bearer secret-token-y1"
+    );
+}
+
+#[tokio::test]
+async fn rekey_between_unseal_read_and_checkpoint_is_retried() {
+    let fx = Fx::new();
+    let (store, a, b) = sealed_beside(&fx).await;
+    // B's rekey writes a checkpoint signed with a key A's read does not know yet.
+    store.hook(At::Counter, rekey_in(&b));
+    fx.obs.clear();
+    let r = unseal(&a, PASS).await.unwrap();
+    assert_unsealed_cleanly(&fx, &a, &r).await;
+}
+
+#[tokio::test]
+async fn rekey_during_unseal_kdf_opens_the_new_slot() {
+    let fx = Fx::new();
+    let (store, a, b) = sealed_beside(&fx).await;
+    // B rekeys after A listed the slots: A's first key opens the old slot, the rows are the new state's.
+    store.hook(At::ListSlots, rekey_in(&b));
+    fx.obs.clear();
+    let r = unseal(&a, PASS).await.unwrap();
+    assert_unsealed_cleanly(&fx, &a, &r).await;
+}
+
+#[tokio::test]
+async fn unseal_that_never_settles_fails_without_quarantine() {
+    let fx = Fx::new();
+    let (store, a, b) = sealed_beside(&fx).await;
+    // Every counter read A makes lets B commit once more, so no checkpoint comparison settles.
+    for (name, token) in [
+        ("y1", "secret-token-y1"),
+        ("y2", "secret-token-y2"),
+        ("y3", "secret-token-y3"),
+        ("y4", "secret-token-y4"),
+        ("y5", "secret-token-y5"),
+        ("y6", "secret-token-y6"),
+    ] {
+        store.hook(At::Counter, put_in(&b, name, token));
+    }
+    fx.obs.clear();
+    let r = unseal(&a, PASS).await;
+    assert!(
+        matches!(r, Err(TijoriError::Store(StoreError::Backend(_)))),
+        "{r:?}"
+    );
+    assert_state(&a, VaultState::Sealed);
+    assert_eq!(alarms(&fx), 0);
+    // Once the store settles, the next unseal succeeds.
+    let r = unseal(&a, PASS).await.unwrap();
+    assert_unsealed_cleanly(&fx, &a, &r).await;
 }
 
 #[tokio::test]
