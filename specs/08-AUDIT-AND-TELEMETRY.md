@@ -2212,16 +2212,16 @@ pub fn forecast(points: &[QuotaPoint], now_ms: i64, reserve_utilization: &BTreeM
 ```
 
 - **Utilization method** (providers that report utilization, e.g. Claude `rate_limit_event`
-  `status`/`resetsAt`/`utilization` per window of `unifiedWindows` (spec 05 §10.2); `resetsAt` is in epoch seconds
-  and normalised to ms by spec 05; window types such as `five_hour`, `seven_day` [research: claude Q2c] and the
-  `seven_day_model:<x>` windows of spec 05 §10.2). A point belongs to one window. Take the points of the current window, i.e. those with
-  the latest `reset_ms` (within ±60 s). Fit a least-squares slope over (t, u) when there are ≥ 3 points spanning
-  ≥ 10 min. The limit is the provider's `reserve_utilization` (`routing.toml`, spec 05 §10.4: unattended runs stop
-  at `u ≥ reserve_utilization`). If `u_last ≥ limit` the verdict is `Exhausted` and `exhausts_at = t_last`.
+  `status`/`resetsAt`/`utilization` per window of `unifiedWindows` (spec 05 §10.2); `resetsAt` is in epoch seconds and
+  normalised to ms by spec 05; window types such as `five_hour`, `seven_day` [research: claude Q2c] and the
+  `seven_day_model:<x>` windows of spec 05 §10.2). A point belongs to one window. Take the points of the current window,
+  i.e. those with the latest `reset_ms` (within ±60 s). Fit a least-squares slope over (t, u) when there are ≥ 3 points
+  spanning ≥ 10 min. The limit is the provider's `reserve_utilization` (`routing.toml`, spec 05 §10.4: unattended runs
+  stop at `u ≥ reserve_utilization`). If `u_last ≥ limit` the verdict is `Exhausted` and `exhausts_at = t_last`.
   Otherwise, if `slope <= 0.0` (or it is not finite), the verdict is `Ok` and `exhausts_at = None`. Otherwise
-  `exhausts_at = t_last + (limit − u_last) / slope`, and the verdict is `ExhaustsBeforeReset` if
-  `exhausts_at < reset`. `utilization` is a 0..1 fraction (P-CL-04, 2026-11-30 and 2026-12-01; spec 05 §10.2
-  still reads a value above 1 as a percentage).
+  `exhausts_at = t_last + (limit − u_last) / slope`, and the verdict is `ExhaustsBeforeReset` if `exhausts_at < reset`.
+  `utilization` is a 0..1 fraction (P-CL-04, 2026-11-30 and 2026-12-01; spec 05 §10.2 still reads a value above 1 as a
+  percentage).
 - **Token-history method** (no utilization: codex, agy). From turns with `outcome = 'quota_exhausted'`, estimate the
   window capacity as the tokens consumed since the previous reset before that exhaustion, taking the median over the
   last 3 windows. The burn rate is the tokens per hour over the last 60 min. Fewer than one observed exhaustion →

@@ -3196,11 +3196,6 @@ probe = "P-CX-05"
 
 [[marker]]
 spec = "05"
-contains = "P-CL-15), `--betas` (API"
-probe = "P-CL-15"
-
-[[marker]]
-spec = "05"
 contains = "P-CL-08."
 probe = "P-CL-08"
 
@@ -3211,23 +3206,8 @@ probe = "P-CL-02"
 
 [[marker]]
 spec = "05"
-contains = "P-CL-03, P-CL-09) |"
-probe = "P-CL-03"
-
-[[marker]]
-spec = "05"
-contains = "P-CL-03) |"
-probe = "P-CL-03"
-
-[[marker]]
-spec = "05"
-contains = "P-CL-01). Tool-less turns"
-probe = "P-CL-01"
-
-[[marker]]
-spec = "05"
-contains = "P-CL-11), usage §9.3, `stop_reason`,"
-probe = "P-CL-11"
+contains = "P-CL-09) |"
+probe = "P-CL-09"
 
 [[marker]]
 spec = "05"
@@ -3341,8 +3321,8 @@ probe = "P-API-05"
 
 [[marker]]
 spec = "05"
-contains = "P-CL-11, P-CX-12, P-AG-15)."
-probe = "P-CL-11"
+contains = "P-CX-12, P-AG-15."
+probe = "P-CX-12"
 
 [[marker]]
 spec = "05"

@@ -2132,7 +2132,8 @@ every model the vendor reports is counted. `run_vendor_session.usage_snapshot` i
 `TurnReceipt.usage_snapshot`. P-CL-05 (spec 05 §17) compared `result.modelUsage[*]` token counts and `total_cost_usd`
 between a `claude -p` turn and its `--resume`: confirmed on 2.1.332 (2026-11-30), both are cumulative across
 processes, so Claude's token fields are differenced against the snapshot like its cost (spec 05 §9.2 rule 2; fixture
-`claude_resume_cumulative_usage.jsonl`). `resume_enabled` is spec 05's per-provider resume switch (`[providers.<name>] resume`, B16): enabled for
+`claude_resume_cumulative_usage.jsonl`).
+`resume_enabled` is spec 05's per-provider resume switch (`[providers.<name>] resume`, B16): enabled for
 `claude`; `false` for `codex` and `agy` until spec 05's resume probes for them pass (among them the retention probes
 P-CX-05 and P-AG-11 and the session-id **Probe** in the table below). The idle limit is spec 05's single key (§4.11). `Resume` → `SessionDirective::Resume` and `TurnInput::Continue` with
 only B3 (if changed) and B5; `Replay` → `SessionDirective::Fresh` with the full context. A failed resume
