@@ -153,6 +153,9 @@ pub(crate) struct Live {
     pub corrupt: BTreeSet<Key>,
     /// Counter of the last checkpoint known written.
     pub checkpoint_written: u64,
+    /// A commit of this process succeeded but the reload after it failed: `meta`, `corrupt` and the scrubber may
+    /// lag the rows, so the next `sync` reloads even though the counters agree.
+    pub stale: bool,
 }
 
 pub(crate) enum State {

@@ -88,14 +88,7 @@ async fn aad_tamper_each_field_row_metadata() {
             .await;
         let (unwraps, decrypts) = v.aead_counts();
         let r = header(&v, "api", "https://api.example/").await;
-        assert!(
-            matches!(
-                r,
-                Err(TijoriError::Integrity(IntegrityWhat::DekWrap))
-                    | Err(TijoriError::KindMismatch { .. })
-            ),
-            "{r:?}"
-        );
+        assert_eq!(r, Err(TijoriError::Integrity(IntegrityWhat::DekWrap)));
         // Never a payload decrypt.
         assert_eq!(v.aead_counts().1, decrypts);
         assert!(v.aead_counts().0 <= unwraps + 1);

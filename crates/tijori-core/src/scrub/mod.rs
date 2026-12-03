@@ -446,6 +446,36 @@ impl Scrubber {
         self.rebuild_locked(&mut src);
     }
 
+    /// Replaces the values of one handle (`None` removes them), keeping the old ones as superseded like
+    /// [`Self::set_vault_values`]. Used when the full reload after a commit failed.
+    pub(crate) fn set_vault_value(
+        &self,
+        key: (ScopeId, Handle),
+        values: Option<Vec<Zeroizing<Vec<u8>>>>,
+    ) {
+        let now = self.now_ms();
+        let retain = self.inner.cfg.retain_superseded_ms;
+        let mut src = self.src();
+        if let Some(old) = src.vault.remove(&key) {
+            for v in old {
+                let still = values
+                    .as_ref()
+                    .is_some_and(|n| n.iter().any(|x| x.as_slice() == v.as_slice()));
+                if !still && src.armed {
+                    src.superseded.push(Superseded {
+                        label: key.1.as_str().to_owned(),
+                        value: v,
+                        expires_at_ms: now.saturating_add(retain),
+                    });
+                }
+            }
+        }
+        if let Some(n) = values {
+            src.vault.insert(key, n);
+        }
+        self.rebuild_locked(&mut src);
+    }
+
     /// `SealMode::Full`: drops the vault's values and the superseded ones; ephemeral values stay (they belong to
     /// running host processes).
     pub(crate) fn clear_vault_values(&self) {

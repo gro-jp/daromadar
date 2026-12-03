@@ -3,8 +3,10 @@
 
 use std::sync::Arc;
 
+use zeroize::Zeroizing;
+
 use super::load::LoadFail;
-use super::{Keys, Live, State, Vault};
+use super::{Key, Keys, Live, State, Vault};
 use crate::error::{IntegrityWhat, LimitWhat, StoreError, TijoriError};
 use crate::events::{CommitOp, VaultEvent};
 use crate::ids::{Handle, ScopeId, SlotId};
@@ -61,7 +63,13 @@ pub(crate) struct Plan {
     pub version: Option<u32>,
     pub previous: Option<u32>,
     pub rekey: Option<RekeyPart>,
+    /// The scrub values the commit gives one handle (`None`: the handle has none left), applied directly when the
+    /// reload after the commit fails.
+    pub scrub: Option<(Key, Option<ScrubList>)>,
 }
+
+/// The scrub values of one handle.
+pub(crate) type ScrubList = Vec<Zeroizing<Vec<u8>>>;
 
 /// Vault row changes of a rekey.
 pub(crate) struct RekeyPart {
@@ -238,6 +246,10 @@ impl Vault {
                     scope: Some(req.scope),
                     handle: Some(req.handle.clone()),
                     version: Some(version),
+                    scrub: Some((
+                        (req.scope, req.handle.clone()),
+                        Some(req.material.scrub_values()),
+                    )),
                     ..Plan::default()
                 })
             }
@@ -314,6 +326,7 @@ impl Vault {
                     handle: Some((*handle).clone()),
                     version: Some(v + 1),
                     previous: Some(v),
+                    scrub: Some(((*scope, (*handle).clone()), Some(material.scrub_values()))),
                     ..Plan::default()
                 })
             }
@@ -349,6 +362,7 @@ impl Vault {
                     handle: Some((*handle).clone()),
                     version: Some(v + 1),
                     previous: Some(v),
+                    scrub: Some(((*scope, (*handle).clone()), Some(material.scrub_values()))),
                     ..Plan::default()
                 })
             }
@@ -378,6 +392,7 @@ impl Vault {
                     scope: Some(*scope),
                     handle: Some((*handle).clone()),
                     previous: Some(head.current_version),
+                    scrub: Some(((*scope, (*handle).clone()), None)),
                     ..Plan::default()
                 })
             }
@@ -480,7 +495,7 @@ impl Vault {
             l.slots = slots;
             l.checkpoint_written
         })?;
-        let mk = zeroize::Zeroizing::new(*keys.mk);
+        let mk = Zeroizing::new(*keys.mk);
         match self.load_live(mk, vid, written).await {
             Ok((live, values)) => {
                 let mut inner = self.inner();
@@ -493,7 +508,14 @@ impl Vault {
             Err(LoadFail::Quarantine(r)) => {
                 return Err(CommitErr::Fail(self.quarantine(r, counter, counter)));
             }
-            Err(LoadFail::Error(_)) => {}
+            Err(LoadFail::Error(_)) => {
+                // The store failed after the commit. Keep the committed values scrubbed now, and make the next
+                // sync reload, so the verified metadata and the scrub set catch up with the rows.
+                let _ = self.with_live_mut(|l| l.stale = true);
+                if let Some((key, values)) = plan.scrub {
+                    self.scrubber.set_vault_value(key, values);
+                }
+            }
         }
         self.emit(VaultEvent::Committed {
             counter,

@@ -55,7 +55,8 @@ pub trait Sink: sealed::Sealed + Send {
         tok: sealed::Token,
     ) -> Result<(), TijoriError>;
     /// Checks on the decrypted material that decide whether a delivery can be built at all (an expired OAuth2
-    /// access token), so that a use that cannot happen never reaches the host's `UseGate`.
+    /// access token, an invalid TOTP configuration, an `Opaque` value that is not UTF-8), so that a use that cannot
+    /// happen never reaches the host's `UseGate` and `deliver` cannot fail after the gate recorded the use.
     #[doc(hidden)]
     fn check_material(ctx: &DeliverCtx<'_>, tok: sealed::Token) -> Result<(), TijoriError> {
         let _ = (ctx, tok);
@@ -255,6 +256,9 @@ impl Sink for HttpHeaderSink {
 
     fn check_material(ctx: &DeliverCtx<'_>, _tok: sealed::Token) -> Result<(), TijoriError> {
         match ctx.material {
+            SecretMaterial::ApiKeyHeader { .. } if HeaderName::parse(ctx.kind_param).is_err() => {
+                Err(wrong_material())
+            }
             SecretMaterial::OAuth2Refresh {
                 access_token,
                 access_expires_at_ms,
@@ -467,6 +471,20 @@ impl Sink for TotpSink {
         check_browser(target, pins, true)
     }
 
+    fn check_material(ctx: &DeliverCtx<'_>, _tok: sealed::Token) -> Result<(), TijoriError> {
+        let SecretMaterial::WebLogin {
+            totp: Some(cfg), ..
+        } = ctx.material
+        else {
+            return Err(TijoriError::NoTotp);
+        };
+        cfg.validate()?;
+        if ctx.now_ms < 0 {
+            return Err(TijoriError::InvalidInput("totp time"));
+        }
+        Ok(())
+    }
+
     fn deliver(
         _target: &BrowserFillTarget,
         ctx: &DeliverCtx<'_>,
@@ -520,6 +538,15 @@ impl Sink for EnvVarSink {
                 sink: Some(Self::NAME),
                 target_origin: origin,
             })
+        }
+    }
+
+    fn check_material(ctx: &DeliverCtx<'_>, _tok: sealed::Token) -> Result<(), TijoriError> {
+        match ctx.material {
+            SecretMaterial::Opaque { bytes } if std::str::from_utf8(bytes.expose()).is_err() => {
+                Err(TijoriError::Unsupported("opaque value is not UTF-8"))
+            }
+            _ => Ok(()),
         }
     }
 

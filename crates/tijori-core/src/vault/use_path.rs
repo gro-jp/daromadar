@@ -1,15 +1,20 @@
 //! The use path (spec 04 §11.2), leak-scan matchers (§12.8), descriptors (§8.2) and the pin check (§10.2).
 
-use super::{Key, State, Vault};
+use std::sync::Arc;
+
+use super::{Key, Keys, State, Vault};
 use crate::error::{IntegrityWhat, LimitWhat, TijoriError};
 use crate::events::{UseDenyReason, VaultEvent};
-use crate::ids::{Handle, ScopeId};
+use crate::ids::{Handle, ScopeId, VaultId};
 use crate::inject::UseRecord;
 use crate::material::{SecretKind, SecretMaterial};
 use crate::pins::match_origin;
 use crate::records::{HeadRecord, VersionRecord};
 use crate::scrub::LeakMatcher;
 use crate::sinks::{DeliverCtx, Sink, token};
+
+/// Re-runs of the use path after a concurrent commit explained a failure at step 4, 7 or 8.
+const USE_RETRIES: u32 = 2;
 
 /// One use of a secret.
 #[derive(Clone, Debug)]
@@ -153,14 +158,31 @@ impl Vault {
         TijoriError::Integrity(what)
     }
 
-    /// §11.2 steps 1–8 (steps 5 and 6 through `check`, which never touches ciphertext).
+    /// Whether the cached state or the store moved since a use read `keys` and `counter` at step 3: a commit of
+    /// this process (a rekey replaces the keys) or of another one.
+    async fn moved_since(
+        &self,
+        keys: &Arc<Keys>,
+        vid: VaultId,
+        counter: u64,
+    ) -> Result<bool, TijoriError> {
+        let same = self
+            .with_live(|l| Arc::ptr_eq(&l.keys, keys) && l.vault.counter == counter)
+            .unwrap_or(false);
+        Ok(!same || self.deps.store.counter(vid).await? != Some(counter))
+    }
+
+    /// §11.2 steps 1–8 (steps 5 and 6 through `check`, which never touches ciphertext). A failure at step 4, 7 or
+    /// 8 that a concurrent commit explains (the version was destroyed, or a rekey re-wrapped its DEK) runs the
+    /// steps again from step 1, at most `USE_RETRIES` times; only a failure on unchanged state is an integrity
+    /// alarm.
     async fn open_for_use(
         &self,
         u: &UseCtx<'_>,
         check: impl Fn(&VersionRecord) -> Result<(), TijoriError>,
     ) -> Result<Opened, TijoriError> {
         let key: Key = (u.scope, u.handle.clone());
-        let mut retried = false;
+        let mut retries = 0;
         loop {
             // 1. state
             self.with_live(|_| ()).map_err(|e| self.denied(u, e))?;
@@ -194,9 +216,9 @@ impl Vault {
                 .get_version(vid, u.scope, u.handle, head.current_version)
                 .await?;
             if let Err(what) = Self::check_row(&head, row.as_ref()) {
-                // A writer that committed since step 2 destroyed it: re-sync once.
-                if !retried && self.deps.store.counter(vid).await? != Some(counter) {
-                    retried = true;
+                // A writer that committed since step 2 destroyed it: run the steps again.
+                if retries < USE_RETRIES && self.moved_since(&keys, vid, counter).await? {
+                    retries += 1;
                     continue;
                 }
                 let e = self.integrity(u.scope, u.handle, what, false);
@@ -207,36 +229,21 @@ impl Vault {
             };
             // 5, 6. kind × sink, target and pins (row pins; no ciphertext touched)
             check(&row).map_err(|e| self.denied(u, e))?;
-            // 7. unwrap the DEK under the AAD of the requested identity
-            let dek = match self.unwrap_dek(
-                &keys,
-                &vid,
-                &u.scope,
-                u.handle,
-                head.current_version,
-                &row,
-            ) {
-                Ok(k) => k,
-                Err(what) => {
-                    let e = self.integrity(u.scope, u.handle, what, true);
-                    return Err(self.denied(u, e));
-                }
-            };
-            if let Err(what) = Self::check_kind(&head, &row) {
-                let e = self.integrity(u.scope, u.handle, what, true);
-                return Err(self.denied(u, e));
-            }
-            // 8. decrypt and decode the payload
-            let material = match self.decrypt_payload(
-                &dek,
-                &vid,
-                &u.scope,
-                u.handle,
-                head.current_version,
-                &row,
-            ) {
+            // 7. unwrap the DEK under the AAD of the requested identity; 8. decrypt and decode the payload
+            let opened = self
+                .unwrap_dek(&keys, &vid, &u.scope, u.handle, head.current_version, &row)
+                .and_then(|dek| {
+                    Self::check_kind(&head, &row)?;
+                    self.decrypt_payload(&dek, &vid, &u.scope, u.handle, head.current_version, &row)
+                });
+            let material = match opened {
                 Ok(m) => m,
                 Err(what) => {
+                    // A rekey that committed since step 3 re-wrapped the DEK under a new key: run the steps again.
+                    if retries < USE_RETRIES && self.moved_since(&keys, vid, counter).await? {
+                        retries += 1;
+                        continue;
+                    }
                     let e = self.integrity(u.scope, u.handle, what, true);
                     return Err(self.denied(u, e));
                 }
@@ -308,8 +315,9 @@ impl Vault {
             drop(opened);
             return Err(self.denied(&u, TijoriError::AuditUnavailable));
         }
-        // 10. delivery, event, closure (the delivery uses the time checked above)
-        let delivery = S::deliver(target, &ctx, token())?;
+        // 10. delivery, event, closure (the delivery uses the time checked above). Every check that could make
+        // `deliver` fail ran in `check_material` before the gate; an error here is a bug, still reported as denied.
+        let delivery = S::deliver(target, &ctx, token()).map_err(|e| self.denied(&u, e))?;
         drop(opened);
         self.emit(VaultEvent::SecretUsed {
             scope: req.scope,
@@ -473,11 +481,13 @@ impl Vault {
             }
         };
         let vid = self.vault_id().ok_or(TijoriError::Uninitialized)?;
-        if unsealed {
-            self.sync().await?;
-            if let Ok(heads) = self.with_live(|l| l.heads.values().cloned().collect()) {
-                return Ok((vid, heads, true));
-            }
+        // A sync that fails (the vault quarantined itself, or the store failed) falls back to the unverified store
+        // rows: §8.2 lists Quarantined as `Ok` with `verified = false`.
+        if unsealed
+            && self.sync().await.is_ok()
+            && let Ok(heads) = self.with_live(|l| l.heads.values().cloned().collect())
+        {
+            return Ok((vid, heads, true));
         }
         Ok((vid, self.deps.store.list_heads(vid).await?, false))
     }

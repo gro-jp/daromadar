@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 
 use super::{Key, Keys, Live, Meta, Vault};
 use crate::crypto::{self, Key32};
-use crate::error::{IntegrityWhat, QuarantineReason, TijoriError};
+use crate::error::{IntegrityWhat, QuarantineReason, StoreError, TijoriError};
 use crate::events::VaultEvent;
 use crate::ids::{Handle, ScopeId, VaultId};
 use crate::material::SecretMaterial;
@@ -30,6 +30,18 @@ impl From<crate::error::StoreError> for LoadFail {
     fn from(e: crate::error::StoreError) -> Self {
         LoadFail::Error(TijoriError::Store(e))
     }
+}
+
+/// Torn reads (another process committed while the rows were read) tolerated before a load gives up.
+pub(crate) const LOAD_ATTEMPTS: usize = 3;
+
+/// One consistent read of the stored rows; `versions[i]` is the current version row of `heads[i]` (`None` for a
+/// tombstoned head or a missing row).
+pub(crate) struct Rows {
+    pub vault: Option<VaultRecord>,
+    pub slots: Vec<KeySlotRecord>,
+    pub heads: Vec<HeadRecord>,
+    pub versions: Vec<Option<VersionRecord>>,
 }
 
 /// The current values of every live secret, for the scrubber.
@@ -274,67 +286,111 @@ impl Vault {
         }
     }
 
-    /// Loads and verifies the whole stored state under `mk` (spec 04 §5 unseal row): vault MAC, checkpoint key,
-    /// host root, slot digest, every head MAC and the heads digest; then opens every current version (a version
-    /// that fails is marked corrupt and alarmed, the rest stay usable).
-    pub(crate) async fn load_live(
-        &self,
+    /// Reads every row the unsealed state is built from: the vault row, the slots, the heads and the current
+    /// version row of every live head. The store has no multi-row snapshot read (spec 04 §14), so the rows come
+    /// from separate calls; the read counts only when the store counter after it equals the vault row's counter
+    /// (every commit raises the counter, so no commit fell between the calls). A read that another process's
+    /// commit tore is repeated; after `LOAD_ATTEMPTS` torn reads the load fails with a store error, never with a
+    /// quarantine, because nothing was found to be tampered with.
+    pub(crate) async fn read_rows(&self, vault_id: VaultId) -> Result<Rows, LoadFail> {
+        let store = &self.deps.store;
+        for _ in 0..LOAD_ATTEMPTS {
+            let vault = store.load_vault(vault_id).await?;
+            let slots = store.list_slots(vault_id).await?;
+            let heads = store.list_heads(vault_id).await?;
+            let mut versions = Vec::with_capacity(heads.len());
+            for h in &heads {
+                versions.push(if h.tombstoned {
+                    None
+                } else {
+                    store
+                        .get_version(vault_id, h.scope, &h.handle, h.current_version)
+                        .await?
+                });
+            }
+            if store.counter(vault_id).await? == vault.as_ref().map(|v| v.counter) {
+                return Ok(Rows {
+                    vault,
+                    slots,
+                    heads,
+                    versions,
+                });
+            }
+        }
+        Err(LoadFail::Error(TijoriError::Store(StoreError::Backend(
+            "the vault changed during every read".to_owned(),
+        ))))
+    }
+
+    /// Verifies a consistent read under `mk` (spec 04 §5 unseal row): vault MAC, host root, checkpoint key, slot
+    /// digest, every head MAC and the heads digest. No payload is decrypted.
+    pub(crate) fn verify_rows(
         mk: Key32,
         vault_id: VaultId,
-        checkpoint_written: u64,
-    ) -> Result<(Live, ScrubValues), LoadFail> {
-        let store = &self.deps.store;
-        let q = |r| Err(LoadFail::Quarantine(r));
-        let Some(v) = store.load_vault(vault_id).await? else {
-            return q(QuarantineReason::VaultMacInvalid);
+        rows: &Rows,
+    ) -> Result<Keys, QuarantineReason> {
+        let Some(v) = rows.vault.as_ref() else {
+            return Err(QuarantineReason::VaultMacInvalid);
         };
         let hmk = crypto::derive(&mk, &vault_id.0, "head-mac");
-        if v.vault_id != vault_id || !crypto::hmac256_verify(&hmk, &vault_mac_input(&v), &v.mac) {
-            return q(QuarantineReason::VaultMacInvalid);
+        if v.vault_id != vault_id || !crypto::hmac256_verify(&hmk, &vault_mac_input(v), &v.mac) {
+            return Err(QuarantineReason::VaultMacInvalid);
         }
         let kwk = crypto::derive(&mk, &vault_id.0, "dek-wrap");
-        let Some(host_root) = crypto::open_key(
+        let host_root = crypto::open_key(
             &kwk,
             &v.host_root_nonce,
             &host_root_aad(&vault_id),
             &v.host_root_ct,
-        ) else {
-            return q(QuarantineReason::VaultMacInvalid);
-        };
+        )
+        .ok_or(QuarantineReason::VaultMacInvalid)?;
         let keys = Keys::derive(mk, &vault_id, host_root);
         if keys.checkpoint_pubkey() != v.checkpoint_pubkey {
-            return q(QuarantineReason::VaultMacInvalid);
+            return Err(QuarantineReason::VaultMacInvalid);
         }
-        let slots = store.list_slots(vault_id).await?;
-        if slots_digest(slots.iter()) != v.slots_digest {
-            return q(QuarantineReason::SlotSetChanged);
+        if slots_digest(rows.slots.iter()) != v.slots_digest {
+            return Err(QuarantineReason::SlotSetChanged);
         }
-        let heads = store.list_heads(vault_id).await?;
-        for h in &heads {
+        for h in &rows.heads {
             if !crypto::hmac256_verify(&keys.hmk, &head_mac_input(&vault_id, h), &h.mac) {
-                return q(QuarantineReason::HeadMacInvalid);
+                return Err(QuarantineReason::HeadMacInvalid);
             }
         }
-        if heads_digest(&vault_id, heads.iter()) != v.heads_digest {
-            return q(QuarantineReason::VaultMacInvalid);
+        if heads_digest(&vault_id, rows.heads.iter()) != v.heads_digest {
+            return Err(QuarantineReason::VaultMacInvalid);
         }
+        Ok(keys)
+    }
+
+    /// Opens every current version of a verified read (a version that fails is marked corrupt and alarmed, the
+    /// rest stay usable) and builds the unsealed state.
+    pub(crate) fn open_rows(
+        &self,
+        keys: Keys,
+        rows: Rows,
+        checkpoint_written: u64,
+    ) -> Result<(Live, ScrubValues), LoadFail> {
+        let Rows {
+            vault,
+            slots,
+            heads,
+            versions,
+        } = rows;
+        let v = vault.ok_or(LoadFail::Quarantine(QuarantineReason::VaultMacInvalid))?;
+        let vault_id = v.vault_id;
         let mut meta = BTreeMap::new();
         let mut corrupt = BTreeSet::new();
         let mut values: ScrubValues = BTreeMap::new();
         let mut head_map = BTreeMap::new();
-        for h in heads {
+        for (h, row) in heads.into_iter().zip(versions) {
             let key = (h.scope, h.handle.clone());
             if !h.tombstoned {
-                let row = store
-                    .get_version(vault_id, h.scope, &h.handle, h.current_version)
-                    .await?;
                 match self.open_version(&keys, &vault_id, &h, row.as_ref()) {
                     Ok(m) => {
-                        let row = row
-                            .as_ref()
-                            .ok_or(LoadFail::Quarantine(QuarantineReason::VaultMacInvalid))?;
-                        values.insert(key.clone(), m.scrub_values());
-                        meta.insert(key.clone(), meta_of(row));
+                        if let Some(row) = row.as_ref() {
+                            values.insert(key.clone(), m.scrub_values());
+                            meta.insert(key.clone(), meta_of(row));
+                        }
                     }
                     Err(what) => {
                         corrupt.insert(key.clone());
@@ -357,9 +413,22 @@ impl Vault {
                 meta,
                 corrupt,
                 checkpoint_written,
+                stale: false,
             },
             values,
         ))
+    }
+
+    /// Reads, verifies and opens the whole stored state under `mk`.
+    pub(crate) async fn load_live(
+        &self,
+        mk: Key32,
+        vault_id: VaultId,
+        checkpoint_written: u64,
+    ) -> Result<(Live, ScrubValues), LoadFail> {
+        let rows = self.read_rows(vault_id).await?;
+        let keys = Self::verify_rows(mk, vault_id, &rows).map_err(LoadFail::Quarantine)?;
+        self.open_rows(keys, rows, checkpoint_written)
     }
 }
 

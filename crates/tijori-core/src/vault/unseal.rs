@@ -302,6 +302,7 @@ impl Vault {
                 meta: BTreeMap::new(),
                 corrupt: Default::default(),
                 checkpoint_written: 0,
+                stale: false,
             }));
         }
         self.scrubber.set_vault_values(BTreeMap::new());
@@ -503,34 +504,30 @@ impl Vault {
             });
         };
         self.inner().failures = 0;
-        let (live, values) = match self.load_live(mk, vid, 0).await {
-            Ok(x) => x,
+        // Verify every MAC and digest, then compare the checkpoint, and only then decrypt payloads: a rolled-back
+        // or tampered database is quarantined without opening any of its secrets (spec 04 §5, spec 14 INV-04).
+        let rows = match self.read_rows(vid).await {
+            Ok(r) => r,
             Err(LoadFail::Error(e)) => return Err(e),
             Err(LoadFail::Quarantine(r)) => return Err(self.quarantine(r, 0, 0)),
+        };
+        let keys = match Self::verify_rows(mk, vid, &rows) {
+            Ok(k) => k,
+            Err(r) => return Err(self.quarantine(r, 0, 0)),
+        };
+        let Some(db) = rows.vault.clone() else {
+            return Err(self.quarantine(QuarantineReason::VaultMacInvalid, 0, 0));
         };
         let file = self
             .deps
             .checkpoints
             .read(vid)
             .map_err(TijoriError::Store)?;
-        let verdict = compare_checkpoint(&live.vault, file.as_deref());
-        let db_counter = live.vault.counter;
-        let keys = live.keys.clone();
-        let mut report = UnsealReport {
-            slot_id,
-            counter: db_counter,
-            rebaselined: false,
-            catch_up_checkpoint: false,
-            corrupt: live.corrupt.len(),
-        };
-        let mut live = live;
-        let mut catch_up = false;
-        match verdict {
-            Ok((CkptOk::Current, c)) => live.checkpoint_written = c,
-            Ok((CkptOk::CatchUp, c)) => {
-                live.checkpoint_written = c;
-                catch_up = true;
-            }
+        let verdict = compare_checkpoint(&db, file.as_deref());
+        let db_counter = db.counter;
+        let rebaseline = match verdict {
+            Ok((CkptOk::Current, c)) => Err((c, false)),
+            Ok((CkptOk::CatchUp, c)) => Err((c, true)),
             Err((reason, c)) => {
                 let acceptable = slot_kind != SlotKind::Keychain
                     && match reason {
@@ -542,9 +539,31 @@ impl Vault {
                 // The checkpoint's counter is not authenticated when its signature failed; a value at the top of
                 // the range cannot be re-baselined above, so it stays quarantined.
                 let new_counter = db_counter.max(c).checked_add(1);
-                let Some(new_counter) = new_counter.filter(|_| acceptable) else {
-                    return Err(self.quarantine(reason, db_counter, c));
-                };
+                match new_counter.filter(|_| acceptable) {
+                    Some(n) => Ok(n),
+                    None => return Err(self.quarantine(reason, db_counter, c)),
+                }
+            }
+        };
+        let (mut live, values) = match self.open_rows(keys, rows, 0) {
+            Ok(x) => x,
+            Err(LoadFail::Error(e)) => return Err(e),
+            Err(LoadFail::Quarantine(r)) => return Err(self.quarantine(r, 0, 0)),
+        };
+        let keys = live.keys.clone();
+        let mut report = UnsealReport {
+            slot_id,
+            counter: db_counter,
+            rebaselined: false,
+            catch_up_checkpoint: false,
+            corrupt: live.corrupt.len(),
+        };
+        let catch_up = match rebaseline {
+            Err((c, catch_up)) => {
+                live.checkpoint_written = c;
+                catch_up
+            }
+            Ok(new_counter) => {
                 let mut v = live.vault.clone();
                 v.counter = new_counter;
                 v.updated_at_ms = self.now();
@@ -582,7 +601,7 @@ impl Vault {
                 report.rebaselined = true;
                 return Ok(report);
             }
-        }
+        };
         self.inner().state = State::Unsealed(Box::new(live));
         self.scrubber.set_vault_values(values);
         if catch_up {
@@ -594,8 +613,9 @@ impl Vault {
         Ok(report)
     }
 
-    /// Re-reads the store when its counter moved (spec 04 §5): re-verifies the vault MAC, heads and slot digest
-    /// and rebuilds the scrubber; a lower counter or a failed check quarantines.
+    /// Re-reads the store when its counter moved, or when the reload after one of this process's commits failed
+    /// (spec 04 §5): re-verifies the vault MAC, heads and slot digest and rebuilds the scrubber; a lower counter or
+    /// a failed check on a consistent read quarantines.
     ///
     /// # Errors
     ///
@@ -607,19 +627,20 @@ impl Vault {
 
     /// `refresh` with the writer lock already held.
     pub(crate) async fn refresh_locked(&self) -> Result<RefreshReport, TijoriError> {
-        let (vid, cached, keys, written) = self.with_live(|l| {
+        let (vid, cached, keys, written, stale) = self.with_live(|l| {
             (
                 l.vault.vault_id,
                 l.vault.counter,
                 l.keys.clone(),
                 l.checkpoint_written,
+                l.stale,
             )
         })?;
         let stored = self.deps.store.counter(vid).await?;
         let Some(stored) = stored else {
             return Err(self.quarantine(QuarantineReason::VaultMacInvalid, 0, cached));
         };
-        if stored == cached {
+        if stored == cached && !stale {
             return Ok(RefreshReport {
                 previous_counter: cached,
                 counter: cached,
@@ -660,8 +681,9 @@ impl Vault {
     /// §11.2 step 2: compares the store counter with the cached one and refreshes (or quarantines) when they
     /// differ.
     pub(crate) async fn sync(&self) -> Result<(), TijoriError> {
-        let (vid, cached) = self.with_live(|l| (l.vault.vault_id, l.vault.counter))?;
-        if self.deps.store.counter(vid).await? == Some(cached) {
+        let (vid, cached, stale) =
+            self.with_live(|l| (l.vault.vault_id, l.vault.counter, l.stale))?;
+        if !stale && self.deps.store.counter(vid).await? == Some(cached) {
             return Ok(());
         }
         let _w = self.writer.lock().await;

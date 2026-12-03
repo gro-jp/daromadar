@@ -2,6 +2,7 @@
 //! `MemVaultStore`.
 
 mod aad;
+mod concurrency;
 mod listing;
 mod redteam;
 mod rekey;

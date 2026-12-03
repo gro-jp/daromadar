@@ -398,6 +398,94 @@ async fn env_target_checks() {
 }
 
 #[tokio::test]
+async fn non_utf8_opaque_is_refused_before_the_gate() {
+    let fx = Fx::new();
+    let v = fx.init().await;
+    v.put(PutRequest {
+        scope: sc(1),
+        handle: h("bin"),
+        kind: SecretKind::Opaque,
+        material: SecretMaterial::Opaque {
+            bytes: SecretBytes::from(&[0xff, 0xfe, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46][..]),
+        },
+        pins: pins(),
+        label: String::new(),
+    })
+    .await
+    .unwrap();
+    let called = std::sync::atomic::AtomicBool::new(false);
+    let r = v
+        .use_secret(
+            EnvVarSink,
+            req(
+                "bin",
+                EnvTarget {
+                    name: "TOKEN".to_owned(),
+                },
+            ),
+            async |_d| called.store(true, Ordering::SeqCst),
+        )
+        .await;
+    assert_eq!(
+        r,
+        Err(TijoriError::Unsupported("opaque value is not UTF-8"))
+    );
+    // The gate never recorded a use that could not be delivered.
+    assert!(fx.gate.seen.lock().unwrap().is_empty());
+    assert!(!called.load(Ordering::SeqCst));
+}
+
+#[test]
+fn delivery_failures_are_caught_before_the_gate() {
+    use crate::sinks::{DeliverCtx, token};
+    let ctx = |material, kind_param, now_ms| DeliverCtx {
+        material,
+        kind_param,
+        version: 1,
+        now_ms,
+    };
+    let web = |digits| SecretMaterial::WebLogin {
+        username: "user".into(),
+        password: "password".into(),
+        totp: Some(TotpConfig {
+            seed: SecretBytes::from(&b"12345678901234567890"[..]),
+            algorithm: TotpAlgorithm::Sha1,
+            digits,
+            period_s: 30,
+        }),
+    };
+    // TOTP: a configuration outside RFC 6238's bounds, or a negative time.
+    let bad = web(5);
+    assert!(TotpSink::check_material(&ctx(&bad, "totp", T0), token()).is_err());
+    let good = web(6);
+    assert!(TotpSink::check_material(&ctx(&good, "totp", -1), token()).is_err());
+    assert!(TotpSink::check_material(&ctx(&good, "totp", T0), token()).is_ok());
+    let none = SecretMaterial::WebLogin {
+        username: "user".into(),
+        password: "password".into(),
+        totp: None,
+    };
+    assert_eq!(
+        TotpSink::check_material(&ctx(&none, "", T0), token()),
+        Err(TijoriError::NoTotp)
+    );
+    // An API-key header whose stored header name does not parse.
+    let api = SecretMaterial::ApiKeyHeader {
+        value: "api-key-value".into(),
+    };
+    assert_eq!(
+        HttpHeaderSink::check_material(&ctx(&api, "bad header", T0), token()),
+        Err(TijoriError::Integrity(IntegrityWhat::Payload))
+    );
+    assert!(HttpHeaderSink::check_material(&ctx(&api, "x-api-key", T0), token()).is_ok());
+    // Every other sink's material check accepts what its kind check let through.
+    let opaque = SecretMaterial::Opaque {
+        bytes: SecretBytes::from(&b"text"[..]),
+    };
+    assert!(EnvVarSink::check_material(&ctx(&opaque, "", T0), token()).is_ok());
+}
+
+#[tokio::test]
 async fn use_path_order() {
     let fx = Fx::new();
     let v = fx.init().await;
