@@ -98,6 +98,11 @@ jobs:
       - name: Install cargo-deny, cargo-llvm-cov, cargo-nextest and the 1.94 toolchain
         run: cargo xtask install-tools
 
+      - name: Fetch every locked crate, for all targets
+        # The version tests run `cargo metadata --locked --offline` in a temp copy, which needs the sources of
+        # every package in Cargo.lock, the Windows-only ones included; a build fetches only this host's.
+        run: cargo fetch --locked
+
       - name: Slow tier
         run: cargo nextest run --workspace --lib --profile slow --locked
 
