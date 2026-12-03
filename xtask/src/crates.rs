@@ -127,7 +127,7 @@ pub const CRATES: &[CrateEntry] = &[
     entry("silsila-core", Core, Fast95, M3, false),
     entry("silsila-pg", Adapter, Ratchet, M3, false),
     entry("silsila-redb", Adapter, Fast95, M3, false),
-    entry("tijori-core", Core, Fast95, M3, false),
+    entry("tijori-core", Core, Fast95, M3, true),
     entry("tijori-pg", Adapter, Ratchet, M3, false),
     entry("tijori-redb", Adapter, Fast95, M3, false),
     entry("tijori-cli", Binary, Ratchet, M3, false),
@@ -266,17 +266,23 @@ mod tests {
     }
 
     #[test]
-    fn closed_milestones_m0_and_m1_activate_their_crates_only() {
+    fn closed_milestones_and_finished_m3a_worktrees_activate_their_crates_only() {
+        // M0 and M1 are closed; an M3a worktree activates its crates once its exit rows pass (spec 11 §3.5, §6.2).
+        const M3A_DONE: &[&str] = &["tijori-core"];
         let active: Vec<&str> = CRATES.iter().filter(|e| e.active).map(|e| e.name).collect();
         assert_eq!(
             active,
-            ["zaamin-core", "zaamin-pg", "daromadar-types", "xtask"]
+            [
+                "zaamin-core",
+                "zaamin-pg",
+                "tijori-core",
+                "daromadar-types",
+                "xtask"
+            ]
         );
-        assert!(
-            CRATES
-                .iter()
-                .all(|e| e.active == matches!(e.milestone, Milestone::M0 | Milestone::M1))
-        );
+        assert!(CRATES.iter().all(|e| e.active
+            == (matches!(e.milestone, Milestone::M0 | Milestone::M1)
+                || M3A_DONE.contains(&e.name))));
     }
 
     #[test]

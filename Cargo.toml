@@ -120,7 +120,7 @@ argon2           = { version = "0.6", default-features = false, features = ["all
 hkdf             = { version = "0.13" }
 hmac             = { version = "0.13" }      # tijori-core; daromadar-daemon control MAC (§15.5)
 sha2             = { version = "0.11" }
-sha1             = { version = "0.11" }      # TOTP SHA-1 only; Probe: line
+sha1             = { version = "0.11" }      # TOTP SHA-1 only (PZ-04-1)
 ed25519-dalek    = { version = "3", default-features = false, features = ["zeroize"] }  # tijori-core, daromadar-audit; 3.x has no "std" feature (PZ-00-6, changed)
 zeroize          = { version = "1", features = ["derive"] }
 subtle           = { version = "2" }         # direct in daromadar-mcp (constant-time token compare)

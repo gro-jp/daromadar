@@ -883,7 +883,8 @@ mod tests {
         std::fs::write(
             &good,
             lcov_record("crates/daromadar-types/src/lib.rs", 100, 95)
-                + &lcov_record("crates/zaamin-core/src/lib.rs", 100, 96),
+                + &lcov_record("crates/zaamin-core/src/lib.rs", 100, 96)
+                + &lcov_record("crates/tijori-core/src/lib.rs", 100, 97),
         )
         .unwrap();
         let mut exec = FakeExec::new();
@@ -893,7 +894,8 @@ mod tests {
         std::fs::write(
             &bad,
             lcov_record("crates/daromadar-types/src/lib.rs", 100, 94)
-                + &lcov_record("crates/zaamin-core/src/lib.rs", 100, 96),
+                + &lcov_record("crates/zaamin-core/src/lib.rs", 100, 96)
+                + &lcov_record("crates/tijori-core/src/lib.rs", 100, 97),
         )
         .unwrap();
         let err = fast(&mut exec, root, Some(&bad)).unwrap_err();

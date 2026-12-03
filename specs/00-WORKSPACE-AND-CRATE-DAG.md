@@ -497,7 +497,7 @@ argon2           = { version = "<pin at scaffold>", default-features = false, fe
 hkdf             = { version = "<pin at scaffold>" }
 hmac             = { version = "<pin at scaffold>" }      # tijori-core; daromadar-daemon control MAC (§15.5)
 sha2             = { version = "<pin at scaffold>" }
-sha1             = { version = "<pin at scaffold>" }      # TOTP SHA-1 only; Probe: line
+sha1             = { version = "0.11" }      # TOTP SHA-1 only (PZ-04-1)
 ed25519-dalek    = { version = "3", default-features = false, features = ["zeroize"] }  # tijori-core, daromadar-audit; 3.x has no "std" feature (PZ-00-6)
 zeroize          = { version = "<pin at scaffold>", features = ["derive"] }
 subtle           = { version = "<pin at scaffold>" }      # direct in daromadar-mcp (constant-time token compare)
@@ -1400,7 +1400,8 @@ recorded here in the M0 review.
 | proptest | 1 | MIT OR Apache-2.0 | 1.88 | 1.12.0 |
 | insta | 1 | Apache-2.0 | — | 1.49.0 |
 | ed25519-dalek (tijori-core, daromadar-audit) | 3 | BSD-3-Clause | 1.85 | 3.0.0; `default-features = false, features = ["zeroize"]` (3.x has no `std` feature; it is no_std + alloc); deps curve25519-dalek 5 (BSD-3-Clause), ed25519 3 and signature 3 (Apache-2.0 OR MIT), sha2 0.11, optional rand_core 0.10; **Probe:** `SigningKey::from_bytes`, `VerifyingKey::verify_strict` with features `std`, `zeroize` only (spec 08 §1) — settled `changed` 2026-11-29: the names exist, the feature list is `zeroize` only |
-| sha1, hyper-util, http, tempfile | **Probe** | **Probe** | — | not in research |
+| sha1 (tijori-core) | 0.11 | MIT OR Apache-2.0 | 1.85 | 0.11.0; TOTP SHA-1 only (spec 04 §13); on `digest` 0.11 like `sha2` 0.11; deps `cfg-if`, `cpufeatures`, `digest`; default features (`alloc`, `oid`) — settled 2026-12-03 from the lockfile (PZ-04-1) |
+| hyper-util, http, tempfile | **Probe** | **Probe** | — | not in research |
 | base64 | 0.23 | MIT OR Apache-2.0 | 1.71 | 0.23.1; daromadar-types (`hash_presented`), daromadar-audit, daromadar-mcp, daromadar-runtime; not tijori-core (spec 04) — settled 2026-11-30 from the M0 lockfile |
 | tokio-util | 0.7 | MIT | 1.85 | 0.7.20; `CancellationToken` in daromadar-types and daromadar-mcp (spec 16 §7.1); `default-features = false`: its `default` is empty and it enables only tokio `sync` (no `net`/`fs`, R3) — settled 2026-11-30 from the M0 lockfile |
 | image | **Probe** | **Probe** | — | not in research; `default-features = false`, features `png`, `jpeg` (spec 16 §6.5); check the licences of its codec dependencies and that none builds C (R7) |
@@ -2153,6 +2154,11 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
 - `CanaryTokens` (spec 16 decision 59, spec 05 decision 64) is a port in `daromadar_types::dispatch`:
   `daromadar-providers` needs a self-test bearer from `daromadar-mcp`, and neither may depend on the other. No new crate
   edge or dependency.
+- `sha1` is settled by `m3-tijori-core`, the first worktree that uses it (probe PZ-04-1, 2026-12-03, from the
+  lockfile and the crate's own manifest): 0.11.0, `MIT OR Apache-2.0`, rust-version 1.85, on the `digest` 0.11 line
+  that `sha2` 0.11 uses, so it adds no second RustCrypto line. §12 gives it its own row; `hyper-util`, `http` and
+  `tempfile` stay **Probe** until the milestone that first uses each. `ed25519-dalek`, the other half of PZ-04-1,
+  was settled with PZ-00-6.
 
 ## Changes from the Gemini draft
 

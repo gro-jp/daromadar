@@ -166,8 +166,12 @@ mod tests {
         use crate::testkit::{FixedClock, RecordingObserver, SeededEntropy, SeqIdGen};
         use crate::{InlineKdf, MemVaultStore, NewSlot, NoGate, Vault, VaultConfig, VaultDeps};
 
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("checkpoints");
+        // A fresh directory under the workspace's build output (no temp-dir lookup through the environment).
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tijori-core-tests")
+            .join(format!("ckpt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("checkpoints");
         let files = Arc::new(FileCheckpointStore::new(&dir).unwrap());
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir), 0o700);
@@ -229,5 +233,6 @@ mod tests {
         files.write(vid, &first).unwrap();
         assert_eq!(files.read(vid).unwrap().unwrap(), second);
         assert!(!dir.join(format!(".tijori-{vid}.ckpt.tmp")).exists());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -1951,9 +1951,9 @@ method = "Settle against the pinned version (spec 04, marker near line 46)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["m3-tijori-core"]
-result = ""
+result = "2026-12-03, m3-tijori-core, from the lockfile and the crates' manifests: sha1 0.11.0 (MIT OR Apache-2.0, rust-version 1.85) depends on digest 0.11, the line of sha2 0.11; ed25519-dalek 3.0.0 was settled with PZ-00-6. Spec 00 §12 has a sha1 row."
 
 [[probe]]
 id = "PZ-04-2"
@@ -1964,9 +1964,9 @@ method = "Settle against the pinned version (spec 04, marker near line 203)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["m3-tijori-core"]
-result = ""
+result = "2026-12-03, m3-tijori-core: argon2 0.6.0 has `Argon2::new(Algorithm, Version, Params)`, `Params::new(m_cost, t_cost, p_cost, Some(32))` and `hash_password_into(pwd, salt, out)`; tijori-core calls them in crypto.rs, and the fast and slow (real defaults) tests pass."
 
 [[probe]]
 id = "PZ-04-3"
@@ -2003,9 +2003,9 @@ method = "Settle against the pinned version (spec 04, marker near line 443)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["m3-tijori-core"]
-result = ""
+result = "2026-12-03, m3-tijori-core: chacha20poly1305 0.11.0 on aead 0.6.1 has `XChaCha20Poly1305::new` (KeyInit) and `Aead::encrypt(&nonce, impl Into<Payload { msg, aad }>)` under feature `alloc`. tijori-core uses the in-place calls of the same crate (`AeadInOut::encrypt_in_place` / `decrypt_in_place`) so that plaintext stays in a zeroizing buffer."
 
 [[probe]]
 id = "PZ-04-6"
@@ -2016,9 +2016,9 @@ method = "Settle against the pinned version (spec 04, marker near line 798)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["m3-tijori-core"]
-result = ""
+result = "2026-12-03, m3-tijori-core: url 2.5.9 parses `https://0xCB.0.113.10:8443/` as IPv4 203.0.113.10, so row 27 of spec 04 §10.3 matches; pins::tests::pin_match_vectors runs all 37 rows."
 
 [[probe]]
 id = "PZ-04-7"

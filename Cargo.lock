@@ -2384,7 +2384,6 @@ dependencies = [
  "proptest",
  "sha1",
  "sha2",
- "tempfile",
  "thiserror",
  "tokio",
  "url",
