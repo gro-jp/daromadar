@@ -839,7 +839,8 @@ degree-normalised threshold:
 ```
 deg_hint(u)  = number of index entries scanned to build u's neighbour list:
                Current view: |cur_out[u]| (Out) / |cur_in[u]| (In) / both (Both)
-               other views:  |by_subject[u]| / |by_object[u]| / both
+               other views:  the entries of by_subject[u] / by_object[u] / both with tx_from <= rev (the
+                             resolved revision); a version inserted after rev is never scanned or counted (D-03-26)
 thresh(u)    = epsilon * max(deg_hint(u), 1)
 
 p = {}, r = {}                                   // HashMap<NodeIx, f64>; never iterated unsorted
@@ -867,6 +868,12 @@ finish: residual_total = sum of r in NodeId order; mass_settled = sum of p in No
 
 Determinism (SIL-8): single-threaded, f64, fixed seed order, FIFO queue, canonical neighbour order, sums in NodeId order.
 No `HashMap` iteration reaches the output.
+
+Reproducibility (SIL-6): at `AsOfRev(r)` and `AsOfTime` every input of the push (neighbour lists, `deg_hint`,
+`thresh`, the work counted against `work_cap`) depends only on the versions with `tx_from ≤ r`, and which of them are
+visible at r is fixed once r is committed. The same as-of request therefore returns a bit-identical `PprResult`
+(scores, residual, pushes, work, `truncated`) after any later revision (D-03-26). Spec 15 §7.1 and D32 rely on this:
+recall step 5 runs `Space::ppr` with the recall's view, and an as-of recall must be reproducible.
 
 Literature bound: ACL push work does not depend on graph size; the exact bound in the paper (`O(1/(εα))` vs
 `O(d/(εα))`) was not verified [research: priorart C3b]. This spec relies only on the invariants in §7.4 and on
@@ -1528,7 +1535,9 @@ coverage for `silsila-core` and `silsila-redb` (spec 11 §6.1 `Fast95`, `silsila
 12. PPR behaviour: work cap → `truncated`, `work ≤ work_cap`; determinism (two calls bit-identical; reload
     bit-identical); `Out` vs `In` vs `Both` on a directed chain; isolated seed keeps all settled mass;
     `predicate_weights` 0 excludes; recency lowers older edges and respects `min_factor`; literal facts never become
-    nodes; edges closed at rev r used at `AsOfRev(r−1)` but not at `Current`; unknown seeds reported; invalid params →
+    nodes; edges closed at rev r used at `AsOfRev(r−1)` but not at `Current`; a run at `AsOfRev(r)` or `AsOfTime` is
+    bit-identical, `work` included, before and after later revisions add edges around the seeds, close an edge and
+    add a literal (`as_of_ppr_is_unchanged_by_later_writes`, D-03-26); unknown seeds reported; invalid params →
     `InvalidPprParams`.
 13. Queries: ordering contracts of §5.3; `QueryTooBroad`; `RevisionInFuture`; `timeline` window; `induced_facts`;
     `revision_changes` equals the appended batch; `scan_versions` pagination covers every version exactly once;
@@ -1684,6 +1693,16 @@ tests need no variable):
   whether the run met it, and the `truncated` rate and top-20 agreement of both `ppr_push_*` benches. A target that
   a recorded run confirms or revises is updated in §13. `load_redb` and `load_pg` (integration item 6) go to the
   same file.
+- D-03-26 PPR at `AsOfRev(r)` and `AsOfTime` scans and counts only the index entries with `tx_from ≤ r` (§7.3
+  `deg_hint`), so SIL-6 holds for `Space::ppr` as for every other read (M3a review round 3, 2026-12-03). The earlier
+  text counted the whole `by_subject[u]` / `by_object[u]` lists, so `thresh`, the work charged to `work_cap` and with
+  them the scores grew with versions inserted after r; that broke SIL-6 and spec 15 D32's reproducible as-of recall.
+  Versions are positioned in `(tx_from, id)` order and both lists are in position order, so the entries that exist
+  at r are a prefix found by binary search. The count is still "entries scanned", as the work cap needs: closed and
+  invisible versions inside the prefix are scanned and counted, but their number is fixed once r is committed.
+  Counting only the versions visible in the view was rejected: an as-of push could then scan any number of closed
+  versions without charging them to `work_cap`. `Current` keeps its current indexes, so a run at `AsOfRev(head)` may
+  differ from the same run at `Current`; both are deterministic (SIL-8).
 
 ## Changes from the Gemini draft
 

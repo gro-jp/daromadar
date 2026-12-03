@@ -164,6 +164,9 @@ struct PprGraph<'a> {
     r: Rev,
     /// `TxView::Current`: neighbour lists come from the current indexes.
     current: bool,
+    /// Other views: the number of version positions with `tx_from <= r`. Positions follow `(tx_from, id)`, so
+    /// these are exactly the versions that exist at `r` (D-03-26).
+    end: usize,
     valid: ValidView,
     cache: IdMap<usize, (Vec<(usize, f64)>, f64)>,
 }
@@ -176,16 +179,23 @@ impl<'a> PprGraph<'a> {
             req,
             r,
             current: matches!(req.view.tx, TxView::Current),
+            end: a.bodies.partition_point(|b| b.tx_from <= r),
             valid: req.view.valid,
             cache: IdMap::default(),
         })
+    }
+
+    /// The part of a position-ordered index that existed at `r`: a version inserted after `r` is neither scanned
+    /// nor counted in `deg_hint`, so an as-of push does not change when later revisions arrive (SIL-6, D-03-26).
+    fn as_of(&self, index: &'a [usize]) -> &'a [usize] {
+        &index[..index.partition_point(|&ix| ix < self.end)]
     }
 
     fn out_index(&self, u: usize) -> &'a [usize] {
         if self.current {
             &self.a.cur_out[u]
         } else {
-            &self.a.by_subject[u]
+            self.as_of(&self.a.by_subject[u])
         }
     }
 
@@ -193,7 +203,7 @@ impl<'a> PprGraph<'a> {
         if self.current {
             &self.a.cur_in[u]
         } else {
-            &self.a.by_object[u]
+            self.as_of(&self.a.by_object[u])
         }
     }
 

@@ -1,5 +1,5 @@
 //! PPR mass and bounds against the power-iteration reference on random graphs (spec 03 fast item 11), PPR
-//! behaviour (item 12), and the slow-tier fixture runs (slow items 2–4).
+//! behaviour (item 12, including as-of reproducibility, D-03-26), and the slow-tier fixture runs (slow items 2–4).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -437,6 +437,61 @@ async fn work_cap_weights_recency_and_views() {
     assert!(score(&e.space.ppr(&before).unwrap(), b) > 0.0);
     before.view = TemporalView::valid_at(EpochMs(1));
     assert_eq!(score(&e.space.ppr(&before).unwrap(), b), 0.0);
+}
+
+/// SIL-6 for PPR (D-03-26): a push at `AsOfRev(r)` or `AsOfTime` scans and counts only the versions that exist at
+/// r, so its scores, residual, pushes and work stay bit-identical after later revisions add edges out of and into
+/// the seeds' neighbourhood, close an edge and add a literal fact. With ε = 0.01 the counted degree decides which
+/// nodes push, so a degree that grew with later versions changes the scores too, not only `work`.
+#[tokio::test]
+async fn as_of_ppr_is_unchanged_by_later_writes() {
+    let (e, [a, b, c, i]) = chain().await;
+    let r = e.space.head();
+    let mut requests = Vec::new();
+    for view in [
+        TemporalView::as_of_rev(r, ValidView::At(EpochMs(1))),
+        TemporalView::as_of_rev(r, ValidView::All),
+        TemporalView::as_of_time(e.time_of(r.0), ValidView::All),
+    ] {
+        for (seeds, direction) in [
+            (&[a][..], Direction::Out),
+            (&[c][..], Direction::In),
+            (&[b, i][..], Direction::Both),
+        ] {
+            let mut q = req(seeds, direction);
+            q.view = view;
+            q.epsilon = 0.01;
+            requests.push(q);
+        }
+    }
+    let run = |qs: &[PprRequest]| -> Vec<String> {
+        qs.iter()
+            .map(|q| format!("{:?}", e.space.ppr(q).unwrap()))
+            .collect()
+    };
+    let before = run(&requests);
+    let first = e.space.ppr(&requests[0]).unwrap();
+    assert!(first.pushes > 1 && first.rev == r && !first.truncated);
+    let mut ops = Vec::new();
+    for k in 0..8 {
+        let n = e.node(&format!("n{k}")).await;
+        ops.push(assert_op(a, "other", value(node_obj(n), "e"), since(0)));
+        ops.push(assert_op(b, "link", value(node_obj(n), "e"), since(0)));
+        ops.push(assert_op(n, "link", value(node_obj(c), "e"), since(0)));
+        ops.push(assert_op(n, "other", value(node_obj(b), "e"), since(0)));
+    }
+    e.write(ops).await;
+    e.write(vec![
+        retract_matching(a, "link", ObjectSelector::Any),
+        assert_op(b, "label", value(text_ref("later"), "e"), since(0)),
+    ])
+    .await;
+    assert!(e.space.head().0 > r.0 + 8);
+    assert_eq!(run(&requests), before);
+    // The later revisions are real: the same request at the head sees them.
+    let mut head = requests[0].clone();
+    head.view = TemporalView::as_of_rev(e.space.head(), ValidView::At(EpochMs(1)));
+    assert_ne!(format!("{:?}", e.space.ppr(&head).unwrap()), before[0]);
 }
 
 #[tokio::test]

@@ -71,7 +71,7 @@ The invariants of [spec 03 §2](../../specs/03-SILSILA-BITEMPORAL-GRAPH.md#2-con
 - **Reproducible past answers (SIL-6).** A query at `AsOfRev(r)` returns the same versions with the same fields
   forever after `r`; the only exception is content that a later redaction replaced. View-scoped reads report
   `tx_to = None` (what was believed at `r`); `history`, `scan_versions` and `revision_changes` report the stored
-  close revision.
+  close revision. PPR at `AsOfRev(r)` or `AsOfTime` is reproducible too, down to its `work` count.
 - **Referential closure (SIL-7)** and **determinism (SIL-8):** the same store contents give bit-identical answers and
   PPR scores, whether the arena was built by live writes or loaded from a store.
 - **Redaction (SIL-9)** changes content only, never which versions or nodes are visible.
@@ -256,7 +256,9 @@ seeds, not on the graph size. `Space::ppr_request(seeds, view)` builds a request
 The result holds the scores (highest first, then by node id), `residual_total` (the exact L1 distance to the true
 PPR vector), `mass_settled`, `pushes`, `work`, `truncated`, the seeds that are unknown at the view, and the resolved
 revision. A useful consequence of the error bound: if a node's true score exceeds another's by more than
-`residual_total`, the push ranks it higher too. `ppr_reference` computes the same vector by power iteration; it is
+`residual_total`, the push ranks it higher too. In an as-of view (`AsOfRev(r)`, `AsOfTime`) the push reads and counts
+only versions written at or before `r`, so the same request gives the same result, `work` included, however many
+revisions follow (spec 03 D-03-26). `ppr_reference` computes the same vector by power iteration; it is
 the test oracle and suits offline work, not the interactive path.
 
 ## Redaction

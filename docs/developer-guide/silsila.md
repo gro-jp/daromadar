@@ -85,6 +85,11 @@ arena was built by live writes or loaded. The arena never lets hash-map order re
 as the spec specifies, PPR runs single-threaded with a FIFO queue in canonical order and sums in node-id order.
 Revision times come from the injected clock, clamped so they never go backwards.
 
+As-of answers also stay the same after later writes (SIL-6), and that includes PPR. In an as-of view the push reads
+the subject and object indexes only up to the last version written at or before the view's revision: version
+positions follow `(tx_from, id)`, so that part is a prefix found by binary search. The degree that scales the push
+threshold and the work charged to `work_cap` count only that prefix (spec 03 §7.3, D-03-26).
+
 ## 3. Getting started
 
 Add `silsila-core` (and `tokio` for the async write path). The [crate README](../../crates/silsila-core/README.md#a-complete-example)
@@ -153,7 +158,8 @@ The fast tier (`cargo nextest run -p silsila-core --lib`) covers spec 03 fast it
 - worked examples, per-op rules and batch semantics (`tests/examples.rs`), the commit protocol under faults,
   concurrent writers and namespace isolation (`tests/protocol.rs`), queries and loader validation
   (`tests/queries.rs`), redaction rules and semantics (`tests/redaction.rs`), PPR bounds against the reference on
-  random graphs and PPR behaviour (`tests/ppr.rs`), the contract on `MemGraphStore` and the codec round trips.
+  random graphs and PPR behaviour, including an as-of run that must not change after later writes (`tests/ppr.rs`),
+  the contract on `MemGraphStore` and the codec round trips.
 
 The slow tier (`--profile slow`) runs 10,000 grid cases on a bigger domain, 2,000 redaction cases, PPR and
 `verify_history` on the full 100k-node fixture, and every benchmark once at 1 %. The benchmarks themselves are
