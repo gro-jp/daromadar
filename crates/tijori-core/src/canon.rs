@@ -63,9 +63,22 @@ impl Writer {
         w
     }
 
+    /// Makes room for `extra` more bytes. `Vec::reserve` would free the old allocation without wiping it, leaving a
+    /// copy of the record so far (plaintext, for material encodings and export bundles) in freed memory; instead
+    /// the bytes move to a new zeroizing allocation and the old one is wiped as it drops (spec 04 §17.1).
+    fn reserve(&mut self, extra: usize) {
+        let need = self.buf.len().saturating_add(extra);
+        if need > self.buf.capacity() {
+            let cap = need.max(self.buf.capacity().saturating_mul(2));
+            let mut grown = Zeroizing::new(Vec::with_capacity(cap));
+            grown.extend_from_slice(&self.buf);
+            self.buf = grown;
+        }
+    }
+
     /// A field with raw bytes.
     pub(crate) fn bytes(&mut self, tag: u8, value: &[u8]) -> &mut Self {
-        self.buf.reserve(5 + value.len());
+        self.reserve(5 + value.len());
         self.buf.push(tag);
         self.buf
             .extend_from_slice(&len_u32(value.len()).to_be_bytes());
@@ -293,6 +306,28 @@ mod tests {
             .str(7, "hé")
             .str_list(8, &["a".to_owned(), "bc".to_owned()]);
         w.into_vec()
+    }
+
+    /// A record that outgrows its first allocation keeps every byte, and growth is geometric, so a long record
+    /// moves (and wipes its old copy) only a few times.
+    #[test]
+    fn writer_growth_keeps_the_record() {
+        let mut w = Writer::new("g.v1");
+        let first = w.buf.capacity();
+        let parts: Vec<Vec<u8>> = (0..6u8).map(|i| vec![i; 300]).collect();
+        let mut caps = Vec::new();
+        for (i, p) in parts.iter().enumerate() {
+            w.bytes(u8::try_from(i).unwrap() + 2, p);
+            caps.push(w.buf.capacity());
+        }
+        assert!(caps[0] >= 2 * first);
+        assert!(caps.windows(2).all(|c| c[1] == c[0] || c[1] >= 2 * c[0]));
+        let rec = w.finish();
+        let mut r = Reader::open(&rec, "g.v1", 1 << 16).unwrap();
+        for (i, p) in parts.iter().enumerate() {
+            assert_eq!(r.field(u8::try_from(i).unwrap() + 2).unwrap(), &p[..]);
+        }
+        r.finish().unwrap();
     }
 
     #[test]
