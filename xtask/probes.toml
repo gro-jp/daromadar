@@ -71,9 +71,9 @@ cli = "claude"
 recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-providers/testdata/probes/claude/PC-1"
 turns = 1
-status = "pending"
+status = "changed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30, claude 2.1.332, Fable 5.1, n=1 (12 further sessions of that day had the same init but for tools and mcp_servers of the tool-less schema turn): gate passes: tools only mcp__daromadar__*, daromadar connected, no mcp_server_errors, skills and slash_commands empty, 4 built-in plugins, 6 agents, apiKeySource none (subscription login), one probe_echo ok; init came only after the prompt (P-CL-01 answered no). NOT proven: canaries profile/mcp-server and profile/plugin (not plantable, spec 11 decision 53; SEC-LOCK-12 at M2). P-CL-03 narrowed to the subscription mode: api_key and oauth_token are recorded by their first canary; a logged-out profile also reports none (2026-12-01, n=1). Spec 05 decision 73."
 
 [[probe]]
 id = "PC-2"
@@ -95,15 +95,15 @@ id = "PC-3"
 aliases = ["P-CL-15"]
 group = "C"
 spec = "11"
-question = "`--safe-mode` drops `--mcp-config` servers / `--settings` hooks (flag not used; recorded) [research: claude Q1c]"
+question = "`--safe-mode` drops `--mcp-config` servers (flag not used; recorded) [research: claude Q1c]. Narrowed by the owner on 2026-12-02 (spec 11 decision 60): whether it drops `--settings` hooks is not measured"
 method = "one short turn whose prompt works with and without the server (init follows the prompt, spec 11 decisions 55 and 57); read init. Used by: spec 05."
 cli = "claude"
 recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-providers/testdata/probes/claude/PC-3"
 turns = 1
-status = "pending"
+status = "changed"
 consumers = ["M2"]
-result = ""
+result = "2026-12-01, claude 2.1.332, n=1: with --safe-mode the --mcp-config server is dropped (init.mcp_servers [], tools [], 0 requests at the server; the turn then hit a 429 after init, which does not touch the answer); agent statusline-setup was missing too. The --settings hooks half was narrowed away by the owner (2026-12-02) and is not measured. The flag stays unused (spec 05 decision 74)."
 
 [[probe]]
 id = "PC-4"
@@ -131,9 +131,9 @@ cli = "claude"
 recipe = ""
 fixture = "crates/daromadar-providers/testdata/probes/claude/PC-5"
 turns = 0
-status = "pending"
+status = "changed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30 and 2026-12-01, claude 2.1.332 (Fable 5.1, Sonnet 5.5), one account, 24 rate_limit_events: camelCase names rateLimitType (seven_day, seven_day_overage_included), overageStatus, overageDisabledReason, isUsingOverage, unifiedWindows{<window>:{utilization,resetsAt,status,surpassedThreshold?}}; overageEnabled and a top-level utilization only in the 5 allowed_warning events; resetsAt epoch seconds; utilization 0..1; overageStatus rejected in all 24, also when allowed. five_hour, overage, errorCode and isUsingOverage=true not seen. Spec 05 §10.2, decisions 68 and 69."
 
 [[probe]]
 id = "PC-6"
@@ -146,9 +146,9 @@ cli = "claude"
 recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-providers/testdata/probes/claude/PC-6"
 turns = 1
-status = "pending"
+status = "changed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30, claude 2.1.332, Fable 5.1: modelUsage is one object per model; inputTokens excludes cache reads and writes (2+694+878 = 1574 = first_request_input_tokens); per-message output_tokens are placeholders (9 and 19 against 165). Differs from the spec: modelUsage has thinkingTokens, and outputTokens includes it (n=2, the second with Sonnet 5.5 on 2026-12-01). Spec 05 §9.2, decision 70."
 
 [[probe]]
 id = "PC-7"
@@ -161,9 +161,9 @@ cli = "claude"
 recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-providers/testdata/probes/claude/PC-7"
 turns = 1
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30, claude 2.1.332, Fable 5.1: after --resume in a new process the token counts in modelUsage and total_cost_usd include the restored totals (PC-7 = PC-6 + turn; P-CL-10 resumed once more: same; contextWindow and maxOutputTokens are constant). result.usage and model_usage_since_last_result are the turn alone. Two resumes of one session, n=2. Claude token fields are CumulativeSession (spec 05 §9.2, decision 70)."
 
 [[probe]]
 id = "PC-8"
@@ -205,9 +205,9 @@ cli = "claude"
 recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-providers/testdata/probes/claude/PC-10"
 turns = 2
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30, claude 2.1.332, Fable 5.1, during a running 60 s probe_sleep, n=1 each: SIGINT gave a result error_during_execution / aborted_tools, and exit 0 after stdin was closed on that result; SIGTERM gave no result and exit 143 about 0.6 s later, and the client sent the same read-only idempotent call once more (same toolUseId, JSON-RPC id 0 after 1, at most 78 ms after the signal). SIGTERM with exit 143 and no result was seen again on 2026-12-01 with Sonnet 5.5 (PR-16-11)."
 
 [[probe]]
 id = "PC-11"
@@ -219,9 +219,9 @@ cli = "claude"
 recipe = ""
 fixture = "crates/daromadar-providers/testdata/probes/claude/PC-11"
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30, claude 2.1.332: `claude auth status --json` in the dedicated profile answers JSON with loggedIn, authMethod `claude.ai` (subscription login) and loginExpiresAt (ISO 8601 UTC), exit 0, n=2; logged out: loggedIn false, authMethod `none`, loginExpiresAt null, exit 1, n=1. No model turn. The output also holds personal account fields, so only these three are read (spec 05 §14.1)."
 
 [[probe]]
 id = "PC-12"
@@ -234,9 +234,9 @@ cli = "claude"
 recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-providers/testdata/probes/claude/PC-12"
 turns = 1
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-12-01, claude 2.1.332, claude-sonnet-5-5, n=1: --no-chrome accepted with the full recipe: init, success result, exit 0, stderr empty (a Fable run earlier that day also reached init with the flag, then a 429). init.tools, agents, plugins and skills are the same as without the flag."
 
 [[probe]]
 id = "PC-13"
@@ -250,8 +250,8 @@ recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-providers/testdata/probes/claude/PC-13"
 turns = 1
 status = "pending"
-consumers = ["M2"]
-result = ""
+consumers = ["M6"]
+result = "pending until M6 (owner decision 2026-12-02, spec 11 decision 60): 2026-11-30, n=1: --effort low accepted (init, success, exit 0); no field of init or result shows the level (per_turn_effort_active is true with and without the flag); medium, high, xhigh and max not run. Until then --effort is never passed to Claude and turns record effort_applied = false."
 
 [[probe]]
 id = "PC-14"
@@ -264,9 +264,9 @@ cli = "claude"
 recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-providers/testdata/probes/claude/PC-14"
 turns = 1
-status = "pending"
+status = "refuted"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30, claude 2.1.332, Fable 5.1, n=1: --json-schema on a tool-less turn is accepted, but init.tools is [\"StructuredOutput\"], not [], and the model calls it as a tool_use; the output field is result.structured_output. The flag is never passed (spec 05 §5.1, decision 54)."
 
 [[probe]]
 id = "P-CL-07"
@@ -278,9 +278,9 @@ cli = "claude"
 recipe = ""
 fixture = "crates/daromadar-providers/testdata/probes/claude/P-CL-07"
 turns = 1
-status = "pending"
+status = "not-run"
 consumers = ["M2"]
-result = ""
+result = "not-run (owner decision 2026-12-02): a plan limit in the middle of a turn cannot be provoked. At the start of a turn (2026-12-01, Fable 5.1, one weekly limit, 6 of 6): an immediate error result (subtype success, is_error true, api_error_status 429), exit 1, 0.5 to 0.8 s after the prompt, no wait. Both mid-turn outcomes are covered (spec 05 §10.2); re-checked when it is first seen."
 
 [[probe]]
 id = "P-CL-10"
@@ -292,9 +292,9 @@ cli = "claude"
 recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-providers/testdata/probes/claude/P-CL-10"
 turns = 1
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30, claude 2.1.332, Fable 5.1, n=1: --resume of the PC-6 session (also resumed once by PC-7 in the same cwd) worked from another cwd after that turn directory was deleted: same session id, result success, and the reply held the texts of the earlier calls."
 
 [[probe]]
 id = "P-CL-12"
@@ -306,9 +306,9 @@ cli = "claude"
 recipe = ""
 fixture = "crates/daromadar-providers/testdata/probes/claude/P-CL-12"
 turns = 0
-status = "pending"
+status = "not-run"
 consumers = ["M2"]
-result = ""
+result = "not-run (owner decision 2026-12-02): a background update cannot be provoked, and one run proves nothing. Seen: the binary was unchanged over one run of about 15 minutes (2026-11-30); between two runs ~/.local/bin/claude, a symlink to a versioned file, moved from 2.1.332 to 2.1.333 and the old file stayed (cause unknown); the recipe names no updater switch. daromadar runs the resolved versioned file and treats a changed resolution as a version change (spec 05 §4.3, decision 76); re-checked when a change is first seen during a run."
 
 [[probe]]
 id = "P-CL-13"
@@ -320,9 +320,9 @@ cli = "claude"
 recipe = ""
 fixture = "crates/daromadar-providers/testdata/probes/claude/P-CL-13"
 turns = 1
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30 and 2026-12-01, claude 2.1.332, Fable 5.1 and Sonnet 5.5: after a successful result and the closing of stdin the CLI exited within 383 to 732 ms in 15 of 15 captures; the spec budget is 10 s."
 
 [[probe]]
 id = "P-CL-19"
@@ -334,9 +334,9 @@ cli = "claude"
 recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-providers/testdata/probes/claude/P-CL-19"
 turns = 2
-status = "pending"
+status = "changed"
 consumers = ["M2"]
-result = ""
+result = "2026-12-01, claude 2.1.332, n=1 each. Missing session: no init, result error_during_execution (is_error, errors[0] and stderr `No conversation found with session ID: <uuid>`), exit 1, 0.5 s after the spawn, no prompt written. Logged out (empty profile): init 69 ms after the prompt, apiKeySource none as in all 24 logged-in inits, agents without web-fetch, then an assistant line of the CLI (error authentication_failed, is_api_error_message) and a result success with is_error true, api_error_status null, exit 1. Spec 05 §5.5 rule 5, §5.6, decisions 71 and 72."
 
 [[probe]]
 id = "P-CL-20"
@@ -364,7 +364,7 @@ fixture = "crates/daromadar-providers/testdata/probes/sys/P-SYS-01"
 turns = 0
 status = "pending"
 consumers = ["M2"]
-result = ""
+result = "pending for the Linux half: the macOS half was seen once (2026-11-30): `sysctl -n kern.boottime` prints `{ sec = <n>, usec = <n> } <local date>`, `ps -o lstart=` a local date with trailing spaces, `ps -o comm=` of a script wrapper the interpreter `/bin/sh` (spec 05 §3.2). Linux /proc, and the effect of TZ=UTC and LC_ALL=C, not run."
 
 # ==== group M ===================================================================================================
 
@@ -377,9 +377,9 @@ method = "server log from PC-1. Used by: spec 16 protocol eras."
 recipe = ""
 fixture = "crates/daromadar-mcp/testdata/probes"
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30, claude 2.1.332, default runtime (model not relevant): the client runs under 2026-07-28. It sends server/discover first, MCP-Protocol-Version 2026-07-28 on every modern request, and initialize (2025-11-25, without that header) only after a refused discover. No Origin, no Mcp-Session-Id and no DELETE in any Claude capture of 2026-11-30 and 2026-12-01; the server minted no session id. Claude only (Codex, agy: PX-10, PA-10)."
 
 [[probe]]
 id = "PM-2"
@@ -391,9 +391,9 @@ method = "one short turn with a wrong token and one with a forced 403 (the repor
 recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-mcp/testdata/probes"
 turns = 2
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-12-01 (15:18Z), claude 2.1.332, claude-sonnet-5-5: on 401 and on a forced 403 the client sends server/discover, then one initialize (2025-11-25), both refused, 6 ms apart. Then nothing for about 61 s before the prompt and 15 s after init with stdin open: no retry, no /.well-known request. init shows daromadar failed with tools [], the turn still ends with success, exit 0. Full turn n=1 per status code; the same two requests in two earlier captures per code. Claude only, refusal at connect (spec 16 §2.3)."
 
 [[probe]]
 id = "PR-16-01"
@@ -405,9 +405,9 @@ cli = "claude"
 recipe = ""
 fixture = "crates/daromadar-mcp/testdata/probes"
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30, claude 2.1.332 (Fable 5.1), default v2 runtime: server/discover first, then tools/list, then tools/call, all under 2026-07-28. Headers: MCP-Protocol-Version and Mcp-Method on each, Mcp-Name on tools/call. _meta on each: io.modelcontextprotocol/protocolVersion, /clientInfo, /clientCapabilities; on tools/call also progressToken (equal to the JSON-RPC id) and claudecode/toolUseId (13 of 13 calls in all captures of 2026-11-30 and 2026-12-01, two of them Sonnet 5.5). Spec 16 §3.1."
 
 [[probe]]
 id = "PR-16-01b"
@@ -419,9 +419,9 @@ cli = "claude"
 recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-mcp/testdata/probes"
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30, claude 2.1.332 with MCP_SDK_GENERATION=v1, start without a prompt, n=1: initialize 2025-11-25 without an MCP-Protocol-Version header, then notifications/initialized, GET /mcp (405, tolerated) and tools/list, all with header 2025-11-25. No server/discover, no Mcp-Method, no session id. A tools/call under v1 was not measured, so daromadar never sets the variable (spec 05 §5.2)."
 
 [[probe]]
 id = "PR-16-02"
@@ -455,15 +455,15 @@ result = ""
 id = "PR-16-04"
 group = "M"
 spec = "16"
-question = "Claude: a 90 s SSE call with the generated `timeout` succeeds; does a keep-alive comment or SSE header count as the first byte or as idle activity [research: mcp Q3f skeptic] Blocks: §3.5."
+question = "Claude: a 90 s streamed call succeeds with the generated `timeout` [research: mcp Q3f skeptic] Blocks: §3.5. Narrowed by the owner on 2026-12-02 (spec 11 decision 60): whether a keep-alive comment or the SSE headers count as the first byte or as idle activity is not measured."
 method = "Spec 16 §13; reads the probe server log (PR-16-01 … 03 read the same log as PM-1)."
 cli = "claude"
 recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-mcp/testdata/probes"
 turns = 1                                # its own 90 s probe_sleep turn (spec 11 decision 53)
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30, claude 2.1.332, Fable 5.1, n=1: a 90 s probe_sleep over SSE with timeout 600000 succeeded (response head at 0 ms, progress at 0, 30 and 60 s, tool_result and result success). The keep-alive half is not measured: the 600 s timeout covers the call whatever counts as a first byte, and under 2026-07-28 rmcp 3.12.0 sends no comment before the first message, so a comment-only stream cannot occur in production form (spec 16 §3.5, decision 65)."
 
 [[probe]]
 id = "PR-16-06"
@@ -474,9 +474,9 @@ method = "Spec 16 §13; reads the probe server log (PR-16-01 … 03 read the sam
 recipe = ""
 fixture = "crates/daromadar-mcp/testdata/probes"
 turns = 0
-status = "pending"
+status = "changed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30, rmcp 3.12.0, self-test without a model, one run. (a) ok. (b) without a progressToken a stream was forced: legacy by a service with json_response=false, modern by a notification sent first (the only one tried). (c) initialize versions ok, but a legacy request with the unknown header 2024-01-01 got 400 plain text, not JSON-RPC -32600; the rmcp source also passes 2024-11-05 and 2025-03-26 as known. (d) ok for what was sent: discover, -32020, -32022, resultType, ttlMs/cacheScope; -32021 not exercised. (e) the handler token fired when one legacy SSE stream closed; modern and JSON not exercised. Spec 16 §2.5, decision 61."
 
 [[probe]]
 id = "PR-16-07"
@@ -487,9 +487,9 @@ method = "Spec 16 §13; reads the probe server log (PR-16-01 … 03 read the sam
 recipe = ""
 fixture = "crates/daromadar-mcp/testdata/probes"
 turns = 0
-status = "pending"
+status = "changed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30, claude 2.1.332 (Fable 5.1), era 2026-07-28: in 7 of 7 successful calls whose result had structuredContent (5 probe_echo, 2 probe_sleep), the tool_result block in the stream held only its compact JSON as a string, not the text block. Asked for exactly the returned text, the model replied PC-1, not text-view: PC-1. Without structuredContent the text block was delivered (n=1, PC-9). isError results and images not measured. Claude gets no structuredContent (spec 16 §6.1, decision 62)."
 
 [[probe]]
 id = "PR-16-08"
@@ -528,9 +528,9 @@ method = "Spec 16 §13; reads the probe server log of every Claude capture. Two 
 recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-mcp/testdata/probes"
 turns = 2
-status = "pending"
+status = "changed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30 (Fable 5.1) and 2026-12-01 (Sonnet 5.5), claude 2.1.332: a read-only idempotent call was repeated once after SIGTERM on a new server/discover, with the same toolUseId and a new JSON-RPC id (n=1); a destructive, not idempotent call was not repeated after SIGTERM (n=1, 0.6 s until exit) and not after a dropped connection (n=1, 1.4 s until exit). An idempotent call on a dropped connection was not measured. This does not show that destructive calls are never repeated; the design keeps assuming that any call can be repeated (spec 16 decision 64)."
 
 [[probe]]
 id = "PR-16-12"
@@ -541,9 +541,9 @@ method = "Spec 16 §13; reads the probe server log (PR-16-01 … 03 read the sam
 recipe = ""
 fixture = "crates/daromadar-mcp/testdata/probes"
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["M2"]
-result = ""
+result = "2026-11-30 and 2026-12-01, claude 2.1.332, revision 2026-07-28: no notifications/cancelled until the process exited after SIGINT (n=1) or SIGTERM (n=2: a read-only call and a destructive call), and none after a dropped connection (n=1). Nothing may rely on it; the legacy era was not measured."
 
 # ==== group X ===================================================================================================
 
