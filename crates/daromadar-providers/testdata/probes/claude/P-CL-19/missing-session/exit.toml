@@ -1,0 +1,24 @@
+order = 0
+variant = "missing-session"
+recipe = "claude_full_lockdown"
+cli_version = "2.1.332 (Claude Code)"
+turn_dir = "/HOME/Library/Application Support/daromadar/run/probe-P-CL-19-20261201T140356Z/1-1-00000000-0000-7000-8000-000000000011"
+timed_out = false
+notes = ["resuming a session id that was made up for this run", "an error result came before system/init and before the prompt", "no prompt written: the CLI had reported an error"]
+spawned_at_ms = 1767225600000
+signals = []
+
+[exit]
+code = 1
+
+[timings]
+first_stdout_ms = 468
+result_ms = 468
+result_before_stdin_close = true
+stdin_closed_ms = 468
+exited_ms = 1003
+exit_before_stdin_close = false
+
+[source]
+data_dir = "/HOME/Library/Application Support/daromadar"
+cli_sha256 = "3ceb285194091d45b150561ac5d58ab5a58cddcdc6d086f883039a652c037cfa"

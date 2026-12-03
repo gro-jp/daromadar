@@ -1,0 +1,6 @@
+[
+  "/HOME/.local/bin/claude",
+  "auth",
+  "status",
+  "--json"
+]

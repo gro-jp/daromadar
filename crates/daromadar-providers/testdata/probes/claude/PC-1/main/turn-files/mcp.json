@@ -1,0 +1,1 @@
+{"mcpServers":{"daromadar":{"type":"http","url":"http://127.0.0.1:58969/mcp","headers":{"Authorization":"Bearer REDACTED-TOKEN-1"},"timeout":600000,"alwaysLoad":true}}}
