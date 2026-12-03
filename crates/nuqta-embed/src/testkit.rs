@@ -117,3 +117,121 @@ impl Fetcher for MapFetcher {
         Ok(body.clone())
     }
 }
+
+/// A tiny BERT fixture for the `CandleBert` runner (spec 02 §Tests): hidden size 8, one layer, two heads, a
+/// WordLevel tokenizer over `alpha beta gamma delta q:` with whitespace splitting and no special tokens, SplitMix64
+/// weights, `max_tokens` 8. Tensor names are those candle 0.11.1's `bert` module loads (probe PZ-02-11, settled from
+/// its source). Returns the files and the matching `EmbedderInfo` (query prefix `"q: "`).
+#[must_use]
+pub fn tiny_bert() -> (crate::fetch::ModelFiles, nuqta_core::EmbedderInfo) {
+    use crate::safetensors::{Dtype, write};
+    let (h, inter, vocab, max_pos) = (8usize, 16usize, 7usize, 16usize);
+    let mut g = nuqta_core::rng::SplitMix64::new(0x7171_B127);
+    let mut rand = |n: usize| -> Vec<f32> { (0..n).map(|_| (g.next_f32() - 0.5) * 0.4).collect() };
+    let ones = |n: usize| vec![1.0f32; n];
+    let mut t: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
+        (
+            "embeddings.word_embeddings.weight".into(),
+            vec![vocab, h],
+            rand(vocab * h),
+        ),
+        (
+            "embeddings.position_embeddings.weight".into(),
+            vec![max_pos, h],
+            rand(max_pos * h),
+        ),
+        (
+            "embeddings.token_type_embeddings.weight".into(),
+            vec![2, h],
+            rand(2 * h),
+        ),
+        ("embeddings.LayerNorm.weight".into(), vec![h], ones(h)),
+        ("embeddings.LayerNorm.bias".into(), vec![h], rand(h)),
+    ];
+    let p = "encoder.layer.0.";
+    for (name, out, inp) in [
+        ("attention.self.query", h, h),
+        ("attention.self.key", h, h),
+        ("attention.self.value", h, h),
+        ("attention.output.dense", h, h),
+        ("intermediate.dense", inter, h),
+        ("output.dense", h, inter),
+    ] {
+        t.push((format!("{p}{name}.weight"), vec![out, inp], rand(out * inp)));
+        t.push((format!("{p}{name}.bias"), vec![out], rand(out)));
+    }
+    for ln in ["attention.output.LayerNorm", "output.LayerNorm"] {
+        t.push((format!("{p}{ln}.weight"), vec![h], ones(h)));
+        t.push((format!("{p}{ln}.bias"), vec![h], rand(h)));
+    }
+    let refs: Vec<(&str, Dtype, Vec<usize>, Vec<f32>)> = t
+        .iter()
+        .map(|(n, s, v)| (n.as_str(), Dtype::F32, s.clone(), v.clone()))
+        .collect();
+    let weights = write(&refs);
+    let config = serde_json::json!({
+        "vocab_size": vocab, "hidden_size": h, "num_hidden_layers": 1, "num_attention_heads": 2,
+        "intermediate_size": inter, "hidden_act": "gelu", "hidden_dropout_prob": 0.0,
+        "max_position_embeddings": max_pos, "type_vocab_size": 2, "initializer_range": 0.02,
+        "layer_norm_eps": 1e-12, "pad_token_id": 0
+    });
+    let tokenizer = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [], "normalizer": null,
+        "pre_tokenizer": { "type": "WhitespaceSplit" }, "post_processor": null, "decoder": null,
+        "model": {
+            "type": "WordLevel",
+            "vocab": { "[PAD]": 0, "[UNK]": 1, "alpha": 2, "beta": 3, "gamma": 4, "delta": 5, "q:": 6 },
+            "unk_token": "[UNK]"
+        }
+    });
+    let files = crate::fetch::ModelFiles::from_parts(
+        "nuqta/tiny-bert",
+        "1",
+        [
+            ("config.json".to_owned(), config.to_string().into_bytes()),
+            (
+                "tokenizer.json".to_owned(),
+                tokenizer.to_string().into_bytes(),
+            ),
+            ("model.safetensors".to_owned(), weights),
+        ],
+    );
+    let info = nuqta_core::EmbedderInfo {
+        model_id: "nuqta/tiny-bert".into(),
+        revision: "1".into(),
+        dims: 8,
+        pooling: nuqta_core::Pooling::Cls,
+        normalized: true,
+        query_prefix: "q: ".into(),
+        passage_prefix: String::new(),
+        max_tokens: 8,
+        recommended_metric: nuqta_core::Metric::Cosine,
+    };
+    (files, info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiny_bert_files_are_well_formed() {
+        let (files, info) = tiny_bert();
+        let st = crate::safetensors::SafeTensors::parse(files.get("model.safetensors").unwrap())
+            .unwrap();
+        assert_eq!(st.names().count(), 5 + 12 + 4);
+        assert_eq!(
+            st.tensor_f32("embeddings.word_embeddings.weight")
+                .unwrap()
+                .0,
+            vec![7, 8]
+        );
+        let cfg: serde_json::Value =
+            serde_json::from_slice(files.get("config.json").unwrap()).unwrap();
+        assert_eq!(cfg["hidden_size"], 8);
+        assert_eq!(info.dims, 8);
+        let tok: serde_json::Value =
+            serde_json::from_slice(files.get("tokenizer.json").unwrap()).unwrap();
+        assert_eq!(tok["model"]["type"], "WordLevel");
+    }
+}

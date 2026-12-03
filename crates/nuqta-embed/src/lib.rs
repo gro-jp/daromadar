@@ -8,6 +8,8 @@
 //! [`system::FsModelCache`].
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "candle")]
+mod candle_bert;
 mod fetch;
 mod hash;
 mod manifest;
@@ -17,6 +19,8 @@ pub mod system;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 
+#[cfg(feature = "candle")]
+pub use candle_bert::{BGE_QUERY_PREFIX, CandleBert, FORWARD_BATCH};
 pub use fetch::{Fetcher, ModelCache, ModelFiles, ensure_model, sha256_hex};
 pub use hash::{HASH_DEFAULT_DIMS, HASH_MAX_TOKENS, HASH_MODEL_ID, HashEmbedder, fnv1a64};
 pub use manifest::{

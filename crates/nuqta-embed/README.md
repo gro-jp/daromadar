@@ -3,6 +3,8 @@
 An embedder turns text into a vector. The `Embedder` trait lives in `nuqta-core` (`nuqta_core::Embedder`); this
 crate provides the implementations and the model download code:
 
+- `CandleBert` (feature `candle`): a BERT model such as `BAAI/bge-small-en-v1.5` run with candle on the CPU (CLS
+  pooling, L2-normalised, up to 32 texts per forward pass);
 - `HashEmbedder`: a deterministic, model-free embedder (feature hashing of words and letter triples). Every fast test
   that needs embeddings uses it. It is not meant for real retrieval.
 - the pinned model manifests (`BGE_SMALL_EN_V1_5`, `POTION_RETRIEVAL_32M`, `BLINK_8M`) and `MODEL_ORIGINS`;
@@ -15,7 +17,8 @@ With default features it has no heavy dependencies and does no I/O of its own: t
 `Fetcher` you pass, the file system only through the `ModelCache` you pass.
 
 - **Status:** partly implemented in milestone M3 ([spec 11 §3.5](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)).
-  The model runners `CandleBert` (feature `candle`) and `StaticEmbedder` (feature `model2vec`) are not written yet.
+  `CandleBert` (feature `candle`) is implemented and tested on a tiny generated model; `StaticEmbedder` (feature
+  `model2vec`) is not written yet, because its file layout is confirmed only by probe PE-1.
   The manifests still hold placeholder pins until build step P records them (probe PE-1); until then
   `ensure_model` never downloads, and the test `manifests_hold_no_placeholders` fails on purpose.
 - **Defined by:** [spec 02](../../specs/02-NUQTA-VECTOR-ENGINE.md) §20; [spec 00 §2](../../specs/00-WORKSPACE-AND-CRATE-DAG.md) row 6.
@@ -39,4 +42,6 @@ call.
 
 Read [spec 02](../../specs/02-NUQTA-VECTOR-ENGINE.md) completely first, then [CLAUDE.md](../../CLAUDE.md) and
 [CONTRIBUTING.md](../../CONTRIBUTING.md). Unit tests run with `cargo nextest run -p nuqta-embed --lib`; they never
-read a real model file and never use the network (`MemModelCache` and `MapFetcher` behind the `testkit` feature).
+read a real model file and never use the network (`MemModelCache`, `MapFetcher` and the `tiny_bert()` fixture behind
+the `testkit` feature). Add `--features candle,testkit` to run the `CandleBert` tests; the first build compiles
+candle and takes several minutes.

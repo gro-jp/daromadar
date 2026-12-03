@@ -1873,9 +1873,9 @@ method = "Settle against the pinned version (spec 02, marker near line 1290)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["m3-nuqta-core"]
-result = ""
+result = "2026-12-03, candle 0.11.1 source: `candle_nn::VarBuilder::from_buffered_safetensors(Vec<u8>, DType, &Device)` (also `from_slice_safetensors(&[u8], …)`) loads weights from bytes; `candle_transformers::models::bert::BertModel::load(vb, &Config)` and `forward(&input_ids, &token_type_ids, Option<&attention_mask>) -> Tensor` of shape (batch, seq, hidden); candle's CPU thread count follows `RAYON_NUM_THREADS` (`candle_core::utils::get_num_threads`), so the host bounds it through the process environment. nuqta-embed's CandleBert uses these (crates/nuqta-embed/src/candle_bert.rs)."
 
 [[probe]]
 id = "PZ-02-11"
@@ -1886,9 +1886,9 @@ method = "Settle against the pinned version (spec 02, marker near line 1531)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["m3-nuqta-core"]
-result = ""
+result = "2026-12-03, candle-transformers 0.11.1 src/models/bert.rs: tensor names `embeddings.{word,position,token_type}_embeddings.weight`, `embeddings.LayerNorm.{weight,bias}` (aliases gamma/beta), `encoder.layer.<i>.attention.self.{query,key,value}.{weight,bias}`, `…attention.output.dense`, `…attention.output.LayerNorm`, `…intermediate.dense`, `…output.dense`, `…output.LayerNorm`, with an optional `bert.` prefix; `nuqta_embed::testkit::tiny_bert()` (hidden 8, one layer, WordLevel tokenizer JSON, SplitMix weights) loads and passes the shape, normalisation, prefix, truncation and batch-equality tests with feature `candle`."
 
 [[probe]]
 id = "PZ-03-1"
