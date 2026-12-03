@@ -70,8 +70,11 @@ fn arb_spec() -> impl Strategy<Value = CollectionSpec> {
         )
 }
 
+/// The codec properties of spec 02 §10.5, run with `$cases` cases: 128 in the fast tier, 10,000 in [`slow`].
+macro_rules! codec_properties {
+    ($cases:expr) => {
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
+    #![proptest_config(ProptestConfig::with_cases($cases))]
 
     #[test]
     fn payload_roundtrip(p in arb_payload()) {
@@ -116,6 +119,17 @@ proptest! {
             prop_assert!(!decodes(&long));
         }
     }
+}
+    };
+}
+
+codec_properties!(128);
+
+/// Slow tier (spec 02 §Tests): the codec properties with 10,000 cases each.
+mod slow {
+    use super::*;
+
+    codec_properties!(10_000);
 }
 
 fn corrupt(r: Result<impl std::fmt::Debug, NuqtaError>, why: &str) {

@@ -482,46 +482,60 @@ fn arb_filter() -> impl Strategy<Value = Filter> {
     })
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
+/// The evaluator property of spec 02 §7.4, run with `$cases` cases: 128 in the fast tier, 10,000 in [`slow`].
+macro_rules! filter_properties {
+    ($cases:expr) => {
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases($cases))]
 
-    #[test]
-    fn indexed_equals_scan_equals_matches(
-        payloads in proptest::collection::vec(arb_payload(), 0..12),
-        dead in proptest::collection::vec(any::<bool>(), 12),
-        filter in arb_filter(),
-    ) {
-        prop_assume!(validate_filter(&filter).is_ok());
-        let mut src = VecSource { live: RoaringBitmap::new(), points: BTreeMap::new() };
-        let keys = [
-            KeyIndex { key: "kw".into(), kind: KeyIndexKind::Keyword },
-            KeyIndex { key: "mix".into(), kind: KeyIndexKind::Keyword },
-            KeyIndex { key: "num".into(), kind: KeyIndexKind::Integer },
-        ];
-        let mut ix = KeyIndexes::new(&keys);
-        for (i, p) in payloads.iter().enumerate() {
-            let slot = u32::try_from(i).unwrap_or(0);
-            ix.insert(slot, p);
-            src.points.insert(slot, (id(i as u128), p.clone()));
-            src.live.insert(slot);
-            if dead[i] {
-                // Tombstone: postings and liveness removed, the point stays in the source (not live).
-                ix.remove(slot, p);
-                src.live.remove(slot);
+            #[test]
+            fn indexed_equals_scan_equals_matches(
+                payloads in proptest::collection::vec(arb_payload(), 0..12),
+                dead in proptest::collection::vec(any::<bool>(), 12),
+                filter in arb_filter(),
+            ) {
+                prop_assume!(validate_filter(&filter).is_ok());
+                let mut src = VecSource { live: RoaringBitmap::new(), points: BTreeMap::new() };
+                let keys = [
+                    KeyIndex { key: "kw".into(), kind: KeyIndexKind::Keyword },
+                    KeyIndex { key: "mix".into(), kind: KeyIndexKind::Keyword },
+                    KeyIndex { key: "num".into(), kind: KeyIndexKind::Integer },
+                ];
+                let mut ix = KeyIndexes::new(&keys);
+                for (i, p) in payloads.iter().enumerate() {
+                    let slot = u32::try_from(i).unwrap_or(0);
+                    ix.insert(slot, p);
+                    src.points.insert(slot, (id(i as u128), p.clone()));
+                    src.live.insert(slot);
+                    if dead[i] {
+                        // Tombstone: postings and liveness removed, the point stays in the source (not live).
+                        ix.remove(slot, p);
+                        src.live.remove(slot);
+                    }
+                }
+                let want: RoaringBitmap = src
+                    .live
+                    .iter()
+                    .filter(|s| { let (i, p) = &src.points[s]; matches(&filter, p, i) })
+                    .collect();
+                let with = Evaluator::new(&src, Some(&ix)).evaluate(&filter);
+                let without = Evaluator::new(&src, None).evaluate(&filter);
+                let scan = Evaluator::new(&src, None).evaluate_by_scan(&filter);
+                prop_assert_eq!(&with, &want);
+                prop_assert_eq!(&without, &want);
+                prop_assert_eq!(&scan, &want);
             }
         }
-        let want: RoaringBitmap = src
-            .live
-            .iter()
-            .filter(|s| { let (i, p) = &src.points[s]; matches(&filter, p, i) })
-            .collect();
-        let with = Evaluator::new(&src, Some(&ix)).evaluate(&filter);
-        let without = Evaluator::new(&src, None).evaluate(&filter);
-        let scan = Evaluator::new(&src, None).evaluate_by_scan(&filter);
-        prop_assert_eq!(&with, &want);
-        prop_assert_eq!(&without, &want);
-        prop_assert_eq!(&scan, &want);
-    }
+    };
+}
+
+filter_properties!(128);
+
+/// Slow tier (spec 02 §Tests): the evaluator property with 10,000 cases.
+mod slow {
+    use super::*;
+
+    filter_properties!(10_000);
 }
 
 #[test]
