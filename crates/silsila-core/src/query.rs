@@ -171,9 +171,6 @@ impl Arena {
     pub(crate) fn facts(&self, q: &FactQuery, max_limit: usize) -> Result<FactPage, SilsilaError> {
         let r = self.resolve(q.view.tx)?;
         let object_node = q.object.as_ref().and_then(FactObject::as_node);
-        if q.subject.is_none() && object_node.is_none() {
-            return Err(SilsilaError::QueryTooBroad);
-        }
         let candidates: &[usize] = match (q.subject, object_node) {
             (Some(s), _) => match self.node_ix(s) {
                 None => &[],
@@ -188,7 +185,7 @@ impl Arena {
             (None, Some(o)) => self
                 .node_ix(o)
                 .map_or(&[], |oi| self.by_object[oi].as_slice()),
-            (None, None) => &[],
+            (None, None) => return Err(SilsilaError::QueryTooBroad),
         };
         let mut ixs: Vec<usize> = candidates
             .iter()

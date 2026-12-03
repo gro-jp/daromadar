@@ -948,4 +948,82 @@ mod tests {
         pred[4 + 5 + 1 + 5] = 7; // cardinality byte
         assert!(decode::<PredicateDef>(&pred).is_err());
     }
+
+    /// `bytes` with the first field of `tag` replaced by `value`, or `value` inserted in tag order.
+    fn replace_field(bytes: &[u8], tag: u8, value: &[u8]) -> Vec<u8> {
+        let r = Reader::parse(&bytes[4..]).unwrap();
+        let mut out = bytes[..4].to_vec();
+        let mut done = false;
+        for (t, b) in &r.fields {
+            if !done && *t >= tag {
+                out.extend(field(tag, value));
+                done = true;
+                if *t == tag {
+                    continue;
+                }
+            }
+            out.extend(field(*t, b));
+        }
+        if !done {
+            out.extend(field(tag, value));
+        }
+        out
+    }
+
+    #[test]
+    fn invalid_enums_and_bools_are_corrupt() {
+        let rev = encode(&RevisionInfo {
+            rev: Rev(1),
+            committed_at_ms: EpochMs(0),
+            kind: RevisionKind::Write,
+            source_id: "s".into(),
+            idempotency_key: Some("k".into()),
+            attributes: BTreeMap::new(),
+        });
+        assert!(decode::<RevisionInfo>(&replace_field(&rev, 3, &[3])).is_err());
+        let pred = encode(&PredicateDef {
+            name: PredicateName::new("p").unwrap(),
+            cardinality: Cardinality::Functional,
+            value_type: ValueType::Int,
+            description: "d".into(),
+            defined_rev: Rev(1),
+        });
+        assert!(decode::<PredicateDef>(&pred).is_ok());
+        assert!(decode::<PredicateDef>(&replace_field(&pred, 3, &[9])).is_err());
+        assert!(
+            decode::<PredicateDef>(&replace_field(&pred, 4, b"Kind")).is_err(),
+            "a node kind on an Int predicate"
+        );
+        assert!(decode::<PredicateDef>(&replace_field(&pred, 4, b"bad kind")).is_err());
+        let node = encode(&NodeRecord {
+            id: NodeId(uuid::Uuid::from_u128(1)),
+            kind: NodeKind::new("K").unwrap(),
+            key: NodeKey::new("k").unwrap(),
+            created_rev: Rev(1),
+            redacted_rev: Some(Rev(2)),
+        });
+        assert!(decode::<NodeRecord>(&replace_field(&node, 5, &[0; 7])).is_err());
+        let mut marked = sample_body();
+        marked.redaction = Some(RedactionMark {
+            rev: Rev(2),
+            object: true,
+            source_id: false,
+            attribute_keys: vec![],
+        });
+        let b = encode(&marked);
+        assert_eq!(decode::<FactVersionBody>(&b).unwrap(), marked);
+        assert!(decode::<FactVersionBody>(&replace_field(&b, 17, &[2])).is_err());
+        assert!(decode::<FactVersionBody>(&replace_field(&b, 13, &[0; 3])).is_err());
+        assert!(decode::<FactVersionBody>(&replace_field(&b, 7, &[0; 3])).is_err());
+        let ns = encode(&NamespaceRecord {
+            id: NamespaceId(uuid::Uuid::from_u128(1)),
+            name: NamespaceName::new("ns").unwrap(),
+            created_at_ms: EpochMs(0),
+            attributes: BTreeMap::from([("k".into(), "v".into())]),
+        });
+        assert!(decode::<NamespaceRecord>(&replace_field(&ns, 2, b"Bad")).is_err());
+        // A map key without its value.
+        let dangling = &ns[..ns.len() - 6];
+        assert!(decode::<NamespaceRecord>(dangling).is_err());
+    }
 }

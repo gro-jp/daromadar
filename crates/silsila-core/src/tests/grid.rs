@@ -1268,19 +1268,26 @@ redaction_tests!(
 mod slow {
     use super::*;
 
-    /// Slow item 1: 10,000 cases on the domain 0..64 with 6 subjects and up to 200 batches, in 16 tests of 625
-    /// cases (nextest runs them in parallel).
+    /// Slow item 1: 10,000 cases on the domain 0..64 with 6 subjects and up to 200 batches, as 50 tests of 200
+    /// cases: a case costs about 0.65 s of CPU in a debug build, so each test stays well inside the slow
+    /// profile's 600 s limit (spec 11 §5.2) and nextest spreads them over the cores.
     macro_rules! slow_grid {
         ($($name:ident $n:literal,)+) => {
-            $( #[test] fn $name() { run_grid(Domain { cells: 64, subjects: 6, max_batches: 200 }, 625, 0x5151_f000 + $n); } )+
+            $( #[test] fn $name() { run_grid(Domain { cells: 64, subjects: 6, max_batches: 200 }, 200, 0x5151_f000 + $n); } )+
         };
     }
 
     slow_grid!(
-        grid_oracle_full_00 0, grid_oracle_full_01 1, grid_oracle_full_02 2, grid_oracle_full_03 3,
-        grid_oracle_full_04 4, grid_oracle_full_05 5, grid_oracle_full_06 6, grid_oracle_full_07 7,
-        grid_oracle_full_08 8, grid_oracle_full_09 9, grid_oracle_full_10 10, grid_oracle_full_11 11,
-        grid_oracle_full_12 12, grid_oracle_full_13 13, grid_oracle_full_14 14, grid_oracle_full_15 15,
+        grid_oracle_full_00 0, grid_oracle_full_01 1, grid_oracle_full_02 2, grid_oracle_full_03 3, grid_oracle_full_04 4,
+        grid_oracle_full_05 5, grid_oracle_full_06 6, grid_oracle_full_07 7, grid_oracle_full_08 8, grid_oracle_full_09 9,
+        grid_oracle_full_10 10, grid_oracle_full_11 11, grid_oracle_full_12 12, grid_oracle_full_13 13, grid_oracle_full_14 14,
+        grid_oracle_full_15 15, grid_oracle_full_16 16, grid_oracle_full_17 17, grid_oracle_full_18 18, grid_oracle_full_19 19,
+        grid_oracle_full_20 20, grid_oracle_full_21 21, grid_oracle_full_22 22, grid_oracle_full_23 23, grid_oracle_full_24 24,
+        grid_oracle_full_25 25, grid_oracle_full_26 26, grid_oracle_full_27 27, grid_oracle_full_28 28, grid_oracle_full_29 29,
+        grid_oracle_full_30 30, grid_oracle_full_31 31, grid_oracle_full_32 32, grid_oracle_full_33 33, grid_oracle_full_34 34,
+        grid_oracle_full_35 35, grid_oracle_full_36 36, grid_oracle_full_37 37, grid_oracle_full_38 38, grid_oracle_full_39 39,
+        grid_oracle_full_40 40, grid_oracle_full_41 41, grid_oracle_full_42 42, grid_oracle_full_43 43, grid_oracle_full_44 44,
+        grid_oracle_full_45 45, grid_oracle_full_46 46, grid_oracle_full_47 47, grid_oracle_full_48 48, grid_oracle_full_49 49,
     );
 
     /// Slow item 5: the redaction property test with 2,000 cases, in 8 tests of 250.

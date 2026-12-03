@@ -166,10 +166,8 @@ fn validate(req: &RedactRequest) -> Result<(), SilsilaError> {
     if req.versions.len() > MAX_REDACT_TARGETS || req.nodes.len() > MAX_REDACT_TARGETS {
         return bad("limits");
     }
-    check_labels(&req.source_id, req.idempotency_key.as_ref()).map_err(|e| match e {
-        SilsilaError::InvalidName { field } => SilsilaError::InvalidRedaction { field },
-        other => other,
-    })
+    check_labels(&req.source_id, req.idempotency_key.as_ref())
+        .map_err(|field| SilsilaError::InvalidRedaction { field })
 }
 
 /// The redacted body of `v`, or `None` when no field would change.

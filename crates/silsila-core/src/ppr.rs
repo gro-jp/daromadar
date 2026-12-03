@@ -354,11 +354,11 @@ impl Arena {
         let alpha = req.alpha;
         let mut queue: VecDeque<usize> = VecDeque::new();
         let mut in_queue: IdSet<usize> = IdSet::default();
+        // Seeds are merged by id, so each is queued once.
         for &(u, s) in &seeds {
-            *r.entry(u).or_insert(0.0) += s;
-            if in_queue.insert(u) {
-                queue.push_back(u);
-            }
+            r.insert(u, s);
+            in_queue.insert(u);
+            queue.push_back(u);
         }
         while let Some(u) = queue.pop_front() {
             in_queue.remove(&u);
@@ -462,12 +462,11 @@ impl Arena {
         let mut pos: IdMap<usize, usize> = IdMap::default();
         let mut order: Vec<usize> = Vec::new();
         let mut frontier: VecDeque<usize> = VecDeque::new();
+        // Seeds are merged by id: each gets its own position.
         for &(u, _) in &seeds {
-            if let std::collections::hash_map::Entry::Vacant(e) = pos.entry(u) {
-                e.insert(order.len());
-                order.push(u);
-                frontier.push_back(u);
-            }
+            pos.insert(u, order.len());
+            order.push(u);
+            frontier.push_back(u);
         }
         while let Some(u) = frontier.pop_front() {
             let nbrs = g.neighbours(u).0.clone();

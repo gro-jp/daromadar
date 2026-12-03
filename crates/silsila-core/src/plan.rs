@@ -40,15 +40,13 @@ pub(crate) fn dedup_result(rev: Rev) -> WriteResult {
     }
 }
 
-/// Checks the batch-level labels shared by writes and redactions.
-pub(crate) fn check_labels(source_id: &str, key: Option<&String>) -> Result<(), SilsilaError> {
+/// Checks the batch-level labels shared by writes and redactions; the error names the bad field.
+pub(crate) fn check_labels(source_id: &str, key: Option<&String>) -> Result<(), &'static str> {
     if !(1..=MAX_SOURCE_ID_BYTES).contains(&source_id.len()) {
-        return Err(SilsilaError::InvalidName { field: "source_id" });
+        return Err("source_id");
     }
     if key.is_some_and(|k| !(1..=MAX_IDEMPOTENCY_KEY_BYTES).contains(&k.len())) {
-        return Err(SilsilaError::InvalidName {
-            field: "idempotency_key",
-        });
+        return Err("idempotency_key");
     }
     Ok(())
 }
@@ -72,7 +70,8 @@ pub(crate) fn plan_write(
     if batch.ops.len() > cfg.max_ops_per_batch {
         return Err(SilsilaError::BatchTooLarge(batch.ops.len()));
     }
-    check_labels(&batch.source_id, batch.idempotency_key.as_ref())?;
+    check_labels(&batch.source_id, batch.idempotency_key.as_ref())
+        .map_err(|field| SilsilaError::InvalidName { field })?;
     let rev = a.head().next();
     let t = batch_time(a, now_ms);
     let mut p = Planner::new(a, rev, t, ids, cfg);

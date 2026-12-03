@@ -713,17 +713,14 @@ pub mod cases {
                 v
             })
             .collect();
-        if let Some(last) = b3.inserts.last_mut() {
-            last.subject = nid(4); // not a node of this namespace
-        }
+        let last = b3.inserts.len() - 1;
+        b3.inserts[last].subject = nid(4); // not a node of this namespace
         assert!(is_integrity(&env.store.append_revision(&b3).await));
         assert_eq!(head(env, &ns).await, Rev(2));
         let snap = ok(env.store.load_namespace(ns.id).await, "load");
         assert_eq!(snap.versions.len(), 5_000);
         assert!(snap.versions.iter().all(|(_, t)| t.is_none()));
-        if let Some(last) = b3.inserts.last_mut() {
-            last.subject = nid(1);
-        }
+        b3.inserts[last].subject = nid(1);
         append(env, &b3).await;
         assert_eq!(head(env, &ns).await, Rev(3));
         // Every row of revision 3 was written: its first and last closes are no longer current, and its first and
