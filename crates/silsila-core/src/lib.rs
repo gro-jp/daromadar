@@ -4,11 +4,13 @@
 //! and transaction time (which revision of the store believed it). Fact versions are append-only; the only
 //! in-place writes are closing a version's `tx_to` once and one ticketed redaction (spec 03 SIL-1). This crate
 //! holds the model, the write planner, the in-memory arena, temporal queries, forward-push PPR, the
-//! [`GraphStore`] trait with [`MemGraphStore`], and (feature `testkit`) the store contract
-//! `assert_graph_store_contract!`. It does no network, database, process or file I/O.
+//! [`GraphStore`] trait with [`MemGraphStore`], the value [`codec`] shared with `silsila-redb`, and (feature
+//! `testkit`) the store contract `assert_graph_store_contract!`, the synthetic fixture and the benchmark workloads.
+//! It does no network, database, process or file I/O.
 #![forbid(unsafe_code)]
 
 mod arena;
+pub mod codec;
 pub mod config;
 mod error;
 mod graph;

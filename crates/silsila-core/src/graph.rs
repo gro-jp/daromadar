@@ -181,6 +181,12 @@ impl Space {
         self.arena.write().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The arena, for crate tests that check internals.
+    #[cfg(test)]
+    pub(crate) fn arena(&self) -> RwLockReadGuard<'_, Arena> {
+        self.read()
+    }
+
     fn max_limit(&self) -> usize {
         self.shared.cfg.max_query_limit
     }

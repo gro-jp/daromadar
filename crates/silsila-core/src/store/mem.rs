@@ -13,7 +13,7 @@ use super::{
     check_redacted_body, check_redacted_node,
 };
 use crate::error::StoreError;
-use crate::hash::IdSet;
+use crate::hash::{IdMap, IdSet};
 use crate::model::{
     EpochMs, FactObject, FactVersionBody, FactVersionId, NamespaceId, NamespaceName,
     NamespaceRecord, NodeId, NodeKey, NodeKind, NodeRecord, PredicateDef, PredicateName, Rev,
@@ -38,9 +38,10 @@ struct MemNs {
     revisions: Vec<RevisionInfo>,
     idem: HashMap<String, Rev>,
     predicates: BTreeMap<PredicateName, PredicateDef>,
-    nodes: BTreeMap<NodeId, NodeRecord>,
+    /// Keyed by engine-generated ids: hashed with `IdHasher`; outputs are sorted where order matters.
+    nodes: IdMap<NodeId, NodeRecord>,
     node_keys: HashMap<(NodeKind, NodeKey), NodeId>,
-    versions: BTreeMap<FactVersionId, (FactVersionBody, Option<Rev>)>,
+    versions: IdMap<FactVersionId, (FactVersionBody, Option<Rev>)>,
 }
 
 #[derive(Debug, Default)]
@@ -357,6 +358,14 @@ impl MemNs {
                 b.redacted.push(body.clone());
             }
         }
+        // Canonical order (spec 03 §8): the maps above iterate in hash order.
+        for b in out.values_mut() {
+            b.nodes.sort_by_key(|n| n.id);
+            b.redacted_nodes.sort_by_key(|n| n.id);
+            b.closes.sort_unstable();
+            b.inserts.sort_by_key(|v| v.id);
+            b.redacted.sort_by_key(|v| v.id);
+        }
         out.into_values().collect()
     }
 
@@ -367,7 +376,7 @@ impl MemNs {
             revisions: self.revisions.clone(),
             predicates: self.predicates.values().cloned().collect(),
             nodes: self.nodes.values().cloned().collect(),
-            versions: self.versions.values().cloned().collect(),
+            versions: self.versions.values().cloned().collect(), // any order (spec 03 §8)
         }
     }
 }
@@ -396,9 +405,9 @@ impl GraphStore for MemGraphStore {
                 revisions: Vec::new(),
                 idem: HashMap::new(),
                 predicates: BTreeMap::new(),
-                nodes: BTreeMap::new(),
+                nodes: IdMap::default(),
                 node_keys: HashMap::new(),
-                versions: BTreeMap::new(),
+                versions: IdMap::default(),
             },
         );
         Ok(CreateOutcome::Created)

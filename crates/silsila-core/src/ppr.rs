@@ -321,9 +321,21 @@ impl<'a> PprGraph<'a> {
     }
 }
 
+/// `(node, r(v), thresh(v))` per node with a residual entry (tests).
+#[cfg(test)]
+pub(crate) type Residuals = Vec<(NodeId, f64, f64)>;
+
+/// The state after the push loop of §7.3: the graph, the seeds and the sparse `p` and `r` vectors.
+struct Pushed<'a> {
+    g: PprGraph<'a>,
+    p: IdMap<usize, f64>,
+    r: IdMap<usize, f64>,
+    result: PprResult,
+}
+
 impl Arena {
-    /// Forward push (§7.3).
-    pub(crate) fn ppr(&self, req: &PprRequest) -> Result<PprResult, SilsilaError> {
+    /// Runs the push loop of §7.3 (everything but assembling the scores).
+    fn push<'a>(&'a self, req: &'a PprRequest) -> Result<Pushed<'a>, SilsilaError> {
         validate(req)?;
         let mut g = PprGraph::new(self, req)?;
         let (seeds, unknown_seeds) = g.seeds();
@@ -337,12 +349,9 @@ impl Arena {
             unknown_seeds,
             rev: g.r,
         };
-        if seeds.is_empty() {
-            return Ok(result);
-        }
-        let alpha = req.alpha;
         let mut p: IdMap<usize, f64> = IdMap::default();
         let mut r: IdMap<usize, f64> = IdMap::default();
+        let alpha = req.alpha;
         let mut queue: VecDeque<usize> = VecDeque::new();
         let mut in_queue: IdSet<usize> = IdSet::default();
         for &(u, s) in &seeds {
@@ -385,6 +394,17 @@ impl Arena {
                 }
             }
         }
+        Ok(Pushed { g, p, r, result })
+    }
+
+    /// Forward push (§7.3).
+    pub(crate) fn ppr(&self, req: &PprRequest) -> Result<PprResult, SilsilaError> {
+        let Pushed {
+            g,
+            p,
+            r,
+            mut result,
+        } = self.push(req)?;
         result.residual_total = g.ordered_sum(&r);
         result.mass_settled = g.ordered_sum(&p);
         let mut scores: Vec<(NodeId, f64)> = p
@@ -396,6 +416,20 @@ impl Arena {
         scores.truncate(req.max_results);
         result.scores = scores;
         Ok(result)
+    }
+
+    /// Test view of the push: every node with a residual entry as `(node, r(v), thresh(v))`, sorted by node, plus
+    /// whether the run was truncated.
+    #[cfg(test)]
+    pub(crate) fn ppr_residuals(
+        &self,
+        req: &PprRequest,
+    ) -> Result<(Residuals, bool), SilsilaError> {
+        let Pushed { g, r, result, .. } = self.push(req)?;
+        let mut out: Vec<(NodeId, f64, f64)> =
+            r.iter().map(|(&v, &x)| (g.id(v), x, g.thresh(v))).collect();
+        out.sort_by_key(|e| e.0);
+        Ok((out, result.truncated))
     }
 
     /// Power iteration over the nodes reachable from the seeds (§7.5), the oracle for tests and offline use.

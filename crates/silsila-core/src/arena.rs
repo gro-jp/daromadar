@@ -84,17 +84,28 @@ pub(crate) fn check_separation(
     Ok(())
 }
 
+/// Inserts `ix` into `list`, which is sorted by the unique `key`. Appending (the common case: ids grow) is O(1).
 fn insert_sorted_by<F>(list: &mut Vec<usize>, ix: usize, key: F)
 where
     F: Fn(usize) -> (EpochMs, FactVersionId),
 {
     let k = key(ix);
+    if list.last().is_none_or(|&j| key(j) < k) {
+        list.push(ix);
+        return;
+    }
     let pos = list.partition_point(|&j| key(j) < k);
     list.insert(pos, ix);
 }
 
-fn remove_ix(list: &mut Vec<usize>, ix: usize) {
-    if let Some(pos) = list.iter().position(|&j| j == ix) {
+/// Removes `ix` from `list`, which is sorted by the unique `key`.
+fn remove_sorted_by<F>(list: &mut Vec<usize>, ix: usize, key: F)
+where
+    F: Fn(usize) -> (EpochMs, FactVersionId),
+{
+    let k = key(ix);
+    let pos = list.partition_point(|&j| key(j) < k);
+    if list.get(pos) == Some(&ix) {
         list.remove(pos);
     }
 }
@@ -367,6 +378,8 @@ impl Arena {
         }
         let mut inserts: Vec<&crate::model::FactVersionBody> = b.inserts.iter().collect();
         inserts.sort_by_key(|v| v.id);
+        // Inserts of one batch mostly share a few predicates: remember the last lookup.
+        let mut last_pred: Option<(PredicateName, usize)> = None;
         for v in inserts {
             let ix = self.bodies.len();
             self.bodies.push(Arc::new(v.clone()));
@@ -378,14 +391,20 @@ impl Arena {
                 let oi = self.node_by_id[o];
                 self.by_object[oi].push(ix);
             }
-            self.index_current(ix);
+            let pi = match &last_pred {
+                Some((name, pi)) if *name == v.predicate => *pi,
+                _ => {
+                    let pi = self.predicates[&v.predicate].0;
+                    last_pred = Some((v.predicate.clone(), pi));
+                    pi
+                }
+            };
+            self.index_current(ix, si, pi);
         }
     }
 
-    fn index_current(&mut self, ix: usize) {
+    fn index_current(&mut self, ix: usize, si: usize, pi: usize) {
         let body = self.bodies[ix].clone();
-        let si = self.node_by_id[&body.subject];
-        let pi = self.predicates[&body.predicate].0;
         let bodies = &self.bodies;
         let list = self.current_sp.entry((si, pi)).or_default();
         insert_sorted_by(list, ix, |j| (bodies[j].valid.from, bodies[j].id));
@@ -402,16 +421,18 @@ impl Arena {
         let body = self.bodies[ix].clone();
         let si = self.node_by_id[&body.subject];
         let pi = self.predicates[&body.predicate].0;
+        let bodies = &self.bodies;
         if let Some(list) = self.current_sp.get_mut(&(si, pi)) {
-            remove_ix(list, ix);
+            remove_sorted_by(list, ix, |j| (bodies[j].valid.from, bodies[j].id));
             if list.is_empty() {
                 self.current_sp.remove(&(si, pi));
             }
         }
         if let FactObject::Node(o) = &body.object {
             let oi = self.node_by_id[o];
-            remove_ix(&mut self.cur_out[si], ix);
-            remove_ix(&mut self.cur_in[oi], ix);
+            let by_id = |j: usize| (EpochMs(0), bodies[j].id);
+            remove_sorted_by(&mut self.cur_out[si], ix, by_id);
+            remove_sorted_by(&mut self.cur_in[oi], ix, by_id);
         }
         self.current_count = self.current_count.saturating_sub(1);
     }

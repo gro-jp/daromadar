@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::arena::Arena;
 use crate::error::{OpError, SilsilaError};
+use crate::hash::IdSet;
 use crate::limits::{
     MAX_MARKER_BYTES, MAX_REASON_BYTES, MAX_REDACT_EXPANDED, MAX_REDACT_TARGETS,
     MAX_TICKET_ID_BYTES,
@@ -219,8 +220,8 @@ pub(crate) fn plan_redaction(
         return Ok(PlannedRedaction::Dedup(*rev));
     }
     let rev = a.head().next();
-    // Targets by id (id order is the processing order of step 3).
-    let mut targets: BTreeMap<FactVersionId, usize> = BTreeMap::new();
+    // Targets by position; sorted by id below (id order is the processing order of step 3).
+    let mut targets: IdSet<usize> = IdSet::default();
     for (index, id) in req.versions.iter().enumerate() {
         let Some(&ix) = a.ver_by_id.get(id) else {
             return Err(SilsilaError::Op {
@@ -228,7 +229,7 @@ pub(crate) fn plan_redaction(
                 error: OpError::UnknownVersion(*id),
             });
         };
-        targets.insert(*id, ix);
+        targets.insert(ix);
     }
     let mut nodes: BTreeMap<NodeId, usize> = BTreeMap::new();
     for (j, id) in req.nodes.iter().enumerate() {
@@ -241,7 +242,8 @@ pub(crate) fn plan_redaction(
         nodes.insert(*id, ix);
     }
     if req.expand == Expand::SameObject {
-        let listed: Vec<usize> = targets.values().copied().collect();
+        let mut listed: Vec<usize> = targets.iter().copied().collect();
+        listed.sort_unstable();
         for ix in listed {
             let v = &a.bodies[ix];
             if v.redaction.is_some() {
@@ -251,7 +253,7 @@ pub(crate) fn plan_redaction(
             for &j in &a.by_subject[si] {
                 let w = &a.bodies[j];
                 if w.predicate == v.predicate && w.object == v.object && w.redaction.is_none() {
-                    targets.insert(w.id, j);
+                    targets.insert(j);
                 }
             }
         }
@@ -260,6 +262,11 @@ pub(crate) fn plan_redaction(
     if count > MAX_REDACT_EXPANDED {
         return Err(SilsilaError::BatchTooLarge(count));
     }
+    let mut targets: Vec<(FactVersionId, usize)> = targets
+        .into_iter()
+        .map(|ix| (a.bodies[ix].id, ix))
+        .collect();
+    targets.sort_unstable();
     let marker = req.ticket.marker.as_str();
     let mut result = RedactResult {
         rev,

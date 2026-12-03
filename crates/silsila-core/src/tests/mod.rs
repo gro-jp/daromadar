@@ -3,6 +3,7 @@
 mod contract_mem;
 mod examples;
 mod grid;
+mod ppr;
 mod protocol;
 mod queries;
 mod redaction;

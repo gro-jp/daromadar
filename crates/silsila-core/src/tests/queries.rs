@@ -686,7 +686,7 @@ async fn loader_rejects_corrupted_snapshots() {
     let i = s
         .versions
         .iter()
-        .position(|(b, _)| matches!(b.object, FactObject::Node(_)))
+        .position(|(b, _)| matches!(b.object, FactObject::Node(_)) && b.tx_from < s.head)
         .unwrap();
     s.versions[i].0.redaction = Some(crate::RedactionMark {
         object: true,

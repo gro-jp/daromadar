@@ -28,6 +28,12 @@ thiserror   = { workspace = true }
 tokio       = { workspace = true, features = ["sync"] }
 uuid        = { workspace = true }
 
+# Spec 03 §13: harness-free bench binaries timed with std::time::Instant (D-03-9); the workloads need `testkit`.
+[[bench]]
+name = "silsila"
+harness = false
+required-features = ["testkit"]
+
 [dev-dependencies]
 proptest   = { workspace = true }
 serde_json = { workspace = true }
