@@ -1,9 +1,9 @@
 //! Pinned model manifests and the download origins (spec 02 §20.3).
 //!
-//! The revisions, SHA-256 digests and sizes are recorded by build step P (probe PE-1, which also records the
-//! redirect origins of the resolve URL and confirms the Model2Vec file names). Until then every manifest holds the
-//! all-zero placeholder, [`ModelManifest::is_placeholder`] is true, `ensure_model` refuses to fetch, and the fast
-//! test `manifests_hold_no_placeholders` fails on purpose.
+//! The revisions, SHA-256 digests and sizes were recorded by build step P, probe PE-1 (2026-12-03): each file was
+//! downloaded from `https://huggingface.co/{model_id}/resolve/{revision}/{path}` at the pinned commit, its size and
+//! SHA-256 computed locally (for the large files they equal the Hub's LFS `sha256`), and the redirect chain recorded
+//! for [`MODEL_ORIGINS`]. A fast test fails if a manifest ever holds the all-zero placeholder again.
 
 /// One pinned file of a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,10 +31,14 @@ pub struct ModelManifest {
     pub licence: &'static str,
 }
 
+#[cfg(test)]
 const ZERO_REVISION: &str = "0000000000000000000000000000000000000000";
+#[cfg(test)]
 const ZERO_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
-const fn placeholder(path: &'static str) -> ModelFile {
+/// An all-zero (unpinned) file entry, for tests of the placeholder rule.
+#[cfg(test)]
+pub(crate) const fn placeholder(path: &'static str) -> ModelFile {
     ModelFile {
         path,
         sha256: ZERO_SHA256,
@@ -42,42 +46,84 @@ const fn placeholder(path: &'static str) -> ModelFile {
     }
 }
 
-/// `BAAI/bge-small-en-v1.5`, 384 dimensions, CLS pooling, MIT (`CandleBert`, spec 02 §20.2). Placeholder until PE-1.
+const fn file(path: &'static str, sha256: &'static str, size: u64) -> ModelFile {
+    ModelFile { path, sha256, size }
+}
+
+/// `BAAI/bge-small-en-v1.5`, 384 dimensions, CLS pooling, MIT (`CandleBert`, spec 02 §20.2). Pinned by PE-1.
 pub const BGE_SMALL_EN_V1_5: ModelManifest = ModelManifest {
     model_id: "BAAI/bge-small-en-v1.5",
-    revision: ZERO_REVISION,
+    revision: "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
     files: &[
-        placeholder("config.json"),
-        placeholder("tokenizer.json"),
-        placeholder("model.safetensors"),
+        file(
+            "config.json",
+            "094f8e891b932f2000c92cfc663bac4c62069f5d8af5b5278c4306aef3084750",
+            743,
+        ),
+        file(
+            "tokenizer.json",
+            "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+            711_396,
+        ),
+        file(
+            "model.safetensors",
+            "3c9f31665447c8911517620762200d2245a2518d6e7208acc78cd9db317e21ad",
+            133_466_304,
+        ),
     ],
     dims: 384,
     licence: "MIT",
 };
 
-/// `minishlab/potion-retrieval-32M`, 512 dimensions, MIT (`StaticEmbedder`). Placeholder until PE-1, which also
-/// confirms the file names.
+/// `minishlab/potion-retrieval-32M`, 512 dimensions, MIT (`StaticEmbedder`). Pinned by PE-1, which also confirmed
+/// the file names: the `embeddings` tensor (F32, 63,091 × 512) of `model.safetensors`, a WordPiece `tokenizer.json`
+/// whose unknown token `[UNK]` has id 1, and `"normalize": true` in `config.json`.
 pub const POTION_RETRIEVAL_32M: ModelManifest = ModelManifest {
     model_id: "minishlab/potion-retrieval-32M",
-    revision: ZERO_REVISION,
+    revision: "6fc8051fab2a1e0ee76689cf08c853792ac285e7",
     files: &[
-        placeholder("config.json"),
-        placeholder("tokenizer.json"),
-        placeholder("model.safetensors"),
+        file(
+            "config.json",
+            "63c00d90824c832c04ec1d02b6a983fb90489bf049f29fbff15ba481b8a432ee",
+            202,
+        ),
+        file(
+            "tokenizer.json",
+            "7d75cbc54318138807c401b0f0c9721117c628b39de8e8e0edb6cb17e0ee7d18",
+            1_493_150,
+        ),
+        file(
+            "model.safetensors",
+            "07609e5bd33aad37900b3fd62f4ec96f6daec88ca4d46b9d8b928bfababf6ea0",
+            129_210_456,
+        ),
     ],
     dims: 512,
     licence: "MIT",
 };
 
-/// `minishlab/blink-8M`, 256 dimensions, MIT (`StaticEmbedder`). Placeholder until PE-1, which also confirms the
-/// file names.
+/// `minishlab/blink-8M`, 256 dimensions, MIT (`StaticEmbedder`). Pinned by PE-1, which also confirmed the file
+/// names: the `embeddings` tensor (F32, 30,000 × 256) of `model.safetensors`, a WordPiece `tokenizer.json` whose
+/// unknown token `[UNK]` has id 0, and `"normalize": true` and `"max_length": 8192` in `config.json`.
 pub const BLINK_8M: ModelManifest = ModelManifest {
     model_id: "minishlab/blink-8M",
-    revision: ZERO_REVISION,
+    revision: "54c84674b9493639220a4762db2ce261a61daa4d",
     files: &[
-        placeholder("config.json"),
-        placeholder("tokenizer.json"),
-        placeholder("model.safetensors"),
+        file(
+            "config.json",
+            "daa72b103b89a3fe0a5620710f518b5723347301a0142eef7b0413600382fa9a",
+            200,
+        ),
+        file(
+            "tokenizer.json",
+            "37cd76732f3877bd1863b9dbc209984ebd70f8361e4e322f8d06426848e0ced1",
+            718_504,
+        ),
+        file(
+            "model.safetensors",
+            "e10d60e7e4b2cbaafaf3282f1eec108b597047f8013088f77178aa2ef0055866",
+            30_720_088,
+        ),
     ],
     dims: 256,
     licence: "MIT",
@@ -86,9 +132,11 @@ pub const BLINK_8M: ModelManifest = ModelManifest {
 /// Every built-in manifest.
 pub const MANIFESTS: &[&ModelManifest] = &[&BGE_SMALL_EN_V1_5, &POTION_RETRIEVAL_32M, &BLINK_8M];
 
-/// Origins a `Fetcher` must allow: the resolve host plus the hosts it redirects file downloads to (the redirect
-/// origins are recorded by PE-1). Integrity rests on the SHA-256 pin, not on this set.
-pub const MODEL_ORIGINS: &[&str] = &["https://huggingface.co"];
+/// Origins a `Fetcher` must allow: the resolve host plus the hosts it redirects file downloads to. PE-1
+/// (2026-12-03, from the dev machine) saw small files redirected within `https://huggingface.co`
+/// (`/api/resolve-cache/…`) and the three `model.safetensors` files redirected to `https://us.aws.cdn.hf.co`.
+/// Integrity rests on the SHA-256 pin, not on this set.
+pub const MODEL_ORIGINS: &[&str] = &["https://huggingface.co", "https://us.aws.cdn.hf.co"];
 
 fn all_zero(s: &str) -> bool {
     s.bytes().all(|b| b == b'0')
@@ -154,11 +202,13 @@ mod tests {
         let f = m.file("model.safetensors").unwrap();
         assert_eq!(
             m.url(f),
-            format!(
-                "https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/{ZERO_REVISION}/model.safetensors"
-            )
+            "https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/\
+             5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/model.safetensors"
         );
-        assert_eq!(m.tag(), format!("BAAI/bge-small-en-v1.5@{ZERO_REVISION}"));
+        assert_eq!(
+            m.tag(),
+            "BAAI/bge-small-en-v1.5@5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
+        );
         assert!(m.file("nope").is_none());
         assert_eq!(
             MANIFESTS.iter().map(|m| m.dims).collect::<Vec<_>>(),
@@ -230,8 +280,7 @@ mod tests {
         );
     }
 
-    /// Spec 02 §20.3: a fast test fails while any manifest still holds a placeholder. It stays red until build
-    /// step P records PE-1 (revisions, digests, sizes) into the manifests above.
+    /// Spec 02 §20.3: a fast test fails while any manifest still holds a placeholder (PE-1 recorded the pins).
     #[test]
     fn manifests_hold_no_placeholders() {
         let pending: Vec<&str> = MANIFESTS
@@ -241,7 +290,7 @@ mod tests {
             .collect();
         assert!(
             pending.is_empty(),
-            "manifests still hold placeholders (probe PE-1 pending): {pending:?}"
+            "manifests hold placeholders: {pending:?}"
         );
     }
 }

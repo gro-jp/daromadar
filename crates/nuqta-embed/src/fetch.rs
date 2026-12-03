@@ -296,23 +296,79 @@ mod tests {
         ));
     }
 
-    /// Exit test of spec 11 §3.5 ("fast tier never reads a real model file"): the fast tier runs only on the
-    /// in-memory cache and fake fetchers, so every built-in model is unavailable here.
+    /// Exit test of spec 11 §3.5 ("fast tier never reads a real model file"), checked on the sources. A model
+    /// file reaches a runner only as [`ModelFiles`] from a [`ModelCache`]; the only cache that reads the file system
+    /// is `system::FsModelCache`. So no source file other than `system.rs` may use `std::fs`, the environment or
+    /// `include_bytes!`, or build an `FsModelCache`, and `system.rs`'s own tests only compute paths. The fast tier
+    /// is `--lib`, so the integration target (which reads the real files) is not part of it.
     #[tokio::test]
-    async fn fast_tier_has_no_real_model_files() {
+    async fn fast_tier_never_reads_a_real_model_file() {
+        // The needles are assembled at run time so that this file's own text does not match them.
+        let needles: Vec<String> = [
+            ["std::", "fs"],
+            ["fs::", "File"],
+            ["fs::", "read"],
+            ["std::", "env"],
+            ["include_", "bytes!"],
+            ["FsModel", "Cache::new"],
+            ["FsModel", "Cache {"],
+        ]
+        .iter()
+        .map(|p| p.concat())
+        .collect();
+        let sources = [
+            ("lib.rs", include_str!("lib.rs")),
+            ("hash.rs", include_str!("hash.rs")),
+            ("manifest.rs", include_str!("manifest.rs")),
+            ("fetch.rs", include_str!("fetch.rs")),
+            ("safetensors.rs", include_str!("safetensors.rs")),
+            ("pool.rs", include_str!("pool.rs")),
+            ("testkit.rs", include_str!("testkit.rs")),
+            ("candle_bert.rs", include_str!("candle_bert.rs")),
+            ("static_embedder.rs", include_str!("static_embedder.rs")),
+        ];
+        for (file, text) in sources {
+            for (n, line) in text.lines().enumerate() {
+                let code = line.trim_start();
+                if code.starts_with("//") {
+                    continue;
+                }
+                for needle in &needles {
+                    assert!(
+                        !code.contains(needle.as_str()),
+                        "{file}:{}: `{needle}` outside system.rs",
+                        n + 1
+                    );
+                }
+            }
+        }
+        let system = include_str!("system.rs");
+        let tests = system.split_once("mod tests").map_or("", |(_, t)| t);
+        assert!(!tests.is_empty(), "system.rs has a tests module");
+        for call in [".read(", ".write_atomic("] {
+            assert!(
+                !tests.contains(call),
+                "system.rs tests must not call FsModelCache{call}…)"
+            );
+        }
+        // And with nothing cached, every built-in model is unavailable without a fetcher.
         for m in crate::manifest::MANIFESTS {
-            assert!(matches!(
-                ensure_model(m, &MemModelCache::new(), None).await,
-                Err(EmbedError::ModelUnavailable(_))
-            ));
+            let r = ensure_model(m, &MemModelCache::new(), None).await;
+            assert!(matches!(r, Err(EmbedError::ModelUnavailable("not cached"))));
         }
     }
 
     #[tokio::test]
     async fn placeholder_manifests_are_never_fetched() {
+        const UNPINNED: &[ModelFile] = &[crate::manifest::placeholder("model.safetensors")];
+        let m = ModelManifest {
+            revision: "0000000000000000000000000000000000000000",
+            files: UNPINNED,
+            ..BGE_SMALL_EN_V1_5
+        };
         let cache = MemModelCache::new();
         let fetcher = MapFetcher::new([]);
-        let r = ensure_model(&BGE_SMALL_EN_V1_5, &cache, Some(&fetcher)).await;
+        let r = ensure_model(&m, &cache, Some(&fetcher)).await;
         assert!(matches!(
             r,
             Err(EmbedError::ModelUnavailable("manifest not pinned"))

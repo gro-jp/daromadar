@@ -1468,11 +1468,11 @@ spec = "11"
 question = "nuqta-embed model manifests: pinned revision, SHA-256 and size of every file of each built-in model, the origins the resolve URL redirects to (`MODEL_ORIGINS`), and Model2Vec golden vectors for the 32 fixed texts (spec 02 §20.2, §20.3)"
 method = "download through the real `Fetcher` into a temp dir; no LLM. Used by: spec 02 manifests (a fast test fails while a manifest holds a placeholder), `m3-nuqta-core`."
 recipe = ""
-fixture = "crates/nuqta-embed/testdata/probes/models/PE-1"
+fixture = "crates/nuqta-embed/testdata/probes/model2vec_golden.json"
 turns = 0
-status = "pending"
+status = "changed"
 consumers = ["m3-nuqta-core"]
-result = ""
+result = "2026-12-03, resolve URLs at the commit hash (x-repo-commit echoed; LFS sha256 equal to the local SHA-256): bge-small-en-v1.5@5c38ec7c, potion-retrieval-32M@6fc8051f, blink-8M@54c84674 pinned in nuqta-embed's manifest.rs (config.json, tokenizer.json, model.safetensors each); small files redirect within https://huggingface.co, model.safetensors to https://us.aws.cdn.hf.co (MODEL_ORIGINS); both Model2Vec models hold one F32 tensor `embeddings`, a WordPiece tokenizer ([UNK] id 1 resp. 0, dropped before the mean as model2vec 0.11.0 does), normalize = true; changed: the golden vectors come from an independent standard-library port of model2vec 0.11.0's encode, not the package itself (nothing is installed), and StaticEmbedder reproduces all 64 at cosine >= 0.9999 (spec 02 decision 39)"
 
 # ==== group T ===================================================================================================
 
@@ -1860,9 +1860,9 @@ method = "Settle against the pinned version (spec 02, marker near line 1289)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
+status = "confirmed"
 consumers = ["m3-nuqta-core"]
-result = ""
+result = "2026-12-03, README.md of BAAI/bge-small-en-v1.5 at 5c38ec7c: the query instruction is `Represent this sentence for searching relevant passages: ` (trailing space) and \"no instruction needs to be added to passages\"; nuqta-embed's BGE_QUERY_PREFIX and the empty passage prefix match"
 
 [[probe]]
 id = "PZ-02-10"

@@ -1294,9 +1294,12 @@ and the safetensors-from-bytes loader name at the pinned candle version; how to 
 safetensors reader (8-byte LE header length, JSON header via `serde_json`, raw little-endian tensor data; dtypes F32
 and F16 supported, others → `Load`), tokenise with `tokenizers` (no special tokens added), average the embedding rows
 of the token ids, L2 normalise. **Probe:** the Model2Vec file names, embedding tensor name, whether unknown/pad tokens
-are skipped, and the `normalize` flag in `config.json`; step P records golden vectors from the reference
-implementation for 32 fixed texts into `crates/nuqta-embed/testdata/probes/model2vec_golden.json`, and the
-integration test requires cosine ≥ 0.9999 per text.
+are skipped, and the `normalize` flag in `config.json`; step P records golden vectors for 32 fixed texts into
+`crates/nuqta-embed/testdata/probes/model2vec_golden.json` (computed by an independent port of the reference
+implementation's inference, Decision 37), and the integration test requires cosine ≥ 0.9999 per text. Settled by
+PE-1 (Decision 37): both built-in models keep one F32 tensor `embeddings` in `model.safetensors`, tokenise with a
+WordPiece `tokenizer.json`, set `"normalize": true`, and the reference drops the unknown-token id before the mean;
+the runner's constructors `StaticEmbedder::potion_retrieval_32m` and `StaticEmbedder::blink_8m` use these facts.
 
 `HashEmbedder { dims }`: lowercase; tokens = maximal runs of Unicode alphanumerics; features = each token plus each
 character 3-gram of `"^" + token + "$"`; for each feature `h = fnv1a64(feature bytes)`, `idx = h % dims`, `sign =
@@ -1646,6 +1649,24 @@ only on the fetch path), asserted as a failure, never as a skip):
     never merely because it is tombstoned (a reviewer's "move the entry whenever it is not live" was not adopted:
     tombstoned slots keep their edges and stay valid waypoints).
 36. The int8 Euclidean approximation is clamped at 0 (§9.2), so no score is NaN.
+37. Probe PE-1 (2026-12-03) settled the model manifests (§20.3) from downloads of the pinned commits:
+    `BAAI/bge-small-en-v1.5@5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`,
+    `minishlab/potion-retrieval-32M@6fc8051fab2a1e0ee76689cf08c853792ac285e7` and
+    `minishlab/blink-8M@54c84674b9493639220a4762db2ce261a61daa4d`, three files each (`config.json`, `tokenizer.json`,
+    `model.safetensors`), with sizes and SHA-256 in `nuqta_embed::manifest`. The resolve URL at a commit hash serves
+    that commit's bytes (the response names the commit; the large files' Hub LFS SHA-256 equals the local digest).
+    Small files redirect within `https://huggingface.co`; the `model.safetensors` files redirect to
+    `https://us.aws.cdn.hf.co`, so `MODEL_ORIGINS` holds both (observed from the dev machine; the pin, not the origin,
+    carries integrity, Decision 31). Model2Vec facts (§20.2): one F32 tensor `embeddings` (63,091 × 512 and
+    30,000 × 256), no `weights` or `mapping` tensor, a WordPiece tokenizer whose `[UNK]` has id 1 (potion) and 0
+    (blink), `"normalize": true`, and blink sets `"max_length": 8192` (potion none, so model2vec's default 512
+    applies); model2vec 0.11.0 tokenises without special tokens and drops the unknown-token id before the mean. Changed
+    from the text before: the golden vectors are not from the model2vec package, which is not installed on the dev
+    machine (step P installs nothing), but from an independent standard-library port of model2vec 0.11.0's encode
+    (tokenizer steps ported from tokenizers 0.23.2; `crates/nuqta-embed/testdata/probes/model2vec_golden.py`, run
+    with `python3 -I` on the pinned files); the Rust `StaticEmbedder` reproduces all 64 vectors at cosine
+    ≥ 0.9999 in the integration tier. A later run of the package itself may replace the file. `CandleBert` has no
+    golden vectors yet; its integration test checks shape, normalisation, the query prefix and a ranking sanity case.
 
 ## Changes from the Gemini draft
 

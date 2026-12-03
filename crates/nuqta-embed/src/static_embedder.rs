@@ -5,10 +5,14 @@
 //! integration tier.
 //!
 //! The file names, the embedding tensor's name, which token ids are skipped and whether outputs are normalised are
-//! facts of the published models that build step P confirms (probe PE-1). They are therefore inputs here
-//! ([`StaticLayout`]), not constants; the model-specific constructors are added with the PE-1 results.
+//! facts of the published models, confirmed by build step P (probe PE-1, 2026-12-03) against the pinned files and
+//! the model2vec 0.11.0 source: both built-in models keep an F32 table named `embeddings` in `model.safetensors`
+//! (no `weights` or `mapping` tensor), use a WordPiece `tokenizer.json`, and set `"normalize": true` in
+//! `config.json`; model2vec tokenises without special tokens and drops the tokenizer's unknown-token id before
+//! averaging, and its default `max_length` is the config's `max_length` or else 512. [`StaticLayout`] keeps these
+//! facts as inputs, and [`StaticEmbedder::potion_retrieval_32m`] and [`StaticEmbedder::blink_8m`] fill them.
 
-use nuqta_core::{EmbedError, Embedder, EmbedderInfo, Vector};
+use nuqta_core::{EmbedError, Embedder, EmbedderInfo, Metric, Pooling, Vector};
 use tokenizers::{Tokenizer, TruncationParams};
 
 use crate::fetch::ModelFiles;
@@ -77,6 +81,52 @@ impl StaticEmbedder {
             tokenizer,
             skip_ids: layout.skip_ids.clone(),
         })
+    }
+
+    fn built_in(
+        files: &ModelFiles,
+        dims: u32,
+        unk_id: u32,
+        max_tokens: u32,
+    ) -> Result<Self, EmbedError> {
+        let layout = StaticLayout {
+            weights_file: "model.safetensors".into(),
+            tokenizer_file: "tokenizer.json".into(),
+            tensor: "embeddings".into(),
+            skip_ids: vec![unk_id],
+        };
+        let info = EmbedderInfo {
+            model_id: files.model_id.clone(),
+            revision: files.revision.clone(),
+            dims,
+            pooling: Pooling::Mean,
+            normalized: true,
+            query_prefix: String::new(),
+            passage_prefix: String::new(),
+            max_tokens,
+            recommended_metric: Metric::Cosine,
+        };
+        Self::load(files, &layout, info)
+    }
+
+    /// `minishlab/potion-retrieval-32M` (512 dimensions, mean pooling, normalised, `[UNK]` = id 1 skipped,
+    /// 512 tokens: its `config.json` sets no `max_length`, so model2vec's default applies). No prefixes.
+    ///
+    /// # Errors
+    ///
+    /// As [`StaticEmbedder::load`].
+    pub fn potion_retrieval_32m(files: &ModelFiles) -> Result<Self, EmbedError> {
+        Self::built_in(files, 512, 1, 512)
+    }
+
+    /// `minishlab/blink-8M` (256 dimensions, mean pooling, normalised, `[UNK]` = id 0 skipped, 8,192 tokens from
+    /// its `config.json`). No prefixes.
+    ///
+    /// # Errors
+    ///
+    /// As [`StaticEmbedder::load`].
+    pub fn blink_8m(files: &ModelFiles) -> Result<Self, EmbedError> {
+        Self::built_in(files, 256, 0, 8192)
     }
 
     fn embed_one(&self, index: usize, text: &str) -> Result<Vector, EmbedError> {
@@ -165,6 +215,63 @@ mod tests {
             e.embed_passages(&["alpha beta gamma delta"]).unwrap()[0]
         );
         assert!(format!("{e:?}").contains("StaticEmbedder"));
+    }
+
+    /// The built-in constructors on a stand-in with the PE-1 layout (`model.safetensors` with `embeddings`,
+    /// `tokenizer.json`), the unknown-token id each model skips and the model's dims.
+    #[test]
+    fn built_in_constructors_use_the_pe1_layout() {
+        use crate::safetensors::{Dtype, write};
+        for (dims, unk) in [(512usize, 1u32), (256, 0)] {
+            let mut table = vec![0.0f32; 3 * dims];
+            table[(1 - unk as usize) * dims] = 1.0; // the other low id's row (never a token here)
+            table[2 * dims + 1] = 1.0; // "alpha"
+            let mut vocab = serde_json::Map::new();
+            vocab.insert("[UNK]".into(), unk.into());
+            vocab.insert("[PAD]".into(), (1 - unk).into());
+            vocab.insert("alpha".into(), 2.into());
+            let tokenizer = serde_json::json!({
+                "version": "1.0", "truncation": null, "padding": null, "added_tokens": [], "normalizer": null,
+                "pre_tokenizer": { "type": "WhitespaceSplit" }, "post_processor": null, "decoder": null,
+                "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "[UNK]" }
+            });
+            let files = ModelFiles::from_parts(
+                "org/m",
+                "r",
+                [
+                    (
+                        "model.safetensors".to_owned(),
+                        write(&[("embeddings", Dtype::F32, vec![3, dims], table)]),
+                    ),
+                    (
+                        "tokenizer.json".to_owned(),
+                        tokenizer.to_string().into_bytes(),
+                    ),
+                ],
+            );
+            let e = if dims == 512 {
+                StaticEmbedder::potion_retrieval_32m(&files).unwrap()
+            } else {
+                StaticEmbedder::blink_8m(&files).unwrap()
+            };
+            let i = e.info();
+            assert_eq!(usize::try_from(i.dims).unwrap(), dims);
+            assert_eq!(i.max_tokens, if dims == 512 { 512 } else { 8192 });
+            assert!(i.normalized && i.query_prefix.is_empty() && i.passage_prefix.is_empty());
+            assert_eq!(
+                (i.pooling.clone(), i.recommended_metric),
+                (Pooling::Mean, Metric::Cosine)
+            );
+            assert_eq!(i.tag(), "org/m@r");
+            // The unknown token is skipped; a text of only unknown words is empty.
+            let v = e.embed_passages(&["alpha zzz"]).unwrap().remove(0);
+            assert_eq!(v, e.embed_passages(&["alpha"]).unwrap().remove(0));
+            assert_eq!(v.0[1], 1.0);
+            assert!(matches!(
+                e.embed_passages(&["zzz"]),
+                Err(EmbedError::EmptyInput(0))
+            ));
+        }
     }
 
     #[test]
