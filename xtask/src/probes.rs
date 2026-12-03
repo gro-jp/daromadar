@@ -4,7 +4,9 @@
 //!
 //! `probes list` prints every registry entry (id, group, status, turns, consumers, aliases) and the
 //! milestones that pending probes still block: a consumer `M2` keeps M2 from starting, a consumer
-//! `M2:close` only from closing ([`registry::parse_consumer`]). `probes list --check` also reads
+//! `M2:close` only from closing ([`registry::parse_consumer`]), also while its probe is `not-run`.
+//! `cargo xtask invariants --milestone <Mn>` fails on the same blocks ([`registry::Registry::close_blockers`],
+//! spec 11 §7.3 item 5). `probes list --check` also reads
 //! `specs/*.md` and fails (exit 1) when
 //! - a `**Probe:**` marker has no `[[marker]]` mapping, or two mappings send it to different entries;
 //! - a mapping matches no marker any more, or names a probe that is neither an entry nor an alias;
@@ -42,7 +44,7 @@ use clap::{Args, Subcommand};
 use crate::output;
 
 use self::markers::{load_specs, scan};
-use self::registry::{Blocks, Problem, Registry, Status, parse_consumer};
+use self::registry::{Blocks, CLOSE_SUFFIX, Problem, Registry, Status, parse_consumer};
 
 /// Default cap on model turns per milestone label for `probes run` (spec 11 decision 24).
 pub const DEFAULT_MAX_TURNS: u32 = 40;
@@ -165,6 +167,13 @@ pub fn list_lines(registry: &Registry) -> Vec<String> {
             blockers.join(", ")
         ));
     }
+    for (consumer, unrun) in registry.unrun_close_probes() {
+        let milestone = consumer.strip_suffix(CLOSE_SUFFIX).unwrap_or(consumer);
+        lines.push(format!(
+            "blocked: {milestone} cannot close while not run: {}",
+            unrun.join(", ")
+        ));
+    }
     lines
 }
 
@@ -264,7 +273,10 @@ mod tests {
         let cx13 = r.resolve("P-CX-13").unwrap();
         assert_eq!((cx13.group.as_str(), cx13.turns), ("X", 0));
         assert_eq!(r.resolve("PR-16-10").unwrap().group, "S");
-        assert_eq!(r.resolve("PE-1").unwrap().consumers, ["m3-nuqta-core"]);
+        assert_eq!(
+            r.resolve("PE-1").unwrap().consumers,
+            ["m3-nuqta-core:close"]
+        );
     }
 
     /// The milestone labels a marker text names (`M0` … `M8`, `mN-<branch>`); the bare `P` is
@@ -397,6 +409,22 @@ mod tests {
                 "blocked: M2 cannot close while pending: PC-8",
                 "blocked: m6-codex cannot close while pending: PC-8",
             ]
+        );
+    }
+
+    #[test]
+    fn list_says_that_an_unrun_close_probe_still_blocks_the_close() {
+        let registry = Registry::parse(
+            "[groups]\nC = \"c\"\n[[probe]]\nid = \"PC-8\"\ngroup = \"C\"\nstatus = \"not-run\"\n\
+             consumers = [\"M2:close\"]\n[[probe]]\nid = \"PC-9\"\ngroup = \"C\"\nstatus = \"not-run\"\n\
+             consumers = [\"M2\"]\n",
+        )
+        .unwrap();
+        let lines = list_lines(&registry);
+        assert_eq!(lines[3], "2 probes (0 pending), 0 marker mappings");
+        assert_eq!(
+            &lines[4..],
+            ["blocked: M2 cannot close while not run: PC-8"]
         );
     }
 

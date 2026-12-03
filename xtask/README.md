@@ -38,7 +38,7 @@ coverage gate (spec 00 §9.1, spec 11 §3.1).
 | `set-version [--check] <x.y.z>` | stamps a release version into the checkout (release workflow only); `--check` stamps a temporary copy instead and checks its lockfile, leaving this checkout untouched (CI `lint` job) | M0 | implemented |
 | `install-tools` | installs cargo-deny, cargo-llvm-cov, cargo-nextest and the 1.94 toolchain; skips what is already installed | M0 | implemented |
 | `ci-images --check` | CI service images match `deploy/compose.yaml`; a no-op until that file exists | M0 | implemented |
-| `invariants [--milestone <Mn>] [--listed]` | spec 14 ids against the red-team tests | M2 | stub |
+| `invariants [--milestone <Mn>] [--listed]` | spec 14 ids against the red-team tests; with `--milestone`, also fails while a probe in `xtask/probes.toml` keeps that milestone from closing (spec 11 §7.3 item 5) | M2 (the probe part: step P) | stub, except the probe part of `--milestone` |
 | `schema-snapshot [--check]` | `daromadar` schema snapshot for migration review | M2 | stub |
 | `images {build\|pin}` | build container images; pin digests in the compose file | M5 (`build`), M7 (`pin`) | stubs |
 | `lint-deploy [--release]` | text checks on `deploy/compose.yaml` | M7 | stub |
