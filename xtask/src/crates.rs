@@ -118,9 +118,9 @@ pub const CRATES: &[CrateEntry] = &[
     entry("zaamin-core", Core, Fast95, M1, true),
     entry("zaamin-pg", Adapter, Ratchet, M1, true),
     entry("zaamin-valkey", Adapter, Ratchet, M8, false),
-    entry("nuqta-core", Core, Fast95, M3, false),
-    entry("nuqta-hnsw", CoreIsh, Fast95, M3, false),
-    entry("nuqta-embed", CoreIsh, Fast95, M3, false),
+    entry("nuqta-core", Core, Fast95, M3, true),
+    entry("nuqta-hnsw", CoreIsh, Fast95, M3, true),
+    entry("nuqta-embed", CoreIsh, Fast95, M3, true),
     entry("nuqta-pg", Adapter, Ratchet, M3, false),
     entry("nuqta-redb", Adapter, Fast95, M3, false),
     entry("nuqta-qdrant", Adapter, Ratchet, M8, false),
@@ -265,17 +265,30 @@ mod tests {
         assert_eq!(entries, rows);
     }
 
+    /// The M3 crates whose worktree's exit rows passed: each M3a/M3b branch sets `active` for its
+    /// crates (spec 11 §3.5 Exit, §6.2). One sorted line per crate.
+    const ACTIVE_M3: &[&str] = &[
+        "nuqta-core",  // m3-nuqta-core
+        "nuqta-embed", // m3-nuqta-core
+        "nuqta-hnsw",  // m3-nuqta-core
+    ];
+
     #[test]
-    fn closed_milestones_m0_and_m1_activate_their_crates_only() {
-        let active: Vec<&str> = CRATES.iter().filter(|e| e.active).map(|e| e.name).collect();
-        assert_eq!(
-            active,
-            ["zaamin-core", "zaamin-pg", "daromadar-types", "xtask"]
-        );
+    fn active_crates_are_closed_milestones_and_finished_m3_crates() {
+        for e in CRATES {
+            let closed = matches!(e.milestone, Milestone::M0 | Milestone::M1);
+            assert_eq!(
+                e.active,
+                closed || ACTIVE_M3.contains(&e.name),
+                "{}",
+                e.name
+            );
+        }
+        assert!(ACTIVE_M3.windows(2).all(|w| w[0] < w[1]));
         assert!(
-            CRATES
+            ACTIVE_M3
                 .iter()
-                .all(|e| e.active == matches!(e.milestone, Milestone::M0 | Milestone::M1))
+                .all(|n| find(n).map(|e| e.milestone) == Some(M3))
         );
     }
 
