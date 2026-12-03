@@ -117,8 +117,8 @@ recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-providers/testdata/probes/claude/PC-4"
 turns = 1
 status = "pending"
-consumers = ["M2"]
-result = "Not answered yet. 2026-12-03, claude 2.1.332, Sonnet 5.5: init came (skills empty, the 4 built-in plugins, 6 agents), then the plan's weekly limit (429, no cost) ended the turn before the model answered. No canary was seen, but without an answer that decides nothing. Runs again after the weekly reset."
+consumers = ["M2:close"]
+result = "Not answered yet. 2026-12-03, claude 2.1.332, Sonnet 5.5: init came (skills empty, the 4 built-in plugins, 6 agents), then the plan's weekly limit (429, no cost) ended the turn before the model answered. No canary was seen, but without an answer that decides nothing. Runs again after the weekly reset and must be settled before M2 closes (spec 11 decision 62)."
 
 [[probe]]
 id = "PC-5"
@@ -177,8 +177,8 @@ recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-providers/testdata/probes/claude/PC-8"
 turns = 1
 status = "pending"
-consumers = ["M2"]
-result = "Not answered yet. 2026-12-03, claude 2.1.332, Sonnet 5.5: init came, then the plan's weekly limit (429, no cost) ended the turn before any probe_sleep call. Runs again after the weekly reset."
+consumers = ["M2:close"]
+result = "Not answered yet. 2026-12-03, claude 2.1.332, Sonnet 5.5: init came, then the plan's weekly limit (429, no cost) ended the turn before any probe_sleep call. Runs again after the weekly reset and must be settled before M2 closes (spec 11 decision 62)."
 
 [[probe]]
 id = "PC-9"
@@ -191,8 +191,8 @@ recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-providers/testdata/probes/claude/PC-9"
 turns = 1
 status = "pending"
-consumers = ["M2"]
-result = "Not answered yet. 2026-12-03, claude 2.1.332, Sonnet 5.5: init came, then the plan's weekly limit (429, no cost) ended the turn before any probe_big call. Runs again after the weekly reset."
+consumers = ["M2:close"]
+result = "Not answered yet. 2026-12-03, claude 2.1.332, Sonnet 5.5: init came, then the plan's weekly limit (429, no cost) ended the turn before any probe_big call. Runs again after the weekly reset and must be settled before M2 closes (spec 11 decision 62)."
 
 [[probe]]
 id = "PC-10"
@@ -502,8 +502,8 @@ recipe = "claude_full_lockdown"
 fixture = "crates/daromadar-mcp/testdata/probes"
 turns = 1
 status = "pending"
-consumers = ["M2"]
-result = "Not answered yet. 2026-12-03, claude 2.1.332, Sonnet 5.5: the server listed 35 tools (31 schema tools of 31) and system/init listed all 35 with daromadar connected, so no schema was refused at init; the model API was not reached (the plan's weekly limit, 429, no cost), so no probe_schema call was made. Runs again after the weekly reset."
+consumers = ["M2:close"]
+result = "Not answered yet. 2026-12-03, claude 2.1.332, Sonnet 5.5: the server listed 35 tools (31 schema tools of 31) and system/init listed all 35 with daromadar connected, so no schema was refused at init; the model API was not reached (the plan's weekly limit, 429, no cost), so no probe_schema call was made. Runs again after the weekly reset and must be settled before M2 closes (spec 11 decision 62)."
 
 [[probe]]
 id = "PR-16-09"

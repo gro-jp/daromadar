@@ -403,7 +403,10 @@ owning id gets a `PZ-<spec>-<n>` entry with `status = "pending"` at M0, in regis
 `xtask/probes.toml`). A marker added later gets its entry in the
 same change that adds the marker. So `probes list --check` passes from M0 on, and P only runs entries and records
 results. A probe's `status` is `pending | confirmed | refuted | changed | not-run`; a milestone
-whose consumers include a probe cannot start while that probe is `pending`. `refuted`/`changed` results update the
+whose consumers include a probe cannot start while that probe is `pending`. A consumer written `<milestone>:close`
+(`M2:close`, also for a branch: `m6-codex:close`) lets that milestone start but not close while the probe is
+`pending`; `probes list` prints `blocked: M2 cannot close while pending: …` for it, and the close checklist (§7.3,
+item 5) needs that line gone (decision 62). `refuted`/`changed` results update the
 owning spec before code depends on it (with an entry in that spec's "Decisions taken").
 
 Probe entry format (`xtask/probes.toml`):
@@ -418,7 +421,7 @@ recipe = "claude_full_lockdown"          # function name in xtask/src/probes/rec
 fixture = "crates/daromadar-providers/testdata/probes/claude/PC-1"
 turns = 1                                # model turns one run starts (counted against --max-turns)
 status = "pending"
-consumers = ["M2"]
+consumers = ["M2"]                       # cannot start while pending; "M2:close": may start, cannot close
 result = ""                              # one line, filled after the run
 ```
 
@@ -428,7 +431,8 @@ must be settled before `m3-nuqta-core` closes.
 
 Parallelism: P runs on its own branch and lands through pull requests like any other change (§4; one per group is
 fine). It touches only xtask, `xtask/probes.toml` and `testdata/probes/`, while M1 and M3a run in worktrees. Groups X,
-A and API may finish later than C and M, but before M6 starts.
+A and API may finish later than C and M, but before M6 starts. PC-4, PC-8, PC-9 and PR-16-08 may finish after M2
+started, but before M2 closes (consumer `M2:close`, decision 62).
 
 ### 3.3 M1 — zaamin-core and contract macro, then zaamin-pg
 
@@ -470,7 +474,12 @@ dev-only `dev_effect` action), 08 (audit chain, event-type catalogue), 09 (`init
 `runs`, `audit verify`, the `/api/v1` subset), 10 (§5 migration pass, §6 `init`), 14 (invariants, §10 rows placed at
 M2), 01 (context API).
 
-Entry: M1 merged; P groups C and M not `pending`.
+Entry: M1 merged; P groups C and M not `pending` (PC-13 and the Codex and agy entries PR-16-02, PR-16-03 and PR-16-09
+wait for M6), except four Claude probes that the owner let M2 start without (decision 62): PC-4, PC-8, PC-9 and
+PR-16-08 (consumer `M2:close`). They run again after the plan's weekly reset and must be settled before M2 closes. Until then M2 builds on the cautious side of each: tool results stay at the default
+`max_result_chars` (45 000), below the 49 000 characters of PC-9, and nothing uses the 50 000 cap (spec 16 §6.4);
+nothing relies on Claude honouring the per-server `timeout` (PC-8, spec 05 §4.8); the schemas that M2 publishes use
+neither `propertyNames` nor `format` (PR-16-08, spec 16 §5.3); SEC-LOCK-12 keeps every canary (PC-4, exit below).
 
 Deliverables:
 - `daromadar-types`: `AttemptGate` in the `dispatch` module (spec 00 §15.2), the per-attempt gate that the harness opens
@@ -680,9 +689,12 @@ Exit:
 - red-team: every spec 14 row placed at M2 in §10.2 green (SEC-EFF-07, SEC-LOCK-13, SEC-INJ-11 and the widened
   SEC-EFF-03 included), and `cargo xtask invariants --milestone M2` green.
 - release: `cargo xtask verify --release` green.
-- live (milestone close, quota ~12 turns): A1, B1 and D with the real `claude`; SEC-LOCK-12 for `claude`. They need a
+- live (milestone close, quota ~12 turns): A1, B1 and D with the real `claude`; SEC-LOCK-12 for `claude`, with every
+  canary of its spec 14 row: PC-4's result drops none (decision 62). They need a
   certified `claude` provider; the model its canary runs on is spec 05 open question 1 (Fable 5.1 refused the canary
-  prompt, spec 05 decision 75).
+  prompt, spec 05 decision 75). Before the live close, PC-4, PC-8, PC-9 and PR-16-08 are settled (step P, 4 turns
+  after the plan's weekly reset, ledger 35 to 39 of 40; decision 62), and a `refuted` or `changed` result has updated
+  its owning spec first.
 
 Parallelism: worktree `m2-slice`; M3a and M3b continue in their worktrees.
 
@@ -1353,7 +1365,8 @@ both spec 00 checks run here as well as in CI.
 3. `xtask/src/crates.rs` entries of the milestone's crates set `active = true`; ratchet floors written;
    `cargo xtask invariants --milestone <Mn>` green, then `<Mn>` appended to `closed` in `xtask/redteam.toml`.
 4. Code review of the milestone diff, consult codex + agy on it, fixes applied, loop re-run.
-5. Probe registry and fixtures current for any CLI version change seen during the milestone.
+5. Probe registry and fixtures current for any CLI version change seen during the milestone, and no probe with the
+   consumer `<Mn>:close` still `pending` (`cargo xtask probes list` prints no `blocked: <Mn> cannot close` line; §3.2).
 6. The milestone's closing pull request, titled `M<n>: <summary>`, self-reviewed, CI green, squash-merged into
    `main` (§4); the next release (§8.2) covers its merge.
 
@@ -2534,6 +2547,29 @@ Integration tier:
       file name as its command. A green run is the Linux record of those formats; no vendor CLI runs and no turn is
       counted. On macOS the test returns at once.
     - No probe status changes here. Spec 05 decision 79 records the split of P-CL-02.
+62. Owner decision (2026-12-04): M2 starts before four Claude probes are settled. The five turns of decision 59 ran on
+    2026-12-03 (14:50Z, `claude` 2.1.332, `--model claude-sonnet-5-5`; the turn ledger is now 35 of 40), and all five
+    ended with the plan's weekly limit (429, no cost) after init. Answer (4) of decision 60 had M2 start after these
+    turns. Question: start M2 now on cautious assumptions, with PC-4, PC-8, PC-9 and PR-16-08 run again before M2
+    closes, or wait for the plan's weekly reset? Owner's choice: "Start M2 now, verify later (Recommended)".
+    - What the run gave. P-CL-20 was answered anyway and is `confirmed`: no tools before the prompt, so the gate stays
+      after it (spec 05 §5.5, decision 80); its capture is not a fixture, because scrubbing keeps the account's
+      subscription type. PR-16-08: init listed all 31 schema tools, so no schema was refused at init, but the model API
+      was not reached. PC-4, PC-8 and PC-9 got no answer. These four stay `pending`. P-SYS-01 needed no turn: the
+      nightly slow job of the same day recorded its Linux half, and it is `changed` (spec 05 decision 81).
+    - The four run again after the reset: `--only PC-4 --only PC-8 --only PC-9 --only PR-16-08` reserves 4 turns (35
+      to 39 of 40). They must be settled before M2 closes (§3.4 Entry and live exit row). A `refuted` or `changed`
+      result updates its owning spec first, as always, and what M2 built on the cautious side then follows that spec.
+    - Their consumer is `M2:close`. A consumer could only say "cannot start", so `probes list` learned the form
+      `<milestone>:close`, with fast tests (§3.2): the milestone may start, `probes list` prints `blocked: M2 cannot
+      close while pending: …`, and §7.3 item 5 needs that line gone. This keeps the block in the registry, where
+      the tooling sees it, instead of in prose only.
+    - The cautious choices, each written where it belongs: tool results stay at the default `max_result_chars` of
+      45 000, below the 49 000 characters that PC-9 checks, and nothing uses the 50 000 cap until PC-9 passes (spec
+      16 §6.4, decision 68); nothing relies on Claude honouring the per-server `timeout` until PC-8 passes (spec 05
+      §4.8, §5.3, decision 82); the schemas that M2 publishes use neither `propertyNames` nor `format` until PR-16-08
+      passes, with spec 16 §5.4.18's fallback for `propertyNames` (spec 16 §5.3, decision 68); SEC-LOCK-12 at M2's
+      live close keeps every canary of its spec 14 row (§3.4, PC-4).
 
 ## Changes from the Gemini draft
 

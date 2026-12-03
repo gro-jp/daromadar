@@ -57,6 +57,7 @@ turns count against your plan's limits.
 | group C (21 probes) | 20 |
 | group M (13 probes) | 6 |
 | `--only PC-4 --only PC-8 --only PC-9 --only PR-16-08 --only P-CL-20` | 5 |
+| `--only PC-4 --only PC-8 --only PC-9 --only PR-16-08` | 4 |
 
 `system/init` needs a prompt: in all 13 sessions of the first run (2026-11-30) that got a prompt, `claude` 2.1.332
 printed nothing before its first message, and the 5 started without one printed nothing for a minute. So PC-3 and PC-12
@@ -167,6 +168,12 @@ during the run cannot change the binary (owner decision of 2026-12-02).
 cargo xtask probes run --milestone P --cli-bin <versioned claude 2.1.332 file> --model claude-sonnet-5-5 \
   --only PC-4 --only PC-8 --only PC-9 --only PR-16-08 --only P-CL-20 --dry-run
 ```
+
+Those five turns ran on 2026-12-03 and all met the plan's weekly limit after init (count 35 of 40). Only P-CL-20 was
+answered. The owner let M2 start anyway (spec 11 decision 62): PC-4, PC-8, PC-9 and PR-16-08 have the consumer
+`M2:close` and run again after the weekly reset, before M2 closes. The same command without `--only P-CL-20` reserves
+4 turns, and its dry run should say `35 of 40 used: would fit`. If the count is not 35, find out which turns were
+counted before you go on.
 
 If your plan's limit for the default model is used up, every turn ends in a limit error. `--model <model>` (for example
 `--model claude-sonnet-5-5`) names another one for all turns of the run. Run PC-6, PC-7 and P-CL-10 with the same model.

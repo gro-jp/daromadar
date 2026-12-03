@@ -924,7 +924,11 @@ without a terminal event → `ProcessFailed`.
   Q3c–Q3f]. The server-side backstop is spec 16's derived per-call limit `max_call = mcp.client_timeout − 60 s`
   (default 540 s, not configurable), and per-tool limits sit below it (spec 16 §4.5). This crate has no MCP timeout
   key of its own. Approval waits stay ≤ `approval.inline_wait` (brief §1) and correctness never depends on the
-  raised timeouts.
+  raised timeouts. For Claude, whether the per-server `timeout` is honoured at all is P-CL-08 (PC-8), which the owner
+  let M2 start without and which must be settled before M2 closes (spec 11 decision 62, decision 82). Until it
+  passes, nothing relies on it: every Claude call that M2 serves is a `Fast` tool that answers within the 60 s
+  default, an inline approval of at most 20 s and the init-gate hold of at most 10 s included (spec 16 §3.5), and a
+  call that took longer would end on the client side, with the ledger keeping the server's outcome (spec 16 §4.5).
 - An in-flight dispatch suspends the idle timer, so a long tool call is bounded by spec 16's `max_call`, not by the
   idle timeout; it still counts against the turn deadline.
 - The per-turn MCP token expires at attempt start + `defaults.turn_timeout` + `daromadar.toml` `mcp.token_grace`
@@ -1191,7 +1195,8 @@ measured).
 is normative for this file and the golden test compares byte-exactly against it.
 
 `type` is mandatory; an invalid entry is skipped and reported in `mcp_server_errors` [research: claude Q6a]. Whether
-`timeout` in a `--mcp-config` file behaves like `.mcp.json`: **Probe:** P-CL-08.
+`timeout` in a `--mcp-config` file behaves like `.mcp.json`: **Probe:** P-CL-08. Until it passes, nothing relies on
+it (§4.8).
 
 `settings.json` (0600, no secrets):
 
@@ -2777,8 +2782,8 @@ P-CX-14 and P-AG-17 are new in this revision.
 | P-CL-05 | Is `modelUsage` after `--resume` cumulative across processes? Yes, token counts and cost (2026-11-30, two resumes; §9.2) |
 | P-CL-06 | SIGINT: is a `result` emitted, and the exit code (§4.7 stop mapping). Yes: `error_during_execution` / `aborted_tools`, exit 0 after stdin was closed (one run, 2026-11-30); SIGTERM: no result, exit 143 (twice) |
 | P-CL-07 | Plan limit hit mid-turn without the retry watchdog: immediate error result or wait. Not run (owner decision 2026-12-02): it cannot be provoked; a limit at the start of a turn ended it at once (6 of 6, §10.2), and both outcomes are covered. Re-checked when it is first seen |
-| P-CL-08 | Per-server `timeout` honoured in a `--mcp-config` file; MCP revision negotiated |
-| P-CL-09 | Seed the profile with a CLAUDE.md, a skill, a plugin, a hook and an MCP server: none load |
+| P-CL-08 | Per-server `timeout` honoured in a `--mcp-config` file; MCP revision negotiated. Not answered yet: the run of 2026-12-03 met the plan's weekly limit before the call. Must be settled before M2 closes; until then nothing relies on it (§4.8, decision 82) |
+| P-CL-09 | Seed the profile with a CLAUDE.md, a skill, a plugin, a hook and an MCP server: none load. Not answered yet: the run of 2026-12-03 met the plan's weekly limit before the model answered. Must be settled before M2 closes (decision 82) |
 | P-CL-10 | `--resume <id>` from a different cwd; after the original turn dir was deleted. Works (one run, 2026-11-30): same session id, the earlier calls restored |
 | P-CL-11 | Tool-less `--json-schema` turn: `tools == []`, structured output field name. Step P refuted `tools == []` (PC-14: `["StructuredOutput"]`); the field is `structured_output`; the flag is never passed (§5.1) |
 | P-CL-12 | Does the binary self-update in the background; how a version change shows up. Not run (owner decision 2026-12-02): an update cannot be provoked. Seen so far (one change, cause unknown): `~/.local/bin/claude` is a symlink to `versions/<version>` and moved from 2.1.332 to 2.1.333 between two probe runs, the old file stayed; the recipe sets no updater switch. daromadar runs the resolved file (§4.3). Re-checked when a change is first seen during a run |
@@ -3522,6 +3527,14 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     `OsProcessInspector` does not use `ps` there. Nothing relies on the unmeasured part for safety: a reading that
     differs from the recorded one never signals a process (§4.4 boot reaper, steps 2 and 3), so at worst an orphan ends
     by itself, and its token is revoked at startup (spec 16 §4.3). The probe no longer blocks M2.
+82. Owner decision (2026-12-04, spec 11 decision 62): M2 starts while P-CL-08 (PC-8) and P-CL-09 (PC-4) are still
+    `pending`, and both must be settled before M2 closes. Owner's choice: "Start M2 now, verify later
+    (Recommended)". In the run of 2026-12-03 both turns met the plan's weekly limit after init, before any tool call.
+    Until P-CL-08 passes, nothing relies on Claude honouring the per-server `timeout` (§4.8, §5.3): M2 serves only
+    `Fast` tools, which answer within the 60 s default even with an inline approval and the init-gate hold, so the
+    design is the same whether the `timeout` is honoured or not. Until P-CL-09 passes, nothing is narrowed for it: the
+    init gate still compares skills, plugins and agents with the baseline (§5.5), and SEC-LOCK-12 at M2's live close
+    keeps every canary (spec 11 §3.4).
 
 ## Changes from the Gemini draft
 
