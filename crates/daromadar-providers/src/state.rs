@@ -23,11 +23,17 @@ use crate::types::{AuthMode, ProviderErrorClass, ProviderKind};
 /// The canon domain of the profile's `config_digest` (spec 00 §10.4).
 pub const CONFIG_DIGEST_DOMAIN: &str = "daromadar.provider.config.v1";
 
+/// The canon domain of the `baseline_digest` that `provider.version_certified` carries (spec 00 §10.4,
+/// spec 05 §4.4).
+pub const BASELINE_DIGEST_DOMAIN: &str = "daromadar.provider.baseline.v1";
+
 /// The only trait over `daromadar.provider_profiles` and `daromadar.provider_status` (spec 05 §3.3).
 /// Each change records its [`ProviderAuditFact`]s in the change's own transaction: `apply` records
 /// `provider.status_changed` for every row whose state changed (and `provider.login_changed` when an
 /// auth failure logs a CLI provider out); `save_profile` records `provider.terms_acknowledged` when the
-/// three terms columns change and `provider.login_changed` when the login state or the auth mode changes.
+/// three terms columns change and `provider.login_changed` when the login state or the auth mode changes;
+/// `certify` records what `save_profile` and `apply` record, then the caller's
+/// `provider.version_certified`.
 #[async_trait::async_trait]
 pub trait ProviderStateStore: Send + Sync {
     /// Every status row.
@@ -48,6 +54,41 @@ pub trait ProviderStateStore: Send + Sync {
     /// Inserts or replaces the whole row (callers read it with `load_profile` first and change only their
     /// columns). A row that breaks a spec 13 `CHECK` → `Backend { sqlstate: "23514" }`, nothing written.
     async fn save_profile(&self, row: &ProviderProfileRow) -> Result<(), StoreError>;
+    /// A certification (§4.10), the only write of one: `save_profile(row)`, `apply(&row.provider_id,
+    /// event, now_ms)` and `fact` in ONE transaction, with the facts `save_profile` and `apply` record and
+    /// then `fact`. `row` carries the new certified pair, `certified_at_ms`, `init_baseline`, the self-test
+    /// columns and a cleared `last_failed_canary_report`; `event` is §10.3's "self-test pass"
+    /// (`SelfTestPassed { canary: true }` for a CLI provider). `fact` must be the
+    /// [`ProviderAuditFact::VersionCertified`] of `row`'s provider and certified pair ([`certifies`]), the
+    /// one record of its `owner_accepted`, `actor_id` and `via`. Any failure writes nothing (no profile row,
+    /// no status change, no fact): a row that breaks a spec 13 `CHECK` and a refused `fact` → `Backend {
+    /// sqlstate: "23514" }`; a status row the event cannot write → the error `apply` returns.
+    async fn certify(
+        &self,
+        row: &ProviderProfileRow,
+        event: StatusEvent,
+        now_ms: EpochMs,
+        fact: ProviderAuditFact,
+    ) -> Result<(), StoreError>;
+}
+
+/// `true` when `fact` is the `provider.version_certified` of `row`: a
+/// [`ProviderAuditFact::VersionCertified`] for `row`'s provider whose version and binary SHA-256 equal
+/// `row`'s certified pair. [`ProviderStateStore::certify`] refuses any other fact (spec 05 §3.3).
+pub fn certifies(row: &ProviderProfileRow, fact: &ProviderAuditFact) -> bool {
+    match fact {
+        ProviderAuditFact::VersionCertified {
+            provider_id,
+            version,
+            binary_sha256,
+            ..
+        } => {
+            *provider_id == row.provider_id
+                && row.certified_version.as_deref() == Some(version.as_str())
+                && row.certified_binary_sha256 == Some(*binary_sha256)
+        }
+        _ => false,
+    }
 }
 
 /// One `provider_profiles` row (spec 05 §4.10, spec 13 §6.2), one field per column under the column
@@ -263,6 +304,25 @@ pub fn config_digest(provider: &ProviderId, config_snapshot: &serde_json::Value)
     canon::sha256(&encode().unwrap_or_default())
 }
 
+/// The `baseline_digest` of `provider.version_certified`: `digest("daromadar.provider.baseline.v1",
+/// 1 Str provider_id, 2 Json init_baseline)` over the `init_baseline` a certification stores, encoded as
+/// the JSON of its `provider_profiles` column (§4.4, §4.10).
+pub fn baseline_digest(provider: &ProviderId, init_baseline: &InitBaseline) -> [u8; 32] {
+    let encode = || -> Option<Vec<u8>> {
+        // A baseline holds strings, lists and a map keyed by a unit enum, so it always converts.
+        let json = serde_json::to_value(init_baseline).ok()?;
+        let mut e = Encoder::new(BASELINE_DIGEST_DOMAIN).ok()?;
+        e.field(1, Value::Str(provider.as_str()))
+            .ok()?
+            .field(2, Value::Json(&json))
+            .ok()?;
+        Some(e.finish())
+    };
+    // As for `config_digest`: only an encoding over canon's 16 MiB limit fails, and its digest is then that
+    // of an empty encoding, which no real baseline has.
+    canon::sha256(&encode().unwrap_or_default())
+}
+
 /// The in-memory [`ProviderStateStore`]. Always compiled (spec 00 §3.4): spec 13's `MemControlStore`
 /// holds one and writes the `provider` row from `abandon_turn` through
 /// [`MemProviderStateStore::apply_sync_with`] (or [`MemProviderStateStore::apply_sync`]) under its own
@@ -275,7 +335,7 @@ pub struct MemProviderStateStore {
 #[derive(Debug, Default)]
 struct MemState {
     profiles: BTreeMap<ProviderId, ProviderProfileRow>,
-    status: BTreeMap<(ProviderId, StatusWindow), ProviderStatusRow>,
+    status: StatusRows,
     facts: Vec<ProviderAuditFact>,
 }
 
@@ -328,14 +388,20 @@ impl MemProviderStateStore {
         commit: impl FnOnce(&[ProviderAuditFact]) -> Result<(), E>,
     ) -> Result<Result<Vec<ProviderAuditFact>, E>, StoreError> {
         let mut state = self.lock();
-        let change = plan_apply(&state, provider, &event, now_ms)?;
+        let change = plan_apply(
+            &state.status,
+            state.profiles.get(provider),
+            provider,
+            &event,
+            now_ms,
+        )?;
         if let Err(e) = commit(&change.facts) {
             return Ok(Err(e));
         }
         Ok(Ok(change.write(&mut state)))
     }
 
-    /// Every fact recorded so far by `apply` and `save_profile`, in order.
+    /// Every fact recorded so far by `apply`, `save_profile` and `certify`, in order.
     pub fn facts(&self) -> Vec<ProviderAuditFact> {
         self.lock().facts.clone()
     }
@@ -365,11 +431,16 @@ impl StatusChange {
     }
 }
 
+/// The status rows of [`MemState`], by provider and window.
+type StatusRows = BTreeMap<(ProviderId, StatusWindow), ProviderStatusRow>;
+
 /// The state machine on the provider's rows, computed without writing; any error means nothing is
-/// written. A status row needs the provider's profile row (the foreign key), so an event that would
+/// written. `profile` is the provider's profile row as the change sees it (the stored one, or the row
+/// `certify` saves in the same change). A status row needs it (the foreign key), so an event that would
 /// write one for a provider without a profile fails.
 fn plan_apply(
-    state: &MemState,
+    status: &StatusRows,
+    profile: Option<&ProviderProfileRow>,
     provider: &ProviderId,
     event: &StatusEvent,
     now_ms: EpochMs,
@@ -377,8 +448,7 @@ fn plan_apply(
     let windows: Vec<StatusWindow> = match event.target() {
         EventTarget::Window(w) => vec![StatusWindow::Window(w)],
         EventTarget::Provider => vec![StatusWindow::Provider],
-        EventTarget::AllRows => state
-            .status
+        EventTarget::AllRows => status
             .keys()
             .filter(|(p, _)| p == provider)
             .map(|(_, w)| w.clone())
@@ -388,7 +458,7 @@ fn plan_apply(
     let mut facts = Vec::new();
     for window in windows {
         let key = (provider.clone(), window);
-        let current = state.status.get(&key).cloned().unwrap_or_else(|| {
+        let current = status.get(&key).cloned().unwrap_or_else(|| {
             ProviderStatusRow::available(provider.clone(), key.1.clone(), now_ms)
         });
         let Some(next) = transition(&current, event, now_ms) else {
@@ -412,7 +482,7 @@ fn plan_apply(
         }
         writes.push((key, next));
     }
-    let Some(profile) = state.profiles.get(provider) else {
+    let Some(profile) = profile else {
         return if writes.is_empty() {
             Ok(StatusChange {
                 rows: writes,
@@ -472,8 +542,10 @@ fn login_fact(
     })
 }
 
-fn save_locked(
-    state: &mut MemState,
+/// The facts of saving `row` over the stored profile (`provider.terms_acknowledged`,
+/// `provider.login_changed`), computed without writing; a row that breaks a spec 13 `CHECK` fails.
+fn plan_save(
+    state: &MemState,
     row: &ProviderProfileRow,
 ) -> Result<Vec<ProviderAuditFact>, StoreError> {
     if row.constraint_violation().is_some() {
@@ -493,7 +565,6 @@ fn save_locked(
         });
     }
     facts.extend(login_fact(old, row));
-    state.profiles.insert(row.provider_id.clone(), row.clone());
     Ok(facts)
 }
 
@@ -510,7 +581,14 @@ impl ProviderStateStore for MemProviderStateStore {
         now_ms: EpochMs,
     ) -> Result<(), StoreError> {
         let mut state = self.lock();
-        let facts = plan_apply(&state, provider, &event, now_ms)?.write(&mut state);
+        let facts = plan_apply(
+            &state.status,
+            state.profiles.get(provider),
+            provider,
+            &event,
+            now_ms,
+        )?
+        .write(&mut state);
         state.facts.extend(facts);
         Ok(())
     }
@@ -524,8 +602,31 @@ impl ProviderStateStore for MemProviderStateStore {
 
     async fn save_profile(&self, row: &ProviderProfileRow) -> Result<(), StoreError> {
         let mut state = self.lock();
-        let facts = save_locked(&mut state, row)?;
+        let facts = plan_save(&state, row)?;
+        state.profiles.insert(row.provider_id.clone(), row.clone());
         state.facts.extend(facts);
+        Ok(())
+    }
+
+    async fn certify(
+        &self,
+        row: &ProviderProfileRow,
+        event: StatusEvent,
+        now_ms: EpochMs,
+        fact: ProviderAuditFact,
+    ) -> Result<(), StoreError> {
+        if !certifies(row, &fact) {
+            return Err(StoreError::backend(CHECK_VIOLATION));
+        }
+        let mut state = self.lock();
+        // Every part is computed before anything is written, so a failure of either leaves all as it was.
+        let saved = plan_save(&state, row)?;
+        let change = plan_apply(&state.status, Some(row), &row.provider_id, &event, now_ms)?;
+        state.profiles.insert(row.provider_id.clone(), row.clone());
+        let changed = change.write(&mut state);
+        state.facts.extend(saved);
+        state.facts.extend(changed);
+        state.facts.push(fact);
         Ok(())
     }
 }

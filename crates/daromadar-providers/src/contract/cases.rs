@@ -4,14 +4,14 @@ use daromadar_types::ProviderId;
 
 use super::{CONTRACT_START_MS as T, Must, ProviderStateContractEnv, claude_profile};
 use crate::error::{CHECK_VIOLATION, FOREIGN_KEY_VIOLATION, StoreError};
-use crate::facts::{LoginEventState, ProviderAuditFact};
+use crate::facts::{CertificationVia, LoginEventState, ProviderAuditFact};
 use crate::harness::{LoginDetail, LoginStatusKind};
 use crate::quota::{
     CooldownPolicy, ProviderState, ProviderStatusRow, QuotaWindow, RateLimitObservation, RlSource,
     RlStatus, StatusEvent, StatusWindow,
 };
 use crate::reports::{ClaudeBaseline, InitBaseline, SelfTestKind, SelfTestReport};
-use crate::state::{ProviderProfileRow, ProviderStateStore};
+use crate::state::{ProviderProfileRow, ProviderStateStore, baseline_digest};
 use crate::types::{AuthMode, ProviderErrorClass, ProviderKind};
 
 const COOLDOWN: CooldownPolicy = CooldownPolicy {
@@ -1158,4 +1158,161 @@ pub async fn disabled_ignores_events_until_config_on(env: &dyn ProviderStateCont
         ProviderState::Uncertified
     );
     assert_eq!(env.facts().await.len(), 2);
+}
+
+/// Spec 05 Tests `certify_is_one_transaction` (§3.3, §4.10; spec 13 §13): on an `uncertified` provider,
+/// `certify` writes the profile row with the certified pair and baseline, the `provider` row's change to
+/// `available` with one `provider.status_changed`, and exactly one `provider.version_certified`, the given
+/// fact, after it. With a row that breaks a `CHECK`, or with a fact that is not the row's
+/// `VersionCertified` (another kind of fact, another provider, another version, another binary), it writes
+/// none of them: the status row, the profile row and the facts stay as they were.
+pub async fn certify_is_one_transaction(env: &dyn ProviderStateContractEnv) {
+    let store = env.store();
+    let before = claude_profile(T);
+    store.save_profile(&before).await.must("profile");
+    store
+        .apply(
+            &claude(),
+            gate(ProviderErrorClass::LockdownViolation, false),
+            T + 1,
+        )
+        .await
+        .must("violation");
+    let held = row_of(store.as_ref(), &claude(), &StatusWindow::Provider)
+        .await
+        .must("provider row");
+    assert_eq!(held.state, ProviderState::Uncertified);
+    let facts_before = env.facts().await;
+    assert_eq!(facts_before.len(), 1, "{facts_before:?}");
+
+    let at = T + 2;
+    let baseline = InitBaseline::Claude(ClaudeBaseline {
+        permission_mode: "default".into(),
+        api_key_source: [(AuthMode::Subscription, "none".to_owned())].into(),
+        agents: vec!["claude".into()],
+        ..ClaudeBaseline::default()
+    });
+    let certified = ProviderProfileRow {
+        binary_path: Some("/usr/local/share/claude/versions/2.1.332".into()),
+        cli_version: Some("2.1.332".into()),
+        binary_sha256: Some([7; 32]),
+        certified_version: Some("2.1.332".into()),
+        certified_binary_sha256: Some([7; 32]),
+        certified_at_ms: Some(at),
+        init_baseline: Some(baseline.clone()),
+        last_selftest_at_ms: Some(at),
+        last_selftest_ok: Some(true),
+        last_selftest_report: Some(report(SelfTestKind::Canary, true, at)),
+        last_failed_canary_report: None,
+        updated_at_ms: at,
+        ..before.clone()
+    };
+    let fact = ProviderAuditFact::VersionCertified {
+        provider_id: claude(),
+        version: "2.1.332".into(),
+        binary_sha256: [7; 32],
+        baseline_digest: baseline_digest(&claude(), &baseline),
+        differences: vec![],
+        owner_accepted: false,
+        actor_id: None,
+        via: CertificationVia::Daemon,
+    };
+    let pass = || StatusEvent::SelfTestPassed { canary: true };
+
+    // Each refused call leaves every table and the facts as they were.
+    let unchanged = |what: &'static str| async move {
+        for reader in [env.store(), env.reader()] {
+            assert_eq!(
+                reader.load_profile(&claude()).await.must("load"),
+                Some(claude_profile(T)),
+                "{what}: profile row"
+            );
+            let row = row_of(reader.as_ref(), &claude(), &StatusWindow::Provider)
+                .await
+                .must("provider row");
+            assert_eq!(
+                (row.state, row.observed_at_ms),
+                (ProviderState::Uncertified, T + 1),
+                "{what}: status row"
+            );
+        }
+        assert_eq!(env.facts().await.len(), 1, "{what}: facts");
+    };
+    let broken = ProviderProfileRow {
+        certified_binary_sha256: None,
+        ..certified.clone()
+    };
+    check_refused(
+        store.certify(&broken, pass(), at, fact.clone()).await,
+        "a row that breaks a CHECK",
+    );
+    unchanged("broken row").await;
+    let refused_facts = [
+        (
+            "another kind of fact",
+            ProviderAuditFact::SelfTest {
+                provider_id: claude(),
+                kind: SelfTestKind::Canary,
+                passed: true,
+                version: "2.1.332".into(),
+                binary_sha256: [7; 32],
+                failures: vec![],
+            },
+        ),
+        ("another provider", {
+            let mut f = fact.clone();
+            if let ProviderAuditFact::VersionCertified { provider_id, .. } = &mut f {
+                *provider_id = ProviderId::codex();
+            }
+            f
+        }),
+        ("another version", {
+            let mut f = fact.clone();
+            if let ProviderAuditFact::VersionCertified { version, .. } = &mut f {
+                *version = "2.1.333".into();
+            }
+            f
+        }),
+        ("another binary", {
+            let mut f = fact.clone();
+            if let ProviderAuditFact::VersionCertified { binary_sha256, .. } = &mut f {
+                *binary_sha256 = [8; 32];
+            }
+            f
+        }),
+    ];
+    for (what, wrong) in refused_facts {
+        check_refused(store.certify(&certified, pass(), at, wrong).await, what);
+        unchanged(what).await;
+    }
+
+    store
+        .certify(&certified, pass(), at, fact.clone())
+        .await
+        .must("certify");
+    for reader in [env.store(), env.reader()] {
+        assert_eq!(
+            reader.load_profile(&claude()).await.must("load"),
+            Some(certified.clone())
+        );
+        let row = row_of(reader.as_ref(), &claude(), &StatusWindow::Provider)
+            .await
+            .must("provider row");
+        assert_eq!(
+            (row.state, row.last_error_class, row.observed_at_ms),
+            (ProviderState::Available, None, at)
+        );
+    }
+    assert_eq!(
+        facts_since(env, facts_before.len()).await,
+        vec![
+            status_changed(
+                StatusWindow::Provider,
+                ProviderState::Uncertified,
+                ProviderState::Available,
+                None
+            ),
+            fact,
+        ]
+    );
 }

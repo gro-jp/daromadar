@@ -174,7 +174,10 @@ ports a harness spawns and writes through, the quota state machine (`daromadar_p
 `ProviderStateStore` trait with its in-memory store and the `assert_provider_state_store_contract!` macro (feature
 `test-util`) that a PostgreSQL store runs, the audit facts a harness returns, and the Claude terms quote set with its
 pinned digest. A store records its audit facts as `ProviderAuditFact` data in the transaction of each change; the
-crate never builds an audit event itself, because it depends on `daromadar-types` only.
+crate never builds an audit event itself, because it depends on `daromadar-types` only. A passed canary is stored
+with one call, `ProviderStateStore::certify`: the certified version and binary, the init baseline, the status change
+out of `uncertified` and the `provider.version_certified` fact are written together or not at all (spec 05 §3.3,
+§4.10).
 
 The MCP server a CLI talks to (`daromadar-mcp`, spec 16) has its front door so far: the perimeter checks path,
 method, `Host`, `Origin`, the per-turn bearer, content type, size and JSON shape in that order, and refuses a

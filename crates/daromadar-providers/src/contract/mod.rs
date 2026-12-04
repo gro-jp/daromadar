@@ -1,5 +1,5 @@
 //! The provider state store contract of spec 05 (Tests "Quota state machine" store half, "Profile rows",
-//! spec 13 `profile_credential_handle_rule`):
+//! "Certification store write", spec 13 `profile_credential_handle_rule`):
 //! [`assert_provider_state_store_contract!`](crate::assert_provider_state_store_contract).
 //!
 //! Compiled under `cfg(test)` and feature `test-util` (spec 00 §3.4). Every case is an
@@ -209,6 +209,7 @@ macro_rules! assert_provider_state_store_contract {
             invalid_utilization_writes_nothing,
             invalid_quota_window_writes_nothing,
             disabled_ignores_events_until_config_on,
+            certify_is_one_transaction,
         );
     };
 }

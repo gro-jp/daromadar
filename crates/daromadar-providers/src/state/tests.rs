@@ -1,6 +1,7 @@
 //! Unit tests of the profile row and the mem store beyond the contract cases: `apply_sync` under a
 //! caller's lock (the decertification `abandon_turn` writes, spec 13 §12), `apply_sync_with` writing only
-//! after the caller's commit, the `config_digest` encoding and the `credential_handle` pattern.
+//! after the caller's commit, `certify`'s fact rule and its foreign key, the `config_digest` and
+//! `baseline_digest` encodings and the `credential_handle` pattern.
 
 use std::sync::Mutex;
 
@@ -230,6 +231,132 @@ fn config_digest_follows_section_4_4() {
         config_digest(&ProviderId::codex(), &snapshot),
         config_digest(&id, &snapshot)
     );
+}
+
+#[test]
+fn baseline_digest_follows_section_4_4() {
+    use crate::reports::ClaudeBaseline;
+    let id = ProviderId::claude();
+    let baseline = InitBaseline::Claude(ClaudeBaseline {
+        permission_mode: "default".into(),
+        api_key_source: [(AuthMode::Subscription, "none".to_owned())].into(),
+        agents: vec!["claude".into()],
+        ..ClaudeBaseline::default()
+    });
+    let json = serde_json::to_value(&baseline).unwrap();
+    assert_eq!(json["kind"], "claude_cli", "the column's JSON form: {json}");
+    let mut e = canon::Encoder::new("daromadar.provider.baseline.v1").unwrap();
+    e.field(1, canon::Value::Str("claude"))
+        .unwrap()
+        .field(2, canon::Value::Json(&json))
+        .unwrap();
+    let bytes = e.finish();
+    assert_eq!(baseline_digest(&id, &baseline), canon::sha256(&bytes));
+    let decoded = canon::decode(&bytes).unwrap();
+    assert_eq!(decoded.domain, BASELINE_DIGEST_DOMAIN);
+    assert_eq!(
+        decoded
+            .fields
+            .iter()
+            .map(|(tag, _)| *tag)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    // the provider id and every baseline field count; it is not the config digest's encoding
+    assert_ne!(
+        baseline_digest(&ProviderId::codex(), &baseline),
+        baseline_digest(&id, &baseline)
+    );
+    let mut other = baseline.claude().unwrap().clone();
+    other.agents.push("web-fetch".into());
+    assert_ne!(
+        baseline_digest(&id, &InitBaseline::Claude(other)),
+        baseline_digest(&id, &baseline)
+    );
+    assert_ne!(baseline_digest(&id, &baseline), config_digest(&id, &json));
+}
+
+#[test]
+fn certify_refuses_a_fact_that_is_not_the_rows() {
+    let row = ProviderProfileRow {
+        certified_version: Some("2.1.332".into()),
+        certified_binary_sha256: Some([7; 32]),
+        certified_at_ms: Some(T),
+        ..claude_profile(T)
+    };
+    let fact = |provider_id: ProviderId, version: &str, sha: [u8; 32]| {
+        ProviderAuditFact::VersionCertified {
+            provider_id,
+            version: version.into(),
+            binary_sha256: sha,
+            baseline_digest: [0; 32],
+            differences: vec![],
+            owner_accepted: true,
+            actor_id: None,
+            via: crate::facts::CertificationVia::Cli,
+        }
+    };
+    assert!(certifies(
+        &row,
+        &fact(ProviderId::claude(), "2.1.332", [7; 32])
+    ));
+    assert!(!certifies(
+        &row,
+        &fact(ProviderId::agy(), "2.1.332", [7; 32])
+    ));
+    assert!(!certifies(
+        &row,
+        &fact(ProviderId::claude(), "2.1.33", [7; 32])
+    ));
+    assert!(!certifies(
+        &row,
+        &fact(ProviderId::claude(), "2.1.332", [6; 32])
+    ));
+    // a row without a certified pair certifies nothing
+    assert!(!certifies(
+        &claude_profile(T),
+        &fact(ProviderId::claude(), "2.1.332", [7; 32])
+    ));
+    assert!(!certifies(
+        &row,
+        &ProviderAuditFact::TermsAcknowledged {
+            provider_id: ProviderId::claude(),
+            terms_digest: [7; 32],
+            quote_set_version: 1,
+        }
+    ));
+}
+
+#[test]
+fn certify_of_a_new_provider_writes_the_profile_and_its_status_row() {
+    // The status row's foreign key is satisfied by the row saved in the same change.
+    let store = MemProviderStateStore::new();
+    let row = ProviderProfileRow {
+        certified_version: Some("2.1.332".into()),
+        certified_binary_sha256: Some([7; 32]),
+        certified_at_ms: Some(T),
+        ..claude_profile(T)
+    };
+    let fact = ProviderAuditFact::VersionCertified {
+        provider_id: ProviderId::claude(),
+        version: "2.1.332".into(),
+        binary_sha256: [7; 32],
+        baseline_digest: [0; 32],
+        differences: vec![],
+        owner_accepted: false,
+        actor_id: None,
+        via: crate::facts::CertificationVia::Daemon,
+    };
+    block_on(store.certify(&row, violation(), T, fact.clone())).unwrap();
+    assert_eq!(
+        block_on(store.load_profile(&ProviderId::claude())).unwrap(),
+        Some(row)
+    );
+    let rows = block_on(store.load_status()).unwrap();
+    assert_eq!((rows.len(), rows[0].state), (1, ProviderState::Uncertified));
+    let facts = store.facts();
+    assert_eq!(facts.len(), 2, "status_changed, then the fact: {facts:?}");
+    assert_eq!(facts[1], fact);
 }
 
 #[test]

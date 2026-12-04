@@ -68,7 +68,10 @@ pub use reports::{
     BaselineDifference, ClaudeBaseline, InitBaseline, PluginEntry, SelfTestKind, SelfTestReport,
 };
 pub use router_api::{Harnesses, RouteDecision, RouteNeeds, RouteRequest, SkipReason, ToolNeed};
-pub use state::{MemProviderStateStore, ProviderProfileRow, ProviderStateStore, config_digest};
+pub use state::{
+    MemProviderStateStore, ProviderProfileRow, ProviderStateStore, baseline_digest, certifies,
+    config_digest,
+};
 pub use terms::{QuoteSet, TERMS_QUOTE_SETS, quote_set, terms_acknowledged, terms_digest};
 pub use types::{
     AuthMode, Effort, ExitInfo, InitGateOutcome, InputItem, LockdownPhase, LockdownReport,
