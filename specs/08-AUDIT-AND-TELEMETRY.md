@@ -797,8 +797,10 @@ impl Drop for PendingHead { /* uncommitted: expected head unchanged; a detection
 By milestone (spec 11 §3.4): `HeadTracker::acknowledge` and `AckError` arrive with `m4-telemetry`, together with
 `daromadar audit acknowledge`, its API route and the §8.4 quick check that the acknowledgement runs first. From M2
 the tracker has the rest of the interface above: detection, rules 1 to 3, the hold, `seed` and `drain_detections`.
-Until `m4-telemetry` nothing clears a hold once it is set, so `Effect` calls stay denied on that chain (fail
-closed); the hold still survives a restart, because `seed` reads it from the chain.
+Until `audit acknowledge` can be used (it arrives with `m4-telemetry`, and its route needs a re-authentication with
+the console password, which `m7-console` creates; spec 09 §3.6) nothing clears a hold once it is set, so `Effect`
+calls stay denied on that chain (fail closed); the hold still survives a restart, because `seed` reads it from the
+chain.
 
 On startup the tracker is seeded from the DB head. It is then verified against the latest signed checkpoint (§8.4
 quick check). Checkpoints are always built from the tracker's committed expected head (§7.4), never from a fresh read
@@ -970,14 +972,18 @@ mirror) and `MemCheckpointStore` (tests).
      has the same digest. Only lines that the daemon appended to the mirror when it created the checkpoint count;
      the daemon never back-fills a mirror with older lines.
   Without a basis the checkpoint is left unsigned and the signer moves on to the next one. If a basis can still
-  appear, because the checkpoint's outbox record still waits for delivery (undelivered or dead), or because
+  appear, because the checkpoint's outbox record is still pending (neither delivered nor dead, §15.2), or because
   ClickHouse or the mirror could not be read, nothing is appended and the signer tries the checkpoint again at the
   next unseal: a lagging ClickHouse copy is normal (§8.2 step 7). Otherwise no basis can ever appear (§7.4 step 4,
   §15.3: nothing writes a creation-time copy later), and the signer appends `audit.checkpoint_sign_skipped { code:
-  UNSIGNED_UNVERIFIABLE }`. Each checkpoint is reported once: at a later unseal the signer passes over a checkpoint
-  for which the chain already holds `audit.checkpoint_sign_skipped`. A database-and-file writer (ADV-04b) can rewrite
-  unsigned checkpoints together with the DB tail, so a checkpoint whose digest nothing outside `<data>` and the DB
-  confirms is never signed.
+  UNSIGNED_UNVERIFIABLE }`. A dead record counts as one whose basis cannot appear: it stays in PostgreSQL, where
+  ADV-04b could edit it together with the DB rows and the file line before `stats retry-dead` sends it again, so a
+  ClickHouse row that arrives after a retry is never a basis for a checkpoint already reported. Each checkpoint is
+  reported once: at a later unseal the signer passes over a checkpoint for which the chain already holds
+  `audit.checkpoint_sign_skipped`. A database-and-file writer (ADV-04b) can rewrite unsigned checkpoints together with
+  the DB tail, so a checkpoint whose digest nothing outside `<data>` and the DB confirms is never signed. Like every
+  PostgreSQL row, a pending record can still be edited by ADV-04b before delivery; that window ends when the record is
+  delivered, or at the first unseal that finds it dead.
 - Checkpoints created before `m4-telemetry` (spec 11 §3.4) have no basis: no process that could sign them held their
   digest, they have no outbox record and no mirror line, and no key existed. They are never signed; the first unseal
   of a signing daemon reports each as `UNSIGNED_UNVERIFIABLE` once (a later unseal, if ClickHouse or the mirror cannot
@@ -1508,6 +1514,17 @@ impl TelemetryGuard {
   and never placed in a span or resource attribute.
 - Collector down: the exporter fails, batches are dropped, and the SDK internal log is rate-limited by the filter
   above. Nothing else happens.
+
+By milestone (spec 11 §3.4). At M2 `daromadar-otel::setup` builds only layer (a) of the `tracing` integration: the
+JSON log file in the log directory, written through the daemon's size-based writer (spec 10 §12), and the human
+stderr layer, both at `log.level` (spec 10 §9.2 `[log]`, overridden by `DAROMADAR_LOG`). There is no exporter, no
+`tracing_opentelemetry` layer and no log bridge, so the crate needs only `tracing` and `tracing-subscriber` of the
+dependencies in §1 until then. The `[telemetry]` keys of §19 parse and validate but have no effect. `init` returns
+only the guard; the `Telemetry` handle of §12, `NoopTelemetry` and the OTel family arrive with `m4-telemetry`, whose
+only caller of `init` is the daemon. The guard holds no provider (its private provider fields arrive with
+`m4-telemetry`), so `TelemetryGuard::shutdown` returns `Ok(())` at once and the SIGTERM sequence keeps its order. How
+`init` receives the writer and the `[log]` settings is defined by the code that first needs it and written back
+before M2 closes (spec 11 §3.4).
 
 ## 12. Span catalog
 
@@ -2480,8 +2497,10 @@ spec 11 §3.4 "Placed later" names them.
   From M2: full-suffix recompute after edit → `CHECKPOINT_HASH_MISMATCH`. Truncation below checkpoint →
   `CHECKPOINT_BEYOND_HEAD`. Broken `prev_digest` → `CHECKPOINT_CHAIN_BROKEN`. DB-only checkpoint →
   `CHECKPOINT_FILE_MISSING`.
-- Documented non-detection: tail rewrite after the anchor passes with `unanchored_tail` reported. The test asserts
-  this behaviour, so a change is visible.
+- Documented non-detection (at `m4-telemetry`, because it needs a signed anchor): tail rewrite after the anchor
+  passes with `unanchored_tail` reported. The test asserts this behaviour, so a change is visible. From M2 the same
+  non-detection after an unsigned anchor is asserted by `verify_unsigned_checkpoints_without_keys_exit_0` below (a
+  rewrite after seq N only, with `db_only_tail` reported) and by spec 11's scenario F2.
 - Unsigned checkpoints with an empty key set (M2): `verify_unsigned_checkpoints_without_keys_exit_0` (no
   `keys.jsonl`, only unsigned checkpoints: exit 0, `key trust: none`, warnings `NO_CHECKPOINT` and
   `UNSIGNED_CHECKPOINT`, `unsigned_anchor` = the newest checkpoint #k at seq N, `db_only_tail` = (N+1, head),
@@ -2521,7 +2540,9 @@ spec 11 §3.4 "Placed later" names them.
   unseal with one `audit.checkpoint_sign_skipped` each and not processed again at the next unseal; a
   checkpoint of a previous signing-capable process whose outbox record is still undelivered at the first
   unseal gets no event and is not signed, and at the next unseal, with its ClickHouse copy delivered, it
-  is signed with `basis = clickhouse`; with ClickHouse unreachable at the first unseal, likewise).
+  is signed with `basis = clickhouse`; with ClickHouse unreachable at the first unseal, likewise; a checkpoint
+  whose outbox record is dead at an unseal gets one `audit.checkpoint_sign_skipped`, and after `stats retry-dead`
+  delivers its ClickHouse copy the next unseal still passes it over unsigned).
 - External comparison (§8.2 step 7; at `m4-telemetry`) with a fake
   ClickHouse source and a mirror store: deleting the newest local
   checkpoint lines and DB rows → `CHECKPOINT_EXTERNAL_AHEAD` (exit 9); a changed digest → `CHECKPOINT_EXTERNAL_MISMATCH`;
@@ -3107,6 +3128,23 @@ holds only `OutboxRecord` and `AnalyticsTable` and is inactive in `xtask/src/cra
   paragraph now says so; until then a hold, once set, stays set and `Effect` calls stay denied (fail closed; spec 11
   §3.4's interim table). (3) The first-cut bullet names the decisions of 2026-12-04 "owner decisions" with their
   date, so they are not read as decisions of this spec.
+- Fixes from a fourth check of the M2 spec changes (2026-12-04; spec 11 decision 70; no owner choice). (1) §11: `serve`
+  needs its log file and stderr at M2 (spec 09 §10 step 4), but §11 put the local layer inside `setup::init` and spec
+  11 §3.4 gave `daromadar-otel` only `OutboxRecord` and `AnalyticsTable`, so no crate set up logging. A "By
+  milestone" paragraph now says that at M2 `setup` builds only the local layers, with no exporter, no
+  `tracing_opentelemetry` layer and no log bridge; the `[telemetry]` keys parse with no effect, `init` returns only
+  the guard, and `TelemetryGuard::shutdown` returns at once. Nothing leaves the machine, so no invariant changes.
+  (2) §7.5: a dead outbox record counted as one whose ClickHouse copy could still arrive, so a checkpoint could wait
+  for a `stats retry-dead` for weeks while ADV-04b could edit the record in PostgreSQL. A dead record now counts as
+  one whose basis cannot appear: the checkpoint is reported `UNSIGNED_UNVERIFIABLE` once, and a copy delivered after a
+  retry is not a basis. §7.5 also states that a pending record can be edited before delivery, as every PostgreSQL row
+  can. This only narrows what may serve as a basis; `skipped_checkpoint_reported_once` gains the dead case. (3) Tests:
+  "Documented non-detection" needs a signed anchor, which M2 does not have, so it runs at `m4-telemetry`; the M2
+  form with an unsigned anchor is already asserted by `verify_unsigned_checkpoints_without_keys_exit_0` and spec 11's
+  scenario F2 (spec 14 SEC-AUD-04). (4) §6.4: the "By milestone" paragraph said that nothing clears a hold until
+  `m4-telemetry`, but `audit acknowledge` is a re-authenticated route (spec 09 §3.6) and the console password exists
+  only from `m7-console`. It now says "until `audit acknowledge` can be used", naming both; reauth is not dropped, so
+  the interim rule stays fail closed.
 
 ## Changes from the Gemini draft
 
