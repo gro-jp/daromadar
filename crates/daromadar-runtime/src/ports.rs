@@ -6,7 +6,7 @@
 //! | [`RunLifecycle`] | the daemon | spec 06's `SandboxManager` (the runtime never names a sandbox type, spec 00 R6) |
 //! | [`CommitObserver`] | the daemon | spec 09's console bus |
 //! | [`ScratchSweeper`] | the daemon | spec 05's per-turn directories (this crate has no `fs` access) |
-//! | [`AuditIntegrity`] | `daromadar_audit::HeadTracker` | spec 08 §6.4's hold |
+//! | [`AuditIntegrity`] | `daromadar_audit::HeadTracker` (implemented here: `effects_suspended` is `hold`) | spec 08 §6.4's hold |
 //! | [`VaultStatus`] | the daemon | tijori's vault state (a constant "sealed" until `m4-vault-wiring`) |
 
 use daromadar_types::{ApprovalId, CallId, NotificationId, RunId, TurnId, WorkspaceId};
@@ -143,6 +143,14 @@ pub trait AuditIntegrity: Send + Sync {
     fn effects_suspended(&self, ws: WorkspaceId) -> bool;
 }
 
+/// The view over spec 08's tracker (spec 12 §17.6): the daemon hands the `HeadTracker` that its audit log appends
+/// through (`MemAuditLog::head_tracker`, or the PostgreSQL store's) to the runtime as `Arc<dyn AuditIntegrity>`.
+impl AuditIntegrity for daromadar_audit::HeadTracker {
+    fn effects_suspended(&self, ws: WorkspaceId) -> bool {
+        self.hold(ws)
+    }
+}
+
 /// The vault's state as the runtime may read it without depending on `tijori-core` (spec 12 §17.7, spec 00 R6).
 pub trait VaultStatus: Send + Sync {
     /// `true` unless the vault is unsealed now. Read at route time (4.2 step 3) and never cached.
@@ -180,6 +188,36 @@ mod tests {
             ws: WorkspaceId::from_uuid(Uuid::from_u128(1)),
             run: RunId::from_uuid(Uuid::from_u128(2)),
         });
+    }
+
+    #[test]
+    fn head_tracker_is_the_audit_integrity_port() {
+        use daromadar_audit::{ChainHead, HeadTracker, Mismatch};
+        let (held, clean) = (
+            WorkspaceId::from_uuid(Uuid::from_u128(1)),
+            WorkspaceId::from_uuid(Uuid::from_u128(2)),
+        );
+        let head = |ws| ChainHead {
+            chain_id: Uuid::from_u128(10),
+            workspace_id: ws,
+            seq: 5,
+            hash: [5; 32],
+            recorded_at_ms: 1,
+        };
+        let tracker = HeadTracker::new();
+        let port: Arc<dyn AuditIntegrity> = Arc::new(tracker.clone());
+        assert!(!port.effects_suspended(held) && !port.effects_suspended(clean));
+        // A restart that reads a detection from the chain holds that workspace only (spec 08 §6.4 rule 2).
+        let detection = Mismatch {
+            expected_seq: 3,
+            expected_hash: [3; 32],
+            found_seq: 4,
+            found_hash: [4; 32],
+        };
+        tracker.seed(&head(held), Some(&detection));
+        tracker.seed(&head(clean), None);
+        assert!(port.effects_suspended(held));
+        assert!(!port.effects_suspended(clean));
     }
 
     #[test]
