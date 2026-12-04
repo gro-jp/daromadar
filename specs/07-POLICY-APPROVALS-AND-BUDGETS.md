@@ -1751,7 +1751,7 @@ No budget approval is ever opened, so nothing asks in a release build and spec 1
 `budget.breaker_open {kind: run_tokens, observed, limit}` is recorded once per run, by the `BudgetStore` call whose
 update first makes `tokens_used ≥ t` for the lowest threshold `t` of `cfg.soft_run_tokens`: `reconcile`, or
 `settle_orphans` when it charges a reservation as `charged_unknown` (both receive `cfg`, §12.3). It is written in
-that call's transaction, with `value` = the new `tokens_used` and `limit` = `t`, by the same transition rule as
+that call's transaction, with `observed` = the new `tokens_used` and `limit` = `t`, by the same transition rule as
 `hard_reached` (§15); a higher threshold records nothing more. A tool call denied at §5.1 step 2 while only
 `tokens_used + tokens_reserved_open ≥ t` holds records no event of its own. Calls denied this way count
 as `PolicyDenied` for the breaker of §12.6; if it trips, `runs resume` resets it and the next turn start ends the run.
