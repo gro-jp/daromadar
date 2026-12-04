@@ -392,7 +392,7 @@ impl fmt::Display for RoutingErrorKind {
     }
 }
 
-/// Every problem [`RoutingConfig::parse`] found, in file order of discovery; never empty.
+/// Every problem [`RoutingConfig::parse`] found, sorted by position (errors without one first); never empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoutingErrors(pub Vec<RoutingError>);
 
