@@ -137,11 +137,11 @@ pub trait InteractionService: Send + Sync {
     ) -> Result<(NotificationId, bool), InteractionError>;
 }
 
-/// The trust of an artifact's content (spec 16 §9.8: `Trusted` → `normal`, `Untrusted` → `untrusted`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+/// The trust of an artifact's content (spec 16 §9.8: `Trusted` → `normal`, `Untrusted` → `untrusted`). There is
+/// no default: whoever stores content says which it is.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Trust {
     /// Daemon-generated or owner content (`sensitivity = normal`).
-    #[default]
     Trusted,
     /// Content from an untrusted source (`sensitivity = untrusted`); wrapped when read back.
     Untrusted,
@@ -285,7 +285,6 @@ mod tests {
             );
         }
         assert_eq!(NoticeLevel::default(), NoticeLevel::Info);
-        assert_eq!(Trust::default(), Trust::Trusted);
     }
 
     #[test]

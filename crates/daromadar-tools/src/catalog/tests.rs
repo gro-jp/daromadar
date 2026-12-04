@@ -450,3 +450,24 @@ fn groups_follow_config() {
     assert!(!catalog.is_empty());
     assert_eq!(catalog.len(), 3);
 }
+
+/// The `(tool, property)` pairs whose schema has a `pattern`, each checked by hand in `parse` (the validator does
+/// not evaluate `pattern`) and proved by the tool's invalid fixtures.
+const HAND_CHECKED_PATTERNS: &[(&str, &str)] = &[("dev_effect_append", "line")];
+
+#[test]
+fn every_pattern_has_a_hand_check() {
+    for spec in ROWS {
+        let schema = schema_of(spec);
+        for (prop, def) in schema["properties"].as_object().unwrap() {
+            let has_pattern = def.get("pattern").is_some()
+                || def.get("items").and_then(|i| i.get("pattern")).is_some();
+            assert_eq!(
+                has_pattern,
+                HAND_CHECKED_PATTERNS.contains(&(spec.name, prop.as_str())),
+                "{}.{prop}: add its check to parse and its case to testdata/args",
+                spec.name
+            );
+        }
+    }
+}

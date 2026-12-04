@@ -14,6 +14,9 @@ use std::fmt;
 use std::net::Ipv6Addr;
 
 /// What a call acts on, as policy and the call digest see it (spec 16 §7.3).
+///
+/// `#[non_exhaustive]` because `DevLog` exists only with feature `dev-tools`: a crate that converts this type
+/// keeps a fail-closed arm, so it compiles whatever features unification turns on.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ResourceBinding {

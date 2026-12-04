@@ -29,7 +29,11 @@ pub enum Outcome {
 }
 
 /// A handler's raw result, before scrubbing and shaping (spec 16 §7.3).
-#[derive(Clone, Debug, PartialEq, Default)]
+///
+/// [`ToolOutput::default`] and [`ToolOutput::fields`] mark spilled artifacts [`Trust::Untrusted`]: a handler whose
+/// output is daemon-generated sets [`Trust::Trusted`] itself, so forgetting it only adds a wrapper (INV-12) and
+/// never stores untrusted text as trusted.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ToolOutput {
     /// The top-level fields of `structured`, in any order (the map sorts them).
     pub fields: Vec<(&'static str, OutNode)>,
@@ -43,8 +47,20 @@ pub struct ToolOutput {
     pub artifacts_trust: Trust,
 }
 
+impl Default for ToolOutput {
+    fn default() -> Self {
+        Self {
+            fields: Vec::new(),
+            images: Vec::new(),
+            taint: TaintSet::EMPTY,
+            turn_effect: None,
+            artifacts_trust: Trust::Untrusted,
+        }
+    }
+}
+
 impl ToolOutput {
-    /// An output with these fields and nothing else.
+    /// An output with these fields and nothing else (artifacts untrusted).
     pub fn fields(fields: Vec<(&'static str, OutNode)>) -> Self {
         Self {
             fields,
@@ -430,7 +446,7 @@ mod tests {
         let out = ToolOutput::fields(vec![("created", OutNode::Bool(true))]);
         assert_eq!(out.fields.len(), 1);
         assert!(out.images.is_empty() && out.taint.is_empty() && out.turn_effect.is_none());
-        assert_eq!(out.artifacts_trust, Trust::Trusted);
+        assert_eq!(out.artifacts_trust, Trust::Untrusted);
         let image = RawImage {
             media_type: "image/png",
             bytes: vec![0; 3],

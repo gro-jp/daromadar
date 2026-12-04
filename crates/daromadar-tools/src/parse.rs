@@ -90,7 +90,9 @@ pub enum ParseFailure {
     Invalid(ArgProblems),
 }
 
-/// A parsed call. Two calls are equal when they name the very same catalog entry and agree in every other field.
+/// A parsed call. Build it only with `ToolRegistry::parse` or `reparse`: the call digest covers `normalized`, and
+/// the handler acts on `args`, which parsing derives from `normalized`. Two calls are equal when they name the very
+/// same catalog entry and agree in every other field.
 #[derive(Clone, Debug)]
 pub struct ParsedCall {
     /// The catalog entry.
