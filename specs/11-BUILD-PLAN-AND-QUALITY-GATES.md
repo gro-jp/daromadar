@@ -3065,6 +3065,9 @@ Integration tier:
     that owns the trait. Spec 13 §12 now gives the M2 blanket and names the second maintenance trait,
     `HousekeepingStore`, with the worktree of each of its methods at M4; spec 12 §18 and §3.4's store deliverable
     point to it (spec 13's bullet, spec 12 D-94, spec 08's bullet).
+    (4) Spec 10 §5.2: until `m4-memory` and `m4-vault-wiring` the migration pass, `status` and `plan` use only the
+    `zaamin` and `daromadar` schemas, whatever `memory.point_log`, `memory.graph_store` and `vault.store` say,
+    because those keys default to `pg` and M2 links none of their adapters (spec 10's bullet, with a test).
 
 ## Changes from the Gemini draft
 

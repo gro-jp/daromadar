@@ -518,9 +518,15 @@ only crate allowed to depend on every adapter, brief §2), and the CLI calls it.
 Rows 6–7 (spec 13 §3.4 step 6) run on every pass, also when no migration was pending, and are idempotent. They are
 the only source of `daromadar_app` privileges in every schema.
 
-At M2 (spec 11 §3.4) the pass runs rows 1, 5, 6 (schema `zaamin` only) and 7. The `nuqta`, `silsila` and `tijori`
-adapters are not wired before `m4-memory` and `m4-vault-wiring`, so the conditions of rows 2 to 4 are false and the
-M2 template sets none of their keys to `pg`.
+At M2 (spec 11 §3.4) the pass runs rows 1, 5, 6 (schema `zaamin` only) and 7. The `nuqta` and `silsila` adapters
+are wired by `m4-memory` and the `tijori` one by `m4-vault-wiring`. Until then the daemon builds its `StoresConfig`
+with `zaamin` and `daromadar` only, whatever `memory.point_log`, `memory.graph_store` and `vault.store` say: these
+keys parse and validate with their defaults (§9.2) but nothing reads them, and the M2 template leaves them out. So
+`run_pass` skips rows 2 to 4, and `status` and `plan` list only those two schemas, which keeps `serve` from exiting
+78 under `db.migrate_on_start = "check"` for schemas that M2 neither migrates nor links. Each key takes effect with
+its adapter: the first pass of that milestone's binary migrates the schemas its value selects. A value set before
+then is that first choice, not a change: spec 15 §8.6 refuses a `graph_store` that differs from the recorded one, and
+nothing is recorded before `m4-memory`.
 
 ### 5.3 Invariants checked by doctor (`db.roles`)
 
@@ -1502,7 +1508,11 @@ Fast tier (`daromadar-daemon`, `daromadar-cli`, `xtask`; no network, no database
   the `bootstrap-sql` psql script (no password in it; the two `\set` lines read the password files); statement set equals spec
   13 §4.2 (fixture shared with spec 13's tests).
 - `migrate::plan`: up to date, behind (ordered schemas, skipped absent PG engines per `memory.point_log`,
-  `memory.graph_store`, `vault.store`), ahead → `SchemaTooNew`.
+  `memory.graph_store`, `vault.store`), ahead → `SchemaTooNew`. Until `m4-memory` and `m4-vault-wiring` (§5.2):
+  `stores_config_m2_lists_zaamin_and_daromadar_only` builds the daemon's `StoresConfig` from a `daromadar.toml`
+  without the three keys, with all three set to `pg` and with all three set to `redb`, and each time `status` (fake
+  `_migrations` reads) and `plan` name only `zaamin` and `daromadar`, and `run_pass` with fake migrators calls rows
+  1, 5, 6 (`zaamin` only) and 7.
 - `run_pass` with fake migrators and a recording connection: order of §5.2 step 3 (migrations 1–5, then the generic
   engine rule for `zaamin` and each migrated engine schema, then `apply_grants`); no engine-specific grant routine is
   called (resolution A14); grant routines run when nothing is pending; outer lock taken before any per-schema call and released
@@ -1819,6 +1829,13 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
   (5) Tests: `mcp.shutdown_grace ≥ daemon.shutdown_grace` exits 78, as the template comment already required
   (spec 16 §10). No startup check that guards an invariant is dropped; the deferred ones only report a degraded
   feature, and `egress.bind` has nothing to check before `m5-egress` binds the proxy.
+- Fixes from a second check of the M2 spec changes (2026-12-04; spec 11 decision 68; no owner choice). (1) §5.2:
+  item (2) above said that the conditions of rows 2 to 4 are false at M2 because the template sets none of their keys
+  to `pg`, but `memory.point_log`, `memory.graph_store` and `vault.store` default to `pg` (§9.2), so leaving them out
+  made the conditions true, and `status` and `plan` would have listed schemas M2 never migrates (exit 78 under
+  `"check"`). Until `m4-memory` and `m4-vault-wiring` the daemon's `StoresConfig` lists only `zaamin` and
+  `daromadar`, whatever the keys say; the keys keep their defaults and take effect with their adapters, so an M2
+  installation needs no edit and makes no early choice of store. A test covers it (Tests, `migrate::plan`).
 
 ## Changes from the Gemini draft
 
