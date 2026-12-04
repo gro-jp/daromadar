@@ -5,19 +5,22 @@ types, but they may not depend on each other (spec 00 §2). Those types live her
 newtypes (`RunId`, `TurnId`, …), the injected `Clock` / `IdGen` / `Entropy` traits, `TrustLevel`,
 the `TaintSet` bits, tool classes, trigger origins, provider ids, the `canon` binary encoding (every
 hash, signature and MAC goes through it), error kinds, the directory resolver, config value
-parsers, the tool-dispatch vocabulary, normalised token usage, the blocked-address table and the
-control-row MAC port.
+parsers, the tool-dispatch vocabulary (with the per-attempt `AttemptGate` and the canary port),
+normalised token usage, the blocked-address table, the control-row MAC port and the
+authentication-row digests.
 
 Every `daromadar-*` crate depends on it. The engines (`zaamin`, `nuqta`, `silsila`, `tijori`)
 never do. Apart from its small `system` module (wall clock, UUIDv7, process environment), it does
 no network, database, process or file I/O.
 
-- **Status:** implemented in milestone M0 ([spec 11 §3.1](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)).
+- **Status:** implemented in milestone M0 ([spec 11 §3.1](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)); M2
+  adds `AttemptGate`, the `CanaryTokens` port, `AuthenticatedTurn.trace` and the `auth_mac` module
+  ([spec 11 §3.4](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)).
 - **Defined by:** [spec 00](../../specs/00-WORKSPACE-AND-CRATE-DAG.md) row 17, §10 (canon), §11
   (time, ids, errors, directories) and §15 (taint, dispatch, usage, netblocks, control MAC,
-  `RunAttemptRef`). Other specs own the meaning of some modules: spec 16 owns `dispatch`, spec 08
-  owns `usage`, spec 06 owns the `netblocks` contents, spec 07 owns `control_mac`, and spec 10
-  owns the config value rule.
+  `RunAttemptRef`, `auth_mac`). Other specs own the meaning of some modules: spec 16 owns `dispatch`,
+  spec 08 owns `usage`, spec 06 owns the `netblocks` contents, spec 07 owns `control_mac`, spec 13
+  owns the `auth_mac` digests, and spec 10 owns the config value rule.
 - **Kind:** pure: a daromadar crate held to the core rule (no I/O outside `system`).
 - **Licence:** MIT OR Apache-2.0.
 
@@ -278,6 +281,28 @@ cancel.cancel(CancelReason::TokenRevoked);
 assert_eq!(cancel.reason(), Some(CancelReason::TokenRevoked));
 ```
 
+Each turn attempt has one `AttemptGate`: `Waiting`, then `Open`, then `Closed`. The runtime makes it,
+the provider harness opens it when Claude's init check passed and closes it before it stops the
+process, and the dispatcher admits a tool call only while it is open. `Closed` is final; a late open
+changes nothing. The gate needs no lock and no runtime, and it has no timer of its own: whoever waits
+on it bounds the wait.
+
+```rust
+use daromadar_types::dispatch::{AttemptGate, GateState};
+
+let gate = AttemptGate::waiting();
+let dispatcher_view = gate.clone();   // every clone is the same gate
+gate.open();
+assert_eq!(dispatcher_view.state(), GateState::Open);
+gate.close();
+gate.open();                          // too late: closed wins
+assert_eq!(dispatcher_view.state(), GateState::Closed);
+```
+
+The canary self-test needs a bearer without a turn. `CanaryTokens` (implemented by the MCP server)
+mints one in memory; dropping its `CanaryGuard` ends it at once, and every tool call under it gets a
+fixed self-test error instead of running.
+
 ### Token usage
 
 The `Usage` type means the same thing for every provider. `input_tokens` includes cache reads
@@ -322,6 +347,36 @@ let bytes = mac_input(ControlTable::Schedules, &[0u8; 32]);
 assert_eq!(&bytes[..4], b"DRCN");
 ```
 
+### Authentication-row digests
+
+The console's credential and session rows and the API token rows carry an `auth_mac`: an HMAC under
+a key in `<data>/auth-mac.key`, so someone who can write to the database but not to `<data>/` cannot
+forge a login. `auth_mac` computes the row digests and the bytes the HMAC covers; the daemon holds
+the key and computes the HMAC. Every MAC'd field is bound, so an edited or copied row no longer
+verifies.
+
+```rust
+use daromadar_types::auth_mac::{auth_mac_input, console_session_digest, AuthTable, ConsoleSessionFields};
+use daromadar_types::{ActorId, SessionId, WorkspaceId};
+use uuid::Uuid;
+
+let session = ConsoleSessionFields {
+    session_id: SessionId::from_uuid(Uuid::from_u128(1)),
+    workspace_id: WorkspaceId::from_uuid(Uuid::from_u128(2)),
+    actor_id: ActorId::from_uuid(Uuid::from_u128(3)),
+    role: "owner",
+    token_hash: &[9; 32],
+    created_at_ms: 1_767_225_600_000,
+    expires_at_ms: 1_767_268_800_000,
+    reauth_at_ms: None,
+};
+let input = auth_mac_input(AuthTable::ConsoleSessions, &console_session_digest(&session));
+assert_eq!(&input[..4], b"DRCN");
+```
+
+The vectors in [`testdata/auth_mac/`](testdata/auth_mac/) were computed outside Rust and are
+checked byte-exact by `auth_row_digest_vectors`.
+
 ### Errors
 
 Each crate has its own `thiserror` enum. At API boundaries an error is reduced to an `ErrorKind`
@@ -336,11 +391,15 @@ Read [spec 00](../../specs/00-WORKSPACE-AND-CRATE-DAG.md) completely first, then
 
 ```bash
 cargo nextest run -p daromadar-types --lib                 # fast tier (unit tests next to the code)
-cargo nextest run -p daromadar-types --lib --profile slow  # the one slow test (16 MiB canon boundary)
+cargo nextest run -p daromadar-types --lib --profile slow  # slow tests (16 MiB canon boundary, SEC-TNT-01 with 8192 cases)
 cargo test -p daromadar-types --doc                        # README and doc examples
 cargo clippy -p daromadar-types --all-targets --all-features -- -D warnings
 cargo llvm-cov -p daromadar-types --lib --ignore-filename-regex 'src/system\.rs' --summary-only
 ```
+
+Red-team tests of spec 14 §10 that test this crate's code (SEC-TNT-01, SEC-NET-12) live in
+`src/redteam/` and are named after their row (`sec_tnt_01_…`), so `cargo xtask invariants` finds them
+([the red-team check](../../docs/developer-guide/red-team-check.md)).
 
 The crate is in the `Fast95` coverage gate: at least 95 % of lines must be covered by the fast tier.
 `src/system.rs` is excluded from that gate and measured in the merged report.

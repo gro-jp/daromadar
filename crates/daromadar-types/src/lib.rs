@@ -22,6 +22,7 @@
 //! | [`usage`] | normalised token usage of one turn attempt |
 //! | [`netblocks`] | the built-in table of blocked address ranges |
 //! | [`control_mac`] | the control-row MAC port [`control_mac::ControlMacKey`] |
+//! | [`auth_mac`] | the authentication-row digests and the `auth_mac` input (spec 13 §6.11) |
 //! | [`system`] | `SystemClock`, `UuidV7Gen`, `env::ProcessEnv` (the only OS seams) |
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -30,6 +31,7 @@
 mod macros;
 mod hex;
 
+pub mod auth_mac;
 pub mod canon;
 pub mod clock;
 pub mod config;
@@ -47,6 +49,9 @@ pub mod trace;
 pub mod trigger;
 pub mod trust;
 pub mod usage;
+
+#[cfg(test)]
+mod redteam;
 
 pub use clock::{Clock, Entropy, EpochMs, IdGen};
 #[cfg(any(test, feature = "test-util"))]

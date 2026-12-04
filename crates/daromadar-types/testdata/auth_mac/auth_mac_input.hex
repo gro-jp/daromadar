@@ -1,0 +1,5 @@
+# daromadar.auth-mac.v1: 1 Str api_tokens, 2 Digest = the digest of api_token.hex (83 bytes)
+# spec 13 §6.11 envelope; computed independently of the Rust code; checked byte-exact by
+# auth_mac::tests::auth_row_digest_vectors.
+# sha256 6e13e740d8411f7f006e3206a94f8a25387a4e87290660c71cb7ac945c9cebd7
+4452434E0100000000156461726F6D616461722E617574682D6D61632E7631010000000A6170695F746F6B656E730200000020758176E3B0ED6C9C89762CD92FCCA2A503A65104ECC19916CECDD654D34E3E0F
