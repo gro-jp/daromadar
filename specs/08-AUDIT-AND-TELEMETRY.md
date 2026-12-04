@@ -2409,8 +2409,11 @@ file modes (spec 10).
 ## Tests
 
 Placement (spec 11 §3.4, decision of 2026-12-04 below): every test here runs from M2 unless it is marked with a later
-milestone. Tests marked `m4-telemetry` need signing, the mirror, ClickHouse, purge, `audit acknowledge` or
-`daromadar-otel`; tests of an `AuditEvent` variant run from the milestone of its first emitter (§3.4).
+milestone. Tests marked `m4-telemetry` need signing, the mirror, ClickHouse, the leak purge (§9.2), `audit
+acknowledge` or `daromadar-otel`; tests of an `AuditEvent` variant run from the milestone of its first emitter (§3.4).
+`AuditLog::purge_payload` (§9.1) and the verifier's purge check (§8.2 step 4) are M2 code, so contract case 9 and the
+"Purge" cases below run from M2. Tests of any other feature that a later milestone builds run with that milestone;
+spec 11 §3.4 "Placed later" names them.
 
 ### Fast tier (`cargo nextest run --workspace --lib`; no network, DB or containers)
 
@@ -2506,8 +2509,8 @@ milestone. Tests marked `m4-telemetry` need signing, the mirror, ClickHouse, pur
   acceptance with a `prev_digest` other than `genesis_hash` → `CHECKPOINT_CHAIN_BROKEN`. A forged `audit.restore_accepted` (appended
   through the tamper handle, jump checkpoint unsigned or signed with an unknown key) → `CHECKPOINT_CHAIN_BROKEN` and
   `CHECKPOINT_EXTERNAL_AHEAD`. Startup recovery (§7.4 step 5) never inserts a file line beyond the DB head.
-- Purge (at `m4-telemetry`): a purged payload verifies via its record.
-  Purge without record → `PURGE_WITHOUT_RECORD`. A record with the
+- Purge (from M2, with contract case 9; the leak purge that calls it is at `m4-telemetry`): a purged payload
+  verifies via its record. Purge without record → `PURGE_WITHOUT_RECORD`. A record with the
   wrong `target_payload_hash`, or a `prior_purge_seq` chain that names a missing or non-purge entry →
   `PURGE_WITHOUT_RECORD`. Purging a tampered payload → `PayloadAlreadyTampered`. A second purge with a different
   `scan_id` succeeds and verifies with two records; the same `scan_id` dedupes (one record). A purged payload modified
@@ -2990,31 +2993,36 @@ holds only `OutboxRecord` and `AnalyticsTable` and is inactive in `xtask/src/cra
   `provider.aux_lockdown_violation` is new for reviewer, compaction and canary calls, which have no `turns` row to share
   a transaction with (spec 12 D-90).
 
-- First cut of M2 (2026-12-04; spec 11 decision 64). Owner decision 9, on whether M2 writes checkpoints before the
-  vault exists: "Follow spec 08: unsigned (Recommended)"; owner decisions 8 ("Recommended cut (Recommended)") and 10
-  ("Accept the bundle (Recommended)") for the placements. (1) `EVENT_TYPES` is complete from M2; typed variants, their
-  snapshots and payload-shape cases land with their first emitter (§3.4). (2) From M2 the daemon creates unsigned
-  checkpoints by §7.3 to §7.5; the outbox record of §7.4 step 4, signing, the mirror and the ClickHouse copy arrive
-  with `m4-telemetry` (§7). (3) A signing basis must be independent of the database and written when the checkpoint
-  was created: `clickhouse` counts only rows from the creation-time outbox record, `mirror` only lines appended at
-  creation, and `stats rebuild` never re-enqueues an unsigned checkpoint (§7.5, §15.3). So checkpoints created before
-  `m4-telemetry` are never signed and are reported `UNSIGNED_UNVERIFIABLE` once; history written then is protected
-  against ADV-04a up to the newest checkpoint and never against ADV-04b (§8.5, spec 14 INV-14 and decision 65). Before
-  this, a copy that `stats rebuild` made from a database rewritten during that time could have served as a basis and
-  signed the rewritten history. (4) `audit verify` without keys: K is empty, the report says so, and exit 12 means
-  only that verification could not run, so a fresh installation with unsigned checkpoints exits 0 with warnings;
-  until `m4-telemetry` `--keys`, `--trust-key` and `--mirror-dir` exit 2 and a signed line is `CHECKPOINT_KEY_UNKNOWN`
-  (§8.1, §8.3). This widens the plan's fix of exit 12 (PLAN-v2 S20). (5) `VerifyReport` gains `unsigned_anchor` and
-  `db_only_tail`, so the report states what unsigned checkpoints cover (INV-14's ADV-04a clause) beside `anchor` and
-  `unanchored_tail`, which keep their meaning; `UNSIGNED_CHECKPOINT` is one warning per chain, and the 1,000-finding
-  cap never changes the exit code (§8.2, §8.3). (6) The §8.4 quick check and `audit.checkpoint_mirror_dir` arrive with
-  `m4-telemetry` (§8.4, §19). (7) Tests: vectors A6, A7 and A10 stay at M2, A8, A9 and A11 move to `m4-telemetry`
-  (A7 is a checkpoint digest, not a signing vector); signing, key, deferred-signing, external-comparison,
-  restore-acceptance, acknowledge, purge, leak-scan and `daromadar-otel` tests move to `m4-telemetry`; the new tests
+- First cut of M2 (2026-12-04; spec 11 decision 64). Owner decision 9, on whether M2 writes checkpoints before the vault
+  exists: "Follow spec 08: unsigned (Recommended)"; owner decisions 8 ("Recommended cut (Recommended)") and 10 ("Accept
+  the bundle (Recommended)") for the placements. (1) `EVENT_TYPES` is complete from M2; typed variants, their snapshots
+  and payload-shape cases land with their first emitter (§3.4). (2) From M2 the daemon creates unsigned checkpoints by
+  §7.3 to §7.5; the outbox record of §7.4 step 4, signing, the mirror and the ClickHouse copy arrive with `m4-telemetry`
+  (§7). (3) A signing basis must be independent of the database and written when the checkpoint was created:
+  `clickhouse` counts only rows from the creation-time outbox record, `mirror` only lines appended at creation, and
+  `stats rebuild` never re-enqueues an unsigned checkpoint (§7.5, §15.3). So checkpoints created before `m4-telemetry`
+  are never signed and are reported `UNSIGNED_UNVERIFIABLE` once; history written then is protected against ADV-04a up
+  to the newest checkpoint and never against ADV-04b (§8.5, spec 14 INV-14 and decision 65). Before this, a copy that
+  `stats rebuild` made from a database rewritten during that time could have served as a basis and signed the rewritten
+  history. (4) `audit verify` without keys: K is empty, the report says so, and exit 12 means only that verification
+  could not run, so a fresh installation with unsigned checkpoints exits 0 with warnings; until `m4-telemetry` `--keys`,
+  `--trust-key` and `--mirror-dir` exit 2 and a signed line is `CHECKPOINT_KEY_UNKNOWN` (§8.1, §8.3). This replaces the
+  earlier rule that `audit verify` exits 12 when it finds no key and no checkpoint. (5) `VerifyReport` gains
+  `unsigned_anchor` and `db_only_tail`, so the report states what unsigned checkpoints cover (INV-14's ADV-04a clause)
+  beside `anchor` and `unanchored_tail`, which keep their meaning; `UNSIGNED_CHECKPOINT` is one warning per chain, and
+  the 1,000-finding cap never changes the exit code (§8.2, §8.3). (6) The §8.4 quick check and
+  `audit.checkpoint_mirror_dir` arrive with `m4-telemetry` (§8.4, §19). (7) Tests: vectors A6, A7 and A10 stay at M2,
+  A8, A9 and A11 move to `m4-telemetry` (A7 is a checkpoint digest, not a signing vector); signing, key,
+  deferred-signing, external-comparison, restore-acceptance, acknowledge, leak-scan, leak-purge and `daromadar-otel`
+  tests move to `m4-telemetry`; the `AuditLog` trait stays whole, so `purge_payload` (§9.1), the verifier's purge check
+  (§8.2 step 4), contract case 9 and the "Purge" cases stay at M2; the new tests
   `verify_unsigned_checkpoints_without_keys_exit_0`, `verify_signed_line_before_signing_is_key_unknown` and
   `unsigned_checkpoint_warning_aggregated` run at M2, and `rebuild_skips_unsigned_checkpoints`,
-  `mirror_never_backfilled` and `skipped_checkpoint_reported_once` at `m4-telemetry`. Each change narrows a signing
-  basis or states a limit; none weakens INV-14.
+  `mirror_never_backfilled` and `skipped_checkpoint_reported_once` at `m4-telemetry`. Items (1), (2), (4), (5) and (7)
+  restate a mechanism or tighten it. Items (3) and (6) leave a residual: history written before `m4-telemetry` is never
+  protected against ADV-04b, also after signing arrives, and the mirror that could have given its checkpoints a
+  creation-time basis is refused until then. The owner accepted that residual with decision 8 (the cut, which defers the
+  mirror) and decision 9 (unsigned checkpoints, with rebuilt rows never a signing basis); spec 14 INV-14 states it.
 
 ## Changes from the Gemini draft
 

@@ -837,8 +837,9 @@ A change that weakens an invariant needs an edit to this spec first.
   never allowed, so a sealed boot is never looser than the owner's file. Until `m4-vault-wiring` a release
   build has no vault: `serve` refuses to start (exit 78) when `policy.toml` compiles to another hash than
   the built-in `balanced`, which is stricter than the hold; with the built-in file it runs sealed as
-  described. Dev builds (feature `dev-tools` only, never in a release build) use `DevControlMacKey`, a
-  file key under `<data>/dev/` (spec 07 §9.5, decision 65). After unseal the file policy is activated
+  described. Until then dev builds (feature `dev-tools` only, never in a release build) use
+  `DevControlMacKey`, a file key under `<data>/dev/`; which key they use from `m4-vault-wiring` on is an
+  open question of spec 07 (spec 07 §9.5, decision 65). After unseal the file policy is activated
   (MAC-written) and the parked runs resume. The skill digest covers
   `content_digest` but not the `manifest` and `body` columns themselves, so for a skill row the MAC check alone is
   not enough: spec 12 §17.6 `verify_control_rows` also recomputes `SkillDigest` from the stored manifest (canonical
@@ -1562,8 +1563,8 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
     init gate still rejects extra servers, tools and plugins whatever source they come from.
 65. Owner decisions of 2026-12-04 on the first cut of M2 (spec 11 decision 64): "Recommended cut (Recommended)"
     (decision 8), "Follow spec 08: unsigned (Recommended)" (decision 9) and "Accept the bundle (Recommended)"
-    (decision 10). Five changes follow here, and none weakens an invariant: each restates how a mechanism works before
-    its milestone, or tightens it.
+    (decision 10). Five changes follow here. Each restates how a mechanism works before its milestone, or tightens
+    it; the INV-14 change also states a residual that the owner accepted (below).
     - INV-07: until `m6-router` builds `providers login`, `daromadar init` takes the terms step offline, creates the
       `claude` profile root and its `config/` directory, and prints the vendor's own login command for the owner to
       run (spec 05 §14.5; the §9.1 mitigation row says the same). daromadar still never runs a vendor OAuth flow,
@@ -1574,11 +1575,16 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
       never one that `stats rebuild` rebuilt from PostgreSQL or one back-filled into a mirror (spec 08 §7.5, §15.3).
       Checkpoints created before `m4-telemetry` therefore have no signing basis and are never signed; history written
       then is protected against ADV-04a up to the newest checkpoint and never against ADV-04b, and `audit verify` says
-      so (spec 08 §8.3, §8.5). Each change narrows what may serve as a signing basis.
+      so (spec 08 §8.3, §8.5). Each change narrows what may serve as a signing basis. The residual is that history
+      written before `m4-telemetry` is never protected against ADV-04b, also after signing arrives, and that the
+      mirror, which could have given its checkpoints a creation-time basis, is refused until then. The owner
+      accepted it with decision 8 (the cut defers the mirror) and decision 9 (unsigned checkpoints; rebuilt rows are
+      never a signing basis).
     - INV-21: until `m4-vault-wiring` a release build has no vault, so `serve` refuses to start (exit 78) when
       `policy.toml` compiles to another hash than the built-in `balanced`, instead of parking every run under the
-      sealed hold. Refusing to start admits nothing, which is stricter than the hold. Dev builds use
-      `DevControlMacKey` under `<data>/dev/`; release builds never contain it (`cargo xtask verify --release`).
+      sealed hold. Refusing to start admits nothing, which is stricter than the hold. Until then dev builds use
+      `DevControlMacKey` under `<data>/dev/`; release builds never contain it (`cargo xtask verify --release`), and a
+      release `serve` refuses a `<data>/dev/` directory, also after `m4-vault-wiring`.
     - SEC-CRD-08's pass criterion said that an approval decision through the local token "succeeds" while the vault
       is sealed, which contradicted INV-21 and spec 09 §7.2: only a deny can succeed then. The criterion now follows
       INV-21 and owner decision D8: a deny succeeds, an allow is refused only as `vault_sealed`, never for want of a

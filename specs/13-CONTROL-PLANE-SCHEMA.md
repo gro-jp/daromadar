@@ -3402,8 +3402,12 @@ continuation and followup variants (`m4-runtime`, which builds continuation runs
 `m4-vault-wiring` with the schedules), the cases of `ControlStore` sub-traits that arrive later (`ScheduleStore`
 at `m4-vault-wiring`, `SkillStore` at `m4-runtime`, `VolumeTrustStore` at `m5-sandbox`, each with its trait), and
 the assertions that a mutation inserts the outbox snapshot the runtime would pass (for example the outbox row of
-`abandon_after_stop_violation_decertifies`), which run at `m4-telemetry` with the producers; the store's insert of a
-caller-supplied record, and the outbox concurrency cases, run from M2.
+`abandon_after_stop_violation_decertifies`), which run at `m4-telemetry` with the producers. The store's insert of a
+caller-supplied record runs from M2; the outbox consumer cases (`outbox_two_consumers_no_double_claim`,
+`outbox_late_commit_not_lost`, `outbox_version_monotonic_per_entity`) run at `m4-telemetry` with the store's consumer
+side (spec 11 §3.6). Cases of any other feature that a later milestone builds (budget approvals, egress cards,
+re-MAC, retention GC, memory, skills, schedules, volumes) run with that milestone; spec 11 §3.4 "Placed later" names
+them.
 
 Fast tier (`cargo nextest run --workspace --lib`, no database):
 - `daromadar_runtime::assert_control_store_contract!(MemControlStore::new_for_tests)` — the macro takes an
@@ -3980,7 +3984,9 @@ Integration tier (`tests/pg_*.rs` in `daromadar-store-pg`, gated by `DAROMADAR_I
   migrations at M2). Tests (spec 11 G3): `derived_run_inherits_taint`'s continuation and followup variants move to
   `m4-runtime`, because no derived run can be created before it (spec 12 §3.3); the assertions that a mutation
   inserts the outbox snapshot the runtime would pass move to `m4-telemetry`, which adds the producers, while the
-  store's insert of a caller-supplied record stays at M2; the cases of a later sub-trait move with it.
+  store's insert of a caller-supplied record stays at M2, and the outbox consumer cases run with the consumer side at
+  `m4-telemetry`; the cases of a later sub-trait move with it, and the cases of features that later milestones build
+  run with them (spec 11 §3.4 "Placed later").
   `migrate_from_empty_matches_snapshot` always writes the actual catalogue dump under `CARGO_TARGET_TMPDIR`, which
   `cargo xtask schema-snapshot` copies over the snapshot, so no new integration variable is needed (spec 11 §3.1).
   No DDL changes.

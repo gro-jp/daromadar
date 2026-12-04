@@ -1210,7 +1210,7 @@ semantics; this table fixes its name, flags, daemon requirement and exit codes.
 
 | command | flags / args | daemon | behaviour, output, exit (owner) |
 |---|---|---|---|
-| `init` | `--non-interactive`; `--db-admin-url <url>` (env `DAROMADAR_DB_ADMIN_URL`; superuser URL used once for roles and database, never written to disk); `--infra compose\|native\|external`; `--providers <id,…>` \| `--no-providers`; `--accept-terms <id,…>` (non-interactive terms acknowledgement, §9.6); `--install-service`; `--start`; `--download-models`; `--age-recipient <recipient>`; `--keychain-slot`; `--checkpoint-mirror-dir <dir>` (sets `audit.checkpoint_mirror_dir`; interactive `init` offers it and warns when the directory is on the same volume as `<data>`, spec 08 §7.5); `--password-file <p>`, `--vault-passphrase-file <p>` (both 0600); `--preset balanced\|strict`; `--reset-password`; `--rotate-token`; `--yes` | no | The idempotent step engine of spec 10 §6: dirs (0700), config templates (never overwritten), infra, DB roles and database, migrations and grants (as `db migrate`), workspace and owner actor, console password (§3.1), vault, audit genesis, seal, providers (`providers login` §9.6 + self-test), models, service unit, doctor. This spec adds: `local-api.token` is written (§3.7) when no active local token exists or with `--rotate-token`; `--reset-password` runs only the password step (§3.1) and revokes all sessions; `--preset` picks the `policy.toml` template. At M2 (spec 11 §3.4, decision 57) `init` runs the minimal step list of spec 11 §3.4 with the interim Claude step of spec 05 §14.5 (`--accept-terms claude` off a TTY); `--checkpoint-mirror-dir` exits 2 naming `m4-telemetry`, `--rotate-token` exits 2 naming `m7-console`, and every other flag of a step that arrives later exits 2 naming that step's milestone (spec 10 §6). Exit: 0; 11 bootstrap SQL or the compose command printed for the owner to run; 12 PostgreSQL / infra / container runtime not answering, or PostgreSQL < 16; 6 a migration is pending while the daemon runs; 78 `SchemaTooNew`; with `--non-interactive` the doctor result (9 / 14); 1 any other step failure (spec 10) |
+| `init` | `--non-interactive`; `--db-admin-url <url>` (env `DAROMADAR_DB_ADMIN_URL`; superuser URL used once for roles and database, never written to disk); `--infra compose\|native\|external`; `--providers <id,…>` \| `--no-providers`; `--accept-terms <id,…>` (non-interactive terms acknowledgement, §9.6); `--install-service`; `--start`; `--download-models`; `--age-recipient <recipient>`; `--keychain-slot`; `--checkpoint-mirror-dir <dir>` (sets `audit.checkpoint_mirror_dir`; interactive `init` offers it and warns when the directory is on the same volume as `<data>`, spec 08 §7.5); `--password-file <p>`, `--vault-passphrase-file <p>` (both 0600); `--preset balanced\|strict`; `--reset-password`; `--rotate-token`; `--yes` | no | The idempotent step engine of spec 10 §6: dirs (0700), config templates (never overwritten), infra, DB roles and database, migrations and grants (as `db migrate`), workspace and owner actor, console password (§3.1), vault, audit genesis, seal, providers (`providers login` §9.6 + self-test), models, service unit, doctor. This spec adds: `local-api.token` is written (§3.7) when no active local token exists or with `--rotate-token`; `--reset-password` runs only the password step (§3.1) and revokes all sessions; `--preset` picks the `policy.toml` template. At M2 (spec 11 §3.4, decision 57) `init` runs the minimal step list of spec 11 §3.4 with the interim Claude step of spec 05 §14.5 (`--accept-terms claude` off a TTY). Its flags at M2: accepted are `--db-admin-url`, `--accept-terms claude`, `--providers claude`, `--no-providers` (skips the interim Claude step), `--preset balanced` and `--yes` (no M2 step asks for a confirmation, so it changes nothing); each other flag exits 2 before any step runs, with a message naming its milestone: `--accept-terms` or `--providers` naming `codex` or `agy` (M6, `m6-codex`, `m6-agy`), `--preset strict` (`m4-policy`), `--vault-passphrase-file`, `--age-recipient` and `--keychain-slot` (`m4-vault-wiring`), `--checkpoint-mirror-dir` (`m4-telemetry`), `--password-file`, `--reset-password` and `--rotate-token` (`m7-console`), `--non-interactive`, `--infra`, `--install-service`, `--start` and `--download-models` (`m7-ops`; `--non-interactive` acts only in steps 3 and 14, spec 10 §6). Exit: 0; 11 bootstrap SQL or the compose command printed for the owner to run; 12 PostgreSQL / infra / container runtime not answering, or PostgreSQL < 16; 6 a migration is pending while the daemon runs; 78 `SchemaTooNew`; with `--non-interactive` the doctor result (9 / 14); 1 any other step failure (spec 10) |
 | `serve` | `--check` (validate config and permissions, then exit 0 or 78), `--log-level <lvl>` | no | foreground daemon, §10 |
 | `doctor` | `--live` (also run provider self-tests; spends a little quota; delegated to the daemon when it runs), `--only <id-prefix>`, `--skip <check-id>` (repeatable), `--timeout <dur>` (default `5s`), `--fix` (repair file and directory modes and other offline-fixable findings, then re-check) | no (partial) | Local checks plus daemon checks (`GET /api/v1/doctor`) when reachable; catalogue in spec 10 §8.1. Output: table id / status / summary / fix. Exit 0 all `pass`/`skip`; 14 any `warn` and no `fail`; 9 any `fail` (spec 10) |
 | `infra render` | `--out <dir>` (default `<config>/infra/`), `--update` (rewrite compose and templates, never secrets) | no | writes the compose file, collector / ClickHouse / Valkey configs and fresh secrets (never overwrites a secret), sets the matching `daromadar.toml` keys, prints the next commands (spec 10 §4) |
@@ -1424,9 +1424,10 @@ Sequence:
    other text) repeats step 1. Daemon not reachable (for example inside `init`): the CLI takes `<data>/daemon.lock`
    for the rest of the command, so no daemon can start, and (through `daromadar_daemon::offline`, §1) writes
    `terms_ack_at_ms`, `terms_digest` and `terms_quote_set_version` to `provider_profiles` (the same three columns
-   spec 05 §14.4 stores online; spec 13's CHECK requires them together) through `ControlStore` together with the
-   `provider.terms_acknowledged` audit event (spec 08,
-   payload `provider_id`, `terms_digest`, `quote_set_version`) in one transaction. The daemon seeds its audit head
+   spec 05 §14.4 stores online; spec 13's CHECK requires them together) with one
+   `ProviderStateStore::save_profile` call (spec 05 §3.3, spec 13 §6.2), which writes the
+   `provider.terms_acknowledged` audit event (spec 08, payload `provider_id`, `terms_digest`, `quote_set_version`) in
+   the same transaction. The daemon seeds its audit head
    from the database at its next start (spec 08 §6.4), so this append is not a foreign append.
 3. **Hold.** If the daemon is reachable: `POST /providers/{id}/hold {hold:true}`, which stops new routing and waits
    for in-flight turns to finish (OpenAI documents that one `auth.json` copy should serve one serialized job stream
@@ -1702,7 +1703,7 @@ inputs and assert sequences, never durations.
     no spawn, no ack; non-TTY without `--accept-terms` → exit 2; `409 terms_changed` → text re-fetched and asked
     again; digest already current → no prompt. Daemon unreachable → the ack (`terms_ack_at_ms`, `terms_digest`,
     `terms_quote_set_version`, all three non-NULL) and the `provider.terms_acknowledged` event are written in one
-    `ControlStore` call while `daemon.lock` is held.
+    `ProviderStateStore::save_profile` call while `daemon.lock` is held.
 46b. `terms_ack_route`: `POST /api/v1/providers/{id}/terms-ack` without reauth → 401 `reauth_required`; with a digest
     other than the shipped quote set's → 409 `terms_changed`; correct → `ProviderView.terms.current = true`.
 46c. `skills_add_requires_reauth` and `skills_remove_does_not`; `skills add` with an unknown front-matter key →
@@ -1797,6 +1798,10 @@ inputs and assert sequences, never durations.
       cancel --with-schedules`; `audit verify --keys`, `--trust-key` and `--mirror-dir`: each exits 2 before any
       request, with a message naming its milestone; `POST …/decision` with `allow_for_run` or `always_allow_scoped`
       → 422 `validation_failed` naming `m4-policy`.
+    - `init_flags_at_m2`: every `init` flag of §9.3's M2 list, one case each: the accepted flags run (`--no-providers`
+      creates no profile directory, records no terms and prints no login command; `--yes` changes nothing); each
+      refused flag, alone and beside accepted ones, exits 2 before step 1 with a message naming its milestone, and
+      nothing is created.
     - `serve_refuses_non_builtin_policy_in_release_build` (daemon crate, release configuration of the test): a
       `policy.toml` that compiles to another hash than the built-in `balanced` → 78 naming the file and
       `m4-vault-wiring`, before any listener binds; the built-in file → ready, sealed. `<data>/dev/` present → 78
@@ -1922,9 +1927,10 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
     `auto` migration `LockTimeout` (restarted by the units). `audit acknowledge --restore` 0/8/6/9 (spec 08 §8.6). `init` uses 12 for PostgreSQL
     older than 16 (a dependency that cannot serve, not a usage error).
 19. `providers login` = terms acknowledgement (typed `I accept`, or `--accept-terms`), then hold (drains in-flight
-    turns), the provider profile lock (decision 50), vendor login, release (lock, then hold), refresh, canary self-test. Without a daemon the CLI records the acknowledgement through `ControlStore`
-    while holding `daemon.lock`, writing the same three columns as the online path (`terms_ack_at_ms`,
-    `terms_digest`, `terms_quote_set_version`).
+    turns), the provider profile lock (decision 50), vendor login, release (lock, then hold), refresh, canary self-test.
+    Without a daemon the CLI records the acknowledgement with one `ProviderStateStore::save_profile` call (its audit
+    event in the same transaction) while holding `daemon.lock`, writing the same three columns as the online path
+    (`terms_ack_at_ms`, `terms_digest`, `terms_quote_set_version`).
 20. Vault metadata routes return 423 while sealed.
 21. TOTP enrolment is verified by the owner typing the current code from their authenticator. The console never
     renders seeds or generated codes, so it needs no QR generation. Enrolment attaches TOTP to an existing
@@ -2060,7 +2066,8 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
 57. First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)"), 9 ("Follow
     spec 08: unsigned (Recommended)") and 10 ("Accept the bundle (Recommended)": D4 (a) `ask_user`, `answer` and the
     answer endpoint at M2; D6 (a) the interim behaviours; O6 (a) Claude enrollment through `init`; O8 the CLI and API
-    scope). What this spec records, each until the milestone it names:
+    scope: `ask --watch`, SSE and `init --rotate-token` at `m7-console`, `approve --run` and `--always` refused until
+    M4). What this spec records, each until the milestone it names:
     - §7.2, §9.3: `POST /api/v1/runs/{id}/answer`, `…/resume` and `…/cancel`, and the commands `answer`, `runs
       cancel` and `runs resume`, exist from M2. `runs resume` is how the owner resets a tripped error breaker (spec 07
       §12.6), so no run is stranded on `resume:{n}`; it is the owner's decision through the authenticated local API
@@ -2072,9 +2079,10 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
       spec 08 §8.3, so a missing `keys.jsonl` with no signed checkpoint is not exit 12.
     - §9.3: flags of later milestones exit 2 naming their milestone (`ask --continue`, `--skill`, `--trust`, `--watch`,
       `--exit-on-wait`, a provider other than `claude`; `approve --run`, `--always`; `init --rotate-token`,
-      `--checkpoint-mirror-dir`; `runs cancel --with-schedules`; `audit verify --keys`, `--trust-key`,
+      `--checkpoint-mirror-dir` and the other `init` flags of later steps that §9.3 lists; `runs cancel
+      --with-schedules`; `audit verify --keys`, `--trust-key`,
       `--mirror-dir`); the API answers an `allow_for_run` or `always_allow_scoped` decision with 422
-      `validation_failed` (the plan's `decision_not_offered`, written with this spec's existing code).
+      `validation_failed` (an existing code of this spec; no new code such as `decision_not_offered` is added).
     - §9.6: inside `init`, steps 1 and 2 run in their offline form for `claude`; steps 3 to 7 arrive with
       `m6-router` (spec 05 §14.5).
     - §10: step 1 refuses a non-built-in `policy.toml` in a release build and the dev build guard's inputs; step 2's
@@ -2082,7 +2090,8 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
       auth status` before the self-tests; the interim SIGHUP row stops `serve` on a changed valid file instead of
       reloading it. Each is at least as strict as the final rule: a stop admits nothing, and spec 07 §9.5's demand
       that a sealed daemon never runs on a policy looser than the changed file holds.
-    - Tests: 46o is split (its `--with-schedules` half at `m4-vault-wiring`); test 54 is new.
+    - Tests: 46o is split (its `--with-schedules` half at `m4-vault-wiring`); test 54 is new, with
+      `init_flags_at_m2` among its cases.
 
 ## Changes from the Gemini draft
 

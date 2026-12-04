@@ -1222,8 +1222,13 @@ which is stricter than the hold. With the built-in file it runs sealed as this s
 no Allow decision can be made (`approve --once` exits 8), and `balanced` asks for no tool that a release build has.
 Dev builds (feature `dev-tools` only) use `DevControlMacKey` over `<data>/dev/control-mac.key` (0600, created by
 `init` in a dev-tools build), a type that release builds never contain (`cargo xtask verify --release`, spec 11 §7.4),
-so the approval path can be exercised there. A release `serve` also refuses to start when `<data>/dev/` exists (spec
-11 §3.4, spec 10 §7.3). `m4-vault-wiring` replaces the refusal by the sealed hold and its `waiting_unseal` parking.
+so the approval path can be exercised there. `m4-vault-wiring` replaces the refusal by the sealed hold and its
+`waiting_unseal` parking. Which key a dev build uses from `m4-vault-wiring` on is an open question of this spec,
+settled before that worktree starts.
+
+**Dev data directory (permanent).** A binary built without `dev-tools` refuses to start when `<data>/dev/` exists
+(exit 78; spec 11 §3.4 dev build guard, spec 10 §7.3). The rule does not end with `m4-vault-wiring`: dev builds keep
+`<data>/dev/effects.log` (spec 11 §3.4) after it.
 
 **Host-root rotation.** `K_ctl` is stable across a plain `rekey` and changes only with `rekey(RekeyOptions {
 rotate_host_root: true, .. })` (spec 04 §4.6, §19 item 12). Without a re-sign step every control row would verify
@@ -1696,7 +1701,12 @@ places this section checks budgets, which is stricter than the rule above:
   (spec 12 `unstarted_end`).
 
 No budget approval is ever opened, so nothing asks in a release build and spec 12's crash row C19 cannot occur.
-`budget.breaker_open {kind: run_tokens}` is recorded once, when a threshold is first met. Calls denied this way count
+`budget.breaker_open {kind: run_tokens, value, limit}` is recorded once per run, by the `BudgetStore` call whose
+update first makes `tokens_used ≥ t` for the lowest threshold `t` of `cfg.soft_run_tokens`: `reconcile`, or
+`settle_orphans` when it charges a reservation as `charged_unknown` (both receive `cfg`, §12.3). It is written in
+that call's transaction, with `value` = the new `tokens_used` and `limit` = `t`, by the same transition rule as
+`hard_reached` (§15); a higher threshold records nothing more. A tool call denied at §5.1 step 2 while only
+`tokens_used + tokens_reserved_open ≥ t` holds records no event of its own. Calls denied this way count
 as `PolicyDenied` for the breaker of §12.6; if it trips, `runs resume` resets it and the next turn start ends the run.
 In a release build of M2 this stops every run at the `balanced` threshold of 200,000 charged tokens, because
 `policy.toml` cannot be changed until `m4-vault-wiring` (§9.5).
@@ -1753,7 +1763,9 @@ pub trait BudgetStore: Send + Sync {
     /// startup reconciler before the zaamin worker starts and before any `try_reserve` of this process (one `serve`
     /// per database, spec 09 startup step 6, so none is live). Each matched row → `charged_unknown`
     /// (charged = reserved); each run with at least one settled row gets `consecutive_unknown_usage` +1 once per call.
-    async fn settle_orphans(&self, scope: OrphanScope, now_ms: i64) -> Result<Vec<BudgetView>, StoreError>;
+    /// `cfg` supplies the limits for the breaker-open facts of the charge (§12.2, §15).
+    async fn settle_orphans(&self, scope: OrphanScope, cfg: &BudgetConfig, now_ms: i64)
+        -> Result<Vec<BudgetView>, StoreError>;
     /// `cfg` supplies `max_consecutive_tool_errors` for the breaker-open fact (§12.6).
     async fn record_tool_outcome(&self, run_id: RunId, o: ToolOutcomeClass, cfg: &BudgetConfig)
         -> Result<BudgetView, StoreError>;
@@ -2155,7 +2167,7 @@ redirect following exists only for `ModelDownload`, whose every hop must stay in
   | policy version activated (§9.2) | `policy.activated` | recorded by `PolicyVersionStore::record_and_activate` in its transaction; payload in §9.2 step 2 |
   | reservation created (`BudgetStore::try_reserve`, §12.3) | `budget.reserved` | `reservation_id`, `turn_id`, `turn_no` (read by the store from the turn row), `attempt`, `provider_id`, `tokens`, `aux_key?` (present iff the turn fields are absent); only when a row is inserted. For an auxiliary reservation (`turn_id = None`) the three turn fields are absent and `aux_key` is present |
   | reservation closed (`reconcile`, `release`, `settle_orphans`) | `budget.reconciled` | one per reservation moved out of `open`: `reservation_id`, `state` (`reconciled`\|`released`\|`charged_unknown`), `charged_tokens`, `cache_read_input_tokens?`, `usage_source` (`unavailable` for `released` and `charged_unknown`), `soft_crossed?`, `hard_reached` |
-  | hard limit reached | `budget.breaker_open` | `kind` (`run_tokens`\|`turns`\|`consecutive_tool_errors`\|`unknown_usage`, the `BudgetKind` names), `value`, `limit`; run in the header. Recorded once, in the transaction whose counter update first meets the limit: `record_tool_outcome` (`consecutive_tool_errors`), `reconcile` / `settle_orphans` (`run_tokens` when `hard_reached` becomes true, `unknown_usage`). `turn_count` is advanced by spec 13's `end_turn`, not by `BudgetStore`, so spec 12 supplies the `turns` event in that call's `Emit` |
+  | hard limit reached | `budget.breaker_open` | `kind` (`run_tokens`\|`turns`\|`consecutive_tool_errors`\|`unknown_usage`, the `BudgetKind` names), `value`, `limit`; run in the header. Recorded once, in the transaction whose counter update first meets the limit: `record_tool_outcome` (`consecutive_tool_errors`), `reconcile` / `settle_orphans` (`run_tokens` when `hard_reached` becomes true, and until `m4-policy` when `tokens_used` first meets the lowest soft threshold with `limit` = that threshold, §12.2; `unknown_usage`). `turn_count` is advanced by spec 13's `end_turn`, not by `BudgetStore`, so spec 12 supplies the `turns` event in that call's `Emit` |
   | breaker reset (§12.6) | `budget.breaker_reset` | `kind`; recorded by `reset_error_breaker` |
 
   Store implementations record these facts as data, because this crate does not depend on `daromadar-audit`:
@@ -2345,8 +2357,11 @@ Fast tier (`cargo nextest run -p daromadar-policy --lib`; no I/O; fixtures inlin
   SoftBudget once; a run grant at threshold t discharges t but not the next one.
 - `soft_threshold_acts_as_hard_until_m4_policy` (M2 until `m4-policy`, §12.2): B1's boundary cases at a soft threshold
   t (t − 1 allowed, t and t + 1 denied) give `Deny(HardBudget{RunTokens})` at tool-call time and `Deny` at turn start,
-  never `SoftBudget` or `NeedsApproval`; `budget.breaker_open {kind: run_tokens}` is recorded once, at the first
-  crossing; a call denied this way counts as `PolicyDenied`.
+  never `SoftBudget` or `NeedsApproval`; a call denied this way counts as `PolicyDenied`. Its store half is a case of
+  `assert_budget_store_contract!`, `soft_threshold_breaker_open_once`: the `reconcile` that first makes
+  `tokens_used ≥ t` records `budget.breaker_open {kind: run_tokens, value: tokens_used, limit: t}` once; the same
+  through `settle_orphans` (a `charged_unknown` reservation); a `reconcile` that jumps past two thresholds records one
+  event with the lower one; later reconciles, a higher threshold and idempotent repeats record none.
 - B3 charging over `daromadar_types::usage::Usage`: reported, derived, unavailable fields; `uncached = input −
   cache_read − cache_write` saturating; reasoning not added on top of output; cache reads excluded; an unavailable
   cache field counts as 0; source = weakest of input/output.
@@ -2564,18 +2579,22 @@ executed) are spec 12's.
 - No new crates.
 - The spec runs past the brief's 1,100-line target because the full generated Cedar for the guardrails and both
   presets is included verbatim and is also the snapshot fixture for test S2.
-- First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)") and 10
-  ("Accept the bundle (Recommended)", which takes D6 (a), the four interim behaviours, and O5, "yes, without
-  `reload`"). Until their milestones: (1) `reload` and its triggers (CLI, API, console, SIGHUP) arrive with
-  `m4-policy`; the daemon reads `policy.toml` at boot only and a SIGHUP that finds a changed valid file stops `serve`
-  (spec 09 §10), so no run continues on a policy that differs from the file (§9.2, §9.4). (2) A release build has no
-  vault until `m4-vault-wiring`, so `serve` refuses to start when `policy.toml` compiles to another hash than the
-  built-in `balanced`, instead of the sealed hold; dev builds use `DevControlMacKey`, which release builds never
-  contain (§9.5, spec 14 INV-21 and decision 65). (3) Each soft threshold acts as a hard limit at tool-call time and at
-  turn start until `m4-policy` builds budget approvals (§5.1 step 2, §12.2). (4) Tests: L2, V2's sources other than
-  `startup` and V3's sealed-reload cases move to `m4-policy`, V3's unseal cases to `m4-vault-wiring`, B2 to
-  `m4-policy`; `soft_threshold_acts_as_hard_until_m4_policy` is new. Each interim rule is at least as strict as the
-  final one: a stop admits nothing, a refusal to start admits nothing, and a denial asks nothing (INV-20, INV-21).
+- First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)") and 10 ("Accept
+  the bundle (Recommended)", which takes D6 (a), the four interim behaviours, and O5, "yes, without `reload`"). Until
+  their milestones: (1) `reload` and its triggers (CLI, API, console, SIGHUP) arrive with `m4-policy`; the daemon reads
+  `policy.toml` at boot only and a SIGHUP that finds a changed valid file stops `serve` (spec 09 §10), so no run
+  continues on a policy that differs from the file (§9.2, §9.4). (2) A release build has no vault until
+  `m4-vault-wiring`, so `serve` refuses to start when `policy.toml` compiles to another hash than the built-in
+  `balanced`, instead of the sealed hold; until then dev builds use `DevControlMacKey`, which release builds never
+  contain, and a release `serve` refuses a `<data>/dev/` directory for good (§9.5, spec 14 INV-21 and decision 65; the
+  key dev builds use afterwards is an open question). (3) Each soft threshold acts as a hard limit at tool-call time and
+  at turn start until `m4-policy` builds budget approvals (§5.1 step 2, §12.2); `budget.breaker_open {kind: run_tokens}`
+  with `limit` = the threshold is recorded by the `reconcile` or `settle_orphans` call that first makes `tokens_used`
+  meet it, so `settle_orphans` now receives `cfg` like `reconcile` (§12.3), and `assert_budget_store_contract!` gains
+  `soft_threshold_breaker_open_once`. (4) Tests: L2, V2's sources other than `startup` and V3's sealed-reload cases move
+  to `m4-policy`, V3's unseal cases to `m4-vault-wiring`, B2 to `m4-policy`;
+  `soft_threshold_acts_as_hard_until_m4_policy` is new. Each interim rule is at least as strict as the final one: a stop
+  admits nothing, a refusal to start admits nothing, and a denial asks nothing (INV-20, INV-21).
 
 ## Changes from the Gemini draft
 
@@ -2609,6 +2628,11 @@ executed) are spec 12's.
   unseal (B7 kept).
 
 ## Open questions
+
+- Which control-MAC key a dev build (feature `dev-tools`) uses from `m4-vault-wiring` on (§9.5): (a) the vault's
+  `K_ctl`, like a release build, with `DevControlMacKey` and `<data>/dev/control-mac.key` removed; or (b)
+  `DevControlMacKey` kept for dev builds. Until `m4-vault-wiring` dev builds use `DevControlMacKey`. Settled before
+  `m4-vault-wiring` starts; nothing at M2 depends on it.
 
 - Whether browser sub-resource egress should be limited further for tainted runs (for example to the eTLD+1 of the
   top-level page) — this needs a registrable-domain rule without the Public Suffix List (brief §9) and is left to
