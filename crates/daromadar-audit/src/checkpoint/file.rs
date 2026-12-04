@@ -18,8 +18,8 @@ use crate::{Checkpoint, CheckpointSig, HexDigest, HexKeyId};
 pub const LINE_FORMAT: u32 = 1;
 
 /// The checkpoint files of one checkpoint directory (spec 08 §7.4). This crate does no file I/O itself (spec 00
-/// row 18): the daemon and the CLI hand it `FsCheckpointStore` over `<data>/checkpoints/audit`, tests a
-/// [`MemCheckpointStore`].
+/// row 18): the daemon and the CLI hand it `FsCheckpointStore` over `audit.checkpoint_dir` (by default
+/// `<data>/checkpoints/audit`, spec 08 §19), tests a [`MemCheckpointStore`].
 ///
 /// Error contract: [`read_all`](Self::read_all) fails with [`io::ErrorKind::NotFound`] exactly when the checkpoint
 /// directory itself does not exist; a directory without a file for `ws` reads as no lines. The verifier tells the

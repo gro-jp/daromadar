@@ -368,7 +368,8 @@ impl VerifyReport {
     }
 
     fn tail_text(&self) -> String {
-        let range = |(a, b): (u64, u64)| format!("seq {a}..{b} ({} entries)", b - a + 1);
+        let range =
+            |(a, b): (u64, u64)| format!("seq {a}..{b} ({} entries)", b.saturating_sub(a) + 1);
         match (self.anchor, self.unsigned_anchor) {
             (Some(_), None) => self.unanchored_tail.map_or_else(
                 || "none: the head is covered by a signed checkpoint".to_owned(),

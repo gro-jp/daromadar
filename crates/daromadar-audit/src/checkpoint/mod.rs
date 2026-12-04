@@ -182,7 +182,8 @@ impl CheckpointWriter {
     }
 
     /// `daromadar audit checkpoint`: a checkpoint of `ws` now, unless its head is already the last checkpoint's
-    /// entry (`Ok(None)`, also for a chain the head tracker does not know).
+    /// entry (`Ok(None)`, also for a chain the head tracker does not know). When an earlier call left a checkpoint
+    /// of `ws` half written, that one is stored and returned instead.
     pub async fn checkpoint_now(
         &mut self,
         ws: WorkspaceId,
