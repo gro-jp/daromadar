@@ -25,9 +25,11 @@ For the contribution process (pull requests, review, gates, development environm
 | 7 | [Probes and fixtures](#7-probes-and-fixtures): [Running the live probes (step P)](running-live-probes.md), [The red-team check](red-team-check.md) | [`running-live-probes.md`](running-live-probes.md) (**available**, groups C and M), [`red-team-check.md`](red-team-check.md) (**available**, M2) | step P (after M0) |
 | 8 | [Release process](#8-release-process) | `release-process.md` | M0 (automatic releases), crates.io part in M8 |
 | 9 | [Docs conventions](#9-docs-conventions) | `docs-conventions.md` | now |
+| 10 | [The control-plane schema: migrations, roles and grants](control-plane-schema.md) | [`control-plane-schema.md`](control-plane-schema.md) (**available**, schema part of M2) | M2 |
 
-Apart from [`zaamin.md`](zaamin.md), [`running-live-probes.md`](running-live-probes.md) and
-[`red-team-check.md`](red-team-check.md), the chapter files do not exist yet. The sections below describe what each one will cover.
+Apart from [`zaamin.md`](zaamin.md), [`running-live-probes.md`](running-live-probes.md),
+[`red-team-check.md`](red-team-check.md) and [`control-plane-schema.md`](control-plane-schema.md), the chapter files
+do not exist yet. The sections below describe what each one will cover.
 
 ### 1. Repository tour
 
