@@ -186,7 +186,10 @@ dev-only `dev_effect_append`, their schemas, the argument parser, the call diges
 also has valid and invalid argument fixtures under `crates/daromadar-tools/testdata/args/<tool>/`, and the bytes of
 the `tools/list` array are pinned in `crates/daromadar-tools/testdata/tools_list.json`; a new tool adds its
 fixtures and regenerates that file. Until probe PR-16-08 has run, a published schema uses no `format` and no
-`propertyNames` keyword; the handler checks what such a keyword would say. The crate
+`propertyNames` keyword; the handler checks what such a keyword would say. The built-in schema validator does not
+evaluate `pattern`, `format` or `propertyNames`: a tool that uses one checks it in its parser and adds a row to the
+catalog test `every_hand_checked_keyword_has_a_hand_check`. Any other keyword the validator does not know makes the
+call fail closed, and a catalog test rejects such a schema. The crate
 [README](../../crates/daromadar-tools/README.md) lists the modules.
 
 It will explain why a tool never runs on its own: every call goes through the dispatcher pipeline (schema check,

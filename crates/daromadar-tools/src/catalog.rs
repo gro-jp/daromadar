@@ -10,6 +10,12 @@
 //! rows of the handlers it builds, with a changelog line in spec 16 §5.3 and regenerated goldens
 //! (`testdata/tools_list.json` and the `catalog_digest` golden).
 //!
+//! The dev row, its group, binding variant and parser are compiled under `cfg(any(test, feature = "dev-tools"))`:
+//! the crate's own unit tests always cover the M2 acceptance tool, which the fast tier (run without
+//! `--all-features`) would otherwise never reach, while a library build without the feature has no dev row. The
+//! doctest on [`ToolCatalog::build`] checks that second half, because doctests link the library as a dependent
+//! crate does.
+//!
 //! Titles: spec 16 names the field but fixes no text; the titles below are the M2 choice, recorded for the spec
 //! write-back of spec 11 §3.4.
 
@@ -137,7 +143,7 @@ pub enum ToolGroup {
     /// `artifact_read`.
     Artifact,
     /// `dev_effect_append`; listed only with `[dev] tools = true`.
-    #[cfg(feature = "dev-tools")]
+    #[cfg(any(test, feature = "dev-tools"))]
     Dev,
 }
 
@@ -147,7 +153,7 @@ impl ToolGroup {
         match self {
             ToolGroup::Browser => cfg.browser,
             ToolGroup::Workspace => cfg.workspace,
-            #[cfg(feature = "dev-tools")]
+            #[cfg(any(test, feature = "dev-tools"))]
             ToolGroup::Dev => cfg.dev_tools,
             ToolGroup::Memory
             | ToolGroup::Vault
@@ -221,7 +227,7 @@ pub(crate) static ARTIFACT_READ: ToolSpec = ToolSpec {
 };
 
 /// Spec 16 §5.4.31 (feature `dev-tools` only).
-#[cfg(feature = "dev-tools")]
+#[cfg(any(test, feature = "dev-tools"))]
 pub(crate) static DEV_EFFECT_APPEND: ToolSpec = ToolSpec {
     name: "dev_effect_append",
     title: "Append to the dev effects log",
@@ -245,7 +251,7 @@ pub(crate) static ROWS: &[&ToolSpec] = &[
     &ASK_USER,
     &NOTIFY_USER,
     &ARTIFACT_READ,
-    #[cfg(feature = "dev-tools")]
+    #[cfg(any(test, feature = "dev-tools"))]
     &DEV_EFFECT_APPEND,
 ];
 
@@ -257,6 +263,17 @@ pub struct ToolCatalog {
 
 impl ToolCatalog {
     /// Drops the groups disabled in `[tools]` and `[dev]`; never changes the order.
+    ///
+    /// `dev_effect_append` is listed only in a build with feature `dev-tools` and with `[dev] tools = true`
+    /// (spec 16 §5.2 row 31):
+    ///
+    /// ```
+    /// use daromadar_tools::{ToolCatalog, ToolsConfig};
+    /// let dev = ToolsConfig { dev_tools: true, ..ToolsConfig::default() };
+    /// let listed = ToolCatalog::build(&dev).get("dev_effect_append").is_some();
+    /// assert_eq!(listed, cfg!(feature = "dev-tools"));
+    /// assert!(ToolCatalog::build(&ToolsConfig::default()).get("dev_effect_append").is_none());
+    /// ```
     pub fn build(cfg: &ToolsConfig) -> ToolCatalog {
         ToolCatalog {
             specs: ROWS

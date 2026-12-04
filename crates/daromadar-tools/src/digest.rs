@@ -184,7 +184,7 @@ fn binding_record(binding: &ResourceBinding) -> Result<Record, CanonError> {
             e.field(1, id.to_canon())?.field(2, run_id.to_canon())?;
             e.finish_record()
         }
-        #[cfg(feature = "dev-tools")]
+        #[cfg(any(test, feature = "dev-tools"))]
         ResourceBinding::DevLog => Encoder::new("daromadar.binding.dev_log.v1")?.finish_record(),
     };
     Ok(record)

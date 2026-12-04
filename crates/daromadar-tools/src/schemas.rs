@@ -5,11 +5,19 @@
 //! a handler checks what such a keyword would have said (at M2 only `artifact_read`'s `artifact_id`, a UUID).
 //!
 //! [`validate`] checks an argument object against a schema and returns the object with every `default` filled in.
-//! It evaluates every keyword except `pattern`, which needs a regular-expression engine this crate does not have:
-//! the parser of each tool checks its patterns by hand, and the fixture arguments of every tool
-//! (`testdata/args/`) prove each check. Integers are JSON numbers without a fraction or exponent form that
-//! `serde_json` reads as `i64` or `u64`; a float is never an integer (no schema has a `number` type, so the
-//! normalised arguments hold no float, spec 16 §7.5). Lengths count Unicode scalar values.
+//! It evaluates the keywords in [`EVALUATED_KEYWORDS`], including an `additionalProperties` that is a schema
+//! (each extra value is checked against it). It accepts but does not evaluate [`HAND_CHECKED_KEYWORDS`]: `pattern`
+//! and `propertyNames` need a regular-expression engine and `format` a format table that this crate does not
+//! have, so the parser of each tool that uses one checks it by hand, the catalog test
+//! `every_hand_checked_keyword_has_a_hand_check` lists every use, and the fixture arguments of the tool
+//! (`testdata/args/`) prove each check. Any other keyword, or a listed keyword whose value has a shape the validator
+//! does not read (a fractional `maximum`, a negative `maxLength`, an `enum` that is not an array), makes that part
+//! of the schema unsupported: the argument it covers fails closed with "has a schema this tool does not support"
+//! instead of passing unchecked, and [`unsupported_subschemas`] lets a test find such a schema before it ships.
+//!
+//! Integers are JSON numbers without a fraction or exponent form that `serde_json` reads as `i64` or `u64`; a float
+//! is never an integer (no schema has a `number` type, so the normalised arguments hold no float, spec 16 §7.5).
+//! Lengths count Unicode scalar values.
 
 use crate::parse::{ArgProblem, ArgProblems};
 use serde_json::{Map, Value};
@@ -38,17 +46,50 @@ pub const ALLOWED_KEYWORDS: &[&str] = &[
 /// Keywords the schemas M2 publishes leave out until PR-16-08 passes (spec 16 §5.3).
 pub const WITHHELD_KEYWORDS: &[&str] = &["format", "propertyNames"];
 
+/// The keywords [`validate`] evaluates (`description` is an annotation and only has to be a string).
+pub const EVALUATED_KEYWORDS: &[&str] = &[
+    "additionalProperties",
+    "default",
+    "description",
+    "enum",
+    "items",
+    "maxItems",
+    "maxLength",
+    "maxProperties",
+    "maximum",
+    "minItems",
+    "minLength",
+    "minimum",
+    "properties",
+    "required",
+    "type",
+];
+
+/// The keywords [`validate`] accepts but leaves to the tool's parser (`propertyNames` is spec 16 §5.4.18's one
+/// exception to the §5.3 list).
+pub const HAND_CHECKED_KEYWORDS: &[&str] = &["format", "pattern", "propertyNames"];
+
+/// The problem of an argument whose schema the validator cannot enforce.
+const UNSUPPORTED: &str = "has a schema this tool does not support";
+
 /// Validates `args` against an object `schema`; returns the arguments with defaults applied.
 ///
 /// # Errors
 ///
-/// The problems found, each with an RFC 6901 pointer (at most [`ArgProblems::MAX`]).
+/// The problems found, each with an RFC 6901 pointer (at most [`ArgProblems::MAX`]). A root that is not a
+/// supported object schema gives one problem at the empty pointer.
 pub fn validate(
     schema: &Value,
     args: &Map<String, Value>,
 ) -> Result<Map<String, Value>, ArgProblems> {
     let mut problems = ArgProblems::default();
-    let normalized = check_object(schema, args, "", &mut problems);
+    let normalized =
+        if supported(schema) && schema.get("type").and_then(Value::as_str) == Some("object") {
+            check_object(schema, args, "", &mut problems)
+        } else {
+            problems.push(ArgProblem::new("", UNSUPPORTED));
+            Map::new()
+        };
     if problems.is_empty() {
         Ok(normalized)
     } else {
@@ -61,7 +102,40 @@ pub fn pointer_child(parent: &str, key: &str) -> String {
     format!("{parent}/{}", key.replace('~', "~0").replace('/', "~1"))
 }
 
+/// `true` when [`validate`] can enforce everything `schema` says at this level: an object whose keywords are all
+/// in [`EVALUATED_KEYWORDS`] or [`HAND_CHECKED_KEYWORDS`], each with a value of the shape the validator reads.
+/// Subschemas are judged when the validator reaches them.
+fn supported(schema: &Value) -> bool {
+    let Some(map) = schema.as_object() else {
+        return false;
+    };
+    map.iter().all(|(key, value)| {
+        let key = key.as_str();
+        (EVALUATED_KEYWORDS.contains(&key) || HAND_CHECKED_KEYWORDS.contains(&key))
+            && match key {
+                "type" | "description" | "pattern" | "format" => value.is_string(),
+                "properties" | "items" | "propertyNames" => value.is_object(),
+                "additionalProperties" => value.is_boolean() || value.is_object(),
+                "required" => value
+                    .as_array()
+                    .is_some_and(|r| r.iter().all(Value::is_string)),
+                "enum" => value.is_array(),
+                "minLength" | "maxLength" | "minItems" | "maxItems" | "maxProperties" => {
+                    value.is_u64()
+                }
+                "minimum" | "maximum" => as_integer(value).is_some(),
+                "default" => true,
+                // A keyword added to a list above without a shape here fails closed.
+                _ => false,
+            }
+    })
+}
+
 fn check_value(schema: &Value, value: &Value, pointer: &str, problems: &mut ArgProblems) -> Value {
+    if !supported(schema) {
+        problems.push(ArgProblem::new(pointer, UNSUPPORTED));
+        return value.clone();
+    }
     if let Some(allowed) = schema.get("enum").and_then(Value::as_array)
         && !allowed.contains(value)
     {
@@ -122,10 +196,7 @@ fn check_value(schema: &Value, value: &Value, pointer: &str, problems: &mut ArgP
         },
         // A schema without a type, or with one this validator does not know, admits nothing (fails closed).
         _ => {
-            problems.push(ArgProblem::new(
-                pointer,
-                "has a schema this tool does not support",
-            ));
+            problems.push(ArgProblem::new(pointer, UNSUPPORTED));
             value.clone()
         }
     }
@@ -134,7 +205,8 @@ fn check_value(schema: &Value, value: &Value, pointer: &str, problems: &mut ArgP
 /// The longest model-supplied key a pointer repeats in full (problem lines never echo long values, spec 16 §6.6).
 pub const MAX_ECHOED_KEY_CHARS: usize = 64;
 
-/// An unknown key as a problem pointer repeats it: cut to [`MAX_ECHOED_KEY_CHARS`] characters plus `…`.
+/// A key the schema does not name (unknown, or checked against an `additionalProperties` schema) as a problem
+/// pointer repeats it: cut to [`MAX_ECHOED_KEY_CHARS`] characters plus `…`.
 fn shorten_key(key: &str) -> String {
     match key.char_indices().nth(MAX_ECHOED_KEY_CHARS) {
         Some((cut, _)) => format!("{}…", &key[..cut]),
@@ -153,19 +225,26 @@ fn check_object(
         .get("properties")
         .and_then(Value::as_object)
         .unwrap_or(&empty);
-    let closed = schema.get("additionalProperties") == Some(&Value::Bool(false));
+    let additional = schema.get("additionalProperties");
     let mut out = Map::new();
     for (key, value) in map {
-        let child = pointer_child(pointer, key);
-        match properties.get(key) {
-            Some(prop) => {
+        match (properties.get(key), additional) {
+            (Some(prop), _) => {
+                let child = pointer_child(pointer, key);
                 out.insert(key.clone(), check_value(prop, value, &child, problems));
             }
-            None if closed => problems.push(ArgProblem::new(
+            (None, Some(Value::Bool(false))) => problems.push(ArgProblem::new(
                 &pointer_child(pointer, &shorten_key(key)),
                 "is not a known property",
             )),
-            None => {
+            // An `additionalProperties` schema (spec 16 §5.4.18 `env`) checks every extra value.
+            (None, Some(extra @ Value::Object(_))) => {
+                let child = pointer_child(pointer, &shorten_key(key));
+                out.insert(key.clone(), check_value(extra, value, &child, problems));
+            }
+            // Absent or `true`: an open object (`every_schema_additional_properties_false` keeps them out of the
+            // M2 catalog).
+            (None, _) => {
                 out.insert(key.clone(), value.clone());
             }
         }
@@ -260,33 +339,52 @@ fn check_integer(schema: &Value, value: &Value, pointer: &str, problems: &mut Ar
     }
 }
 
-/// Every keyword used anywhere in `schema` (object keys at schema positions, not property names).
-pub fn keywords_used(schema: &Value) -> Vec<String> {
+/// Every subschema of `schema` with its RFC 6901 pointer inside the schema, the root first: the values of
+/// `properties`, `items`, and an object-valued `additionalProperties` or `propertyNames`, recursively.
+pub fn subschemas(schema: &Value) -> Vec<(String, &Value)> {
     let mut out = Vec::new();
-    collect_keywords(schema, &mut out);
+    collect_subschemas(schema, String::new(), &mut out);
+    out
+}
+
+fn collect_subschemas<'a>(schema: &'a Value, pointer: String, out: &mut Vec<(String, &'a Value)>) {
+    out.push((pointer.clone(), schema));
+    let Some(map) = schema.as_object() else {
+        return;
+    };
+    if let Some(props) = map.get("properties").and_then(Value::as_object) {
+        let base = pointer_child(&pointer, "properties");
+        for (name, prop) in props {
+            collect_subschemas(prop, pointer_child(&base, name), out);
+        }
+    }
+    for key in ["items", "additionalProperties", "propertyNames"] {
+        if let Some(sub) = map.get(key).filter(|v| v.is_object()) {
+            collect_subschemas(sub, pointer_child(&pointer, key), out);
+        }
+    }
+}
+
+/// Every keyword used anywhere in `schema` (object keys at schema positions, not property names), sorted.
+pub fn keywords_used(schema: &Value) -> Vec<String> {
+    let mut out: Vec<String> = subschemas(schema)
+        .into_iter()
+        .filter_map(|(_, s)| s.as_object())
+        .flat_map(|m| m.keys().cloned())
+        .collect();
     out.sort();
     out.dedup();
     out
 }
 
-fn collect_keywords(schema: &Value, out: &mut Vec<String>) {
-    let Some(map) = schema.as_object() else {
-        return;
-    };
-    for (key, value) in map {
-        out.push(key.clone());
-        match key.as_str() {
-            "properties" => {
-                if let Some(props) = value.as_object() {
-                    for prop in props.values() {
-                        collect_keywords(prop, out);
-                    }
-                }
-            }
-            "items" => collect_keywords(value, out),
-            _ => {}
-        }
-    }
+/// The pointers of the subschemas that [`validate`] cannot enforce (an unknown keyword or a value of the wrong
+/// shape): an argument they cover fails closed. Empty for every catalog schema.
+pub fn unsupported_subschemas(schema: &Value) -> Vec<String> {
+    subschemas(schema)
+        .into_iter()
+        .filter(|(_, s)| !supported(s))
+        .map(|(p, _)| p)
+        .collect()
 }
 
 #[cfg(test)]
@@ -401,6 +499,148 @@ mod tests {
         for k in WITHHELD_KEYWORDS {
             assert!(!k.is_empty());
         }
+        // Object-valued additionalProperties and propertyNames are walked too.
+        let env = json!({"type": "object", "propertyNames": {"pattern": "^A$"},
+            "additionalProperties": {"type": "string", "format": "uuid"}});
+        assert_eq!(
+            keywords_used(&env),
+            [
+                "additionalProperties",
+                "format",
+                "pattern",
+                "propertyNames",
+                "type"
+            ]
+        );
+        let pointers: Vec<_> = subschemas(&env).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(pointers, ["", "/additionalProperties", "/propertyNames"]);
+    }
+
+    #[test]
+    fn every_listed_keyword_is_evaluated_or_hand_checked() {
+        for k in ALLOWED_KEYWORDS.iter().chain(WITHHELD_KEYWORDS) {
+            assert!(
+                EVALUATED_KEYWORDS.contains(k) != HAND_CHECKED_KEYWORDS.contains(k),
+                "{k}"
+            );
+        }
+        for k in EVALUATED_KEYWORDS.iter().chain(HAND_CHECKED_KEYWORDS) {
+            assert!(
+                ALLOWED_KEYWORDS.contains(k) || WITHHELD_KEYWORDS.contains(k),
+                "{k}"
+            );
+        }
+        // Each listed keyword has a shape the validator reads (a keyword missing from `supported` fails closed).
+        let samples = [
+            ("additionalProperties", json!({"type": "string"})),
+            ("default", json!(null)),
+            ("description", json!("d")),
+            ("enum", json!([1])),
+            ("format", json!("uuid")),
+            ("items", json!({"type": "string"})),
+            ("maxItems", json!(1)),
+            ("maxLength", json!(1)),
+            ("maxProperties", json!(1)),
+            ("maximum", json!(-1)),
+            ("minItems", json!(0)),
+            ("minLength", json!(0)),
+            ("minimum", json!(u64::MAX)),
+            ("pattern", json!("^a$")),
+            ("properties", json!({})),
+            ("propertyNames", json!({"pattern": "^a$"})),
+            ("required", json!(["a"])),
+            ("type", json!("string")),
+        ];
+        assert_eq!(
+            samples.len(),
+            EVALUATED_KEYWORDS.len() + HAND_CHECKED_KEYWORDS.len()
+        );
+        for (keyword, value) in samples {
+            assert!(supported(&json!({keyword: value})), "{keyword}");
+        }
+    }
+
+    #[test]
+    fn unknown_keywords_and_malformed_values_fail_closed() {
+        let bad = [
+            json!({"type": "string", "oneOf": []}),
+            json!({"type": "string", "$ref": "#/x"}),
+            json!({"type": "string", "const": "x"}),
+            json!({"type": "integer", "maximum": 1.5}),
+            json!({"type": "integer", "minimum": "0"}),
+            json!({"type": "integer", "exclusiveMaximum": 3}),
+            json!({"type": "string", "maxLength": -1}),
+            json!({"type": "string", "maxLength": 3.0}),
+            json!({"type": "string", "minLength": "1"}),
+            json!({"type": "array", "maxItems": "2"}),
+            json!({"type": "array", "items": [{"type": "string"}]}),
+            json!({"type": "string", "enum": "x"}),
+            json!({"type": "string", "pattern": 1}),
+            json!({"type": "object", "required": "k"}),
+            json!({"type": "object", "required": [1]}),
+            json!({"type": "object", "properties": []}),
+            json!({"type": "object", "additionalProperties": 1}),
+            json!({"type": "object", "propertyNames": "x"}),
+            json!({"type": "object", "maxProperties": -1}),
+            json!({"type": 3}),
+            json!(true),
+            json!("string"),
+        ];
+        for prop in bad {
+            let schema =
+                json!({"type": "object", "additionalProperties": false, "properties": {"v": prop}});
+            let err = validate(&schema, &obj(json!({"v": 1}))).unwrap_err();
+            assert_eq!(pointers(&err), ["/v"], "{prop}");
+            assert_eq!(err.problems[0].problem, UNSUPPORTED, "{prop}");
+            assert_eq!(unsupported_subschemas(&schema), ["/properties/v"], "{prop}");
+        }
+        // A root that is not a supported object schema admits no argument object, not even an empty one.
+        for root in [
+            json!({"type": "string"}),
+            json!({"properties": {}}),
+            json!({"type": "object", "anyOf": []}),
+            json!([]),
+        ] {
+            let err = validate(&root, &Map::new()).unwrap_err();
+            assert_eq!(pointers(&err), [""], "{root}");
+            assert_eq!(err.problems[0].problem, UNSUPPORTED, "{root}");
+        }
+        assert!(unsupported_subschemas(&schema()).is_empty());
+    }
+
+    #[test]
+    fn hand_checked_keywords_are_accepted_and_left_to_the_parser() {
+        let schema = json!({"type": "object", "additionalProperties": false, "properties": {
+            "line": {"type": "string", "pattern": "^[a-z]*$"},
+            "id": {"type": "string", "format": "uuid"},
+            "env": {"type": "object", "propertyNames": {"pattern": "^[A-Z]+$"},
+                "additionalProperties": {"type": "string"}}
+        }});
+        assert!(unsupported_subschemas(&schema).is_empty());
+        let args = json!({"line": "UPPER", "id": "not-a-uuid", "env": {"lower": "x"}});
+        let out = validate(&schema, &obj(args.clone())).unwrap();
+        assert_eq!(Value::Object(out), args);
+    }
+
+    #[test]
+    fn additional_properties_schema_checks_each_extra_value() {
+        let schema = json!({"type": "object", "additionalProperties": false, "properties": {
+            "env": {"type": "object", "maxProperties": 2,
+                "additionalProperties": {"type": "string", "maxLength": 3}}
+        }});
+        let out = validate(&schema, &obj(json!({"env": {"A": "x", "B": "yyy"}}))).unwrap();
+        assert_eq!(out["env"], json!({"A": "x", "B": "yyy"}));
+        let err = validate(&schema, &obj(json!({"env": {"A": 1, "B": "long"}}))).unwrap_err();
+        assert_eq!(pointers(&err), ["/env/A", "/env/B"]);
+        let err = validate(&schema, &obj(json!({"env": {"A": "", "B": "", "C": ""}}))).unwrap_err();
+        assert_eq!(pointers(&err), ["/env"]);
+        // An extra key is model-supplied: a long one is cut in the pointer, like an unknown key.
+        let long = "k".repeat(500);
+        let err = validate(&schema, &obj(json!({"env": {long: 1}}))).unwrap_err();
+        assert_eq!(
+            err.problems[0].pointer,
+            format!("/env/{}…", "k".repeat(MAX_ECHOED_KEY_CHARS))
+        );
     }
 
     #[test]

@@ -134,7 +134,7 @@ pub enum TypedArgs {
     /// `artifact_read`.
     ArtifactRead(ArtifactReadArgs),
     /// `dev_effect_append` (feature `dev-tools`).
-    #[cfg(feature = "dev-tools")]
+    #[cfg(any(test, feature = "dev-tools"))]
     DevEffectAppend(DevEffectAppendArgs),
     /// A `test_util` tool (feature `test-util`).
     #[cfg(any(test, feature = "test-util"))]
@@ -198,7 +198,7 @@ impl ArtifactReadArgs {
 }
 
 /// `dev_effect_append` (spec 16 §5.4.31, feature `dev-tools`).
-#[cfg(feature = "dev-tools")]
+#[cfg(any(test, feature = "dev-tools"))]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DevEffectAppendArgs {
@@ -208,7 +208,7 @@ pub struct DevEffectAppendArgs {
     pub hold_ms: u32,
 }
 
-#[cfg(feature = "dev-tools")]
+#[cfg(any(test, feature = "dev-tools"))]
 impl DevEffectAppendArgs {
     /// The schema properties, sorted.
     pub const FIELDS: &'static [&'static str] = &["hold_ms", "line"];
@@ -220,7 +220,7 @@ pub fn args_fields(tool: &str) -> Option<&'static [&'static str]> {
         "ask_user" => Some(AskUserArgs::FIELDS),
         "notify_user" => Some(NotifyUserArgs::FIELDS),
         "artifact_read" => Some(ArtifactReadArgs::FIELDS),
-        #[cfg(feature = "dev-tools")]
+        #[cfg(any(test, feature = "dev-tools"))]
         "dev_effect_append" => Some(DevEffectAppendArgs::FIELDS),
         _ => None,
     }
@@ -249,7 +249,7 @@ pub fn parse_catalog_call(
             let (a, n) = typed_args::<ArtifactReadArgs>(spec, args, normalise_artifact_id)?;
             (TypedArgs::ArtifactRead(a), n)
         }
-        #[cfg(feature = "dev-tools")]
+        #[cfg(any(test, feature = "dev-tools"))]
         "dev_effect_append" => {
             let (a, n) = typed_args::<DevEffectAppendArgs>(spec, args, check_dev_line)?;
             (TypedArgs::DevEffectAppend(a), n)
@@ -315,7 +315,7 @@ fn normalise_artifact_id(normalized: &mut Map<String, Value>) -> Result<(), ArgP
 }
 
 /// `dev_effect_append.line`: the schema pattern `^[^\n\r\t]*$`.
-#[cfg(feature = "dev-tools")]
+#[cfg(any(test, feature = "dev-tools"))]
 fn check_dev_line(normalized: &mut Map<String, Value>) -> Result<(), ArgProblems> {
     match normalized.get("line").and_then(Value::as_str) {
         Some(line) if line.contains(['\n', '\r', '\t']) => Err(ArgProblems::one(

@@ -451,7 +451,6 @@ fn formaction_origins_are_a_set() {
     );
 }
 
-#[cfg(feature = "dev-tools")]
 #[test]
 fn dev_log_binding_has_its_own_domain() {
     let args = json!({});
@@ -495,9 +494,7 @@ fn reparse_of_stored_normalized_args_gives_same_digest() {
         ("dev_effect_append", json!({"line": "hello"})),
     ];
     for (name, args) in fixtures {
-        let Some(spec) = ROWS.iter().copied().find(|s| s.name == name) else {
-            continue; // dev_effect_append without the dev-tools feature
-        };
+        let spec = ROWS.iter().copied().find(|s| s.name == name).unwrap();
         let first = parse_catalog_call(spec, args.as_object().unwrap(), &env).unwrap();
         let stored = first.normalized.clone();
         let again = parse_catalog_call(spec, stored.as_object().unwrap(), &env).unwrap();

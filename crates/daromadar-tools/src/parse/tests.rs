@@ -122,7 +122,6 @@ fn typed_args_carry_the_values_and_defaults() {
     assert_eq!(call.normalized["artifact_id"], id.to_ascii_lowercase());
 }
 
-#[cfg(feature = "dev-tools")]
 #[test]
 fn dev_effect_append_parses_with_hold() {
     let call = parse(

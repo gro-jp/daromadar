@@ -15,8 +15,9 @@ use std::net::Ipv6Addr;
 
 /// What a call acts on, as policy and the call digest see it (spec 16 §7.3).
 ///
-/// `#[non_exhaustive]` because `DevLog` exists only with feature `dev-tools`: a crate that converts this type
-/// keeps a fail-closed arm, so it compiles whatever features unification turns on.
+/// `#[non_exhaustive]` because `DevLog` exists only with feature `dev-tools` (and in this crate's own unit
+/// tests): a crate that converts this type keeps a fail-closed arm, so it compiles whatever features unification
+/// turns on.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ResourceBinding {
@@ -109,7 +110,7 @@ pub enum ResourceBinding {
         run_id: RunId,
     },
     /// The dev effects log (`dev_effect_append`, feature `dev-tools` only).
-    #[cfg(feature = "dev-tools")]
+    #[cfg(any(test, feature = "dev-tools"))]
     DevLog,
 }
 

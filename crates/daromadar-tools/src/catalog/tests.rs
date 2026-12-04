@@ -2,7 +2,10 @@
 
 use super::*;
 use crate::parse::args_fields;
-use crate::schemas::{ALLOWED_KEYWORDS, WITHHELD_KEYWORDS, keywords_used};
+use crate::schemas::{
+    ALLOWED_KEYWORDS, HAND_CHECKED_KEYWORDS, WITHHELD_KEYWORDS, keywords_used, subschemas,
+    unsupported_subschemas,
+};
 use serde_json::Value;
 
 /// The default catalog's digest (spec 16 §5.1). Regenerated with every change of the M2 catalog, its schemas,
@@ -10,9 +13,10 @@ use serde_json::Value;
 const CATALOG_DIGEST_DEFAULT: &str =
     "b7d71d070b6d2671a384f1bb71b679e4cfc808368b16e1f03402c9d19d592d85";
 
-/// The M2 rows of spec 16 §5.2: name, class, Cedar action, RO/D/I/OW.
+/// The M2 rows of spec 16 §5.2: name, class, Cedar action, RO/D/I/OW. The unit tests always compile the dev row
+/// (`cfg(any(test, feature = "dev-tools"))`), so it is always in the table.
 fn table() -> Vec<(&'static str, ToolClass, &'static str, [bool; 4])> {
-    let mut rows = vec![
+    vec![
         (
             "ask_user",
             ToolClass::Read,
@@ -31,16 +35,13 @@ fn table() -> Vec<(&'static str, ToolClass, &'static str, [bool; 4])> {
             "artifact_read",
             [true, false, true, false],
         ),
-    ];
-    if cfg!(feature = "dev-tools") {
-        rows.push((
+        (
             "dev_effect_append",
             ToolClass::Effect,
             "dev_effect",
             [false, true, false, false],
-        ));
-    }
-    rows
+        ),
+    ]
 }
 
 fn all_rows_cfg() -> ToolsConfig {
@@ -82,7 +83,7 @@ fn catalog_has_30_tools_in_table_order() {
         .collect();
     let expected: Vec<_> = table().into_iter().map(|r| r.0).collect();
     assert_eq!(all, expected);
-    assert_eq!(all.len(), if cfg!(feature = "dev-tools") { 4 } else { 3 });
+    assert_eq!(all.len(), 4);
 }
 
 #[test]
@@ -191,6 +192,13 @@ fn every_schema_parses_and_uses_allowed_keywords() {
         for token in ["HANDLE", "REF", "WPATH", "INCLUDE_SNAPSHOT", "ELEMENT"] {
             assert!(!spec.input_schema.contains(token), "{}: {token}", spec.name);
         }
+        // The validator enforces every part of the schema; nothing fails closed on a well-formed call.
+        assert!(
+            unsupported_subschemas(&schema).is_empty(),
+            "{}: {:?}",
+            spec.name,
+            unsupported_subschemas(&schema)
+        );
     }
 }
 
@@ -297,11 +305,15 @@ fn dev_effect_append_absent_without_dev_flag() {
             .iter()
             .any(|d| d.name == "dev_effect_append")
     );
+    // Present when the build has the row (always in unit tests) and the config turns it on; the doctest on
+    // `ToolCatalog::build` checks the build without the feature.
     let flagged = ToolCatalog::build(&all_rows_cfg());
-    // Present only when the build has the feature and the config turns it on.
-    assert_eq!(
-        flagged.get("dev_effect_append").is_some(),
-        cfg!(feature = "dev-tools")
+    assert!(flagged.get("dev_effect_append").is_some());
+    assert!(
+        flagged
+            .descriptors()
+            .iter()
+            .any(|d| d.name == "dev_effect_append")
     );
 }
 
@@ -323,9 +335,9 @@ fn catalog_digest_changes_with_group_toggle_and_annotation() {
     let base = ToolCatalog::build(&ToolsConfig::default()).descriptors();
     let d0 = catalog_digest(&base);
     assert_eq!(catalog_digest(&base), d0, "deterministic");
-    // The dev group toggle changes the list (and the digest) only in a dev-tools build.
+    // The dev group toggle changes the list, and so the digest.
     let flagged = catalog_digest(&ToolCatalog::build(&all_rows_cfg()).descriptors());
-    assert_eq!(flagged != d0, cfg!(feature = "dev-tools"));
+    assert_ne!(flagged, d0);
     // Groups the M2 catalog does not have change nothing.
     let no_browser = ToolsConfig {
         browser: false,
@@ -440,6 +452,7 @@ fn groups_follow_config() {
     ] {
         assert!(g.enabled(&cfg), "{g:?}");
     }
+    assert!(!ToolGroup::Dev.enabled(&cfg) && ToolGroup::Dev.enabled(&all_rows_cfg()));
     let off = ToolsConfig {
         browser: false,
         workspace: false,
@@ -451,23 +464,30 @@ fn groups_follow_config() {
     assert_eq!(catalog.len(), 3);
 }
 
-/// The `(tool, property)` pairs whose schema has a `pattern`, each checked by hand in `parse` (the validator does
-/// not evaluate `pattern`) and proved by the tool's invalid fixtures.
-const HAND_CHECKED_PATTERNS: &[(&str, &str)] = &[("dev_effect_append", "line")];
+/// Every use of a keyword the validator accepts but does not evaluate (`schemas::HAND_CHECKED_KEYWORDS`:
+/// `format`, `pattern`, `propertyNames`), as tool, subschema pointer and keyword. Each is checked by hand in
+/// `parse` and proved by the tool's invalid fixtures (`testdata/args/<tool>/invalid/`).
+const HAND_CHECKED: &[(&str, &str, &str)] = &[("dev_effect_append", "/properties/line", "pattern")];
 
 #[test]
-fn every_pattern_has_a_hand_check() {
+fn every_hand_checked_keyword_has_a_hand_check() {
+    let mut found = Vec::new();
     for spec in ROWS {
         let schema = schema_of(spec);
-        for (prop, def) in schema["properties"].as_object().unwrap() {
-            let has_pattern = def.get("pattern").is_some()
-                || def.get("items").and_then(|i| i.get("pattern")).is_some();
-            assert_eq!(
-                has_pattern,
-                HAND_CHECKED_PATTERNS.contains(&(spec.name, prop.as_str())),
-                "{}.{prop}: add its check to parse and its case to testdata/args",
-                spec.name
-            );
+        for (pointer, sub) in subschemas(&schema) {
+            for keyword in HAND_CHECKED_KEYWORDS {
+                if sub.get(*keyword).is_some() {
+                    found.push((spec.name, pointer.clone(), *keyword));
+                }
+            }
         }
     }
+    let expected: Vec<_> = HAND_CHECKED
+        .iter()
+        .map(|&(tool, pointer, keyword)| (tool, pointer.to_owned(), keyword))
+        .collect();
+    assert_eq!(
+        found, expected,
+        "add each check to parse, its case to testdata/args and its row to HAND_CHECKED"
+    );
 }
