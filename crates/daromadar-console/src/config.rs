@@ -20,7 +20,7 @@ pub const DEFAULT_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCA
 pub enum ConfigError {
     /// `console.listen` is not a loopback address (spec 09 §2.1, spec 14 INV-15).
     #[error(
-        "console.listen must be a loopback address (127.0.0.0/8 or ::1); nothing may bind 0.0.0.0"
+        "console.listen must be 127.0.0.1 with a port (spec 14 INV-15); nothing may bind 0.0.0.0"
     )]
     NonLoopbackListen,
     /// `api.reauth_extra` is not empty; v1 accepts only `[]` (owner decision D8, spec 09 §3.6).
@@ -143,9 +143,10 @@ impl ApiConfig {
     }
 }
 
-/// `Ok` for an address in `127.0.0.0/8` or `::1`; spec 09 §2.1 rejects everything else.
+/// `Ok` only for `127.0.0.1` (any port): spec 14 INV-15 lets the console bind nothing else, and spec 09 §2.1's Host
+/// guard redirects every other loopback name to that canonical origin.
 pub fn ensure_loopback(addr: SocketAddr) -> Result<(), ConfigError> {
-    if addr.ip().is_loopback() {
+    if addr.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
         Ok(())
     } else {
         Err(ConfigError::NonLoopbackListen)
@@ -167,11 +168,13 @@ mod tests {
             "192.168.1.2:3939",
             "[::]:3939",
             "[2001:db8::1]:3939",
+            "127.0.0.5:4000",
+            "[::1]:3939",
         ] {
             let cfg = parse(&format!("listen = \"{bad}\"")).unwrap();
             assert_eq!(cfg.validate(), Err(ConfigError::NonLoopbackListen), "{bad}");
         }
-        for good in ["127.0.0.1:3939", "127.0.0.5:4000", "[::1]:3939"] {
+        for good in ["127.0.0.1:3939", "127.0.0.1:4000"] {
             let cfg = parse(&format!("listen = \"{good}\"")).unwrap();
             assert_eq!(cfg.validate(), Ok(()), "{good}");
         }
