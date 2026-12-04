@@ -8,8 +8,8 @@
 //! M0 implements `dag`, `coverage`, `coverage-merged-ci`, `test-budget`, `verify` (`--release`
 //! from M2), `fixtures`, `probes list`, `it-setup`/`it-clean` (roles), `next-version`, `tag-version`,
 //! `set-version`, `install-tools` and `ci-images`; step P adds `probes server` and `probes run`; M2
-//! adds `invariants` (spec 11 §10.3) and the migration lint `sql_lint` (a fast test, spec 13 Tests).
-//! The others (`schema-snapshot`, `images`, `lint-deploy`, `asset-licences`) print
+//! adds `invariants` (spec 11 §10.3), the migration lint `sql_lint` (a fast test, spec 13 Tests) and
+//! `schema-snapshot` (spec 11 §3.1). The others (`images`, `lint-deploy`, `asset-licences`) print
 //! `not yet implemented (milestone <Mn>)` and exit 0, as spec 11 §3.1 requires for stubs called
 //! from `verify` or a CI workflow, until their milestone replaces them.
 #![forbid(unsafe_code)]
@@ -267,10 +267,9 @@ mod tests {
     /// The forms whose subcommand is still a stub (spec 11 §3.1: prints the notice and exits 0).
     /// Implemented subcommands spawn cargo, git or llvm-cov and have their own unit tests in their
     /// modules, so they are parsed above but never run from here. A milestone that implements one
-    /// of these removes its form from this list (M2 removed `invariants`, whose `--listed` spawns cargo).
+    /// of these removes its form from this list (M2 removed `invariants`, whose `--listed` spawns
+    /// cargo, and `schema-snapshot`, which runs an integration test).
     const STUB_FORMS: &[&[&str]] = &[
-        &["schema-snapshot"],
-        &["schema-snapshot", "--check"],
         &["images", "build"],
         &["images", "pin"],
         &["lint-deploy"],

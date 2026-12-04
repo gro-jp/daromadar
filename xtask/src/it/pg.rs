@@ -7,8 +7,9 @@
 //! without it. Parse errors never repeat any part of the URL.
 //!
 //! `it-clean` drops only what the integration harness creates (spec 11 §5.4): a database whose name
-//! has exactly the shape `it_<crate>_<pid>_<n>` ([`is_test_database`]), that `daromadar_owner` owns
-//! and that has no connected session. It never uses `DROP DATABASE … WITH (FORCE)`.
+//! has exactly the shape `it_<crate>_<pid>_<n>` or, for a migrated template database,
+//! `it_<crate>_tmpl_<d>` with 16 lowercase hex digits ([`is_test_database`]), that `daromadar_owner`
+//! owns and that has no connected session. It never uses `DROP DATABASE … WITH (FORCE)`.
 
 use anyhow::{Context as _, bail};
 
@@ -271,16 +272,27 @@ pub fn create_role_sql(role: &str) -> String {
 /// True for exactly the names the integration harness creates (spec 11 §5.4):
 /// `it_<crate>_<pid>_<n>`, where `<crate>` is a workspace crate's package name with `-` replaced by
 /// `_` ([`crate::crates::CRATES`]), and `<pid>` and `<n>` are decimal numbers without sign or leading
-/// zero. `it_reporting`, `it_analytics_2025` or `it_zaamin_pg_01_0` are someone else's.
+/// zero; and the migrated template databases `it_<crate>_tmpl_<d>`, where `<d>` is 16 lowercase hex
+/// digits of the migrations' digest. `it_reporting`, `it_analytics_2025` or `it_zaamin_pg_01_0` are
+/// someone else's.
 pub fn is_test_database(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("it_") else {
         return false;
     };
     crate::crates::CRATES.iter().any(|entry| {
         let prefix = format!("{}_", entry.name.replace('-', "_"));
-        rest.strip_prefix(&prefix)
-            .and_then(|numbers| numbers.split_once('_'))
-            .is_some_and(|(pid, n)| is_decimal(pid) && is_decimal(n))
+        rest.strip_prefix(&prefix).is_some_and(|tail| {
+            let numbered = tail
+                .split_once('_')
+                .is_some_and(|(pid, n)| is_decimal(pid) && is_decimal(n));
+            let template = tail.strip_prefix("tmpl_").is_some_and(|digest| {
+                digest.len() == 16
+                    && digest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+            numbered || template
+        })
     })
 }
 
@@ -331,7 +343,7 @@ pub fn classify(stdout: &str) -> Vec<Leftover> {
                 reason,
             };
             if !is_test_database(name) {
-                keep("not a harness name it_<crate>_<pid>_<n>")
+                keep("not a harness name it_<crate>_<pid>_<n> or it_<crate>_tmpl_<d>")
             } else if owned != "t" {
                 keep("not owned by daromadar_owner")
             } else if busy != "f" {
@@ -577,7 +589,17 @@ mod tests {
         assert!(is_test_database("it_zaamin_pg_4242_0"));
         assert!(is_test_database("it_tijori_pg_8_3"));
         assert!(is_test_database("it_daromadar_store_pg_10_0"));
+        assert!(is_test_database(
+            "it_daromadar_store_pg_tmpl_0123456789abcdef"
+        ));
+        assert!(is_test_database("it_zaamin_pg_tmpl_ffffffffffffffff"));
         for foreign in [
+            "it_daromadar_store_pg_tmpl_0123456789ABCDEF",
+            "it_daromadar_store_pg_tmpl_0123456789abcde",
+            "it_daromadar_store_pg_tmpl_0123456789abcdef0",
+            "it_daromadar_store_pg_tmpl_0123456789abcdeg",
+            "it_daromadar_store_pg_tmpl_",
+            "it_unknowncrate_tmpl_0123456789abcdef",
             "it_",
             "it_Bad",
             "it_x\"; DROP",
@@ -617,7 +639,7 @@ mod tests {
                 Leftover::Drop("it_zaamin_pg_77_0".to_owned()),
                 Leftover::Keep {
                     name: "it_reporting".to_owned(),
-                    reason: "not a harness name it_<crate>_<pid>_<n>"
+                    reason: "not a harness name it_<crate>_<pid>_<n> or it_<crate>_tmpl_<d>"
                 },
                 Leftover::Keep {
                     name: "it_zaamin_pg_78_0".to_owned(),

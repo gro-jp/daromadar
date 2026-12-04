@@ -32,14 +32,14 @@ coverage gate (spec 00 §9.1, spec 11 §3.1).
 | `verify [--ci] [--full] [--release]` | the verification loop; `--release` checks shipped binaries | M0 (`--release`: M2) | implemented (`--release` reports "skipped until M2") |
 | `fixtures {scrub [<raw-dir> --out <fixture-dir>]\|check}` | scrub captured fixtures; check them for leaked data | M0 | implemented |
 | `probes {list [--check]\|server [--log <file>] [--token-file <file>] [--port <n>] [--allowed-origin <origin>]…\|run [<group>] [--only <id>]… [--milestone <id>] [--max-turns <n>] [--data-dir <dir>] [--cli-bin <file>] [--dry-run]}` | live-probe registry, probe MCP server and probe runner; `run` spends subscription quota (capped; only the owner starts it). See [Probes](#probes) | M0 (`list`), P (`server`, `run`) | implemented for groups C and M; groups X, A and API follow before M6 |
-| `it-setup`, `it-clean` | integration roles, databases and the model cache; cleanup | M0, M1, M3 | roles implemented; databases M1, models M3 |
+| `it-setup`, `it-clean` | integration roles, databases and the model cache; cleanup (`it-clean` also drops the migrated template databases `it_<crate>_tmpl_<d>` of spec 11 §5.4) | M0, M1, M3 | roles implemented; databases M1, templates M2, models M3 |
 | `next-version` | prints the next release tag (`v0.0.1` first, each part 0–99 without a leading zero; other tags are ignored) | M0 | implemented |
 | `tag-version <tag>` | prints the version of a canonical release tag (`v0.1.9` → `0.1.9`); any other tag fails with exit 1 and prints nothing on standard output (release workflow) | M0 | implemented |
 | `set-version [--check] <x.y.z>` | stamps a release version into the checkout (release workflow only); `--check` stamps a temporary copy instead and checks its lockfile, leaving this checkout untouched (CI `lint` job) | M0 | implemented |
 | `install-tools` | installs cargo-deny, cargo-llvm-cov, cargo-nextest and the 1.94 toolchain; skips what is already installed | M0 | implemented |
 | `ci-images --check` | CI service images match `deploy/compose.yaml`; a no-op until that file exists | M0 | implemented |
 | `invariants [--milestone <Mn>] [--listed]` | spec 14 ids against `redteam.toml`, spec 11 §10.2 and the red-team tests (checks 1 to 4 of spec 11 §10.3); with `--milestone`, also fails while a probe in `xtask/probes.toml` keeps that milestone from closing (spec 11 §7.3 item 5); `--listed` asks cargo whether it builds every found test | M2 (the probe part: step P) | implemented |
-| `schema-snapshot [--check]` | `daromadar` schema snapshot for migration review | M2 | stub |
+| `schema-snapshot [--check]` | runs `daromadar-store-pg`'s integration test `migrate_from_empty_matches_snapshot` with `DAROMADAR_IT_REQUIRED=1` (reading `.config/it.env` like `verify --full`); the test writes the dump of a freshly migrated `daromadar` schema to `<target>/tmp/schema.snapshot.actual`. `--check` passes exactly when the test passes; without it the dump this run wrote is copied over `crates/daromadar-store-pg/testdata/schema.snapshot` (spec 11 §3.1) | M2 | implemented |
 | `images {build\|pin}` | build container images; pin digests in the compose file | M5 (`build`), M7 (`pin`) | stubs |
 | `lint-deploy [--release]` | text checks on `deploy/compose.yaml` | M7 | stub |
 | `asset-licences` | vendored front-end licences against owner decision D9 | M7 | stub |

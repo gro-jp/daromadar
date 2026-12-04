@@ -10,7 +10,8 @@
 //!   password equal to the role name; see [`pg::test_role_password`]). Existing roles are left
 //!   untouched, so running it twice changes nothing.
 //! - **Test databases** (M1): each test creates its own `it_<crate>_<pid>_<n>` database through
-//!   the harness of spec 11 §5.4; nothing is prepared here before M1.
+//!   the harness of spec 11 §5.4; `daromadar-store-pg`'s harness (M2) clones it from a migrated
+//!   template `it_<crate>_tmpl_<d>` that it builds itself. Nothing is prepared here.
 //! - **Model cache** (M3, `m3-nuqta-core`): with `DAROMADAR_IT_MODELS_DIR` set, fills and verifies
 //!   the pinned embedding models. Until then it reports "skipped until M3".
 //!
@@ -20,8 +21,9 @@
 //! service that is down is an error whatever `REQUIRED` says).
 //!
 //! **`it-clean`** drops leftover test databases of the integration harness (for example after a run
-//! with `DAROMADAR_IT_KEEP=1` or a crashed test): only databases named exactly
-//! `it_<crate>_<pid>_<n>` ([`pg::is_test_database`]), owned by `daromadar_owner` and with no
+//! with `DAROMADAR_IT_KEEP=1` or a crashed test) and the migrated templates: only databases named
+//! exactly `it_<crate>_<pid>_<n>` or `it_<crate>_tmpl_<d>` ([`pg::is_test_database`]), owned by
+//! `daromadar_owner` and with no
 //! connected session, and never `WITH (FORCE)`. Every other `it_*` database (a foreign
 //! `it_reporting`, one of another owner, one in use, or one a session reaches between the listing
 //! and the drop) is listed with the reason and left alone (spec 11 §5.4). It keeps the test roles and
