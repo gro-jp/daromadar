@@ -13,22 +13,28 @@ publish = false                # daromadar-* crates are not published (spec 00 R
 workspace = true
 
 [features]
-# The provider state store contract macro and its case files (spec 00 §3.4, spec 05 Tests). Only dev edges
-# enable it (rule R8).
+# The provider state store contract macro and its case files, and the fakes of the process and filesystem ports
+# (`fakes`: ScriptedSpawner, MemTurnDir, MemProfileLocks, FakeProcessInspector, PatternLogScrubber; spec 05 §3.2)
+# for other crates' fast tests (spec 00 §3.4, spec 05 Tests). Only dev edges enable it (rule R8).
 test-util = []
 
 [dependencies]
-# Spec 00 §2 row 27 and spec 05 §1, plus the general-purpose crates allowed everywhere (spec 00 §2). tokio's
-# process, io-util, time, rt and macros features, rustix, sha2, toml, futures and bytes arrive with the CLI
-# machinery, the routing file, the router and the API adapters.
+# Spec 00 §2 row 27 and spec 05 §1, plus the general-purpose crates allowed everywhere (spec 00 §2). The routing
+# file, the router and the API adapters add bytes later.
 async-trait     = { workspace = true }
 daromadar-types = { workspace = true }
+futures         = { workspace = true }   # catch_unwind of an attempt's task (spec 05 §4.4)
+rustix          = { workspace = true }   # process-group signals in the system module (spec 05 §1, §4.7)
 serde           = { workspace = true }
 serde_json      = { workspace = true }
+sha2            = { workspace = true }   # streaming SHA-256 of a vendor binary (spec 05 §4.3)
 thiserror       = { workspace = true }
-tokio           = { workspace = true, features = ["sync"] }   # watch (TurnRequest.control); the AsyncRead / AsyncWrite traits
+tokio           = { workspace = true, features = ["sync", "process", "io-util", "time", "rt", "macros"] }
+toml            = { workspace = true }   # <turn-dir>/child.pid (spec 05 §4.4 step 6)
 url             = { workspace = true }   # ToolExposure::Mcp.url
 uuid            = { workspace = true }   # SessionDirective::Fresh
 
 [dev-dependencies]
 daromadar-types = { workspace = true, features = ["test-util"] }
+tempfile        = { workspace = true }   # the system module's tests on a real directory (spec 05 Tests, "Profile lock")
+tokio           = { workspace = true, features = ["sync", "process", "io-util", "time", "rt", "macros", "test-util"] }

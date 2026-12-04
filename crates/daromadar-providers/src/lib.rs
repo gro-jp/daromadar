@@ -5,7 +5,8 @@
 //! and rate-limit signals, keeps the provider quota state and routes each turn to a provider. Tool
 //! execution is not here: CLI providers reach tools through the daromadar MCP server (spec 16).
 //!
-//! This part of the crate holds the interfaces and the state that the other M2 crates build on:
+//! This part of the crate holds the interfaces and the state that the other M2 crates build on, and the CLI
+//! machinery that the Claude adapter runs on:
 //!
 //! | module | contents (spec 05) |
 //! |---|---|
@@ -21,6 +22,9 @@
 //! | [`terms`] | [`TERMS_QUOTE_SETS`], [`terms_digest`] (§14.4, §15) |
 //! | [`error`] | [`StoreError`] |
 //! | `contract` | the provider state store contract macro (feature `test-util`) |
+//! | [`cli`] | the shared CLI machinery: profiles, environment, turn dir, binary resolution, the spawn sequence with its owning task, framing, the interrupt ladder, timers, the boot reaper (§4) |
+//! | [`system`] | `TokioProcessSpawner`, `FsTurnDir`, `FsProfileLocks`, `OsProcessInspector`, `resolve_binary`: the only module that spawns, signals or touches the filesystem (§3.2) |
+//! | `fakes` | `ScriptedSpawner`, `MemTurnDir`, `MemProfileLocks`, `FakeProcessInspector`, `PatternLogScrubber`, `TokioClock` (feature `test-util`) |
 //!
 //! The crate depends on `daromadar-types` only (spec 00 §2 row 27): HTTP, the vault, the audit log and
 //! the tool registry reach it through ports, never through crate edges.
@@ -31,17 +35,21 @@
 mod macros;
 mod hex;
 
+pub mod cli;
 #[cfg(any(test, feature = "test-util"))]
 pub mod contract;
 pub mod error;
 pub mod events;
 pub mod facts;
+#[cfg(any(test, feature = "test-util"))]
+pub mod fakes;
 pub mod harness;
 pub mod ports;
 pub mod quota;
 pub mod reports;
 pub mod router_api;
 pub mod state;
+pub mod system;
 pub mod terms;
 pub mod types;
 
