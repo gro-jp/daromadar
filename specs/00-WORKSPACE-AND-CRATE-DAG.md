@@ -2234,6 +2234,10 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   has it (private fields, methods); `AuthenticatedTurn` gains `trace: Option<TraceContext>`, the parent of spec 08's
   S13 span. Every added dependency is a crate already in §12, and none is added to a core, core-ish or pure crate, so
   R2 and R3 hold; no rule R1 to R12 changes.
+- Recorded, not decided (2026-12-04; spec 11 decision 68): cedar-policy 4.15.0 always enables `cedar-policy-core`'s
+  `datetime` feature, which brings in `chrono`, so §6's ban and §12's `cedar-policy` line contradict each other. The
+  choice of exception is the owner's (CLAUDE.md §7); it is the open question on cedar-policy and `chrono` below, with
+  the evidence and the options. §6, §12, `deny.toml` and the root `Cargo.toml` stay as they are until it is answered.
 
 ## Changes from the Gemini draft
 
@@ -2278,3 +2282,22 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
 
 - Whether cargo-deny accepts the deprecated `MIT/Apache-2.0` slash form found in some transitive crates without a
   `[[licenses.clarify]]` entry [research: deps open questions]; answered by the first `cargo deny check`.
+- cedar-policy 4.15.0 brings in `chrono`, which §6 bans with no wrapper and whose advisory RUSTSEC-2026-0543
+  (unmaintained) `[advisories]` reports, so `cargo deny check` fails as soon as `daromadar-policy` depends on
+  `cedar-policy` (found 2026-12-04 while settling PZ-07-1, in a scratch crate outside the workspace). Evidence:
+  `cedar-policy-core` 4.15.0 has `default = ["ipaddr", "decimal", "datetime"]` and `datetime = ["dep:chrono"]`;
+  `cedar-policy` 4.15.0 and `cedar-policy-formatter` 4.15.0 depend on `cedar-policy-core = "=4.15.0"` without
+  `default-features = false`, so `datetime` is on whatever features `daromadar-policy` picks (`cargo tree`:
+  `chrono v0.4.45` under `cedar-policy-core`); the crates.io index lists 4.15.0 as the newest release of both;
+  cargo-deny 0.22.2 reports `banned` (deny.toml line 66) and `unmaintained` for chrono. §12's `cedar-policy` line
+  (default features, `datetime` included) and spec 07 §1 therefore contradict §6's ban and the "Not used" line.
+  Which exception, if any, is the owner's choice (CLAUDE.md §7) and must be made before the policy engine adds
+  `cedar-policy`. Options: (a) allow `chrono` only as a dependency of `cedar-policy-core` (a `wrappers` entry on the
+  ban) and ignore RUSTSEC-2026-0543 with a reason and a review date, editing §6, §12, the "Not used" line,
+  `deny.toml` and the root `Cargo.toml` comment in one change (recommended: no Cedar 4.x release avoids `chrono`,
+  the wrapper still bans every other path, the advisory says "unmaintained", not "vulnerable", and `chrono` is
+  `MIT OR Apache-2.0`; with exactly this change cargo-deny reports `advisories ok` on the scratch crate); (b) patch
+  `cedar-policy` and `cedar-policy-formatter` through `[patch.crates-io]` with forks that turn core's default
+  features off (needs a git source, which `allow-git = []` forbids, and a fork to maintain); (c) keep the ban and
+  wait for a release that makes `datetime` optional (blocks the policy engine for an unknown time); (d) replace
+  Cedar (a spec 07 redesign).

@@ -3096,6 +3096,10 @@ Integration tier:
     features out; their tests run with `m4-policy`. Taint step-up holds at M2 for `dev_effect`, because spec 07's test
     S3 asserts it and a deferral would have been looser than spec 07 §10.3 in dev builds; §3.4's policy deliverable
     deferred all of step-up to `m4-policy` and now names that exception (spec 07's bullet).
+    (12) Not decided here: cedar-policy 4.15.0 brings in `chrono`, which spec 00 §6 bans and whose advisory
+    `cargo deny check` reports, so the policy engine cannot pass the verification loop until the owner chooses an
+    exception or another route. Spec 00 records it as an open question with the evidence and the options; it must be
+    answered before the package that adds `cedar-policy` to `daromadar-policy` starts.
 
 ## Changes from the Gemini draft
 
