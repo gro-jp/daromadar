@@ -2462,6 +2462,20 @@ accepted.
 Placement (spec 11 §3.4, decision 69): every test here runs from M2 unless it is marked. Marked M2b (`m2b-mcp`): the
 legacy-era tests, the §3.5 response-mode tests and the legacy and SSE halves named below. Tests of a tool's handler run
 with the milestone that adds the tool (§5.2), and the catalogue goldens follow each milestone's catalogue (§5.3).
+Tests of a feature that a later milestone builds run with that milestone, for example
+`browser_secret_binding_ancestors_top_first` and `workspace_and_browser_handlers_pass_ctx_holder` at `m5-browser`;
+spec 11 §3.4 "Placed later" names them.
+
+Location: nine tests below assert ledger rows, grants or permits, which only the real dispatcher and store produce,
+and `daromadar-mcp` may depend on `daromadar-types` only (spec 00 R12). They run in `daromadar-runtime` against the
+real dispatcher and `MemControlStore` (its failure hook stands in for the fake store), under the names given here:
+`cancel_during_inline_approval_keeps_pending_approval`, `cancel_after_executing_marker_does_not_abort_effect` and
+`cancel_between_allowed_and_executing_mints_no_permit` (Cancellation), and
+`identical_sibling_call_not_covered_by_once_grant`, `approved_inline_binding_changed_is_denied_policy_recheck`,
+`approved_post_turn_binding_changed_is_failed`, `recheck_basis_stale_retries_then_inline_allowed_failed_reeval_blocked`,
+`recheck_basis_stale_retries_then_post_turn_failed_reeval_blocked` and
+`inline_once_grant_consumption_failure_is_allowed_failed_grant_unavailable` (Dispatch vocabulary). Where their text
+below says "fake dispatcher" or "fake store", read the real dispatcher and the mem store.
 
 ### Fast tier (`cargo nextest run --workspace --lib`; no sockets, no containers; `FakeClock`, `SeqEntropy`, fakes for every service)
 
@@ -3007,23 +3021,26 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
     this spec first.
 69. First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)") and 10
     ("Accept the bundle (Recommended)": D4 (a) `ask_user` at M2, D5 (a) the moves of exit tests). (1) §3.1, §3.2: until
-    M2b (`m2b-mcp`) only the modern era is served; a request classified Legacy gets HTTP 400 with JSON-RPC −32600 and
-    is never dispatched. Claude 2.1.332 uses the modern era (PR-16-01) and daromadar never sets
-    `MCP_SDK_GENERATION`, so this fails closed without losing a call, and the INV-15 perimeter is unchanged. (2) §3.5:
-    the SSE response mode, keep-alives and progress arrive at M2b, before `m5-egress` brings the first `Slow` tool;
-    until then every result is JSON and `mcp.sse_keep_alive` and `mcp.progress_interval` are refused at load. (3) §5.2,
-    §5.3: the M2 catalogue is rows 28 to 31, with a changelog line, and the goldens are regenerated for each
-    milestone's catalogue (PLAN-v2 S33). (4) §10: every `[tools]` key parses and validates from M2, so the boot rules
-    and spec 10 §9.2's copy hold from the start. (5) §11: span S13 and its counters arrive with `m4-telemetry`. (6)
-    Tests: the legacy-era tests, the §3.5 tests, `rmcp_handler_cancel_never_reaches_cancel_signal`, the legacy half of
-    `claude_result_has_no_structured_content`, the SSE half of `modern_disconnect_cancels`, the legacy, header and
-    progress exchanges of the `rmcp-3.12.0` replay, `v1-initialize.jsonl`, `sse-90s.jsonl` and the SSE, keep-alive and
-    legacy parts of `it_loopback_server_conformance` move to M2b; `live::it_live_clients` to `m4-memory`;
-    `call_digest_url_normalised_host_and_port` to `m5-egress`; `rebind_with_changed_document_id_gives_binding_changed`
-    to `m5-browser`; `disabled_groups_removed_order_kept` to `m5-sandbox`. The new
-    `legacy_request_refused_400_32600` runs from M2 until `m2b-mcp` replaces it, and the seven modern `claude-2.1.332`
-    sequences and the modern `rmcp-3.12.0` exchanges are replayed at M2. Each moved test checks code that lands with
-    the milestone it moves to.
+    M2b (`m2b-mcp`) only the modern era is served; a request classified Legacy gets HTTP 400 with JSON-RPC −32600 and is
+    never dispatched. Claude 2.1.332 uses the modern era (PR-16-01) and daromadar never sets `MCP_SDK_GENERATION`, so
+    this fails closed without losing a call, and the INV-15 perimeter is unchanged. (2) §3.5: the SSE response mode,
+    keep-alives and progress arrive at M2b, before `m5-egress` brings the first `Slow` tool; until then every result is
+    JSON and `mcp.sse_keep_alive` and `mcp.progress_interval` are refused at load. (3) §5.2, §5.3: the M2 catalogue is
+    rows 28 to 31, with a changelog line, and the goldens are regenerated for each milestone's catalogue, because the
+    goldens list only the tools of that catalogue. (4) §10: every `[tools]` key parses and validates from M2, so the
+    boot rules and spec 10 §9.2's copy hold from the start. (5) §11: span S13 and its counters arrive with
+    `m4-telemetry`. (6) Tests: the legacy-era tests, the §3.5 tests, `rmcp_handler_cancel_never_reaches_cancel_signal`,
+    the legacy half of `claude_result_has_no_structured_content`, the SSE half of `modern_disconnect_cancels`, the
+    legacy, header and progress exchanges of the `rmcp-3.12.0` replay, `v1-initialize.jsonl`, `sse-90s.jsonl` and the
+    SSE, keep-alive and legacy parts of `it_loopback_server_conformance` move to M2b; `live::it_live_clients` to
+    `m4-memory`; `call_digest_url_normalised_host_and_port` to `m5-egress`;
+    `rebind_with_changed_document_id_gives_binding_changed` to `m5-browser`; `disabled_groups_removed_order_kept` to
+    `m5-sandbox`. The new `legacy_request_refused_400_32600` runs from M2 until `m2b-mcp` replaces it, and the seven
+    modern `claude-2.1.332` sequences and the modern `rmcp-3.12.0` exchanges are replayed at M2. Each moved test checks
+    code that lands with the milestone it moves to. (7) Tests (location): the nine tests that the note at the head of Tests
+    names assert ledger rows, grants or permits, so they run in `daromadar-runtime` against the real dispatcher and
+    the mem store under their names here; `daromadar-mcp` depends on `daromadar-types` only. Tests of features that
+    later milestones build run with them (spec 11 §3.4 "Placed later").
 
 ## Changes from the Gemini draft
 

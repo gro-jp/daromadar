@@ -597,7 +597,7 @@ interim step 11 for `claude` (spec 05 §14.5: the profile directories, the terms
 vendor login command printed for the owner to run). Steps 7 and 9 arrive with `m4-vault-wiring`, step 8 (the first
 signed checkpoint, after step 7) with `m4-telemetry`, step 11 in full with `m6-router` (`providers login`), and steps
 3, 12, 13 and 14 with `m7-ops` (spec 11 §3.4: the remaining steps). Their flags exit 2 naming the milestone until
-then.
+then; spec 09 §9.3 lists every flag's M2 behaviour.
 
 Every step detects whether it is already done and skips it, so `init` can be re-run after a failure. Prompts use
 `rpassword` [research: deps Q7-support-crates]; secrets typed by the user are held in `zeroize` buffers and never
@@ -1774,17 +1774,18 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
   `restore`, `uninstall`, `config upgrade`) must appear in spec 09's command list with these flags; `cargo xtask
   lint-deploy` and `cargo xtask images pin` belong in spec 11's xtask list and ops milestone.
 - First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)"), 9 ("Follow
-  spec 08: unsigned (Recommended)") and 10 ("Accept the bundle (Recommended)", with D2 (a), D6 (a) and O6 (a)). (1) §6:
-  M2 builds the step engine with steps 1 (also `<data>/checkpoints/audit/`), 2 (the M2 templates, no mirror offer),
-  4, 5, 6, 10 and an interim step 11 for `claude` that records the terms offline and prints the vendor login command
-  instead of running `providers login` (spec 05 §14.5); the other steps arrive with their milestones, step 8 (the
-  first signed checkpoint) with `m4-telemetry` after `m4-vault-wiring`'s step 7. (2) §7.3: until their milestones, a
-  release build refuses to start on a non-built-in `policy.toml` (spec 07 §9.5) and on the dev build guard's inputs,
-  `<data>/dev/` included, because a dev build must use its own data directory and database; the unsafe-permissions
-  message labels `daromadar doctor --fix` as planned until M7; a SIGHUP that finds a changed valid file stops the
-  daemon with exit 78 instead of reloading it (spec 09 §10). (3) §9.2: `mcp.sse_keep_alive` and
-  `mcp.progress_interval` are refused at load until M2b, and a non-empty `audit.checkpoint_mirror_dir` until
-  `m4-telemetry`. Every interim row refuses or stops where the final one would act, so none is looser.
+  spec 08: unsigned (Recommended)") and 10 ("Accept the bundle (Recommended)", with D2 (a) `DevControlMacKey` in dev
+  builds only, D6 (a) the interim behaviours and O6 (a) Claude enrollment through `init`). (1) §6: M2 builds the step
+  engine with steps 1 (also `<data>/checkpoints/audit/`), 2 (the M2 templates, no mirror offer), 4, 5, 6, 10 and an
+  interim step 11 for `claude` that records the terms offline and prints the vendor login command instead of running
+  `providers login` (spec 05 §14.5); the other steps arrive with their milestones, step 8 (the first signed checkpoint)
+  with `m4-telemetry` after `m4-vault-wiring`'s step 7. (2) §7.3: a release build refuses to start on a non-built-in
+  `policy.toml` until `m4-vault-wiring` (spec 07 §9.5), and for good on the dev build guard's inputs, `<data>/dev/`
+  included, because a dev build must use its own data directory and database; the unsafe-permissions message labels
+  `daromadar doctor --fix` as planned until M7; a SIGHUP that finds a changed valid file stops the daemon with exit 78
+  instead of reloading it (spec 09 §10). (3) §9.2: `mcp.sse_keep_alive` and `mcp.progress_interval` are refused at load
+  until M2b, and a non-empty `audit.checkpoint_mirror_dir` until `m4-telemetry`. Every interim row refuses or stops
+  where the final one would act, so none is looser.
 
 ## Changes from the Gemini draft
 

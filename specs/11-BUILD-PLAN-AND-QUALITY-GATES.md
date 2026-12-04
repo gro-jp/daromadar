@@ -45,12 +45,13 @@ M0 ──┬── P (CLI + MCP probes) ─────────────�
 | M7 | console (`m7-console`) and ops surface (`m7-ops`: doctor, infra render, db bootstrap/rotate, services, backup/restore, config upgrade, uninstall) | M4 | M5, M6 | consent before `service install` touches the dev machine's launchd | none |
 | M8 | nuqta-qdrant, zaamin-valkey, quantization matrix, full red-team suite (spec 14 §10), docs | M5, M6, M7 | internal branches only | — | ~30 turns across providers |
 
-At most four worktrees are active at once (one Intel Mac builds them all). Recommended schedule: {M1, M3a×2, P} →
-{M2, M3a/M3b} → {M2b, M3b, M4 worktrees, §3.6} → {`m5-egress`, `m6-router`, `m7-console`, `m7-ops`} → {`m5-sandbox` →
-`m5-browser`, `m6-codex`, `m6-agy`, M7 follow-up pages} → {M8}. M2 is the first cut that the owner chose on
-2026-12-04 (decision 64): what nobody can use before the vault (M4) and the sandbox (M5) exist is deferred,
-`ask_user` and unsigned audit checkpoints are added. M2b holds the rest of M2's own crates and lands beside M3b
-and M4; `m2b-mcp` lands before `m5-egress`, `m6-codex` and `m6-agy`, which need the legacy era or SSE responses.
+At most four worktrees are active at once (one Intel Mac builds them all). Recommended schedule: {M1, M3a×2, P} → {M2,
+M3a/M3b} → {M2b, M3b} → {M4 worktrees (§3.6), with M2b until it merges} → {`m5-egress`, `m6-router`, `m7-console`,
+`m7-ops`} → {`m5-sandbox` → `m5-browser`, `m6-codex`, `m6-agy`, M7 follow-up pages} → {M8}. M2 is the first cut that the
+owner chose on 2026-12-04 (decision 64): what nobody can use before the vault (M4) and the sandbox (M5) exist is
+deferred, `ask_user` and unsigned audit checkpoints are added. M2b holds the rest of M2's own crates; it runs beside M3b
+and then, if it has not merged yet, beside M4, whose worktrees start only when all of M3 has merged (§3.6); `m2b-mcp`
+lands before `m5-egress`, `m6-codex` and `m6-agy`, which need the legacy era or SSE responses.
 
 ## 3. Milestones
 
@@ -522,26 +523,27 @@ as strict as the final one:
 | `audit.checkpoint_mirror_dir` and `init --checkpoint-mirror-dir` are refused | `m4-telemetry` | spec 08 §19 |
 | a head-mismatch hold cannot be acknowledged, so `Effect` calls stay denied | `m4-telemetry` | spec 08 §6.4 |
 
-Every wait a run can enter at M2 has something that wakes it (spec 12 D-92); `unseal:*` cannot be reached. The user
-docs state two consequences. In a release build every run stops at 200,000 charged tokens, because the soft threshold
-of `balanced` acts as the run's limit and `policy.toml` cannot be changed until `m4-vault-wiring`; every turn replays
-the transcript, so long runs and slow `ask_user` exchanges reach it sooner (how many turns that is has not been
-measured). And a call cut off by a crash ends `failed` and is never repeated by itself; "outcome unknown" appears only
-for the dev build's `dev_effect_append`.
+Every wait a run can enter at M2 has something that wakes it (spec 12 D-92); `unseal:*` cannot be reached, except by a
+release daemon on a database that a dev build also used (below): an approved intent from the dev build parks on
+`unseal:*`, and `daromadar runs cancel` ends it. The user docs state that case and two consequences. In a release build
+every run stops at 200,000 charged tokens, because the soft threshold of `balanced` acts as the run's limit and
+`policy.toml` cannot be changed until `m4-vault-wiring`; every turn replays the transcript, so long runs and slow
+`ask_user` exchanges reach it sooner (how many turns that is has not been measured). And a call cut off by a crash ends
+`failed` and is never repeated by itself; "outcome unknown" appears only for the dev build's `dev_effect_append`.
 
 Deliverables:
 - `daromadar-types`: `AttemptGate` in the `dispatch` module (spec 00 §15.2), the per-attempt gate that the harness opens
   and closes and that the dispatcher checks (spec 05 §4.6, §4.7, spec 12 §6.2).
 - `daromadar-store-pg`: all nine migrations of spec 13 verbatim (the grant pass names every table and the foreign keys
   reach `policy_versions`, `skills` and `artifacts`), `apply_grants`, and `ControlStore` with the sub-traits that M2
-  uses (PLAN-v2 O4 (a), decision 64): tenancy, runs, turns, transcript, call ledger, approvals, artifact records,
-  notifications (questions included) and the maintenance reads (`db_now_ms`, `schema_status`), plus `GrantStore`,
-  `BudgetStore`, `PolicyVersionStore` and `ProviderStateStore`; `ScheduleStore` arrives with `m4-vault-wiring`,
-  `SkillStore` with `m4-runtime`, `VolumeTrustStore` with `m5-sandbox`, each with its contract cases. `AuditLog` with
-  checkpoint storage (`audit_checkpoints`); `Emit.outbox` and its insert, with no producer until `m4-telemetry`;
-  `testdata/schema.snapshot` and `cargo xtask schema-snapshot` (§3.1). `api_tokens` rows carry `auth_mac` under `K_auth`
-  (`<data>/auth-mac.key`, spec 09 §3.1, spec 14 INV-22), and the store never yields a `Caller` from a row whose
-  `auth_mac` fails to verify.
+  uses (owner decision 10: the sub-traits grow by milestone; decision 64): tenancy, runs, turns, transcript, call
+  ledger, approvals, artifact records, notifications (questions included) and the maintenance reads (`db_now_ms`,
+  `schema_status`), plus `GrantStore`, `BudgetStore`, `PolicyVersionStore` and `ProviderStateStore`; `ScheduleStore`
+  arrives with `m4-vault-wiring`, `SkillStore` with `m4-runtime`, `VolumeTrustStore` with `m5-sandbox`, each with its
+  contract cases. `AuditLog` with checkpoint storage (`audit_checkpoints`); `Emit.outbox` and its insert, with no
+  producer until `m4-telemetry`; `testdata/schema.snapshot` and `cargo xtask schema-snapshot` (§3.1). `api_tokens` rows
+  carry `auth_mac` under `K_auth` (`<data>/auth-mac.key`, spec 09 §3.1, spec 14 INV-22), and the store never yields a
+  `Caller` from a row whose `auth_mac` fails to verify.
 - `daromadar-runtime`: `agent_run` workflow (brief §6.2), the implementation of
   `daromadar_types::dispatch::ToolDispatcher` (brief §6.1; there is no `ToolBridge`), call ledger, approvals flow with
   `approval.inline_wait`, questions (`ask_user` and `answer`, spec 12 §8.1),
@@ -556,19 +558,21 @@ Deliverables:
   runtime, using a non-Copy argument (`String`) and a reused `Arc<Runtime>`. The first step returns `Retryable`
   once, so the engine invokes that factory twice. The test asserts both attempts saw identical arguments, and a
   `fn assert_send<T: Send>(_: &T)` check passes on `AgentRun::body`'s future.
-- `daromadar-policy` (PLAN-v2 O5, decision 64): Cedar schema and evaluator for the M2 actions, fail-closed
-  diagnostics, the guardrails, the `balanced` preset and the `policy.toml` compiler of spec 07 §6.1 to §6.4 (no
-  `strict`, overrides, raw `.cedar` files or lint), `@ask` obligation collection, `grants_for_decision` for `AllowOnce`
-  and `Deny`, `summarize`, `deny_text`, the sealed hold, `PolicyVersionStore`, budgets with reservations, the
-  hard-budget step and the consecutive-error breaker. Each soft threshold acts as a hard limit (spec 07 §12.2). No
+- `daromadar-policy` (owner decision 10: "yes, without `reload`"; decision 64): Cedar schema and evaluator for the M2
+  actions, fail-closed diagnostics, the guardrails, the `balanced` preset and the `policy.toml` compiler of spec 07 §6.1
+  to §6.4 (no `strict`, overrides, raw `.cedar` files or lint), `@ask` obligation collection, `grants_for_decision` for
+  `AllowOnce` and `Deny`, `summarize`, `deny_text`, the sealed hold, `PolicyVersionStore`, budgets with reservations,
+  the hard-budget step and the consecutive-error breaker. Each soft threshold acts as a hard limit (spec 07 §12.2). No
   `reload` (spec 07 §9.2), taint step-up or trusted host set until `m4-policy`.
 - `daromadar-audit`: event model (typed variants for the events M2 emits; `EVENT_TYPES` complete, spec 08 §3.4),
   canonical encoding, hash chain, `HeadTracker` with the Effect hold, verifier, `AuditLog` + mem impl +
   `assert_audit_log_contract!`. Checkpoints are created unsigned, exactly as when sealed (spec 08 §7.5; owner decision
   9, decision 64): the writer and its cadence, the file line first, then `audit_checkpoints` and
   `audit.checkpoint_written`, a checkpoint at clean shutdown, and the startup reconciliation of file lines (spec 08
-  §7.3, §7.4); the verifier checks them with an empty key set (spec 08 §8.3). Signing, `keys.jsonl`, `--trust-key`,
-  the mirror, the ClickHouse copy, purge and `audit acknowledge` arrive with `m4-telemetry`.
+  §7.3, §7.4); the verifier checks them with an empty key set (spec 08 §8.3). The `AuditLog` trait is whole at M2:
+  `purge_payload` (spec 08 §9.1) has its mem and PostgreSQL bodies, and the verifier checks purge records (spec 08
+  §8.2 step 4). Signing, `keys.jsonl`, `--trust-key`, the mirror, the ClickHouse copy, the leak purge (spec 08 §9.2)
+  and `audit acknowledge` arrive with `m4-telemetry`.
 - `daromadar-mcp`: rmcp server (pinned), per-turn bearer auth (token hash on `turns`, spec 13), Host/Origin checks,
   the 2026-07-28 (modern) era with JSON responses only; a request of the legacy era gets HTTP 400 with JSON-RPC
   −32600 and is never dispatched (spec 16 §3.2). The legacy era, SSE responses, keep-alives and progress arrive
@@ -771,7 +775,7 @@ own Tests list; this list names where they went:
   and the legacy, header and progress exchanges of the `rmcp-3.12.0` replay; the SSE, keep-alive and legacy parts of
   `it_loopback_server_conformance`.
 - `m4-telemetry`: spec 08's vectors A8, A9 and A11, the signing, key, deferred-signing, external-comparison,
-  restore-acceptance, acknowledge, purge and leak-scan tests, the `daromadar-otel` tests and the outbox consumer
+  restore-acceptance, acknowledge, leak-scan and leak-purge tests, the `daromadar-otel` tests and the outbox consumer
   integration test (spec 08 Tests); spec 12 `spans_match_spec08_catalog`, `llm_turns_purpose_values` and
   `acknowledged_mismatch_reenables_effects`; spec 16's span S13; spec 13's outbox-snapshot assertions.
 - `m4-policy`: spec 07 L2, V2's sources other than `startup`, V3's sealed-reload cases and B2; crash row C19.
@@ -789,6 +793,46 @@ own Tests list; this list names where they went:
   M2 under `live`.
 - The milestone that first emits each: spec 08's per-variant snapshots and payload-shape cases of events that M2
   never emits; `EVENT_TYPES` itself is complete from M2.
+
+Tests of a feature that a later milestone builds run with that milestone (§3.6 to §3.9); the Tests sections of
+specs 05, 08, 12, 13 and 16 state this rule. They are not first-cut moves: M2 never built these features. By name:
+- `m4-policy` (budget approvals, re-MAC): spec 12 `allow_for_run_creates_run_grant`,
+  `always_allow_creates_permanent_grant_not_cedar_text`, `budget_approval_parks_and_resumes`,
+  `budget_approval_reused_on_turn_step_rerun`; spec 13 `budget_approval_shape`, `budget_approval_open_idempotent`,
+  the budget kind of `run_fence`, `remac_rows_rewrites_listed_rows_only`, `remac_emits_sys_event`, `remac_rows_pg`.
+- `m4-vault-wiring` (unseal, schedules): spec 12 `expired_unattended`, `wait_for_unseal_route`,
+  `unseal_wait_and_notice`, `exec_unseal_wake_sets_running_before_retry`, `on_unsealed_resolves_exact_wait_key`,
+  `sealed_policy_hold_parks_before_turn`, `exec_while_sealed_waits_unseal_then_runs_once`, the schedule cases of its
+  integrity tests and its schedules suite; spec 13's schedule and tick cases (`admit_tick_serializes_concurrent_ticks`
+  included), `schedule_mac_immutable`, the schedule half of `schedule_and_skill_mac_stored_and_returned` and of the
+  control-MAC cases, the schedule digest vectors and the schedule enums of `schema_enum_drift`.
+- `m4-runtime` (skills, compaction, Followup runs): spec 12 `skill_scope_denies`, `context_overflow_compacts_once`,
+  `cached_cap_exceeded_forces_compaction_and_replay`, `compaction_threshold`, `summary_idempotent`,
+  `overflow_never_loops`, `followup_with_deleted_parent_starts_without_parent`, `auxiliary_reservation_has_no_turn`,
+  the compaction part of `lockdown_violation_audited_once`, crash row C15's `aux_reservation_crash_settled`, the skill
+  cases of its integrity tests, `skill_enable_change_audits_enabled_changed` and its skills suite; spec 13
+  `summary_idempotent`, `annotation_reowes_receipt`, `skill_digest_lookup`, `skill_enable_change_emits_enabled_changed`,
+  the skill half of `schedule_and_skill_mac_stored_and_returned` and the skill digest vectors.
+- `m4-memory`: spec 12 `b3_instruction_channel_trusted_only`; spec 13's note, lexical and index-job cases,
+  `memory_review_notification_once_per_run` and the memory enums of `schema_enum_drift`.
+- `m4-telemetry` (the leak purge, the outbox consumer): spec 13 `redact_matches_cas_mismatch_stale`,
+  `redact_matches_notification_body`, `outbox_two_consumers_no_double_claim`, `outbox_late_commit_not_lost`,
+  `outbox_version_monotonic_per_entity`.
+- M4, with the retention GC: spec 13 `gc_never_touches_audit_notes_or_outbox`, `gc_deletes_parent_of_followup` and the
+  run-gc part of `grant_source_approval_immutable_and_survives_run_gc`.
+- `m5-egress`: spec 12 `egress_card_no_promise`, `stale_egress_card_expired_and_replaced`,
+  `finish_cancels_pending_egress_cards`, `reconciler_expires_stale_egress_cards` and its egress_auth suite; spec 13
+  `one_pending_egress_card_per_origin_counts_attempts`, `egress_card_has_no_promise`,
+  `stale_egress_card_expired_and_replaced`, `expire_stale_egress_cards_past_deadline_only`,
+  `finish_cancels_pending_egress_cards`, the egress kind of `run_fence` and
+  `workspace_connection_records_origin_only_when_clean`.
+- `m5-sandbox`: spec 12 `cancel_with_executing_workspace_handler_drains_before_lock_handover` and its run-sandbox
+  suite; spec 13 `executing_records_volume_taint`, `mark_volume_trusted_owner_only`.
+- `m5-browser`: spec 12 `inline_approve_then_page_navigates_binding_changed`,
+  `next_run_cannot_reuse_previous_run_browser_tunnel`; spec 16 `browser_secret_binding_ancestors_top_first`,
+  `workspace_and_browser_handlers_pass_ctx_holder`.
+- `m6-router` (tribunal): spec 12 `attempt_settlement_spares_live_aux` (C27), crash row C26's case of
+  `aux_reservation_crash_settled`, the reviewer part of `lockdown_violation_audited_once` and its tribunal suite.
 
 Exit:
 - fast: dispatcher step tests for brief §6.1 steps 1–9 (one or more per step); ledger state machine table tests
@@ -928,7 +972,7 @@ CLI command names and flags come from spec 09 §9.3; the owning spec of each com
 | worktree | deliverables |
 |---|---|
 | `m4-policy` | `daromadar-policy` complete: `policy.toml` presets `balanced` and `strict` → Cedar, overrides, raw `.cedar` files and lint, obligation precedence, all four decisions and grant kinds, taint step-up and the run's trusted host set, soft-threshold budget approvals (ends M2's soft-threshold interim rule, §3.4), friction suggestions; `reload` with all its triggers, SIGHUP included (ends the policy part of M2's SIGHUP rule); CLI `policy check\|list\|show [--compiled]\|explain\|suggest\|reload`, `grants list\|revoke`, `approve --run\|--always`, `ask --trust <origin>` (spec 07, spec 09); spec 07 L2, V2, V3's sealed-reload cases and B2, and crash row C19 (§3.4 "Placed later"). Budgets, reservations and `policy_versions` exist from M2 |
-| `m4-telemetry` (signing after `m4-vault-wiring`'s unseal) | `daromadar-otel` (OTLP http-proto setup, GenAI attribute constants, ClickHouse DDL, outbox consumer, analytics queries); the outbox producers of the runtime and the store's consumer side (the `telemetry_outbox` table and its insert exist from M2), spans (spec 08 §12, spec 16 §11 S13), `stats rebuild` backfilling what M2 wrote except unsigned checkpoints (spec 08 §15.3); `daromadar-audit` signing (Ed25519 seed from `derive_subkey`) of the checkpoints created from then on, `keys.jsonl`, `--keys`, `--trust-key`, the mirror (`audit.checkpoint_mirror_dir`, `init --checkpoint-mirror-dir`), the ClickHouse copy and the §8.4 startup quick check; checkpoints created before have no signing basis and are never signed (spec 08 §7.5, spec 14 INV-14); payload purge; `audit acknowledge` with the tests of spec 08 and spec 12 that need it; CLI `audit purge-scan\|purge\|acknowledge\|checkpoint\|pubkey\|export` and `stats usage\|cache\|loops\|approvals\|quota\|backlog\|rebuild\|retry-dead` over `/api/v1/stats/<report>` (spec 08 §17); spec 08's vectors A8, A9 and A11 (§3.4 "Placed later"). Unsigned checkpoint production and `audit_checkpoints` exist from M2 |
+| `m4-telemetry` (signing after `m4-vault-wiring`'s unseal) | `daromadar-otel` (OTLP http-proto setup, GenAI attribute constants, ClickHouse DDL, outbox consumer, analytics queries); the outbox producers of the runtime and the store's consumer side (the `telemetry_outbox` table and its insert exist from M2), spans (spec 08 §12, spec 16 §11 S13), `stats rebuild` backfilling what M2 wrote except unsigned checkpoints (spec 08 §15.3); `daromadar-audit` signing (Ed25519 seed from `derive_subkey`) of the checkpoints created from then on, `keys.jsonl`, `--keys`, `--trust-key`, the mirror (`audit.checkpoint_mirror_dir`, `init --checkpoint-mirror-dir`), the ClickHouse copy and the §8.4 startup quick check; checkpoints created before have no signing basis and are never signed (spec 08 §7.5, spec 14 INV-14); the leak purge (spec 08 §9.2; `AuditLog::purge_payload` exists from M2); `audit acknowledge` with the tests of spec 08 and spec 12 that need it; CLI `audit purge-scan\|purge\|acknowledge\|checkpoint\|pubkey\|export` and `stats usage\|cache\|loops\|approvals\|quota\|backlog\|rebuild\|retry-dead` over `/api/v1/stats/<report>` (spec 08 §17); spec 08's vectors A8, A9 and A11 (§3.4 "Placed later"). Unsigned checkpoint production and `audit_checkpoints` exist from M2 |
 | `m4-memory` | `daromadar-memory` (remember/recall/forget/timeline, provenance, quarantine and the review queue, indexing jobs, lexical search, notes); `memory_notes`, `memory_index_jobs`; tools `memory_recall`, `memory_remember`, `memory_forget`, `memory_timeline`; CLI `memory recall\|remember\|forget\|restore\|timeline\|review\|reindex\|import\|export`, `memory predicates list\|add` (spec 15, names and flags in spec 09 §9.3.5) |
 | `m4-vault-wiring` (after `m4-policy`) | daemon vault integration: `init` vault step, unseal flow, the vault-backed `ControlMacKey`, release-build Allow decisions, `waiting_unseal` parking and `RunService::on_unsealed`, which replace M2's boot refusal of a non-built-in `policy.toml` (spec 07 §9.5); `vault_list_handles`; CLI `vault *` (spec 09); tools `schedule_create`, `schedule_list`, `schedule_cancel` with `schedules` linked to zaamin cron and `ScheduleStore`; CLI `schedule *`; spec 07 V3's unseal cases, crash row C16, the `--with-schedules` half of spec 09 test 46o. `ask_user` and `answer` ship at M2 |
 | `m4-runtime` (after `m4-vault-wiring`) | the rest of spec 12: skills registry (`SKILL.md` parse, digest pinning, `skills` table, `SkillStore`) and CLI `skills list\|show\|add\|update\|remove`; context compaction (`compact:{n}` step, `context.compacted`); continuation runs (`RunService::continue_conversation`, the parent listing, the parent taint source of `create_run`) and Followup runs (`ask --continue <run-id>`, workflow `followup`); one-shot `at_ms` schedules; owner annotation of `indeterminate` calls (`runs annotate`, spec 12, spec 09); the taint tests of §3.4's "Placed later" list |
@@ -1015,7 +1059,7 @@ era) (M4 recommended, for budgets); P groups X, A and API not `pending`.
 |---|---|
 | `m6-codex` | Codex adapter: spawn recipe of brief §7 (with `[providers.codex] models.default` pinned to the model PX-9 certified; an unpinned or uncertified model leaves codex `uncertified`), `turn.completed` usage parser, error classification for usage limits; resume behind `[providers.codex] resume` (shipped `false` until PX-5 is `confirmed`); optional read-only quota status through `codex app-server` `account/rateLimits/read` behind `[providers.codex] quota_probe = "app_server"` (default `"none"`; turns never use app-server; spec 05 §6.8; offered only once probe P-CX-13 is `confirmed`) |
 | `m6-agy` | Antigravity adapter: per-turn `.agents/` files, settings, stderr soft-deny parser, cumulative-usage deltas, `/usage` polling; resume behind `[providers.agy] resume` (shipped `false` until PA-6 is `confirmed`) |
-| `m6-router` | `routing.toml` with every provider kind (template: `allow_unattended = false` for `claude`, `codex`, `agy`; ends M2's claude-only rule, §3.4), router with `reserve_utilization`, sticky ordering, `Router::hold` and routing reload (ends the routing part of M2's SIGHUP rule), failover between providers on `QuotaExhausted` and the other §12.3 rows, API providers `api:anthropic` and `api:openai-compatible` (in-process tool loop through `ToolDispatcher`, `ToolExposure::InProcess` and the in-process path of `ScriptedHarness`), tribunal workflow; `provider_profiles`, `provider_status` and the `waiting_quota` sleep exist from M2; CLI `providers list\|status\|login\|self-test\|terms\|hold` (ends M2's interim Claude step of `init`, spec 05 §14.5), `config reload` (spec 05, names and flags in spec 09); SEC-DSP-04, SEC-EFF-03 (a) and SEC-VND-02's `providers login` path (§10.2), and the other `m6-router` items of §3.4's "Placed later" list |
+| `m6-router` | `routing.toml` with every provider kind (template: `allow_unattended = false` for `claude`, `codex`, `agy`; ends M2's claude-only rule, §3.4), router with `reserve_utilization`, sticky ordering, `Router::hold` and routing reload (ends the routing part of M2's SIGHUP rule), failover between providers on `QuotaExhausted` and the other §12.3 rows, API providers `api:anthropic` and `api:openai-compatible` (in-process tool loop through `ToolDispatcher`, `ToolExposure::InProcess` and the in-process path of `ScriptedHarness`), tribunal workflow; `provider_profiles`, `provider_status` and the `waiting_quota` sleep exist from M2; CLI `providers list\|status\|login\|self-test\|terms\|hold` (ends M2's interim Claude step of `init`, spec 05 §14.5), `POST /api/v1/providers/{provider_id}/refresh` with `RunService::on_provider_available` (until then spec 12 §10.3's reconciler resolves `provider:{n}` waits), `config reload` (spec 05, names and flags in spec 09); SEC-DSP-04, SEC-EFF-03 (a) and SEC-VND-02's `providers login` path (§10.2), and the other `m6-router` items of §3.4's "Placed later" list |
 
 Exit:
 - fast: parsers on every PX-*/PA-* fixture; MCP server replays every PX-10 and PA-10 request sequence as in §3.4; init/lockdown gates reject each violation fixture (a completed Codex
@@ -2778,6 +2822,8 @@ Integration tier:
       variant (PC-7's `main/`, PC-10's `sigterm/`, P-CL-19's `logged-out/`) to the rebase epoch and broke their deltas;
       xtask's fast tier runs that command on the repository.
 
+61. Not used: the number was skipped when decision 62 was written, and nothing cites it.
+
 62. Owner decision (2026-12-04): M2 starts before four Claude probes are settled. The five turns of decision 59 ran on
     2026-12-03 (14:50Z, `claude` 2.1.332, `--model claude-sonnet-5-5`; the turn ledger is now 35 of 40), and all five
     ended with the plan's weekly limit (429, no cost) after init. Answer (4) of decision 60 had M2 start after these
@@ -2842,32 +2888,42 @@ Integration tier:
       review findings come with it (spec 08's decisions): a checkpoint is signed only on a basis written when it was
       created, so those created before `m4-telemetry` are never signed (spec 14 INV-14), and `audit verify` does not
       exit 12 for want of keys.
-    - Decision 10: "May I take the M2 plan's recommended answer on all its remaining technical points as one bundle,
-      so the build can start?" Owner's choice: "Accept the bundle (Recommended)". It takes D2 (a) (`DevControlMacKey`
-      in dev builds only, no file key for release builds), D4 (a) (`ask_user`, `answer` and the answer endpoint at
-      M2, with crash rows C13 and C14 in both tiers), D5 (a) (the moves of exit tests below, the ones the plan review
-      added included, and SEC-DSP-04 to M6), D6 (a) (the four interim behaviours: claude `resume = false` until M2b,
-      the release boot refusal of a non-built-in `policy.toml` until `m4-vault-wiring`, soft thresholds that deny
-      until `m4-policy`, `policy.toml` read at boot only), and the plan's O3 (a), O4 (a) (the `ControlStore`
-      sub-traits grow by milestone), O5 ("yes, without `reload`": all nine migrations, budgets, the `balanced`
-      compiler and the router at M2), O6 (a) (Claude enrollment through `init`), O7 as changed by D4 (C16 to
-      `m4-vault-wiring`, C19 to `m4-policy`, SEC-CRD-02's doctor half to `m7-ops`, SEC-CRD-05's proxy half to
-      `m5-egress`), O8 (`ask --watch`, SSE and `init --rotate-token` to `m7-console`; `approve --run` and `--always`
-      exit 2 naming M4) and O11. Anything found to weaken a spec 14 invariant still goes back to the owner.
+    - Decision 10: "May I take the M2 plan's recommended answer on all its remaining technical points as one bundle, so
+      the build can start?" Owner's choice: "Accept the bundle (Recommended)". It takes D2 (a) (`DevControlMacKey` in
+      dev builds only, no file key for release builds), D4 (a) (`ask_user`, `answer` and the answer endpoint at M2, with
+      crash rows C13 and C14 in both tiers), D5 (a) (the moves of exit tests below, the ones found by the review of the
+      cut included, and SEC-DSP-04 to M6), D6 (a) (the four interim behaviours: claude `resume = false` until M2b, the
+      release boot refusal of a non-built-in `policy.toml` until `m4-vault-wiring`, soft thresholds that deny until
+      `m4-policy`, `policy.toml` read at boot only), O3 (a) (the control-MAC key at M2: `DevControlMacKey` over
+      `<data>/dev/control-mac.key` in dev builds, a key that stays sealed in release builds), O4 (a) (the `ControlStore`
+      sub-traits grow by milestone), O5 ("yes, without `reload`": all nine migrations, budgets, the `balanced` compiler
+      and the router at M2), O6 (a) (Claude enrollment through `init`), O7 as changed by D4 (C16 to `m4-vault-wiring`,
+      C19 to `m4-policy`, SEC-CRD-02's doctor half to `m7-ops`, SEC-CRD-05's proxy half to `m5-egress`), O8 (`ask
+      --watch`, SSE and `init --rotate-token` to `m7-console`; `approve --run` and `--always` exit 2 naming M4) and O11
+      (process: packages land on one `m2-slice` branch after a normal code review each, a draft pull request from it
+      is open from the first wave, spec decisions reach `main` before the code that depends on them, and M2 merges as
+      one pull request). The labels D2 to D6 and O3 to O11 name
+      the items of that question; each is described here. Anything found to weaken a spec 14 invariant still goes back
+      to the owner.
     What this spec records: §2 (M2 as the first cut with about 14 live Claude turns, the new row M2b, M5 and M6 also
     after `m2b-mcp`); §3.4 (the first-cut paragraph and its table of interim rules, the deliverables, `init` with
     `<data>/checkpoints/audit/` and the interim Claude step, the `<data>/dev/` dimension of the dev build guard,
     `ScriptedHarness` without the in-process path, scenarios F2 and G, A step 9 and B step 11 exiting 0 with warnings
-    only, the "Placed later" list, the exit and live lists); §3.4b (M2b); §3.6 to §3.9 (what each later worktree
-    gains); §3.1 and §5.3 (no new integration variable: `schema-snapshot` writes its actual dump under
-    `CARGO_TARGET_TMPDIR`, so the plan's `DAROMADAR_SCHEMA_SNAPSHOT_WRITE` is not added; `DAROMADAR_IT_DATA_DIR` has no
-    default); §7.4 (the scratch layout of `verify --release` uses the built-in policy and has no `<data>/dev/`);
-    §10.2 (SEC-DSP-04 at M6, and the new splits of SEC-EFF-03 (a) and SEC-VND-02's login path beside those of
-    SEC-CRD-02 and SEC-CRD-05). Every interim rule is at least as strict as the rule it stands for, and no exit test
-    is weakened: each moved test checks code that lands with the milestone it moves to. The owning specs record their
-    parts: spec 05 decision 83, specs 07, 08, 10 and 13 (one bullet each), spec 09 decision 57, spec 12 D-92, spec 14
-    decision 65, spec 16 decision 69. Open question 1 (the live variants of the acceptance tests) is the one owner
-    question this leaves; it was not in decision 10's bundle.
+    only, the "Placed later" list, the exit and live lists); §3.4b (M2b); §3.6 to §3.9 (what each later worktree gains);
+    §3.1 and §5.3 (no new integration variable: `schema-snapshot` writes its actual dump under `CARGO_TARGET_TMPDIR`, so
+    no variable such as `DAROMADAR_SCHEMA_SNAPSHOT_WRITE` is added; `DAROMADAR_IT_DATA_DIR` has no default); §7.4 (the
+    scratch layout of `verify --release` uses the built-in policy and has no `<data>/dev/`); §10.2 (SEC-DSP-04 at M6,
+    and the new splits of SEC-EFF-03 (a) and SEC-VND-02's login path beside those of SEC-CRD-02 and SEC-CRD-05). Every
+    interim rule is at least as strict as the rule it stands for, and no exit test is weakened: each moved test checks
+    code that lands with the milestone it moves to. The owning specs record their parts: spec 05 decision 83, specs 07,
+    08, 10 and 13 (one bullet each), spec 09 decision 57, spec 12 D-92, spec 14 decision 65, spec 16 decision 69. Open
+    question 1 (the live variants of the acceptance tests) is the one owner question this leaves; it was not in decision
+    10's bundle.
+    A check of this spec pull request added: the tests of features that later milestones build, named in §3.4's
+    "Placed later" list with the rule that the owning specs state; the `AuditLog` trait whole at M2, with
+    `purge_payload` and the verifier's purge check (spec 08), while the leak purge stays at `m4-telemetry`;
+    `RunService::on_provider_available` at `m6-router`; the shared-database exception to the `unseal:*` rule; the
+    corrected schedule of §2; and the unused number 61.
 
 ## Changes from the Gemini draft
 

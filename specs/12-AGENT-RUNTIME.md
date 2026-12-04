@@ -177,10 +177,11 @@ impl RunService {
 }
 ```
 
-By milestone (spec 11 §3.4, D-92): at M2 `RunService` has `start`, `cancel`, `resume` and `on_provider_available`;
-`continue_conversation` arrives with `m4-runtime`, `on_unsealed` with `m4-vault-wiring` and `post_owner_note` with
-`m7-console`. Until `m4-runtime`, `create_run` takes only `taint_source = None` (no surface can create a derived run
-before then, so INV-10's inheritance rule has no caller yet).
+By milestone (spec 11 §3.4, D-92): at M2 `RunService` has `start`, `cancel` and `resume`; `continue_conversation`
+arrives with `m4-runtime`, `on_unsealed` with `m4-vault-wiring`, `on_provider_available` with `m6-router` (its caller is
+`POST /api/v1/providers/{provider_id}/refresh`, spec 05 §14.4) and `post_owner_note` with `m7-console`. Until
+`m6-router` the reconciler (10.3) resolves `provider:{n}` waits. Until `m4-runtime`, `create_run` takes only
+`taint_source = None` (no surface can create a derived run before then, so INV-10's inheritance rule has no caller yet).
 
 `resume(run, by)` reads the run. Unless it is `waiting_user` with a `runs.wait_key` that starts with `resume:`, it
 returns `NotResumable` (spec 09 maps it to 409 `not_resumable`, CLI exit 6). Otherwise it first commits
@@ -1696,7 +1697,7 @@ pushes the owner notification `provider_lockdown_failed`, because there is no `t
 in a compaction call too (11.6). Re-running the `reviews`
 step after a crash repeats the reviews (token cost only). Reviewer usage is recorded as auxiliary model calls (D-10). At
 its start, before any reviewer reserves, `run_reviews` calls `BudgetStore::settle_orphans(OrphanScope::Aux { run_id,
-aux_key, live }, now)` (spec 07 §12.3) once, with `aux_key =
+aux_key, live }, &budget_config, now)` (spec 07 §12.3) once, with `aux_key =
 "tribunal:approval:<approval_id>"` or `"tribunal:plan:<message_id>"`. `live` is the set of reservation ids of this key
 held by executions still running in this process, from the in-process `AuxRegistry` (keyed `(run_id, aux_key)`; an
 entry, holding the reservation id and the auxiliary `turn_id`, is held from `try_reserve` until `reconcile` /
@@ -1735,7 +1736,7 @@ same steps 1–3 for every open attempt:
    The store appends these itself; they are not in the `Emit`. An attempt is abandoned once, so they are written once; a
    provider that already is `uncertified` for a violation stays as it is. An attempt with a stop fact is a failed turn
    for 11.5's re-owing. After the commit: the 6.1 revocation calls (`attempt_ended(turn_id)`).
-2. `BudgetStore::settle_orphans(OrphanScope::Attempt { turn_id }, now)` for that abandoned attempt only (spec 07
+2. `BudgetStore::settle_orphans(OrphanScope::Attempt { turn_id }, &budget_config, now)` for that abandoned attempt only (spec 07
    §12.3): it charges the attempt's open reservation at its reserved amount (brief §10). Auxiliary reservations of the
    run are not touched here.
 3. `RunLifecycle::on_turn_end(attempt_ref)` for the abandoned attempt: spec 06 §12.1's revoke, close tunnels,
@@ -1817,7 +1818,7 @@ Startup only, BEFORE the daemon starts the MCP listener and before the zaamin wo
 previous process left `starting|running|paused` (found with `RunStore::list_runs` over the non-terminal statuses
 and `cancelled` — a cancel commits before its attempt ends, section 16 — and `TurnStore::list_turns`, filtered by
 state) gets 10.1 steps 1–3 (`TurnStore::abandon_turn`, `settle_orphans(Attempt)`, `on_turn_end`); then
-`BudgetStore::settle_orphans(OrphanScope::AllOpen, now)` runs once, before the zaamin worker claims runs and before
+`BudgetStore::settle_orphans(OrphanScope::AllOpen, &budget_config, now)` runs once, before the zaamin worker claims runs and before
 any `try_reserve`. It settles every open reservation the previous process left, including auxiliary ones of runs with
 no open attempt (C15, C26). Then `RunStore::runs_cancel_undelivered` (below) delivers pending cancels, and the orphan
 repair (below) runs until a pass finds nothing, so that no turn input is built over a row that died with the old
@@ -2083,7 +2084,7 @@ output detail. It covers B4 only: a covered turn goes with its calls and the rec
 ref stays readable); B5 is never summarised, and the share of 11.5 bounds the receipts of both. When no turn is left to summarise, the step
 makes no call and the turn starts as it is. The forced compaction after a `ContextOverflow` (9.1) runs once per row of
 failed turns; if it had nothing to summarise, the turn goes straight to `Reroute`, so an overflow never loops. Like a tribunal reviewer (9.5) it first calls `BudgetStore::settle_orphans(OrphanScope::Aux { run_id,
-aux_key, live }, now)` with `aux_key = "compact:<n>"` and `live` = the reservation ids of this key held by executions
+aux_key, live }, &budget_config, now)` with `aux_key = "compact:<n>"` and `live` = the reservation ids of this key held by executions
 still running in this process (`AuxRegistry`, 9.5), then reserves against the run with `try_reserve(ReserveRequest {
 turn_id: None, attempt: None, aux_key: Some("compact:<n>"), .. })` (spec 07 §12.3), and reconciles that reservation
 with its usage, or releases it if nothing reached the vendor. The call is registered in the `AuxRegistry` (with its
@@ -2765,7 +2766,10 @@ Error strings never contain prompt text, tool arguments, tool output or secret m
 
 ## Tests
 
-Placement (spec 11 §3.4, D-92): every test here runs from M2 unless named below.
+Placement (spec 11 §3.4, D-92): every test here runs from M2 unless named below. Tests of a feature that a later
+milestone builds (spec 11 §3.6 to §3.9: skills, compaction, schedules, the vault's unseal, budget approvals, egress
+cards, the sandbox, the browser, the tribunal) run with that milestone; spec 11 §3.4 "Placed later" names them. The
+first-cut moves are:
 - `m6-router` (the API path and a second provider): `api_and_mcp_paths_same_rows` (SEC-DSP-04),
   `quota_reroute_replays_transcript`, `transient_backoff_then_reroute`, `failover_emits_provider_failover`,
   `abandoned_api_effect_reported_after_paused_attempt`, the "next turn on another provider" part of
@@ -3479,8 +3483,9 @@ and the `live` submodule `real_cli_paused_turn`.
 - D-92 First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)") and 10
   ("Accept the bundle (Recommended)": D4 (a) `ask_user` and `answer` at M2 with crash rows C13 and C14 in both tiers,
   D5 (a) the moves of exit tests, D6 (a) the interim behaviours, O7 as changed by D4). (1) 3.3: at M2 `RunService` has
-  `start`, `cancel`, `resume` and `on_provider_available`; `continue_conversation` arrives with `m4-runtime`,
-  `on_unsealed` with `m4-vault-wiring`, `post_owner_note` with `m7-console` (8.2); until `m4-runtime` `create_run`
+  `start`, `cancel` and `resume`; `continue_conversation` arrives with `m4-runtime`, `on_unsealed` with
+  `m4-vault-wiring`, `on_provider_available` with `m6-router` (with the refresh endpoint that calls it; until then the
+  reconciler of 10.3 resolves `provider:{n}`), `post_owner_note` with `m7-console` (8.2); until `m4-runtime` `create_run`
   takes only `taint_source = None`. `resume` is spelt out, because a tripped breaker must not strand a run. (2) 10.2,
   17.5: C13 and C14 run at M2 in both tiers; C16 at `m4-vault-wiring`; C19 at `m4-policy`. (3) 13: replay only until
   M2b; the `ended_cleanly` rule applies from M2. (4) 17.2: outbox records and spans from `m4-telemetry`. (5) Tests:
@@ -3495,7 +3500,7 @@ and the `live` submodule `real_cli_paused_turn`.
   | `resume:{n}` | the error breaker | `runs resume` (3.3) |
   | `provider:{n}` | route `WaitForLogin` | the reconciler, after a login and a restart (spec 05 §14.5) |
   | `quota:{n}`, `backoff:{n}` | quota or transient error | their timers |
-  | `unseal:*` | sealed hold, a `VaultSealed` call, sealed schedule or skill, an approved intent while sealed | not reachable at M2: a release build refuses a non-built-in `policy.toml` at boot (spec 07 §9.5), SIGHUP never sets the hold (spec 09 §10), no vault-backed tool, provider credential, schedule or skill exists, and approvals exist only in dev builds, whose key never seals |
+  | `unseal:*` | sealed hold, a `VaultSealed` call, sealed schedule or skill, an approved intent while sealed | not reachable at M2: a release build refuses a non-built-in `policy.toml` at boot (spec 07 §9.5), SIGHUP never sets the hold (spec 09 §10), no vault-backed tool, provider credential, schedule or skill exists, and approvals exist only in dev builds, whose key never seals. One exception: a release daemon on a database that a dev build also used (not detected, spec 11 §3.4 dev build guard) can find an approved intent whose decision MAC is under `DevControlMacKey`; it parks on `unseal:*`, and `runs cancel` ends it (the user docs say so) |
 
   No interim rule weakens an invariant: replay is always safe (spec 05 §4.11), a refusal to start or a stop admits
   nothing, and the moved tests check code that lands with the milestone they move to.

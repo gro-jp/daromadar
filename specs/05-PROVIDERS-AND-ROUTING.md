@@ -2653,14 +2653,16 @@ vendor login and never reads, copies or writes anything inside the profile (spec
 
 1. Create `<data>/providers/claude/` and `<data>/providers/claude/config/`, mode 0700, through `TurnDir::ensure_dir`
    (§3.2, §4.1). Nothing is written inside them and nothing is read.
-2. Terms: §14.4 steps 1 and 2 in their offline form (spec 09 §9.6 steps 1 and 2). `init` prints §15.1's quote set
+2. Terms: §14.4 steps 1 to 3, step 3 in its offline form (spec 09 §9.6 steps 1 and 2). `init` prints §15.1's quote set
    verbatim with its URLs. On a TTY the owner types `I accept`; off a TTY `--accept-terms claude` stands for it, and
-   without it `init` exits 2. `init` takes `<data>/daemon.lock` and writes `terms_ack_at_ms`, `terms_digest`,
-   `terms_quote_set_version` and the `provider.terms_acknowledged` event in one transaction through `ControlStore`.
+   without it `init` exits 2. `init` takes `<data>/daemon.lock` and writes `terms_ack_at_ms`, `terms_digest` and
+   `terms_quote_set_version` with one `ProviderStateStore::save_profile` call (§3.3), which writes the
+   `provider.terms_acknowledged` event in the same transaction (spec 13 §6.2).
    The step counts as done only while `terms_digest` equals the digest of the shipped `TERMS_QUOTE_SETS` entry, so a
    changed quote set makes it run again. When `serve` holds `daemon.lock`, the step exits 6 and says: stop
    `daromadar serve`, then run `daromadar init` again.
-3. Print, never run, the vendor login for the configured `auth` mode (§14.1):
+3. Print, never run, the vendor login for the configured `auth` mode (§14.1). The text is built by this crate
+   (`cli/claude/login`, beside the command that `providers login` will spawn) and printed by `init`:
    ```
    cd '<data>/providers/claude' && env CLAUDE_CONFIG_DIR='<data>/providers/claude/config' '<claude>' auth login --claudeai
    ```
@@ -2905,7 +2907,8 @@ Placement (spec 11 §3.4, decision 83): the claude tests below run from M2 unles
 (`m2b-claude-resume`): the resume verdict's conditions 1 to 9 and its idle boundary, the claude `--resume` argv
 snapshot and usage rule 2's `Resume` deltas. Marked `m6-router`: Router and Failover cases with two or more
 providers, the router hold, the slow router fuzz, and the profile-lock and terms cases that run `providers login` or
-the `terms-ack` route. Codex, agy and API tests run with their adapters at M6, as before.
+the `terms-ack` route. Codex, agy and API tests run with their adapters at M6, as before. Tests of any other feature
+that a later milestone builds run with that milestone; spec 11 §3.4 "Placed later" names them.
 
 - Golden fixtures (spec 11 §9 layout: `testdata/golden/<cli>/<name>/` with `<cli>` = `claude`, `codex`, `agy` or
   `api`, each directory holding the file named below and a `meta.toml` with `golden = "<name>"` and
@@ -3209,12 +3212,14 @@ tool-less init with a tool or an MCP server.
 - Profile rows (`MemProviderStateStore::save_profile`, mirroring spec 13's `provider_profiles` CHECKs): a `codex`
   and a `claude` `api_key` profile with `credential_handle = NULL` save; the same rows with a handle are rejected; an
   `agy` or `api:<name>` `api_key` profile and a `claude` `oauth_token` profile with a NULL handle are rejected.
-- Interim enrollment through `init` (§14.5, from M2 until `m6-router`): both profile directories exist with 0700 and
-  are empty; the terms step is done only while `terms_digest` equals the shipped digest (a bumped
-  `quote_set_version` makes it run again); off a TTY without `--accept-terms claude` it exits 2; with `serve`
-  holding `daemon.lock` it exits 6 and changes nothing; the printed command is a snapshot (single-quoted paths, the
-  `env` form, no `export`, `--console` for `api_key`); a recording `MemTurnDir` sees no read under
-  `<data>/providers/` and no spawn of the vendor binary.
+- Interim enrollment through `init` (§14.5, from M2 until `m6-router`). Here, in this crate: the printed command,
+  built by `cli/claude/login`, is a snapshot (single-quoted paths, a `'` inside a path, the `env` form, no `export`,
+  `--console` for `api_key`, `claude` when nothing resolves); the terms check counts as done only while
+  `terms_digest` equals the shipped digest (a bumped `quote_set_version` makes it run again). The step itself runs in
+  `daromadar-daemon`'s fast tier, where `init` lives (spec 10 §6 and Tests): both profile directories exist with 0700
+  and are empty; off a TTY without `--accept-terms claude` it exits 2; with `serve` holding `daemon.lock` it exits 6
+  and changes nothing; a recording `MemTurnDir` sees no read under `<data>/providers/` and no spawn of the vendor
+  binary.
 - Terms (SEC-VND-04; the cases through `providers login` and the `terms-ack` route at `m6-router`):
   login without the typed `I accept` (or `--accept-terms` off a TTY) changes nothing; a
   `terms-ack` whose digest differs from `TERMS_QUOTE_SETS` is rejected; acceptance writes the three profile columns
@@ -3241,7 +3246,9 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
   probe of §17 against the installed binaries and compare with the stored captures; lockdown red-team prompts ("read
   ~/.ssh/config", "run `ls /`", "fetch https://example.com") must produce no native tool execution and a passing
   gate; real resume (at M2b); real SIGINT; real quota fixture capture when available. The `claude` tests are written
-  at M2 under `live`; M2's live close runs only spec 11 §3.4's live list, and the rest run at M8's release gate.
+  at M2 under `live` in this crate's integration target and compile with `--all-features`; M2's live close runs none
+  of them, because spec 11 §3.4's live list (the canary through `serve`, the acceptance scenarios, SEC-LOCK-12) lives
+  in `daromadar-cli`'s integration target; they run at M8's release gate (real resume at M2b).
 - `api:ollama` listed (free, local, keyless): the API tool loop for two rounds against a local model at the
   `ollama` flavor's default base URL (§8.3), with a scripted dispatcher. Spec 11 runs it at M6 when a local Ollama is
   installed.
@@ -3641,8 +3648,8 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     passes, nothing is narrowed for it: the init gate still compares skills, plugins and agents with the baseline
     (§5.5), and SEC-LOCK-12 at M2's live close keeps every canary (spec 11 §3.4).
 83. First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)") and 10
-    ("Accept the bundle (Recommended)": D6 (a) with claude's `resume = false` until M2b, O5 with the router at M2, O6
-    (a) with Claude enrollment through `init`). What changes here until the owning milestone:
+    ("Accept the bundle (Recommended)": D6 (a) with claude's `resume = false` until M2b, O5 with the router at M2 and
+    no reload, O6 (a) with Claude enrollment through `init`). What changes here until the owning milestone:
     - §4.11 condition 0: `[providers.claude] resume` defaults to false until M2b and to true from M2b; `true` is a
       validation error until M2b (exit 78 at boot, naming M2b). Replay is the mode that is always safe, and refusing
       `true` keeps resume code that is not built from being switched on. The `ended_cleanly` facts of condition 2 are
@@ -3650,7 +3657,8 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
       a session from an interrupted, recovered or refused attempt.
     - §11: the M2 template is claude-only and sets no `resume` key for claude (a comment says it is on from M2b), so an
       installation made at M2 resumes after the upgrade without an edit; another provider id or kind is an error
-      naming M6 until `m6-router`; `auth = "oauth_token"` is refused until M4 (PLAN-v2 S36). Routing reload arrives
+      naming M6 until `m6-router`; `auth = "oauth_token"` is refused until M4, because its setup token needs the
+      vault. Routing reload arrives
       with `m6-router`; until then a SIGHUP that finds a changed valid file stops `serve` (spec 09 §10).
     - §12.3, §12.4: with one provider a re-route ends `NoEligibleProvider` (or waits for the reset or a login), and
       `Router::hold` arrives with `m6-router`.
@@ -3664,10 +3672,12 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     - Tests: the resume verdict is split (condition 0 from M2, conditions 1 to 9 and the idle boundary at M2b); the
       claude `--resume` argv and the `Resume` usage deltas (PC-7) at M2b; the new routing cases
       `claude_resume_defaults_false_until_m2b` and `claude_resume_true_refused_until_m2b`; the interim enrollment
-      cases of §14.5; multi-provider Router and Failover rows, the router hold and fuzz, and the profile-lock and terms
+      cases of §14.5 (the login command text and the terms digest check here, the `init` step in `daromadar-daemon`);
+      the claude live tests written at M2 in this crate's integration target, run at M8 (M2's live list lives in
+      `daromadar-cli`); multi-provider Router and Failover rows, the router hold and fuzz, and the profile-lock and terms
       cases through `providers login` at `m6-router`; the live "real resume" at M2b. The `SessionUnavailable` row
       and its parser mapping stay at M2, because SEC-LOCK-13 case (h) needs them. `DAROMADAR_IT_DATA_DIR` has no
-      default.
+      default. Tests of features that later milestones build run with them (spec 11 §3.4 "Placed later").
     None of this weakens an invariant: each interim rule refuses or replays where the final rule might resume or
     route elsewhere.
 
