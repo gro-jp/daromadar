@@ -181,6 +181,14 @@ A tool is a `ToolSpec` entry in the `daromadar-tools` catalog plus a handler
 5. Add the row to spec 16's catalog table and any security invariant it touches to spec 14.
 6. Update the golden test that pins the catalog digest.
 
+What exists so far (milestone M2, in progress): the catalog with `ask_user`, `notify_user`, `artifact_read` and the
+dev-only `dev_effect_append`, their schemas, the argument parser, the call digest and the permit gate. Each tool
+also has valid and invalid argument fixtures under `crates/daromadar-tools/testdata/args/<tool>/`, and the bytes of
+the `tools/list` array are pinned in `crates/daromadar-tools/testdata/tools_list.json`; a new tool adds its
+fixtures and regenerates that file. Until probe PR-16-08 has run, a published schema uses no `format` and no
+`propertyNames` keyword; the handler checks what such a keyword would say. The crate
+[README](../../crates/daromadar-tools/README.md) lists the modules.
+
 It will explain why a tool never runs on its own: every call goes through the dispatcher pipeline (schema check,
 call digest, ledger row, policy, approval, then execution), and every result passes the secret scrubber before it
 reaches a model (spec 12 §6, spec 14 INV-05).
