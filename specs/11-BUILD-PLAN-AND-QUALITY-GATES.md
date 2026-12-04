@@ -613,6 +613,8 @@ data and log directories and `<data>/checkpoints/audit/` (0700); write default `
 roles and database when given `--db-admin-url` (spec 10 §5.1), else use the configured owner URL; run the
 migration pass; create the workspace and the owner actor; create `<data>/auth-mac.key` (0600) and write
 `local-api.token` (0600) with its `api_tokens` row and `auth_mac` (spec 09 §3.1), once: M2 never rotates it.
+In a dev build the same step creates `<data>/dev/` (0700) and `<data>/dev/control-mac.key` (32 bytes, 0600), the
+key of `DevControlMacKey` (spec 10 §6 step 6, spec 07 §9.5); `serve` checks both at start (spec 09 §10 step 2).
 Rotation (`init --rotate-token`, which exits 2 naming `m7-console`) needs a new live `local_cli` row beside the old
 one, which spec 13's one-live-`local_cli` index forbids, so `m7-console` builds it as one transaction that revokes the
 old row and inserts the new one;
@@ -920,8 +922,9 @@ Exit:
   and 403 for a foreign Origin; `init` step engine and `migrate::plan` tests of spec
   10's Tests list, the interim Claude step included (spec 05 §14.5); dev build guard
   table (compiled with/without `dev-tools` × `[dev]` present/absent × `DAROMADAR_CRASHPOINT`
-  set/unset × `<data>/dev/` present/absent); the verifier over unsigned checkpoints with an
-  empty key set (spec 08 Tests: `verify_unsigned_checkpoints_without_keys_exit_0`,
+  set/unset × `<data>/dev/` present/absent; with `dev-tools` also a missing, group-readable or short
+  `<data>/dev/control-mac.key` and a group-readable `<data>/dev/`, each exit 78); the verifier over unsigned
+  checkpoints with an empty key set (spec 08 Tests: `verify_unsigned_checkpoints_without_keys_exit_0`,
   `verify_signed_line_before_signing_is_key_unknown`, `unsigned_checkpoint_warning_aggregated`);
   the interim rules of the first-cut table (spec 05 `claude_resume_defaults_false_until_m2b` and
   `claude_resume_true_refused_until_m2b`, spec 07 `soft_threshold_acts_as_hard_until_m4_policy`,
@@ -3071,6 +3074,10 @@ Integration tier:
     (5) Spec 12: `RuntimeError` gains `NotResumable`, which `RunService::resume` already returned; the context blocks
     that need skills, memory, derived runs or compaction are empty at M2, and the fast tests use no `MemoryService`
     until `m4-memory` (D-94).
+    (6) The dev control-MAC key had no creator and no start-up check, although in a dev build it confers Allow
+    decisions: `init` step 6 creates `<data>/dev/` and the key in a dev build (spec 10 §6), `serve` checks both like
+    the other secret files (spec 09 §10 step 2), and §3.4's minimal `init` and the dev build guard table name them
+    (spec 07's, spec 09's and spec 10's records).
 
 ## Changes from the Gemini draft
 

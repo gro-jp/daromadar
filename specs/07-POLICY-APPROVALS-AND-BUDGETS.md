@@ -1227,8 +1227,9 @@ good: the daemon wires `SealedControlMacKey`, whose `mac` returns `None` and who
 parking every run on an `unseal:*` wait that nothing could wake (spec 12 D-92). Refusing to start admits nothing,
 which is stricter than the hold. With the built-in file it runs sealed as this section describes: grants are absent,
 no Allow decision can be made (`approve --once` exits 8), and `balanced` asks for no tool that a release build has.
-Dev builds (feature `dev-tools` only) use `DevControlMacKey` over `<data>/dev/control-mac.key` (0600, created by
-`init` in a dev-tools build), a type that release builds never contain (`cargo xtask verify --release`, spec 11 §7.4),
+Dev builds (feature `dev-tools` only) use `DevControlMacKey` over `<data>/dev/control-mac.key` (32 bytes, 0600,
+created by `init` step 6 in a dev-tools build, spec 10 §6, and checked at every start like the other secret files,
+spec 09 §10 step 2), a type that release builds never contain (`cargo xtask verify --release`, spec 11 §7.4),
 so the approval path can be exercised there. `m4-vault-wiring` replaces the refusal by the sealed hold and its
 `waiting_unseal` parking. Which key a dev build uses from `m4-vault-wiring` on is an open question of this spec,
 settled before that worktree starts.
@@ -2648,6 +2649,9 @@ executed) are spec 12's.
   `PolicyUnavailable` has no snapshot, and recognises guardrails by the reserved `guard-` prefix. (5) §8.4: the
   compiler version in the policy hash is the constant `daromadar-policy-compiler/1`, bumped by hand, not the crate
   version that the release job stamps. None changes a verdict, a grant shape or a text; spec 14 is untouched.
+- Fixes from a second check of the M2 spec changes (2026-12-04; spec 11 decision 68; no owner choice). (1) §9.5: the
+  dev control-MAC key is 32 bytes, created by `init` step 6 in a dev-tools build (spec 10 §6) and checked at every
+  start like the other secret files (spec 09 §10 step 2); before, no step created it and no check covered it.
 
 ## Changes from the Gemini draft
 

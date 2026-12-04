@@ -1468,7 +1468,7 @@ are in spec 10; the exit codes below are the ones spec 10 §7.3 relies on (§9.2
 | # | step | failure |
 |---|---|---|
 | 1 | load and validate `daromadar.toml` (unit-string durations and sizes, `deny_unknown_fields`, `config_version`, loopback-only `console.listen`), `policy.toml`, `routing.toml`. Until `m4-vault-wiring` a release build also compiles `policy.toml` and refuses to start when it compiles to another hash than the built-in `balanced`; the message names the file and `m4-vault-wiring` (spec 07 §9.5). A release build also refuses the dev build guard's inputs: a `[dev]` table, `DAROMADAR_CRASHPOINT`, or an existing `<data>/dev/` (spec 11 §3.4) | exit 78 |
-| 2 | lower `RLIMIT_CORE` (soft and hard) to 0 through `rustix::process::setrlimit` (spec 10 §7: no core dumps of a process that may hold the unsealed vault key). Create missing dirs with 0700. Then check `<data>`, `<data>/checkpoints/` (and its subdirectories), `<config>/secrets/`, `<config>/infra/secrets/`, `local-api.token`, `<data>/auth-mac.key` and every file in those secret directories: each must be owned by the daemon's uid and have `mode & 0o077 == 0`. Any group- or other-accessible entry refuses startup, naming the path and the fix (`chmod` and, for ownership, `chown`, and `daromadar doctor --fix` offline, labelled "planned (available from milestone M7)" until `m7-ops` builds it) (spec 14 decision 14; spec 10 `dirs.perms` reports this as `fail`) | exit 78 (unsafe permissions, or lowering `RLIMIT_CORE` failed); exit 1 if a dir cannot be created |
+| 2 | lower `RLIMIT_CORE` (soft and hard) to 0 through `rustix::process::setrlimit` (spec 10 §7: no core dumps of a process that may hold the unsealed vault key). Create missing dirs with 0700. Then check `<data>`, `<data>/checkpoints/` (and its subdirectories), `<config>/secrets/`, `<config>/infra/secrets/`, `local-api.token`, `<data>/auth-mac.key` and every file in those secret directories, and in a dev build (feature `dev-tools`) also `<data>/dev/` and `<data>/dev/control-mac.key`, the key of `DevControlMacKey` that confers Allow decisions there (spec 07 §9.5): each must be owned by the daemon's uid and have `mode & 0o077 == 0`; the dev key must also exist and be exactly 32 bytes, else the message names `daromadar init` (spec 10 §6 step 6). Any group- or other-accessible entry refuses startup, naming the path and the fix (`chmod` and, for ownership, `chown`, and `daromadar doctor --fix` offline, labelled "planned (available from milestone M7)" until `m7-ops` builds it) (spec 14 decision 14; spec 10 `dirs.perms` reports this as `fail`) | exit 78 (unsafe permissions, or lowering `RLIMIT_CORE` failed); exit 1 if a dir cannot be created |
 | 3 | exclusive lock `<data>/daemon.lock` (`std::fs::File::try_lock`; **Probe:** available at the workspace MSRV 1.94) | exit 6 "already running" |
 | 4 | tracing + OTel (spec 08): JSON log file in the log dir + human stderr | continue without OTLP if the collector is down |
 | 5 | connect PostgreSQL as the app role; retry with backoff for up to `db.startup_wait` (default `"60s"`) | exit 75 |
@@ -2099,6 +2099,11 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
     scenario A step 1 asserts it there. (2) §1: `offline::audit_verify` returns one `VerifyReport` per chain, as
     `--all` needs. (3) §9.3.7: an unconfigured ClickHouse or mirror is reported `disabled` with no finding (spec 08
     §8.1). Nothing here changes authentication or an exit code.
+59. Fixes from a second check of the M2 spec changes (2026-12-04; spec 11 decision 68; no owner choice). (1) §10 step
+    2: in a dev build the start-up permission check also covers `<data>/dev/` and `<data>/dev/control-mac.key`, which
+    must exist and be exactly 32 bytes. The key confers Allow decisions in a dev build (spec 07 §9.5), so it gets the
+    same check as `auth-mac.key`; spec 10 §6 step 6 now creates it. A dev build only gains a refusal (exit 78); a
+    release build is unchanged.
 
 ## Changes from the Gemini draft
 
