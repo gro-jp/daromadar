@@ -22,12 +22,12 @@ For the contribution process (pull requests, review, gates, development environm
 | 4 | [Adding a tool](#4-adding-a-tool) | `adding-a-tool.md` | M2 |
 | 5 | [Writing policies](#5-writing-policies-cedar-and-policytoml) | `policies.md` | M2 (minimal), complete in M4 |
 | 6 | [Using the engines standalone](#6-using-the-engines-standalone) | one file per engine: [`zaamin.md`](zaamin.md) (**available**, M1); `tijori.md`, `silsila.md`, `nuqta.md` planned | M1 (zaamin, done), M3a/M3b (tijori, silsila, nuqta), M8 (Qdrant, Valkey, quantization) |
-| 7 | [Probes and fixtures](#7-probes-and-fixtures): [Running the live probes (step P)](running-live-probes.md) | [`running-live-probes.md`](running-live-probes.md) (**available**, groups C and M) | step P (after M0) |
+| 7 | [Probes and fixtures](#7-probes-and-fixtures): [Running the live probes (step P)](running-live-probes.md), [The red-team check](red-team-check.md) | [`running-live-probes.md`](running-live-probes.md) (**available**, groups C and M), [`red-team-check.md`](red-team-check.md) (**available**, M2) | step P (after M0) |
 | 8 | [Release process](#8-release-process) | `release-process.md` | M0 (automatic releases), crates.io part in M8 |
 | 9 | [Docs conventions](#9-docs-conventions) | `docs-conventions.md` | now |
 
-Apart from [`zaamin.md`](zaamin.md) and [`running-live-probes.md`](running-live-probes.md), the chapter files do not
-exist yet. The sections below describe what each one will cover.
+Apart from [`zaamin.md`](zaamin.md), [`running-live-probes.md`](running-live-probes.md) and
+[`red-team-check.md`](red-team-check.md), the chapter files do not exist yet. The sections below describe what each one will cover.
 
 ### 1. Repository tour
 

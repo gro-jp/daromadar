@@ -7,11 +7,11 @@
 //!
 //! M0 implements `dag`, `coverage`, `coverage-merged-ci`, `test-budget`, `verify` (`--release`
 //! from M2), `fixtures`, `probes list`, `it-setup`/`it-clean` (roles), `next-version`, `tag-version`,
-//! `set-version`, `install-tools` and `ci-images`; step P adds `probes server` and `probes run`.
-//! The others (`invariants`, `schema-snapshot`, `images`, `lint-deploy`, `asset-licences`) print
+//! `set-version`, `install-tools` and `ci-images`; step P adds `probes server` and `probes run`; M2
+//! adds `invariants` (spec 11 §10.3) and the migration lint `sql_lint` (a fast test, spec 13 Tests).
+//! The others (`schema-snapshot`, `images`, `lint-deploy`, `asset-licences`) print
 //! `not yet implemented (milestone <Mn>)` and exit 0, as spec 11 §3.1 requires for stubs called
-//! from `verify` or a CI workflow, until their milestone replaces them; `invariants --milestone <Mn>`
-//! already fails while a probe keeps that milestone from closing (spec 11 §7.3 item 5).
+//! from `verify` or a CI workflow, until their milestone replaces them.
 #![forbid(unsafe_code)]
 // xtask is repository tooling, not shipped code: it spawns cargo, git, rustup and curl, reads the
 // environment and may open sockets (spec 00 §9.1, spec 11 §3.1). The determinism bans of
@@ -36,6 +36,7 @@ pub mod output;
 pub mod probes;
 pub mod root;
 pub mod schema_snapshot;
+pub mod sql_lint;
 pub mod test_budget;
 pub mod tools;
 pub mod verify;
@@ -266,11 +267,8 @@ mod tests {
     /// The forms whose subcommand is still a stub (spec 11 §3.1: prints the notice and exits 0).
     /// Implemented subcommands spawn cargo, git or llvm-cov and have their own unit tests in their
     /// modules, so they are parsed above but never run from here. A milestone that implements one
-    /// of these removes its form from this list. `invariants --milestone` already checks the probe
-    /// part of a close and fails while a probe blocks it, so it is tested in its module instead.
+    /// of these removes its form from this list (M2 removed `invariants`, whose `--listed` spawns cargo).
     const STUB_FORMS: &[&[&str]] = &[
-        &["invariants"],
-        &["invariants", "--listed"],
         &["schema-snapshot"],
         &["schema-snapshot", "--check"],
         &["images", "build"],

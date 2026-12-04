@@ -33,7 +33,8 @@ cargo xtask invariants --milestone M2   # exits 1 and names each probe while one
 ```
 
 It fails while a probe whose consumers name the milestone or one of its branches (`m2-…` for M2) is `pending`, or one
-named with `:close` is `not-run`. The rest of `invariants` (the red-team rows) arrives with M2.
+named with `:close` is `not-run`. The same command also fails while a red-team row placed at that milestone has no
+test (see [the red-team check](red-team-check.md)).
 
 A probe run does four things:
 

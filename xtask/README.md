@@ -12,8 +12,8 @@ this crate with the committed `Cargo.lock`. xtask is tooling, not shipped code: 
 and `curl`, read environment variables and open sockets, it is outside the crate-graph closure rules, and it has no
 coverage gate (spec 00 §9.1, spec 11 §3.1).
 
-- **Status:** every M0 subcommand and step P's `probes server` and `probes run` are implemented (the "status"
-  column below). The others are stubs that print
+- **Status:** every M0 subcommand, step P's `probes server` and `probes run`, and M2's `invariants` are implemented
+  (the "status" column below). The others are stubs that print
   `xtask <name>: not yet implemented (milestone <Mn>)` and exit 0, so `verify` and the CI workflows can already call
   them; each one's milestone replaces its stub.
 - **Defined by:** [spec 00 §9](../specs/00-WORKSPACE-AND-CRATE-DAG.md) (what each subcommand does) and
@@ -38,7 +38,7 @@ coverage gate (spec 00 §9.1, spec 11 §3.1).
 | `set-version [--check] <x.y.z>` | stamps a release version into the checkout (release workflow only); `--check` stamps a temporary copy instead and checks its lockfile, leaving this checkout untouched (CI `lint` job) | M0 | implemented |
 | `install-tools` | installs cargo-deny, cargo-llvm-cov, cargo-nextest and the 1.94 toolchain; skips what is already installed | M0 | implemented |
 | `ci-images --check` | CI service images match `deploy/compose.yaml`; a no-op until that file exists | M0 | implemented |
-| `invariants [--milestone <Mn>] [--listed]` | spec 14 ids against the red-team tests; with `--milestone`, also fails while a probe in `xtask/probes.toml` keeps that milestone from closing (spec 11 §7.3 item 5) | M2 (the probe part: step P) | stub, except the probe part of `--milestone` |
+| `invariants [--milestone <Mn>] [--listed]` | spec 14 ids against `redteam.toml`, spec 11 §10.2 and the red-team tests (checks 1 to 4 of spec 11 §10.3); with `--milestone`, also fails while a probe in `xtask/probes.toml` keeps that milestone from closing (spec 11 §7.3 item 5); `--listed` asks cargo whether it builds every found test | M2 (the probe part: step P) | implemented |
 | `schema-snapshot [--check]` | `daromadar` schema snapshot for migration review | M2 | stub |
 | `images {build\|pin}` | build container images; pin digests in the compose file | M5 (`build`), M7 (`pin`) | stubs |
 | `lint-deploy [--release]` | text checks on `deploy/compose.yaml` | M7 | stub |
@@ -155,6 +155,12 @@ macOS it returns at once.
   `test_budget`, `verify`, `fixtures`, `probes`, `it`, `version`, `tools`, `ci_images`, `invariants`,
   `schema_snapshot`, `images`, `lint_deploy`, `asset_licences`. Each module exposes `pub fn run(..) ->
   anyhow::Result<()>` and keeps its unit tests next to the code.
+- `src/invariants/` is the red-team check: `catalogue.rs` parses spec 14, spec 11 §10.2 and `redteam.toml`,
+  `scan.rs` finds the `sec_*` tests by reading source text (a small lexer skips comments and strings),
+  `check.rs` runs checks 1 to 4, `listed.rs` runs the cargo list commands of `--listed`. The fixture tree of
+  `scan.rs` is `testdata/invariants/tree/` (never compiled).
+- `src/sql_lint.rs` holds the fast test `check_regex_bounds_within_re_dupmax` (spec 13 Tests): no `CHECK` regex
+  in any `crates/*/migrations/*.sql` uses a repetition count above 255, PostgreSQL's `RE_DUPMAX`.
 - `src/crates.rs` is the crate table of spec 11 §6.2: every workspace crate with its kind, coverage gate,
   implementing milestone and `active` flag, plus `COVERAGE_EXEMPT_FILES`. `dag` checks it against the members and
   spec 00 §2's kinds, `coverage` gates by it, and each milestone sets its crates `active = true` when it closes.
