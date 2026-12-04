@@ -770,6 +770,11 @@ deserialisation.
 
 Auth column: `—` none, `T` bearer token, `R` token + fresh reauth (§3.6).
 
+At M2 (spec 11 §3.4, decision 57) the API is the subset the CLI needs, among it `POST /api/v1/runs/{run_id}/cancel`,
+`…/resume` and `…/answer`. A decision of kind `allow_for_run` or `always_allow_scoped` gets 422 `validation_failed`
+(`details.field = "decision"`, the message naming `m4-policy`) until `m4-policy`; the routes of later milestones are
+added with them.
+
 | method | path | auth | request | response |
 |---|---|---|---|---|
 | GET | `/api/v1/health` | — | | `{"status":"starting\|ok\|degraded\|stopping"}` |
@@ -894,7 +899,10 @@ RunSummary   {"run_id","title","status":"queued|running|waiting_approval|waiting
               "pending_approvals":0,"created_at_ms","updated_at_ms","usage":UsageTotals}
 RunDetail    RunSummary + {"attempts":[AttemptView],
               "open_question":{"question_id":"<notification_id>","text","options":[],"trust":"owner|daemon|untrusted",
-                               "asked_at_ms","deadline_ms"|null}|null,"trace_id"|null,"last_seq","artifacts":[ArtifactMeta]}
+                               "asked_at_ms","deadline_ms"|null}|null,
+              "wait":{"key","deadline_ms"|null}|null,              // spec 13 runs.wait_key, wait_deadline_ms
+              "notifications":[NotificationView],                  // newest 100 of the run, labelled (§4.5)
+              "trace_id"|null,"last_seq","artifacts":[ArtifactMeta]}
 TranscriptEvent {"seq","turn_no","attempt","kind":"<spec 12 kind>","trust":"owner|daemon|trusted_tool|untrusted",
               "text"|null,"call_id"|null,"approval_id"|null,"artifact_id"|null,"truncated":false,"created_at_ms"}
 ToolCallView {"call_id","turn_no","attempt","tool","class":"read|idempotent_write|effect",
@@ -1179,11 +1187,11 @@ define none of their own.
 | 9 | VERIFY_FAILED | `audit verify` found tamper evidence (at least one Error finding, spec 08 §8.3); `audit acknowledge --restore` refused because of an Error finding other than the superseded checkpoints (`409 verify_failed`, spec 08 §8.6); `doctor` has any `fail`; `providers self-test` did not pass, or its result was not observed before `--timeout`; `backup verify` found a hash mismatch or an unreadable dump; `restore`: its `backup verify` pass failed or a staged file's hash did not match |
 | 10 | RUN_UNSUCCESSFUL | a watched run ended `failed` or `cancelled` |
 | 11 | NEEDS_HUMAN | `ask --watch --exit-on-wait` hit `waiting_approval` / `waiting_user`; `policy check` verdict Ask; `init` printed SQL or a command that the owner must run first (bootstrap SQL without `--db-admin-url`, `docker compose up` for `--infra compose`) |
-| 12 | UNAVAILABLE | dependency down (503), daemon stopping; `audit verify` could not verify (PostgreSQL unreachable, checkpoint directory or keys missing, I/O error); a `stats` report while ClickHouse is unavailable (the message includes the PostgreSQL outbox backlog); an offline command whose PostgreSQL, compose infrastructure or container runtime does not answer, or PostgreSQL older than 16 |
+| 12 | UNAVAILABLE | dependency down (503), daemon stopping; `audit verify` could not run (spec 08 §8.3: PostgreSQL unreachable; an I/O error; the checkpoint directory missing while a checkpoint exists; a `--keys` file that cannot be read, or `keys.jsonl` missing while a checkpoint carries a signature, both from `m4-telemetry`; a missing `keys.jsonl` with no signed checkpoint is not exit 12); a `stats` report while ClickHouse is unavailable (the message includes the PostgreSQL outbox backlog); an offline command whose PostgreSQL, compose infrastructure or container runtime does not answer, or PostgreSQL older than 16 |
 | 13 | EXPIRED | approval expired (410); purge scan expired |
 | 14 | WARNINGS | `doctor`: no `fail` but at least one `warn` |
 | 75 | TEMPFAIL | `serve` only: PostgreSQL still unreachable after `db.startup_wait`, or the migration lock timed out (`LockTimeout`) under `db.migrate_on_start = "auto"` (EX_TEMPFAIL; the service units restart, spec 10 §7.3) |
-| 78 | CONFIG | `serve` (incl. `serve --check`): config parse or validation error, unknown key, `config_version` too new, unsafe permissions on `<data>` or a secret file (§10 step 2), lowering `RLIMIT_CORE` to 0 failed (spec 10 §7; §10 step 2), schema newer than the binary (`SchemaTooNew`), migrations pending with `db.migrate_on_start = "check"`, and under `"auto"` owner credentials missing (`OwnerCredentialsMissing`) or a failed migration pass. Also `db migrate`, `init` and `restore` on `SchemaTooNew` (`restore`: from the manifest preflight or the staging pass, nothing changed). EX_CONFIG: spec 10's systemd unit sets `RestartPreventExitStatus=78`, so a bad config does not restart-loop |
+| 78 | CONFIG | `serve` (incl. `serve --check`): config parse or validation error, unknown key, `config_version` too new, unsafe permissions on `<data>` or a secret file (§10 step 2), lowering `RLIMIT_CORE` to 0 failed (spec 10 §7; §10 step 2), schema newer than the binary (`SchemaTooNew`), migrations pending with `db.migrate_on_start = "check"`, and under `"auto"` owner credentials missing (`OwnerCredentialsMissing`) or a failed migration pass. Until `m4-vault-wiring`: a release build whose `policy.toml` is not the built-in `balanced` (spec 07 §9.5). Until `m4-policy` / `m6-router`: SIGHUP found a changed, valid `policy.toml` / `routing.toml` (§10). Until M2b and `m6-router`: the interim `routing.toml` and `[mcp]` errors that name their milestone (spec 05 §11, spec 16 §3.5). Also `db migrate`, `init` and `restore` on `SchemaTooNew` (`restore`: from the manifest preflight or the staging pass, nothing changed). EX_CONFIG: spec 10's systemd unit sets `RestartPreventExitStatus=78`, so a bad config does not restart-loop |
 | 130 | INTERRUPTED | SIGINT during a foreground command. The run continues in the daemon; `watch` only detaches |
 
 Codes 75 and 78 exist because spec 10's launchd and systemd units key their restart policy on them; only the
@@ -1202,7 +1210,7 @@ semantics; this table fixes its name, flags, daemon requirement and exit codes.
 
 | command | flags / args | daemon | behaviour, output, exit (owner) |
 |---|---|---|---|
-| `init` | `--non-interactive`; `--db-admin-url <url>` (env `DAROMADAR_DB_ADMIN_URL`; superuser URL used once for roles and database, never written to disk); `--infra compose\|native\|external`; `--providers <id,…>` \| `--no-providers`; `--accept-terms <id,…>` (non-interactive terms acknowledgement, §9.6); `--install-service`; `--start`; `--download-models`; `--age-recipient <recipient>`; `--keychain-slot`; `--checkpoint-mirror-dir <dir>` (sets `audit.checkpoint_mirror_dir`; interactive `init` offers it and warns when the directory is on the same volume as `<data>`, spec 08 §7.5); `--password-file <p>`, `--vault-passphrase-file <p>` (both 0600); `--preset balanced\|strict`; `--reset-password`; `--rotate-token`; `--yes` | no | The idempotent step engine of spec 10 §6: dirs (0700), config templates (never overwritten), infra, DB roles and database, migrations and grants (as `db migrate`), workspace and owner actor, console password (§3.1), vault, audit genesis, seal, providers (`providers login` §9.6 + self-test), models, service unit, doctor. This spec adds: `local-api.token` is written (§3.7) when no active local token exists or with `--rotate-token`; `--reset-password` runs only the password step (§3.1) and revokes all sessions; `--preset` picks the `policy.toml` template. Exit: 0; 11 bootstrap SQL or the compose command printed for the owner to run; 12 PostgreSQL / infra / container runtime not answering, or PostgreSQL < 16; 6 a migration is pending while the daemon runs; 78 `SchemaTooNew`; with `--non-interactive` the doctor result (9 / 14); 1 any other step failure (spec 10) |
+| `init` | `--non-interactive`; `--db-admin-url <url>` (env `DAROMADAR_DB_ADMIN_URL`; superuser URL used once for roles and database, never written to disk); `--infra compose\|native\|external`; `--providers <id,…>` \| `--no-providers`; `--accept-terms <id,…>` (non-interactive terms acknowledgement, §9.6); `--install-service`; `--start`; `--download-models`; `--age-recipient <recipient>`; `--keychain-slot`; `--checkpoint-mirror-dir <dir>` (sets `audit.checkpoint_mirror_dir`; interactive `init` offers it and warns when the directory is on the same volume as `<data>`, spec 08 §7.5); `--password-file <p>`, `--vault-passphrase-file <p>` (both 0600); `--preset balanced\|strict`; `--reset-password`; `--rotate-token`; `--yes` | no | The idempotent step engine of spec 10 §6: dirs (0700), config templates (never overwritten), infra, DB roles and database, migrations and grants (as `db migrate`), workspace and owner actor, console password (§3.1), vault, audit genesis, seal, providers (`providers login` §9.6 + self-test), models, service unit, doctor. This spec adds: `local-api.token` is written (§3.7) when no active local token exists or with `--rotate-token`; `--reset-password` runs only the password step (§3.1) and revokes all sessions; `--preset` picks the `policy.toml` template. At M2 (spec 11 §3.4, decision 57) `init` runs the minimal step list of spec 11 §3.4 with the interim Claude step of spec 05 §14.5 (`--accept-terms claude` off a TTY); `--checkpoint-mirror-dir` exits 2 naming `m4-telemetry`, `--rotate-token` exits 2 naming `m7-console`, and every other flag of a step that arrives later exits 2 naming that step's milestone (spec 10 §6). Exit: 0; 11 bootstrap SQL or the compose command printed for the owner to run; 12 PostgreSQL / infra / container runtime not answering, or PostgreSQL < 16; 6 a migration is pending while the daemon runs; 78 `SchemaTooNew`; with `--non-interactive` the doctor result (9 / 14); 1 any other step failure (spec 10) |
 | `serve` | `--check` (validate config and permissions, then exit 0 or 78), `--log-level <lvl>` | no | foreground daemon, §10 |
 | `doctor` | `--live` (also run provider self-tests; spends a little quota; delegated to the daemon when it runs), `--only <id-prefix>`, `--skip <check-id>` (repeatable), `--timeout <dur>` (default `5s`), `--fix` (repair file and directory modes and other offline-fixable findings, then re-check) | no (partial) | Local checks plus daemon checks (`GET /api/v1/doctor`) when reachable; catalogue in spec 10 §8.1. Output: table id / status / summary / fix. Exit 0 all `pass`/`skip`; 14 any `warn` and no `fail`; 9 any `fail` (spec 10) |
 | `infra render` | `--out <dir>` (default `<config>/infra/`), `--update` (rewrite compose and templates, never secrets) | no | writes the compose file, collector / ClickHouse / Valkey configs and fresh secrets (never overwrites a secret), sets the matching `daromadar.toml` keys, prints the next commands (spec 10 §4) |
@@ -1224,15 +1232,15 @@ semantics; this table fixes its name, flags, daemon requirement and exit codes.
 
 | command | flags / args | daemon | behaviour, output, exit (owner) |
 |---|---|---|---|
-| `ask` | `<prompt>` or `-` (stdin), `--provider <id>`, `--skill <name>`, `--trust <origin>` (repeatable; exact `https://host[:port]` origin added to the run's trusted host set as `trusted_origins`, spec 07 §10.4), `--continue <run-id>` (Followup run), `--title <t>`, `--watch`, `--exit-on-wait` | api | `POST /runs` with `Idempotency-Key`. Without `--watch`: prints run id, exit 0. With `--watch`: as `runs watch`. Exit 0 on `completed`, 10 on failed/cancelled, 11 with `--exit-on-wait` |
+| `ask` | `<prompt>` or `-` (stdin), `--provider <id>`, `--skill <name>`, `--trust <origin>` (repeatable; exact `https://host[:port]` origin added to the run's trusted host set as `trusted_origins`, spec 07 §10.4), `--continue <run-id>` (Followup run), `--title <t>`, `--watch`, `--exit-on-wait` | api | `POST /runs` with `Idempotency-Key`. Without `--watch`: prints run id, exit 0. With `--watch`: as `runs watch`. Exit 0 on `completed`, 10 on failed/cancelled, 11 with `--exit-on-wait`. At M2 (decision 57): `<prompt>`, `-` and `--title`; `--provider` other than `claude` (M6), `--skill`, `--continue` (`m4-runtime`), `--trust` (`m4-policy`), `--watch` and `--exit-on-wait` (`m7-console`) exit 2 naming their milestone |
 | `answer` | `<run-id>`, `<text>` or `-` | api | `GET` run → `open_question` (prints the question, sanitised and trust-labelled per §4.5) → `POST …/answer` with `question_id` = the question's `notification_id` (spec 13 §6.5, spec 12 §8); exit 6 `no_open_question` |
 | `runs list` | `--status <s>` (repeatable), `--origin <o>`, `--provider <id>`, `--since <time>`, `--limit <n>` (default 20), `--cursor <c>` | api | table: id (short), status, origin, title, providers, updated, pending approvals |
-| `runs show` | `<run-id>`, `--transcript`, `--ledger`, `--usage`, `--all` | api | header + selected sections; untrusted text sanitised; the transcript shows receipts as joined text (§7) |
+| `runs show` | `<run-id>`, `--transcript`, `--ledger`, `--usage`, `--all` | api | header + selected sections; untrusted text sanitised; the transcript shows receipts as joined text (§7). It lists the run's notifications and, for a run that waits, one next-step line from `RunDetail.wait.key`: `answer:` → the `daromadar answer` command with the question; `approval:` → `daromadar approve`; `resume:` → the `breaker_open` notification and "continue with `daromadar runs resume <run-id>`, or end with `daromadar runs cancel <run-id>`"; `provider:` → log in again (the command `init` printed, spec 05 §14.5) and restart `serve`; `quota:` → the reset time |
 | `runs watch` | `<run-id>`, `--no-prompt`, `--exit-on-wait` | api | subscribes to the run stream; prints transcript and state changes; interactive approval prompt (§9.4) on a TTY unless `--no-prompt`; exits on `end` with 0/10 |
-| `runs cancel` | `<run-id>`, `--reason <text>`, `--with-schedules`, `--yes` | api | confirm prompt on a TTY unless `--yes`; `--with-schedules` also cancels the schedules the run owns (spec 12 §16 step 5; recorded as `run.finished.with_schedules`, spec 08) and the prompt lists them; prints new status |
+| `runs cancel` | `<run-id>`, `--reason <text>`, `--with-schedules`, `--yes` | api | confirm prompt on a TTY unless `--yes`; `--with-schedules` also cancels the schedules the run owns (spec 12 §16 step 5; recorded as `run.finished.with_schedules`, spec 08) and the prompt lists them; prints new status. `--with-schedules` arrives with `m4-vault-wiring` and exits 2 naming it before |
 | `runs resume` | `<run-id>` | api | `POST /runs/{id}/resume` → spec 12 `RunService::resume`: resets the consecutive-error breaker (spec 07 §12.6) of a run waiting on `resume:{n}` and lets it continue; prints the new status. Exit 6 `not_resumable` when the run is not waiting on a resume |
 | `runs annotate` | `<run-id>`, `<call-id>`, exactly one of `--happened` \| `--did-not-happen`, `--note <text>` | api | owner annotation of an `indeterminate` call (spec 12 §5); changes no state; shown in the next receipt. Exit 6 `not_indeterminate` |
-| `approve` | `<approval-id>` and exactly one of `--once` \| `--run` \| `--always` \| `--deny <FEEDBACK>`; `--yes` | api | Fetches the card and prints it. If it is no longer `pending`, prints the recorded decision and exits 6 without sending. Otherwise sends `DecisionRequest` with `expected_call_digest` from the fetched card. `--always` prints the exact grant to be created and asks for confirmation (unless `--yes`); no password is asked for any decision (owner decision D8, §3.6). There is no separate `deny` command: `--deny <FEEDBACK>` is the only deny form (spec 11's acceptance steps use it). Exit 6 already decided / digest mismatch (prints the winning decision), 13 expired, 8 `--once` / `--run` / `--always` while the vault is sealed (spec 12 §7.3; `--deny` still works) |
+| `approve` | `<approval-id>` and exactly one of `--once` \| `--run` \| `--always` \| `--deny <FEEDBACK>`; `--yes` | api | Fetches the card and prints it. If it is no longer `pending`, prints the recorded decision and exits 6 without sending. Otherwise sends `DecisionRequest` with `expected_call_digest` from the fetched card. `--always` prints the exact grant to be created and asks for confirmation (unless `--yes`); no password is asked for any decision (owner decision D8, §3.6). There is no separate `deny` command: `--deny <FEEDBACK>` is the only deny form (spec 11's acceptance steps use it). Exit 6 already decided / digest mismatch (prints the winning decision), 13 expired, 8 `--once` / `--run` / `--always` while the vault is sealed (spec 12 §7.3; `--deny` still works). At M2 `--run` and `--always` exit 2 naming `m4-policy` (decision 57) |
 | `approvals list` | `--all` (include decided), `--run <run-id>`, `--limit <n>` | api | table: id, run, tool, resource, obligations, age, expires |
 | `approvals show` | `<approval-id>` | api | full card (§5) |
 | `approvals tribunal` | `<approval-id>`, `--provider <id>` (repeatable) | api | requests an advisory tribunal review; prints tribunal id |
@@ -1312,7 +1320,7 @@ semantics; this table fixes its name, flags, daemon requirement and exit codes.
 
 | command | flags / args | daemon | behaviour, output, exit (owner) |
 |---|---|---|---|
-| `audit verify` | `--workspace <uuid>` \| `--all`, `--from-checkpoint <n>`, `--checkpoint-dir <path>`, `--mirror-dir <path>` (default `audit.checkpoint_mirror_dir`), `--keys <keys.jsonl>`, `--trust-key <public_key_hex>` (the full 64-hex public key, repeatable; a 16-hex `key_id` is a usage error, exit 2), `--no-compare-clickhouse`, `--json` (global flag) | no | spec 08 §8.1 owns the flag list (there is no `--compare-clickhouse`: comparison with ClickHouse is on by default whenever `telemetry.clickhouse.enabled = true`). Runs IN the CLI process against PostgreSQL (app role from config), the checkpoint directory and the mirror (spec 08 §8 verifier), so it works while the daemon is down. Prints the per-chain report, including the key-trust source. Exit 0 no Error finding; 9 tamper evidence; 12 could not verify |
+| `audit verify` | `--workspace <uuid>` \| `--all`, `--from-checkpoint <n>`, `--checkpoint-dir <path>`, `--mirror-dir <path>` (default `audit.checkpoint_mirror_dir`), `--keys <keys.jsonl>`, `--trust-key <public_key_hex>` (the full 64-hex public key, repeatable; a 16-hex `key_id` is a usage error, exit 2), `--no-compare-clickhouse`, `--json` (global flag) | no | spec 08 §8.1 owns the flag list (there is no `--compare-clickhouse`: comparison with ClickHouse is on by default whenever `telemetry.clickhouse.enabled = true`). Runs IN the CLI process against PostgreSQL (app role from config), the checkpoint directory and the mirror (spec 08 §8 verifier), so it works while the daemon is down. Prints the per-chain report, including the key-trust source and, with unsigned checkpoints, what they cover (spec 08 §8.3). Exit 0 no Error finding; 9 tamper evidence; 12 could not verify (spec 08 §8.3 lists the cases; a missing `keys.jsonl` with no signed checkpoint is not one). Until `m4-telemetry`, `--mirror-dir`, `--keys` and `--trust-key` exit 2 naming it (spec 08 §8.1) |
 | `audit export` | `--from-seq`, `--to-seq`, `--include-payloads`, `-o <file>`, `--force` | api | NDJSON; refuses to overwrite without `--force` |
 | `audit checkpoint` | `--workspace <id>` | api | writes a checkpoint now (spec 08 §7.3) |
 | `audit acknowledge` | `--workspace <id>`, `--seq <found_seq>` \| `--restore` (with `--workspace <id>` or `--all`; clap: `--restore` conflicts with `--seq`, `--all` requires `--restore`) | api R | Without `--restore`: resolves an `audit.head_mismatch` after `audit verify` passed (spec 08 §6.4). Until then `Effect` tool calls are denied with reason `audit_integrity` (Read and IdempotentWrite tools keep working) and checkpoint signing is suspended; the acknowledgement clears that Effect-tool hold and signing resumes. Exit 6 `not_latest_detection` when `--seq` is not the latest unresolved detection. `--restore` accepts a legitimate PostgreSQL restore per spec 08 §8.6 (`POST /api/v1/audit/acknowledge {restore:true}`, vault unsealed; spec 10 §10.3 step 5 runs it after `vault unseal --accept-rollback`): archives the superseded checkpoints and signs a new one. Exit 8 sealed, 6 `nothing_superseded`, 9 `verify_failed` (another Error finding; nothing changed) |
@@ -1375,6 +1383,10 @@ TTY (rpassword, no echo) or from `--password-file <p>` (0600; a global flag that
 process memory. Without a TTY or password file → exit 4.
 
 ### 9.6 `providers login <id>`
+
+`providers login`, `providers terms` and the `terms-ack` and `hold` routes arrive with `m6-router` (spec 11 §3.4).
+Until then, inside `init`, steps 1 and 2 below run in their offline form for `claude` only, and `init` prints the
+vendor login command instead of running steps 3 to 7 (spec 05 §14.5, decision 57).
 
 Runs the vendor's own login inside daromadar's dedicated profile (brief §7), after the vendor-terms acknowledgement
 that D4 and spec 05 §14.4 require. Spec 05 §14 owns the vendor commands; this section owns the sequence. The CLI
@@ -1454,8 +1466,8 @@ are in spec 10; the exit codes below are the ones spec 10 §7.3 relies on (§9.2
 
 | # | step | failure |
 |---|---|---|
-| 1 | load and validate `daromadar.toml` (unit-string durations and sizes, `deny_unknown_fields`, `config_version`, loopback-only `console.listen`), `policy.toml`, `routing.toml` | exit 78 |
-| 2 | lower `RLIMIT_CORE` (soft and hard) to 0 through `rustix::process::setrlimit` (spec 10 §7: no core dumps of a process that may hold the unsealed vault key). Create missing dirs with 0700. Then check `<data>`, `<data>/checkpoints/` (and its subdirectories), `<config>/secrets/`, `<config>/infra/secrets/`, `local-api.token`, `<data>/auth-mac.key` and every file in those secret directories: each must be owned by the daemon's uid and have `mode & 0o077 == 0`. Any group- or other-accessible entry refuses startup, naming the path and the fix (`daromadar doctor --fix` offline, or `chmod`) (spec 14 decision 14; spec 10 `dirs.perms` reports this as `fail`) | exit 78 (unsafe permissions, or lowering `RLIMIT_CORE` failed); exit 1 if a dir cannot be created |
+| 1 | load and validate `daromadar.toml` (unit-string durations and sizes, `deny_unknown_fields`, `config_version`, loopback-only `console.listen`), `policy.toml`, `routing.toml`. Until `m4-vault-wiring` a release build also compiles `policy.toml` and refuses to start when it compiles to another hash than the built-in `balanced`; the message names the file and `m4-vault-wiring` (spec 07 §9.5). A release build also refuses the dev build guard's inputs: a `[dev]` table, `DAROMADAR_CRASHPOINT`, or an existing `<data>/dev/` (spec 11 §3.4) | exit 78 |
+| 2 | lower `RLIMIT_CORE` (soft and hard) to 0 through `rustix::process::setrlimit` (spec 10 §7: no core dumps of a process that may hold the unsealed vault key). Create missing dirs with 0700. Then check `<data>`, `<data>/checkpoints/` (and its subdirectories), `<config>/secrets/`, `<config>/infra/secrets/`, `local-api.token`, `<data>/auth-mac.key` and every file in those secret directories: each must be owned by the daemon's uid and have `mode & 0o077 == 0`. Any group- or other-accessible entry refuses startup, naming the path and the fix (`chmod` and, for ownership, `chown`, and `daromadar doctor --fix` offline, labelled "planned (available from milestone M7)" until `m7-ops` builds it) (spec 14 decision 14; spec 10 `dirs.perms` reports this as `fail`) | exit 78 (unsafe permissions, or lowering `RLIMIT_CORE` failed); exit 1 if a dir cannot be created |
 | 3 | exclusive lock `<data>/daemon.lock` (`std::fs::File::try_lock`; **Probe:** available at the workspace MSRV 1.94) | exit 6 "already running" |
 | 4 | tracing + OTel (spec 08): JSON log file in the log dir + human stderr | continue without OTLP if the collector is down |
 | 5 | connect PostgreSQL as the app role; retry with backoff for up to `db.startup_wait` (default `"60s"`) | exit 75 |
@@ -1463,7 +1475,7 @@ are in spec 10; the exit codes below are the ones spec 10 §7.3 relies on (§9.2
 | 7 | compare each schema's applied migration version with the binary's. Ahead (`SchemaTooNew`) → exit 78. Behind with `db.migrate_on_start = "check"` (default, spec 10 §9.2 and §7.3): log "run `daromadar db migrate`" and exit 78, so `serve` never runs owner-role DDL unless the owner opts in. Behind with `"auto"` (opt-in): pre-migration dump if `backup.pre_migration`, then the `db migrate` orchestrator as `daromadar_owner` (spec 10 §7.3 and §11.1, spec 13 §3.4) | exit 78 (too new; behind under `check`; under `auto`: owner credentials missing or the migration pass failed); exit 75 when the migration lock times out under `auto` (`LockTimeout`, restarted) |
 | 8 | vault starts sealed (keychain auto-unseal only if opted in, spec 04) | sealed is not an error |
 | 9 | build services; run the startup reconciliation of spec 12 §10.3 (it ends every attempt, token, reservation and orphaned call that the previous process left); only then start the MCP server on an ephemeral loopback port (spec 16) | exit 1; exit 75 when the reconciliation cannot reach the database |
-| 10 | startup self-tests: spec 10 §8.2 (`Required` and `Degrades` checks), provider self-tests (spec 05), sandbox preflight (spec 06) | a `Required` failure exits with spec 10 §7.3's code; otherwise mark the provider / feature unavailable; health `degraded` |
+| 10 | startup self-tests: spec 10 §8.2 (`Required` and `Degrades` checks), provider self-tests (spec 05), sandbox preflight (spec 06). Until `m6-router` only `claude`: `serve` first reads `claude auth status --json` into `provider_profiles.login_status` (spec 05 §14.1, §14.5), then runs the self-test and a due canary | a `Required` failure exits with spec 10 §7.3's code; otherwise mark the provider / feature unavailable; health `degraded` |
 | 11 | bind the console listener `console.listen` | exit 6 "port in use" |
 | 12 | ensure an active local API token + file (§3.7) | exit 1 |
 | 13 | write `<data>/daemon.json` (0600): `{pid, version, api_version, console_url, mcp_port, boot_id, started_at_ms}` | exit 1 |
@@ -1476,7 +1488,8 @@ are in spec 10; the exit codes below are the ones spec 10 §7.3 relies on (§9.2
 |---|---|
 | SIGINT / SIGTERM | health `stopping`; `POST /api/v1/runs` → 503; SSE streams get `shutdown`; start no new attempt, `exec:{id}` claim or auxiliary model call (spec 12 §4.2 step 6); wait for in-flight turns up to `daemon.shutdown_grace` (default `"30s"`, spec 10 §9.2) while the MCP server and the zaamin worker go on, so that the turns keep their tools and their leases; then the runtime closes the gate of every attempt left, and of any that still appears, and calls `interrupt(Kill)` (spec 12 §4.3): vendor subprocess terminated (SIGTERM, SIGKILL after 5 s). Only then, at the same time, stop the MCP server (`mcp.shutdown_grace`) and fire the zaamin worker's shutdown signal: it stops claiming, waits `zaamin.shutdown_grace`, drops what is left and releases the leases. Interrupted turns re-run as a new attempt after restart, with receipts (brief §6.2). Flush outbox/OTel (bounded 5 s), remove `daemon.json`, release locks, exit 0 |
 | second SIGINT / SIGTERM | exit 130 immediately. Leases expire on their own and the recovery path handles the rest |
-| SIGHUP | reload `policy.toml` + `routing.toml` (same validation as `policy reload`; a failed reload keeps the active version and logs the errors; while the vault is sealed a changed policy is not activated, spec 07 `ReloadError::VaultSealed`, and the log says "unseal the vault to activate a policy"); reopen log files. `daromadar config reload` does the same through the API |
+| SIGHUP (policy from `m4-policy`, routing from `m6-router`) | reload `policy.toml` + `routing.toml` (same validation as `policy reload`; a failed reload keeps the active version and logs the errors; while the vault is sealed a changed policy is not activated, spec 07 `ReloadError::VaultSealed`, and the log says "unseal the vault to activate a policy"); reopen log files. `daromadar config reload` does the same through the API |
+| SIGHUP, until `m4-policy` (policy) and `m6-router` (routing) | reopen log files and read `policy.toml` and `routing.toml` again. Both unchanged (same compiled `PolicyHash`, same `routing.toml` digest): log "nothing to reload" and go on. A file that fails to parse, validate or compile: log the errors and keep what was loaded at boot (spec 07 §9.3). A file that changed and is valid: log that reload arrives with `m4-policy` (policy) or `m6-router` (routing), then stop at once with the SIGTERM sequence above and `daemon.shutdown_grace` taken as 0: no new attempt, `exec:{id}` claim or tool call is admitted, every gate is closed, vendor processes are interrupted, the shutdown checkpoint is written; exit 78 with "policy.toml changed; start `daromadar serve` again to load it" (or routing.toml), plus spec 07 §9.5's refusal text when a release build would refuse the new policy. This SIGHUP never sets the sealed hold, whose `unseal:*` waits nothing could wake before `m4-vault-wiring`; interrupted turns re-run as new attempts after the restart, with receipts. `config reload` arrives with `m6-router` |
 
 ## 11. Configuration keys
 
@@ -1722,7 +1735,8 @@ inputs and assert sequences, never durations.
     `attempts` contain only rows with `version > 7`, taken from `rows_changed_since`.
 46o. `runs_resume_and_cancel_with_schedules`: `POST /runs/{id}/resume` on a run waiting on `resume:{n}` → 202 and
     `RunService::resume` called once; on any other run → 409 `not_resumable` (CLI exit 6). `runs cancel
-    --with-schedules` sends `with_schedules: true`.
+    --with-schedules` sends `with_schedules: true`. The resume half runs from M2; the
+    `--with-schedules` half at `m4-vault-wiring` (at M2 the flag exits 2 naming it).
 46p. `audit_acknowledge_conflict_and_explain_labels`: acknowledge with a `found_seq` other than the latest
     unresolved detection → 409 `not_latest_detection` → CLI exit 6. `acknowledge {restore:true}` without reauth →
     401 `reauth_required`; with reauth: sealed fake vault → 423 (exit 8), `NothingSuperseded` → 409
@@ -1773,6 +1787,29 @@ inputs and assert sequences, never durations.
     is `None`; after it returns `Ok`, it is `Some` and `HttpApiClient::new` for `http://127.0.0.1:3939` succeeds; a second
     call returns `Err`. A source check on `src/main.rs` asserts that `install_ring_provider` is called before
     `daromadar_cli::entry`.
+54. First cut of M2 (decision 57; each until the milestone it names):
+    - `run_detail_wait_and_notifications`: `RunDetail.wait` equals the run's `wait_key` and `wait_deadline_ms` (null
+      when the run waits on nothing); `notifications` lists the run's notifications newest first, at most 100,
+      trust-labelled (§4.5); `runs show` prints the next-step line for each wait-key prefix (`answer:`, `approval:`,
+      `resume:`, `provider:`, `quota:`) and nothing for a run that does not wait.
+    - `refused_flags_name_their_milestone`: `ask --continue`, `--skill`, `--trust`, `--watch`, `--exit-on-wait` and
+      `--provider codex`; `approve --run` and `--always`; `init --rotate-token` and `--checkpoint-mirror-dir`; `runs
+      cancel --with-schedules`; `audit verify --keys`, `--trust-key` and `--mirror-dir`: each exits 2 before any
+      request, with a message naming its milestone; `POST …/decision` with `allow_for_run` or `always_allow_scoped`
+      → 422 `validation_failed` naming `m4-policy`.
+    - `serve_refuses_non_builtin_policy_in_release_build` (daemon crate, release configuration of the test): a
+      `policy.toml` that compiles to another hash than the built-in `balanced` → 78 naming the file and
+      `m4-vault-wiring`, before any listener binds; the built-in file → ready, sealed. `<data>/dev/` present → 78
+      naming the directory.
+    - `sighup_interim` (daemon crate, one case each): both files unchanged → "nothing to reload", the daemon goes on;
+      a broken `policy.toml` → errors logged, boot policy kept; a changed valid `policy.toml` → no attempt,
+      `exec:{id}` claim or tool call admitted after the signal, every gate closed, the shutdown checkpoint written,
+      exit 78 naming the file; a changed valid `routing.toml` → the same naming that file; in no case is an
+      `unseal:*` wait key written.
+    - `unsafe_permissions_message_labels_doctor_planned`: the step 2 refusal names the path, the `chmod` (or `chown`)
+      fix and `daromadar doctor --fix` with "planned (available from milestone M7)" until `m7-ops`.
+    - `startup_reads_claude_login_before_self_test`: step 10 reads `claude auth status --json` into
+      `provider_profiles.login_status` before the self-test, and a logged-out profile starts no canary.
 
 ### Slow tier
 
@@ -2020,6 +2057,32 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
     `set-header`, `limit`) does not enable. `daromadar-console` adds it in its own manifest, because a member adds the
     features it needs and the workspace list stays a minimal floor (spec 00 §4). The feature has no dependencies, so no
     crate is added.
+57. First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)"), 9 ("Follow
+    spec 08: unsigned (Recommended)") and 10 ("Accept the bundle (Recommended)": D4 (a) `ask_user`, `answer` and the
+    answer endpoint at M2; D6 (a) the interim behaviours; O6 (a) Claude enrollment through `init`; O8 the CLI and API
+    scope). What this spec records, each until the milestone it names:
+    - §7.2, §9.3: `POST /api/v1/runs/{id}/answer`, `…/resume` and `…/cancel`, and the commands `answer`, `runs
+      cancel` and `runs resume`, exist from M2. `runs resume` is how the owner resets a tripped error breaker (spec 07
+      §12.6), so no run is stranded on `resume:{n}`; it is the owner's decision through the authenticated local API
+      (INV-20, INV-22), and no tool can call it (SEC-APR-07).
+    - §7.3: `RunDetail` gains `wait` and `notifications`, so `runs show` can print the run's notifications and one
+      next step for every wait a run can enter at M2 (spec 12 D-92).
+    - §9.2: row 78 gains the release boot refusal of a non-built-in `policy.toml` (`m4-vault-wiring`), the interim
+      SIGHUP stop (`m4-policy`, `m6-router`) and the interim configuration errors; row 12 for `audit verify` follows
+      spec 08 §8.3, so a missing `keys.jsonl` with no signed checkpoint is not exit 12.
+    - §9.3: flags of later milestones exit 2 naming their milestone (`ask --continue`, `--skill`, `--trust`, `--watch`,
+      `--exit-on-wait`, a provider other than `claude`; `approve --run`, `--always`; `init --rotate-token`,
+      `--checkpoint-mirror-dir`; `runs cancel --with-schedules`; `audit verify --keys`, `--trust-key`,
+      `--mirror-dir`); the API answers an `allow_for_run` or `always_allow_scoped` decision with 422
+      `validation_failed` (the plan's `decision_not_offered`, written with this spec's existing code).
+    - §9.6: inside `init`, steps 1 and 2 run in their offline form for `claude`; steps 3 to 7 arrive with
+      `m6-router` (spec 05 §14.5).
+    - §10: step 1 refuses a non-built-in `policy.toml` in a release build and the dev build guard's inputs; step 2's
+      message labels `daromadar doctor --fix` as planned until M7 (the refusal is unchanged); step 10 reads `claude
+      auth status` before the self-tests; the interim SIGHUP row stops `serve` on a changed valid file instead of
+      reloading it. Each is at least as strict as the final rule: a stop admits nothing, and spec 07 §9.5's demand
+      that a sealed daemon never runs on a policy looser than the changed file holds.
+    - Tests: 46o is split (its `--with-schedules` half at `m4-vault-wiring`); test 54 is new.
 
 ## Changes from the Gemini draft
 
