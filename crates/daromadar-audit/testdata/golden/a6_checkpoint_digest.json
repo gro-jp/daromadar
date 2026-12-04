@@ -1,0 +1,15 @@
+{
+  "id": "A6",
+  "spec": "spec 08 §5.5 and §7.1: checkpoint digest of checkpoint 1 (no prev_digest)",
+  "input": {
+    "chain_id": "01937a2e-0000-7000-8000-000000000001",
+    "workspace_id": "01937a2e-0000-7000-8000-000000000002",
+    "checkpoint_no": 1,
+    "seq": 2,
+    "entry_hash": "64795acdc9c63fe2264d01c1bf99d390fb28cd1df6113ba0add4a9201f3fa088",
+    "entry_recorded_at_ms": 1764000000005,
+    "created_at_ms": 1764000000010,
+    "prev_digest": null
+  },
+  "sha256": "99e1cc37cc7ac3362517ce542603efb12b6fc669157a664229c61a6ce57cd0af"
+}

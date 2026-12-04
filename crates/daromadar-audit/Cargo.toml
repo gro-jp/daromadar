@@ -11,3 +11,13 @@ publish = false                # daromadar-* crates are not published (spec 00 R
 
 [lints]
 workspace = true
+
+[dependencies]
+# spec 00 §2 row 18 and spec 08 §1. sha2, ed25519-dalek, zeroize, hex, base64 and parking_lot join with the code
+# that first needs them (chain sealing, signing, MemAuditLog); the event model and the trait need none of them.
+async-trait     = { workspace = true }
+daromadar-types = { workspace = true }
+serde           = { workspace = true }
+serde_json      = { workspace = true }
+thiserror       = { workspace = true }
+uuid            = { workspace = true }
