@@ -177,6 +177,18 @@ impl RunService {
 }
 ```
 
+By milestone (spec 11 §3.4, D-92): at M2 `RunService` has `start`, `cancel`, `resume` and `on_provider_available`;
+`continue_conversation` arrives with `m4-runtime`, `on_unsealed` with `m4-vault-wiring` and `post_owner_note` with
+`m7-console`. Until `m4-runtime`, `create_run` takes only `taint_source = None` (no surface can create a derived run
+before then, so INV-10's inheritance rule has no caller yet).
+
+`resume(run, by)` reads the run. Unless it is `waiting_user` with a `runs.wait_key` that starts with `resume:`, it
+returns `NotResumable` (spec 09 maps it to 409 `not_resumable`, CLI exit 6). Otherwise it first commits
+`BudgetStore::reset_error_breaker(run, by)` (spec 07 §12.6, which records `budget.breaker_reset`), then resolves the
+promise named by `wait_key`. If the daemon dies between the two, the run still waits on `resume:{n}` and the owner runs
+`runs resume` again; the reset may repeat. A run at the unknown-usage limit never waits on `resume:{n}`: its next turn
+start ends it (4.2 step 2).
+
 `start`:
 1. Resolve the skill to `(name, version, digest)` (section 14).
 2. `RunStore::create_run(NewRun { run_id, workspace, actor, trigger_origin, parent_run_id, schedule_id,
@@ -1252,7 +1264,8 @@ Question settlement owners (every `notifications.response_state` move of kind `q
 
 ### 8.2 Owner notes
 
-`post_owner_note` appends `messages` kind `owner_note` (owner check as in 7.3); `put_turn_input` includes every note
+From `m7-console` (spec 11 §3.9; its runtime part lands as a branch of its own). `post_owner_note`
+appends `messages` kind `owner_note` (owner check as in 7.3); `put_turn_input` includes every note
 not yet delivered.
 
 ### 8.3 Vault sealed
@@ -1790,6 +1803,12 @@ Integration tests (Tests, integration tier) kill the daemon at each named `Crash
 | C28 | an in-turn Effect handler runs (`dev_effect_append` held open by `hold_ms`), a stop ends its turn, and the daemon dies in turn n+1 or while the run is parked, before the handler returns (no crash point, as C20); fast tier also: the handler future panics, no death | attempt `finished`, run not terminal, ledger `executing` with `executing_from = allowed` | the orphan repair (10.3), at startup before the worker claims runs, or the next periodic pass after the panic, moves the row to `indeterminate`, pushes `call_indeterminate`, and the next turn input carries OUTCOME UNKNOWN instead of STILL RUNNING; never re-executed. An `executing` row of an open `exec:{id}` in the same run is not touched |
 | C29 | does not die: the harness closes the gate during a call's `bind`, and the call reaches `insert_call` after `end_turn` committed (a fake `ActiveCalls` that hides the entry proves the store fence alone) | attempt `finished` | no row: `StaleState { entity: "attempt_ended" }`, `ERROR unavailable`; with the real registry step 10 waits for the call instead |
 
+Milestones (spec 11 §3.4, D-92): each row runs from the milestone that builds the code it crashes. At M2: every row
+except those below, the question rows C13 and C14 in both tiers (with the real `ask_user`) included. C15 from
+`m4-runtime` (compaction), C16 from `m4-vault-wiring` (schedules), C19 from `m4-policy` (budget approvals: before it
+each soft threshold acts as a hard limit and no budget approval is opened, spec 07 §12.2, so C19 cannot occur), C26
+and C27 from `m6-router` (tribunal).
+
 ### 10.3 Startup and periodic reconciler
 
 Runs at daemon start and every `runtime.reconcile_interval` (default `"60s"`), never inside a workflow.
@@ -2106,6 +2125,11 @@ not the content; audit payload purge is spec 08.
 
 ## 13. Vendor sessions and failover
 
+Until M2b (`m2b-claude-resume`, spec 11 §3.4b) every turn replays: `[providers.claude] resume` is false and `true` is
+refused (spec 05 §4.11 condition 0), so `resume_verdict` always returns `Replay`, and the runtime does not fill the
+`ResumeContext` fields below beyond `resume_enabled`. The `ended_cleanly` rule below applies from M2, so a run that
+crosses the M2b upgrade never resumes a session from an interrupted, recovered or refused attempt.
+
 `runs.vendor_session` stores spec 05's `VendorSessionRef`. Whether turn n resumes it is decided by spec 05 §4.11's
 `ProviderHarness::resume_verdict(prior, ctx)`; this spec does not restate the rule. `prior` = `RunRecord.vendor_session`
 (spec 05 `VendorSessionRef`). With no `runs.vendor_session` (first turn, or the field was cleared) the mode is
@@ -2359,6 +2383,8 @@ pub enum CommitHint {
 }
 ```
 
+- Analytics and spans arrive with `m4-telemetry` (spec 11 §3.6): until then the runtime passes no outbox record and
+  opens no span; `Emit.outbox` and the store's insert exist from M2 (spec 08 §15.1).
 - Analytics: each attempt's `end_turn` carries one `llm_turns` outbox record (table spec 08 §14.2; row builder
   `LlmTurnRow::from_turn`, spec 08 §14.3, built in this crate) with provider, usage fields with `source`, latency,
   compaction flag and `purpose = turn`. Auxiliary calls use `purpose = compaction | tribunal_review` (spec 08's column
@@ -2739,10 +2765,34 @@ Error strings never contain prompt text, tool arguments, tool output or secret m
 
 ## Tests
 
+Placement (spec 11 §3.4, D-92): every test here runs from M2 unless named below.
+- `m6-router` (the API path and a second provider): `api_and_mcp_paths_same_rows` (SEC-DSP-04),
+  `quota_reroute_replays_transcript`, `transient_backoff_then_reroute`, `failover_emits_provider_failover`,
+  `abandoned_api_effect_reported_after_paused_attempt`, the "next turn on another provider" part of
+  `lockdown_violation_settles_approvals_then_reroutes` (at M2 the run ends `NoEligibleProvider` after the approvals
+  settle), the API-call case of `terminal_mcp_result_owes_until_proven`, and the `ToolExposure::InProcess` path of
+  `ScriptedHarness`.
+- M2b (`m2b-claude-resume`): `resume_context_fields`, `resume_failure_falls_back_to_replay`,
+  `resume_switch_default_claude_only` (it asserts claude's default true, which holds from M2b),
+  `resume_passes_prior_usage_snapshot`, `resume_failure_new_attempt_mode_replay`, and the resume half of
+  `live::real_cli_paused_turn`. `end_turn_writes_run_vendor_session`, `no_vendor_session_replays_without_verdict`,
+  `ended_cleanly_false_after_recovery_or_interrupt` and `ended_cleanly_never_raised_by_runtime` run from M2 (§13).
+- `m4-telemetry`: `spans_match_spec08_catalog`, `llm_turns_purpose_values`, `acknowledged_mismatch_reenables_effects`
+  (it needs `audit acknowledge`; detection, the hold and its restart seed run from M2).
+- `m4-runtime` (continuation runs): `derived_run_inherits_taint` for continuation and followup (with spec 13's
+  contract case; the cron and one-shot variants at `m4-vault-wiring`),
+  `late_parent_result_taints_child_before_prompt`, `cancelled_parent_owed_calls_in_child_prompt`, the child-run part
+  of `failed_turn_not_in_history` (the run's own B4 part runs from M2), and the child-run and compaction parts of
+  `turn_input_holds_no_result_text`.
+- `m7-console`: `owner_note_delivered_next_turn`.
+- Crash rows: §10.2's milestones. `breaker_open_waits_for_resume` and `question_then_breaker_distinct_status_steps`
+  run from M2, because `runs resume` ships at M2 (spec 09 §7.2).
+
 Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaamin-core, `MemControlStore`,
 `MemGrantStore` and `MemBudgetStore` from daromadar-policy, simulated clock, a `ScriptedHarness` test double of spec
 05's `ProviderHarness` covering both tool paths (MCP-style calls through `TurnCredentials` + dispatcher, and
-`ToolExposure::InProcess`), fake policy and fake tools; no I/O). Context-assembly and dispatcher tests get
+`ToolExposure::InProcess`, the latter from `m6-router`), fake policy
+and fake tools; no I/O). Context-assembly and dispatcher tests get
 `MemoryService` from `daromadar_memory::MemoryService::in_memory_for_tests` (a dev-dependency edge with feature
 `test-util`):
 
@@ -2893,6 +2943,9 @@ Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaa
   `call_id` and identical arguments and binding in one attempt; the owner answers `AllowOnce` on A during its inline
   wait; B, dispatched after the grant insert and before A's `Executing` commit, gets Ask; Read and Effect variants;
   A executes once; exactly one `grant.consumed`).
+- run service: `run_service_resume` (`NotResumable` for every other status and every other wait-key prefix; the
+  breaker reset commits before the promise resolve; a repeat after a crash between the two resets again and
+  resolves once).
 - workflow (`agent_run` on MemJournal): `lockdown_violation_settles_approvals_then_reroutes` (the approval is awaited
   after `error:{n}`, an approved intent executes once through 7.5, and the next turn runs on another provider with the
   original input and all receipts), `lockdown_violation_question_keeps_retry_input`,
@@ -3087,13 +3140,18 @@ and the `live` submodule `real_cli_paused_turn`.
   `dev_effect_append` as the durable fake recipient. `DAROMADAR_CRASHPOINT=<point>` arms `AbortingCrashPoints`. The
   test restarts the daemon and asserts C1–C20, C22, C24, C26 and C28 (C21 runs without a restart; C23, C25, C27 and C29
   are fast-tier only, 17.5) against PG rows and `effects.log` (execution count, ledger states,
-  receipt text, notifications).
+  receipt text, notifications). Each row from its milestone (§10.2): C15 at `m4-runtime`, C16 at
+  `m4-vault-wiring`, C19 at `m4-policy`, C26 at `m6-router`, the others (C13 and C14 included) at M2.
 - `m2_acceptance.rs` (spec 11 M2): request a tool → approval persisted → stop the daemon → approve after restart →
   action runs once → receipt shown; same with a crash between effect and receipt → `indeterminate`, shown as
   OUTCOME UNKNOWN, not repeated.
 - `live::real_cli_paused_turn` (gated additionally by `DAROMADAR_IT_LIVE_PROVIDERS=claude,codex,agy`): one
   PENDING_APPROVAL per real CLI, measuring that the CLI ends its turn within spec 05's `defaults.pause_grace` or is
-  interrupted, and that a resume after approval works (records fixtures for spec 05).
+  interrupted, and that a resume after approval works (records fixtures for spec 05). Split for
+  `claude` (D-92): at M2's live close (about 2 turns, a dev build) the CLI ends its turn or is
+  interrupted, and after `approve --once` the next turn completes by transcript replay in a fresh
+  session; at M2b (`m2b-claude-resume`, about 2 turns, run with spec 05's live "real resume" on one
+  pause-and-resume pair) the next turn resumes the vendor session and records the resume fixtures.
 
 ## Out of scope for v1
 
@@ -3418,6 +3476,29 @@ and the `live` submodule `real_cli_paused_turn`.
   `daromadar-providers` has no audit port and no store.
 - D-91 The dedupe key stays `(turn_id, vendor_call_id)`; for API providers the id that reaches the dispatcher names the
   model request (6.2, spec 05 §8.1), because a backend's own id is unique only within one response.
+- D-92 First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)") and 10
+  ("Accept the bundle (Recommended)": D4 (a) `ask_user` and `answer` at M2 with crash rows C13 and C14 in both tiers,
+  D5 (a) the moves of exit tests, D6 (a) the interim behaviours, O7 as changed by D4). (1) 3.3: at M2 `RunService` has
+  `start`, `cancel`, `resume` and `on_provider_available`; `continue_conversation` arrives with `m4-runtime`,
+  `on_unsealed` with `m4-vault-wiring`, `post_owner_note` with `m7-console` (8.2); until `m4-runtime` `create_run`
+  takes only `taint_source = None`. `resume` is spelt out, because a tripped breaker must not strand a run. (2) 10.2,
+  17.5: C13 and C14 run at M2 in both tiers; C16 at `m4-vault-wiring`; C19 at `m4-policy`. (3) 13: replay only until
+  M2b; the `ended_cleanly` rule applies from M2. (4) 17.2: outbox records and spans from `m4-telemetry`. (5) Tests:
+  the placements listed at the head of Tests, the two breaker tests at M2, `run_service_resume`, and the split of
+  `live::real_cli_paused_turn`. (6) Every wait a run can enter at M2 has something that wakes it, so no run is
+  stranded:
+
+  | wait key | set by | woken at M2 by |
+  |---|---|---|
+  | `approval:{id}` | an Ask (dev builds only: no tool of a release build asks under `balanced`, and no budget approval is opened; spec 07 §7.2, §12.2) | `approve --once`, `--deny`; the expiry timer |
+  | `answer:{q}` | `ask_user` | `daromadar answer`; the question deadline |
+  | `resume:{n}` | the error breaker | `runs resume` (3.3) |
+  | `provider:{n}` | route `WaitForLogin` | the reconciler, after a login and a restart (spec 05 §14.5) |
+  | `quota:{n}`, `backoff:{n}` | quota or transient error | their timers |
+  | `unseal:*` | sealed hold, a `VaultSealed` call, sealed schedule or skill, an approved intent while sealed | not reachable at M2: a release build refuses a non-built-in `policy.toml` at boot (spec 07 §9.5), SIGHUP never sets the hold (spec 09 §10), no vault-backed tool, provider credential, schedule or skill exists, and approvals exist only in dev builds, whose key never seals |
+
+  No interim rule weakens an invariant: replay is always safe (spec 05 §4.11), a refusal to start or a stop admits
+  nothing, and the moved tests check code that lands with the milestone they move to.
 
 ## Changes from the Gemini draft
 
