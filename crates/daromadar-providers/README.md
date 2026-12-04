@@ -2,9 +2,9 @@
 
 Runs one model turn at a time through the official command-line tools of the owner's AI subscriptions (`claude`, `codex`, `agy`) or through an API provider, parses their output streams and token usage, and routes turns between providers when a quota runs out.
 
-- **Status:** in progress in milestone M2 (Claude), complete in M6 (Codex, agy, API providers, multi-provider routing) ([spec 11 §3](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)). Built so far: the turn types, the events, the `ProviderHarness` trait and the process and filesystem ports, the quota state machine, the provider profile row with the `ProviderStateStore` trait (certification included) and its in-memory store, the profile digests, the audit facts, the self-test report and init baseline types, the router's request and decision types, and the Claude terms quote set with its digest. The CLI machinery (spawning, the stream parser, the init gate), the Claude adapter, certification and the `Router` come next in M2. `testdata/probes/claude/` holds the scrubbed captures of build step P (one directory per probe, spec 11 §9), which the parser and init-gate tests will replay.
+- **Status:** in progress in milestone M2 (Claude), complete in M6 (Codex, agy, API providers, multi-provider routing) ([spec 11 §3](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)). Built so far: the turn types, the events, the `ProviderHarness` trait and the process and filesystem ports, the quota state machine, the provider profile row with the `ProviderStateStore` trait (certification included) and its in-memory store, the profile digests, the audit facts, the self-test report and init baseline types, the router's request and decision types, the Claude terms quote set with its digest, and the shared CLI machinery with the `system` module (spawning, framing, the interrupt ladder, the timers, the boot reaper). The Claude adapter (stream parser, init gate) and the `Router` come next in M2. `testdata/probes/claude/` holds the scrubbed captures of build step P (one directory per probe, spec 11 §9), which the parser and init-gate tests will replay.
 - **Defined by:** [spec 05](../../specs/05-PROVIDERS-AND-ROUTING.md); its place in the crate graph and the crates it may depend on are in [spec 00 §2](../../specs/00-WORKSPACE-AND-CRATE-DAG.md) (row 27). It depends on `daromadar-types` only.
-- **Kind:** lib (a daromadar runtime library that may do I/O; only its `system` module will, once the CLI machinery arrives).
+- **Kind:** lib (a daromadar runtime library that may do I/O; only its `system` module does).
 - **Licence:** MIT OR Apache-2.0.
 
 ## What is in the crate
@@ -22,6 +22,9 @@ Runs one model turn at a time through the official command-line tools of the own
 | `router_api` | `RouteRequest`, `RouteNeeds`, `RouteDecision`, `SkipReason`, `Harnesses` | §12.1 |
 | `terms` | `TERMS_QUOTE_SETS` (the Claude quote set of §15.1, version 1), `terms_digest`, `terms_acknowledged` | §4.4, §14.4, §15 |
 | `contract` | `assert_provider_state_store_contract!` (feature `test-util`) | Tests |
+| `cli` | the shared CLI machinery: `CliMachinery` (one per CLI provider) runs one attempt for an adapter's `CliProtocol`; `profile` (profile directories, the profile lock), `env` (the child environment allowlist), `turn_dir` (the per-call scratch directory and `child.pid`), `binary` (candidates, change detection, `--version`), `stream` (framing), `stop` (stop causes and the interrupt ladder), `reaper` (the boot reaper) | §4 |
+| `system` | `TokioProcessSpawner`, `FsTurnDir`, `FsProfileLocks`, `OsProcessInspector`, `resolve_binary`: the only code that spawns, signals or touches the filesystem | §3.2, §4.3 |
+| `fakes` | `ScriptedSpawner`, `MemTurnDir`, `MemProfileLocks`, `FakeProcessInspector`, `PatternLogScrubber`, `TokioClock` (feature `test-util`) | §3.2, Tests |
 
 The vendor-session resume (`resume = true` for claude, spec 05 §4.11 conditions 1 to 9) arrives with M2b; until then
 `ResumeContext.resume_enabled` is false for claude and every turn replays. The in-process tool path of the API
@@ -65,6 +68,49 @@ providers (`ToolExposure::InProcess`), `Router::hold` and routing reload arrive 
   `terms_digest` equals the digest of the quote set this build ships (`daromadar.provider.terms.v1` over the provider
   id, the set's version and the quotes in order). A changed quote set bumps its version, so the owner acknowledges
   again: until `m6-router` by running `daromadar init` again (planned, available from milestone M2).
+
+## How the CLI machinery behaves
+
+A provider adapter describes one attempt (argv, environment additions, generated files, the input line) and reads
+each stdout and stderr line; `CliMachinery` does the rest of spec 05 §4.4:
+
+- **One slot, one lock, one budget.** An attempt waits for the provider's slot (`max_concurrent_turns`, first come
+  first served), then for the profile lock `<data>/run/provider-<name>.lock` (shared for claude and agy, exclusive
+  for codex; tried every 250 ms). Both waits share `slot_wait` (10 minutes by default); after it the attempt fails
+  with `Busy`. The lock and then the slot are released only after the child was reaped.
+- **A closed gate starts nothing.** When the runtime closes the attempt's gate, or `interrupt` is called, while the
+  attempt waits or starts, nothing more is started: no spawn, no prompt. A process that was already spawned gets the
+  `Kill` ladder. The receipt says `Interrupted` with `prompt_sent = false`.
+- **The per-call directory.** `<data>/run/<run_id>/<turn_no>-<attempt>-<turn_id>/` is created 0700 with a `tmp/`
+  subdirectory (the child's `TMPDIR`). The generated files are written 0600 and removed when the attempt ends,
+  token-bearing files first. `child.pid` records the child's pid, boot id, start time and executable, so the boot
+  reaper never signals a reused pid. The scrubbed `stream.jsonl` and `stderr.log` stay until the daemon's scratch
+  sweeper removes the directory.
+- **The environment is an allowlist.** `PATH` (the system directories and the vendor binary's directory), `HOME`,
+  `USER`, `LOGNAME`, `LANG`, `TERM=dumb`, `TMPDIR`, on Linux the two keyring variables, then the provider's own
+  variables. The API-key variables and `CLAUDE_CODE_OAUTH_TOKEN` never reach a child this way.
+- **Every signal closes the gate first.** All signals go through one function that closes the attempt's gate before
+  it signals the process group, with nothing awaited in between, so a tool call that the vendor repeats after our
+  stop is refused.
+- **The ladders.** `Graceful`: SIGINT, wait up to `interrupt_grace` (10 s) for the result, close stdin, wait up to
+  `kill_grace` (5 s), SIGTERM, wait `kill_grace`, SIGKILL. `Kill`: SIGTERM, wait `kill_grace`, SIGKILL. Before the
+  init gate passed (claude, agy) every stop uses `Kill`.
+- **Why it stopped decides the end.** The machinery records the cause of its stop before it signals, and that cause,
+  not the vendor's result or exit status, decides how the attempt ends (`Timeout` for the deadline, idle and startup
+  limits, `Interrupted` for a cancel, and so on). The first cause stands, except that a lockdown violation replaces
+  any cause and a refusal replaces a timeout, a protocol error or an init failure.
+- **Timers.** The turn deadline, the idle limit (no stdout line and no tool call in flight; a call waiting for an open
+  gate does not count), the startup limit (no init 25 s after the prompt), the pause grace (30 s after the dispatcher
+  told the model to end its turn) and, after the result, at most 10 s for the exit. They run on `tokio::time`, so the
+  tests run them on tokio's paused clock.
+- **A dropped `execute_turn` still cleans up.** The child, the slot and the lock belong to a task of the machinery.
+  When the caller drops the future, or the adapter panics, that task closes the gate, runs the `Kill` ladder, reaps
+  the child and releases everything; `interrupt(.., Kill)` waits for that.
+- **The boot reaper.** At daemon start, before the first route, `reap_orphans` reads every `child.pid` under
+  `<data>/run/` and signals a group only when the boot id, the start time and the executable all still match;
+  anything else is deleted without a signal.
+- **The binary is the file itself.** `system::resolve_binary` follows every symlink, so a vendor update that moves
+  `~/.local/bin/claude` to another versioned file shows up as another resolved file (a version change).
 
 ## Working on this crate
 

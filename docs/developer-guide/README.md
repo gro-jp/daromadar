@@ -161,6 +161,14 @@ pub trait ProviderHarness: Send + Sync {
 }
 ```
 
+Built so far (milestone M2): the shared CLI machinery in `daromadar-providers` (`cli` and `system` modules). A CLI
+adapter implements `CliProtocol` (its argv, environment additions, generated files and input line, and how it reads
+each stdout and stderr line), and `CliMachinery` runs the rest of the spawn sequence of
+[spec 05 §4.4](../../specs/05-PROVIDERS-AND-ROUTING.md#44-spawn-sequence-all-cli-providers): the slot and the profile
+lock, the per-call directory, the spawn, framing, the timers, the interrupt ladder and the cleanup, also when the
+caller drops the future. The crate [README](../../crates/daromadar-providers/README.md) lists the rules; fast tests
+use the `fakes` module (`ScriptedSpawner`, `MemTurnDir` and the others) on tokio's paused clock.
+
 The chapter will cover the two tool paths (a CLI reaches daromadar's tools over the loopback MCP server; an API
 provider gets an in-process `ToolDispatcher`), the spawn recipe for a vendor CLI (dedicated profile directory,
 scrubbed environment, empty per-turn directory, per-turn bearer token), the lockdown gate that rejects a turn when the
