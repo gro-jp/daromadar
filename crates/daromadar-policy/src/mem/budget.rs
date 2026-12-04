@@ -249,8 +249,9 @@ impl MemBudgetState {
             return Ok(());
         }
         self.close(id, ReservationState::Released);
-        // `release` takes no `BudgetConfig` (spec 07 §12.3), so the fact names no threshold: a release
-        // charges nothing and changes no counter, so it crosses no soft threshold and reaches no limit.
+        // A release charges nothing and moves no counter, and `release` takes no `BudgetConfig`, so the
+        // fact has no `soft_crossed` and `hard_reached = false`, even on a run past its limits (spec 07
+        // §12.3, §15).
         self.facts.push(PolicyAuditFact::BudgetReconciled {
             reservation_id: id,
             run_id: res.run_id,
@@ -358,7 +359,7 @@ impl MemBudgetState {
             self.facts.push(PolicyAuditFact::BreakerOpen {
                 run_id,
                 kind: BudgetKind::ConsecutiveToolErrors,
-                value: u64::from(after),
+                observed: u64::from(after),
                 limit: u64::from(limit),
             });
         }
@@ -412,7 +413,7 @@ impl MemBudgetState {
             self.facts.push(PolicyAuditFact::BreakerOpen {
                 run_id,
                 kind: BudgetKind::RunTokens,
-                value: after,
+                observed: after,
                 limit: t,
             });
         }
@@ -421,7 +422,7 @@ impl MemBudgetState {
             self.facts.push(PolicyAuditFact::BreakerOpen {
                 run_id,
                 kind: BudgetKind::RunTokens,
-                value: after,
+                observed: after,
                 limit: max,
             });
         }
@@ -434,7 +435,7 @@ impl MemBudgetState {
             self.facts.push(PolicyAuditFact::BreakerOpen {
                 run_id,
                 kind: BudgetKind::UnknownUsage,
-                value: u64::from(after),
+                observed: u64::from(after),
                 limit: u64::from(limit),
             });
         }

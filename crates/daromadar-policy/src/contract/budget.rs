@@ -132,11 +132,11 @@ impl<'a> Bx<'a> {
     }
 }
 
-fn breaker(run: RunId, kind: BudgetKind, value: u64, limit: u64) -> PolicyAuditFact {
+fn breaker(run: RunId, kind: BudgetKind, observed: u64, limit: u64) -> PolicyAuditFact {
     PolicyAuditFact::BreakerOpen {
         run_id: run,
         kind,
-        value,
+        observed,
         limit,
     }
 }
@@ -382,6 +382,41 @@ pub async fn release_closes_without_charge(env: &dyn BudgetContractEnv) {
     );
 }
 
+/// Spec 07 §12.3, §15 (the `budget.reconciled` row): a release charges nothing and moves no counter, so
+/// its fact has no `soft_crossed` and `hard_reached = false`, even on a run already past its hard limit
+/// and every soft threshold; the run's counters stay as they were.
+pub async fn release_past_hard_limit_records_no_threshold(env: &dyn BudgetContractEnv) {
+    let b = Bx::new(env);
+    let c = cfg(); // soft [600, 800], hard 1,000
+    let run = env.run().await;
+    b.charge(run, 1, 1_200, UsageSource::Reported, &c).await;
+    let past = b.view(run).await;
+    assert_eq!(past.tokens_used, 1_200, "past the hard limit");
+    let turn = env.attempt(run, 1).await;
+    let id = b
+        .reserve(ReserveRequest {
+            hard_limit: u64::MAX,
+            ..b.turn_req(run, turn, 1, 100)
+        })
+        .await;
+    let before = b.facts().await.len();
+    b.store.release(id, NOW).await.must("release");
+    assert_eq!(b.view(run).await, past, "a release moves no counter");
+    assert_eq!(
+        since(b.facts().await, before),
+        vec![PolicyAuditFact::BudgetReconciled {
+            reservation_id: id,
+            run_id: run,
+            state: ReservationState::Released,
+            charged_tokens: 0,
+            cache_read_input_tokens: None,
+            usage_source: UsageSource::Unavailable,
+            soft_crossed: None,
+            hard_reached: false,
+        }]
+    );
+}
+
 /// Spec 07 §12.3 state table, B5: a reservation in `reconciled`, `released` or `charged_unknown` ignores
 /// every later reconcile, release and orphan settlement: no counter changes, nothing recorded.
 pub async fn terminal_reservations_ignore_later_events(env: &dyn BudgetContractEnv) {
@@ -495,7 +530,7 @@ pub async fn hard_limit_breaker_open_once(env: &dyn BudgetContractEnv) {
 
 /// Spec 07 §12.2 and Tests (`soft_threshold_acts_as_hard_until_m4_policy`'s store half, RESOLUTIONS R36):
 /// the `reconcile` that first makes `tokens_used ≥ t` for the lowest soft threshold `t` records
-/// `budget.breaker_open {kind: run_tokens, value: tokens_used, limit: t}` once; the same through
+/// `budget.breaker_open {kind: run_tokens, observed: tokens_used, limit: t}` once; the same through
 /// `settle_orphans` (a `charged_unknown` reservation); a reconcile that jumps past two thresholds records
 /// one event with the lower one; later reconciles, a higher threshold and idempotent repeats record none.
 pub async fn soft_threshold_breaker_open_once(env: &dyn BudgetContractEnv) {
@@ -934,6 +969,7 @@ macro_rules! assert_budget_store_contract {
             reserve_shape_mismatch_rejected,
             reconcile_charges_and_is_idempotent,
             release_closes_without_charge,
+            release_past_hard_limit_records_no_threshold,
             terminal_reservations_ignore_later_events,
             unknown_usage_counter_and_breaker,
             hard_limit_breaker_open_once,

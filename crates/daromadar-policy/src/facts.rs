@@ -48,11 +48,11 @@ pub enum PolicyAuditFact {
         /// `unavailable` for `released` and `charged_unknown`.
         usage_source: UsageSource,
         /// The highest soft threshold the run's counters meet afterwards. Always `None` in a `released`
-        /// fact for now: `release` takes no `BudgetConfig` (spec 07 §12.3), and spec 07 §15 does not yet
-        /// say what a release records here.
+        /// fact: a release charges nothing and moves no counter, and `release` takes no `BudgetConfig`
+        /// (spec 07 §12.3, §15).
         soft_crossed: Option<u64>,
-        /// Whether `tokens_used >= max_run_tokens` afterwards. Always `false` in a `released` fact for
-        /// now, for the same reason, even on a run already past the limit.
+        /// Whether `tokens_used >= max_run_tokens` afterwards. Always `false` in a `released` fact, for
+        /// the same reason, even on a run already past the limit (spec 07 §15).
         hard_reached: bool,
     },
     /// `budget.breaker_open`: a counter first met its limit.
@@ -61,8 +61,9 @@ pub enum PolicyAuditFact {
         run_id: RunId,
         /// Which counter.
         kind: BudgetKind,
-        /// The counter's value.
-        value: u64,
+        /// The counter when the limit was met (spec 08 §4.4; not `value`, which spec 08 §3.3 rule 6
+        /// forbids as a payload field name).
+        observed: u64,
         /// The limit it met (until `m4-policy`, for `run_tokens` also the lowest soft threshold).
         limit: u64,
     },
@@ -131,7 +132,7 @@ mod tests {
             PolicyAuditFact::BreakerOpen {
                 run_id: run,
                 kind: BudgetKind::Turns,
-                value: 1,
+                observed: 1,
                 limit: 1,
             },
             PolicyAuditFact::BreakerReset {

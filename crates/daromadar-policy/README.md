@@ -49,8 +49,10 @@ run"), stricter rules once a run has read untrusted content (taint), and token b
 - **Budgets reserve before a turn and settle after it.** `try_reserve` succeeds only while
   `used + open + tokens <= hard_limit`. `reconcile`, `release` and `settle_orphans` close a reservation once; repeats
   change nothing. Each change records its audit fact (`budget.reserved`, `budget.reconciled`, `budget.breaker_open`,
-  `budget.breaker_reset`). Until `m4-policy` the lowest soft threshold also opens the `run_tokens` breaker when
-  `tokens_used` first meets it (spec 07 §12.2).
+  `budget.breaker_reset`). `budget.breaker_open` names the counter `observed` and the limit it met `limit`. A
+  release charges nothing and moves no counter, so its `budget.reconciled` has no `soft_crossed` and
+  `hard_reached = false`, even on a run already past its limit (spec 07 §15). Until `m4-policy` the lowest soft
+  threshold also opens the `run_tokens` breaker when `tokens_used` first meets it (spec 07 §12.2).
 - **Policy versions are recorded per hash.** `record_and_activate` is idempotent on the policy hash, records
   `policy.activated` only when the active row changes, MACs the row (the built-in bundle's row has none) and refuses
   with `KeyUnavailable` while sealed. A stored row is made active again only when its MAC verifies, or when it is the
