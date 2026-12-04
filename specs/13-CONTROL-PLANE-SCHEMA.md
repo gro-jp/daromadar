@@ -3409,7 +3409,7 @@ skill approval / enablement from the caller's input).
 | `BudgetStore::try_reserve` (spec 07) | runs, budget_reservations | budget_reservations (`open`) | run lock; idempotent on `reservation_id` |
 | `BudgetStore::reconcile` / `release` / `settle_orphans` | budget_reservations, runs | budget_reservations (closed state), runs (`tokens_used += charged`, `consecutive_unknown_usage` +1 or reset) | run lock; `settle_orphans(scope)`: `Attempt` → the open row with that `turn_id`; `Aux` → open rows with that `(run_id, aux_key)` and id not in `live`; `AllOpen` → every open row (startup only); each → `charged_unknown` (charged = reserved); run lock on each affected run, taken in `run_id` order |
 | `BudgetStore::record_tool_outcome` / `reset_error_breaker` | runs | runs.consecutive_tool_errors | run lock |
-| `ProviderStateStore::apply` / `save_profile` (spec 05) | provider_status / provider_profiles | `INSERT … ON CONFLICT DO UPDATE`; audit `provider.status_changed`, outbox | NOTIFY provider on state change |
+| `ProviderStateStore::apply` / `save_profile` (spec 05) | provider_status / provider_profiles | `INSERT … ON CONFLICT DO UPDATE` of the whole row (callers read it with `load_profile` first, spec 05 §14.5); audit `provider.status_changed` (`apply`) and, when `save_profile` changes the three terms columns, `provider.terms_acknowledged` in the same transaction (§6.2); outbox | NOTIFY provider on state change |
 | `create_schedule` | schedules (dedupe `origin_call_digest`), creating run | schedules (`overlap`, `end_at_ms`, `NewSchedule.control_mac`) | run lock on the creating run; live-name partial unique → `AlreadyExists` |
 | `admit_tick` | schedules `FOR UPDATE`, runs of the schedule (`runs_schedule`), schedule_ticks (PK, `schedule_ticks_pending`), runs (dedupe `runs_client_request`) | runs (via `create_run`, taint inheritance §10.3, initial messages), schedule_ticks (`pending` → `started` / `skipped`), schedules (`last_tick_ms`, `last_tick_outcome`, `last_fired_at_ms`, `last_run_id`: the `record_tick` bookkeeping, same transaction), audit from `emit` | one transaction; the schedules row lock serialises ticks of one schedule; replay of the same (schedule_id, tick_ms) returns the recorded result (dedupe on `runs_client_request` and the `schedule_ticks` PK) without applying `emit`; `Wait` writes nothing; no tick row → `NotFound` |
 | `enqueue_tick` | schedules (workspace of the schedule) | schedule_ticks (`INSERT … ON CONFLICT DO NOTHING`, state `pending`) | idempotent per (schedule_id, tick_ms): an existing row, pending or settled, is unchanged; the FK check's `FOR KEY SHARE` on the schedules row waits for a concurrent `admit_tick`'s `FOR UPDATE` |
@@ -4137,6 +4137,9 @@ from a migrated template database as spec 11 §5.4 says):
   `m4-vault-wiring`, `m4-runtime` and `m5-sandbox`, each with its contract cases in one branch.
   `consistency_report`, which no spec calls, goes with the retention GC. The v1 trait and every method are unchanged;
   `ControlStore::remac_rows` and `ControlStore::redact_matches` still name the v1 blanket. No DDL changes.
+  (2) §13: the `ProviderStateStore` row says that `save_profile` writes the whole row after a `load_profile` and
+  appends `provider.terms_acknowledged` when it changes the terms columns, as §6.2 and spec 05 §14.5 say; it named
+  only `provider.status_changed`.
 
 ## Changes from the Gemini draft
 

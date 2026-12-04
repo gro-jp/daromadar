@@ -2702,9 +2702,14 @@ vendor login and never reads, copies or writes anything inside the profile (spec
    (§3.2, §4.1). Nothing is written inside them and nothing is read.
 2. Terms: §14.4 steps 1 to 3, step 3 in its offline form (spec 09 §9.6 steps 1 and 2). `init` prints §15.1's quote set
    verbatim with its URLs. On a TTY the owner types `I accept`; off a TTY `--accept-terms claude` stands for it, and
-   without it `init` exits 2. `init` takes `<data>/daemon.lock` and writes `terms_ack_at_ms`, `terms_digest` and
-   `terms_quote_set_version` with one `ProviderStateStore::save_profile` call (§3.3), which writes the
-   `provider.terms_acknowledged` event in the same transaction (spec 13 §6.2).
+   without it `init` exits 2. `init` takes `<data>/daemon.lock`, reads the row with
+   `ProviderStateStore::load_profile` (§3.3), sets `terms_ack_at_ms`, `terms_digest` and `terms_quote_set_version`,
+   and writes it back with one `save_profile` call, which writes the `provider.terms_acknowledged` event in the same
+   transaction (spec 13 §6.2). Every other column is written back as read, so a re-run after a changed quote set
+   keeps `certified_version`, `init_baseline`, the login columns and the self-test reports. When no row exists, the
+   new row has `kind = claude_cli`, `auth_mode` from `routing.toml`, `profile_dir`, the `config_snapshot` and
+   `config_digest` of the loaded `[providers.claude]` table (§4.4), `login_status = unknown`, and NULL in every
+   certification and self-test column; `serve` fills the rest at boot (§4.10, §14.1).
    The step counts as done only while `terms_digest` equals the digest of the shipped `TERMS_QUOTE_SETS` entry, so a
    changed quote set makes it run again. When `serve` holds `daemon.lock`, the step exits 6 and says: stop
    `daromadar serve`, then run `daromadar init` again.
@@ -3280,11 +3285,15 @@ tool-less init with a tool or an MCP server.
 - Interim enrollment through `init` (§14.5, from M2 until `m6-router`). Here, in this crate: the printed command,
   built by `cli/claude/login`, is a snapshot (single-quoted paths, a `'` inside a path, the `env` form, no `export`,
   `--console` for `api_key`, `claude` when nothing resolves); the terms check counts as done only while
-  `terms_digest` equals the shipped digest (a bumped `quote_set_version` makes it run again). The step itself runs in
-  `daromadar-daemon`'s fast tier, where `init` lives (spec 10 §6 and Tests): both profile directories exist with 0700
-  and are empty; off a TTY without `--accept-terms claude` it exits 2; with `serve` holding `daemon.lock` it exits 6
-  and changes nothing; a recording `MemTurnDir` sees no read under `<data>/providers/` and no spawn of the vendor
-  binary.
+  `terms_digest` equals the shipped digest (a bumped `quote_set_version` makes it run again). In
+  `daromadar-daemon`'s fast tier with `MemProviderStateStore`: `init_terms_keeps_certification` (a certified row with
+  a baseline, login data and a self-test report; a bumped quote set; `init --accept-terms claude` changes only the
+  three terms columns and `updated_at_ms`) and `init_terms_creates_row` (no row: the new row's certification columns
+  are NULL and `login_status` is `unknown`). The step itself runs in `daromadar-daemon`'s fast tier, where `init`
+  lives (spec 10 §6 and Tests): both profile directories exist with 0700 and are empty; off a TTY without
+  `--accept-terms claude` it exits 2; with `serve` holding `daemon.lock` it exits 6 and changes nothing; a recording
+  `MemTurnDir` sees no read under `<data>/providers/` and no spawn of the vendor binary. That last case is
+  SEC-VND-02's part in `daromadar-daemon` until `m6-router` (spec 14 §10).
 - Terms (SEC-VND-04; the cases through `providers login` and the `terms-ack` route at `m6-router`):
   login without the typed `I accept` (or `--accept-terms` off a TTY) changes nothing; a
   `terms-ack` whose digest differs from `TERMS_QUOTE_SETS` is rejected; acceptance writes the three profile columns
@@ -3774,6 +3783,12 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     turn. Tests: the routing case for M2's template and `canary_uses_models_default` check the value. No gate or
     verdict changes, and no invariant is touched: the canary still certifies only on a clean init and a successful
     turn.
+86. Fixes from a second check of the M2 spec changes (2026-12-04; spec 11 decision 68; no owner choice). §14.5 step 2:
+    `save_profile` writes the whole row, so the terms step reads it with `load_profile`, sets the three terms columns
+    and writes it back; a re-run of `init` after a changed quote set keeps the certification, the baseline, the login
+    data and the self-test reports, and a missing row is created with only what `init` knows. Two daemon tests check
+    both cases, and the Tests note says which interim case is SEC-VND-02's part in `daromadar-daemon` (spec 14
+    decision 67). Nothing here changes what reaches the vendor binary or the profile; INV-07 holds as before.
 
 ## Changes from the Gemini draft
 
