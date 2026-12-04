@@ -29,15 +29,19 @@ crates/daromadar-providers/
   src/tribunal.rs       review transport (§13)
   src/login.rs          login/enrollment helpers shared with daromadar-cli (§14)
   src/scripted.rs       feature `scripted-cli` only: the fake Claude-compatible CLI logic behind spec 11 §3.4's
-                        `daromadar-scripted-cli` binary (test feature, kept off shipped builds by spec 00 R8)
+                        `daromadar-scripted-cli` binary (test feature, kept off shipped builds by spec 00 R8). It
+                        reaches daromadar's MCP server through its own `McpTransport` trait (one HTTP request in,
+                        status, headers and body out), which the binary in `daromadar-cli` implements with
+                        `reqwest`, because this crate has no HTTP client
   src/system.rs         TokioProcessSpawner, FsTurnDir, FsProfileLocks, OsProcessInspector (the only module allowed
                         to spawn, signal, read /proc or sysctl, lock files, or touch fs; §3.2)
   testdata/             golden/<cli>/<name>/ (§Tests) and probes/<cli>/<id>/ (§17); layout and meta.toml: spec 11 §9
 ```
 
 Dependencies (normal): the only workspace crate is `daromadar-types`. External: `tokio` (`process`, `io-util`,
-`time`, `sync`, `macros`), `async-trait`, `serde`, `serde_json`, `toml`, `thiserror`, `tracing`, `sha2`, `url`,
-`uuid`, `bytes` and `futures-core` (the `ByteStream` body type, §3.3; no HTTP client), `rustix` (feature `process`, safe signal wrappers for process-group SIGINT/SIGTERM/SIGKILL; spec 00 lists
+`time`, `sync`, `macros`, `rt`; `io-std` and `signal` only under feature `scripted-cli`, for the fake CLI's stdin,
+stdout and signal handling), `async-trait`, `serde`, `serde_json`, `toml`, `thiserror`, `tracing`, `sha2`, `url`,
+`uuid`, `bytes` and `futures` (the `ByteStream` body type, §3.3; no HTTP client), `rustix` (feature `process`, safe signal wrappers for process-group SIGINT/SIGTERM/SIGKILL; spec 00 lists
 it as a **Probe** row). No HTTP client, no `daromadar-egress`, no `daromadar-tools`, no `daromadar-otel`, no
 `tijori-core`, no `daromadar-runtime`, no database crate: HTTP goes through the injected `ModelHttpClient` (§3.3),
 state through the injected `ProviderStateStore` (§3.3), log scrubbing through the injected `LogScrubber` (§3.2),
@@ -465,7 +469,29 @@ left to end by itself, and its token is revoked at startup (spec 16 §4.3), so i
 `ScriptedSpawner` (replays a fixture's stdout/stderr with per-chunk
 delays on the simulated clock, records stdin, simulates exit codes and signals), `MemTurnDir`, `MemProfileLocks`
 (in-memory shared/exclusive table; a test can hold a lock "from another process"), `FakeProcessInspector` and
-`PatternLogScrubber` (replaces a configured list of byte strings, split-safe).
+`PatternLogScrubber` (replaces a configured list of byte strings, split-safe). Timers (the interrupt ladder, §4.8's
+timeouts, pause grace) are `tokio::time` timers, so fast tests run on tokio's paused clock
+(`#[tokio::test(start_paused = true)]`, tokio's `test-util` feature on the dev edge) and advance it; the injected
+`Clock` is a `SimulatedClock` that the test advances by the same amount, so a timeout and the epoch time it records
+agree. No test sleeps for real (spec 11 §5.1).
+
+Secret environment values. This crate does not depend on `tijori-core` (spec 00 row 27), so it reaches spec 04's
+`EnvVarSink` through a port:
+
+```rust
+/// Implemented by daromadar-daemon over the vault (spec 04 §11.1). Inside the sink's closure it adds `var` = the
+/// secret of `handle` to `spec`'s environment and calls `spawner.spawn(spec)`, so the value exists only there.
+#[async_trait::async_trait]
+pub trait EnvSecretSource: Send + Sync {
+    async fn spawn_with_secret(&self, handle: &str /* vault:// handle, brief §4 regex */, var: &'static str,
+                               spec: SpawnSpec, spawner: &dyn ProcessSpawner) -> Result<SpawnedChild, EnvSecretError>;
+}
+pub enum EnvSecretError { VaultSealed, AuditUnavailable, Denied(String /* reason code only */), Spawn(SpawnError) }
+```
+
+The errors map as §5.2 says (`vault_use_denied:audit_unavailable`, `VaultSealed`; nothing is spawned). Until M4 no
+implementation is wired: `auth = "oauth_token"` is refused at config load (§11), and no other M2 path needs a secret.
+agy's `auth = "api_key"` uses the same port from M6.
 
 ### 3.3 HTTP and state injection
 
@@ -500,7 +526,7 @@ pub enum AuthScheme {
     Bearer,                               // `authorization: Bearer …`; tijori kind BearerToken (openai_chat)
     Header { name: &'static str },        // e.g. "x-api-key"; tijori kind ApiKeyHeader { header } (anthropic_messages)
 }
-pub type ByteStream = std::pin::Pin<Box<dyn futures_core::Stream<Item = Result<bytes::Bytes, ModelHttpError>> + Send>>;
+pub type ByteStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes, ModelHttpError>> + Send>>;
 pub struct ModelHttpResponse { pub status: u16, pub headers: Vec<(String, String)>, pub body: ByteStream }
 pub enum ModelHttpError {
     VaultSealed, PinMismatch, Connect(String), Timeout, Policy(String), ApprovalRequired(String),
@@ -589,7 +615,8 @@ same trait with `CallOrigin::Mcp`. There is no `ToolBridge` port; the earlier dr
 | `codex` | `<data>/providers/codex/` | `CODEX_HOME=<data>/providers/codex/home` (must exist before use [research: codex Q3c]) |
 | `agy` | `<data>/providers/agy/` | `HOME=<data>/providers/agy/home` — **Probe:** P-AG-01 |
 
-Profile directories are created 0700 (`TurnDir::ensure_dir`, §3.2) by `daromadar providers login` or at boot.
+Profile directories are created 0700 (`TurnDir::ensure_dir`, §3.2) by `daromadar
+providers login` (until `m6-router`: by `daromadar init`, §14.5) or at boot.
 daromadar never reads, copies or writes vendor credential files inside them; it only creates the directory and
 passes the env var. A dedicated
 `CLAUDE_CONFIG_DIR` also gets its own credentials file and its own macOS Keychain entry, so the profile needs its own
@@ -665,7 +692,7 @@ version moves the provider to `uncertified` (§10) and triggers §4.10.
 4. Open one `ChunkScrubber` each for stdout and stderr from the injected `LogScrubber` (§3.2). The runtime has
    already registered the per-turn MCP token as an ephemeral scrub pattern (spec 16 §4.1), so it is redacted from
    both logs.
-5. Build argv + env; emit `Spawned` with `argv_digest = SHA-256(canon(argv))`.
+5. Build argv + env; emit `Spawned` with `argv_digest` (digests below).
 6. Check `gate.state()` (closed-gate rule below), then spawn with `new_process_group = true`; read
    `ProcessInspector::identity(pid)` and `boot_id()` immediately; write `<turn-dir>/child.pid` (0600, TOML): `pid`,
    `pgid`, `spawned_at_ms`, `boot_id`, `start_time`, `exe` (as read for the child, so a vendor binary that is a script
@@ -709,6 +736,17 @@ has no live gate (§4.6a); the token revocation described next takes its place. 
 restart, but the startup reconciler abandons every attempt left open (revoking its token) before the MCP listener
 starts (spec 16 §4.3, spec 12 §10.3), so a surviving child's tool calls fail with 401 even when the reaper could not
 signal it.
+
+Digests. Each is `canon::digest` (spec 00 §10) with its own domain, which spec 00 §10.4 lists:
+- `argv_digest = digest("daromadar.provider.argv.v1", 1 List<Str> argv)`: the argv exactly as passed to
+  `ProcessSpawner::spawn`, program path first. The environment is not included, because it may hold a secret.
+- `config_digest = digest("daromadar.provider.config.v1", 1 Str provider_id, 2 Json config_snapshot)` (§4.10's
+  profile column).
+- `system_prompt_digest = digest("daromadar.provider.system-prompt.v1", 1 Str text)`: the exact system prompt text the
+  harness delivers (claude's `--system-prompt-file` content, codex's and agy's instructions text, an API provider's
+  system message).
+- `terms_digest = digest("daromadar.provider.terms.v1", 1 Str provider_id, 2 U32 quote_set_version, 3 List<Str>
+  quotes)` over the shipped `TERMS_QUOTE_SETS` entry (§14.4, §15), quotes in their listed order.
 
 ### 4.5 Stream framing
 
@@ -965,7 +1003,7 @@ vendor's terminal event; if the model keeps going, the harness interrupts with `
 | `binary_path` | text NULL | resolved absolute path (§4.3); NULL for API kinds |
 | `credential_handle` | text NULL | vault handle (brief §4 regex): `vault://providers/claude-oauth-token` for `oauth_token`; the `api_key_handle` for `api_key` on `agy_cli` and API kinds; NULL otherwise, including `api_key` on `claude_cli` / `codex_cli`, where the vendor's own login stores the key (§14.1, §14.2). Spec 13 CHECKs: `auth_mode NOT IN ('api_key','oauth_token') OR credential_handle IS NOT NULL OR (auth_mode = 'api_key' AND kind IN ('claude_cli','codex_cli'))`, and `NOT (auth_mode = 'api_key' AND kind IN ('claude_cli','codex_cli')) OR credential_handle IS NULL` |
 | `config_snapshot` | jsonb NOT NULL | the `routing.toml` `[providers.<id>]` table applied at boot; display and audit only, never read for decisions |
-| `config_digest` | bytea NOT NULL, 32 bytes | SHA-256 of `canon(config_snapshot)` |
+| `config_digest` | bytea NOT NULL, 32 bytes | `config_digest` of §4.4 (domain `daromadar.provider.config.v1`) over `config_snapshot` |
 | `cli_version` | text NULL | version observed at the last resolution (§4.3); NULL for API kinds |
 | `binary_sha256` | bytea NULL, 32 bytes | SHA-256 observed at the last resolution (§4.3); NULL for API kinds |
 | `certified_version` | text NULL | last version whose self-test passed (`daromadar doctor` reads this, spec 10) |
@@ -975,7 +1013,7 @@ vendor's terminal event; if the model keeps going, the harness interrupts with `
 | `login_status` | text NOT NULL CHECK in (`logged_in`, `logged_out`, `keyring_locked`, `api_key`, `unknown`) | `LoginStatus` variant (§14.4), snake_case |
 | `login_detail` | jsonb NOT NULL DEFAULT `{}` | `method`, `expires_at_ms` from `LoginStatus`; never credentials |
 | `terms_ack_at_ms` | bigint NULL | §14.4 |
-| `terms_digest` | bytea NULL, 32 bytes | SHA-256 of the quote set the owner accepted |
+| `terms_digest` | bytea NULL, 32 bytes | `terms_digest` of §4.4 (domain `daromadar.provider.terms.v1`) of the quote set the owner accepted |
 | `terms_quote_set_version` | integer NULL | version of the §15 quote set shown; CHECK `(terms_ack_at_ms IS NULL) = (terms_quote_set_version IS NULL)` (and the same for `terms_digest`) |
 | `context_window_tokens` | bigint NULL, > 0 | owner override of the context window used by spec 12 §11.4 |
 | `last_selftest_at_ms` | bigint NULL | last `self_test` of either kind |
@@ -1001,11 +1039,12 @@ its `self_test_id`, `mode = static`, `passed = false` and the code `canary_skipp
 `last_failed_canary_report` and the provider status alone, sends no notification, and a due canary stays due.
 `self_test(Canary)`: one turn with the full lockdown recipe, the daromadar MCP endpoint with a canary bearer, prompt
 `"Reply with the single word OK. Do not call any tool."`, and the model of `[providers.claude] models.default` (§11;
-the vendor's default when empty); passes if the gate passes with the certification expectation below, the turn ends
-successfully, no native tool event occurs and usage parses. A canary that ends as `Refusal` (§5.6) certifies nothing,
-whatever the init showed: the test fails with the code `canary_refused`, the report and the notification name the
-model that refused (`original_model` of the refusal marker, else `system/init.model`) and tell the owner to set
-`models.default` to another model and run `daromadar providers self-test claude` again. It is not a violation and
+the template sets `claude-sonnet-5-5`, decision 85; the vendor's default when empty); passes if the gate passes with
+the certification expectation below, the turn ends successfully, no native tool event occurs and usage parses. A
+canary that ends as `Refusal` (§5.6) certifies nothing, whatever the init showed: the test fails with the code
+`canary_refused`, the report and the notification name the model that refused (`original_model` of the refusal marker,
+else `system/init.model`) and tell the owner to set `models.default` to another model and run `daromadar providers
+self-test claude` again. It is not a violation and
 changes nothing else. In step P the default model, Fable 5.1, refused this prompt in 2 of 2 turns (PC-2 and PC-13,
 2026-11-30), and Sonnet 5.5 answered it in 3 of 3 (decision 75). The canary turn also has its own
 `AttemptGate` (§4.6a). Its endpoint comes from the harness's injected `Arc<dyn CanaryTokens>`
@@ -1087,8 +1126,11 @@ stored.
 `Fresh` session:
 
 0. `ctx.resume_enabled`: `routing.toml sessions.resume` (default true) AND `[providers.<id>] resume` (default true
-   for `claude`; `false` for `codex` and `agy` until their resume probes pass — P-CX-04/P-CX-05, P-AG-11 —
-   sheet B16; not allowed for API kinds, which always replay).
+   for `claude` from M2b, false until then; `false` for `codex` and
+   `agy` until their resume probes pass — P-CX-04/P-CX-05, P-AG-11 —
+   sheet B16; not allowed for API kinds, which always replay). Until M2b (`m2b-claude-resume`,
+   spec 11 §3.4b) builds conditions 1 to 9, `[providers.claude] resume = true` is a
+   `routing.toml` validation error (§11), so the verdict is always `Replay` (decision 83).
 1. `prior.provider == self.id()` and `prior.auth_mode == ctx.auth_mode`.
 2. `prior.ended_cleanly`: the vendor process emitted its terminal success event and exited 0, and the attempt was
    not recovered from a crash, not interrupted and not ended by the interrupt ladder. For Claude it is also false when
@@ -1140,7 +1182,10 @@ Sources: [research: claude Q1a, Q1b, Q1e, Q3a, recommendations]; `--permission-p
 
 Probe-gated flags. These appear in local `claude --help` 2.1.332 but not in the research record, and an unknown flag
 makes `claude -p` exit with an error, so they are NOT in the default argv. Each is added only after its probe
-fixture confirms it on the certified version (the probe result is stored in `init_baseline.confirmed_flags`):
+fixture confirms it on the certified version (the probe result is stored in `init_baseline.confirmed_flags`). The
+build knows the confirmed set as a constant, `CONFIRMED_FLAGS` (flag and certified version, from the settled probe
+registry); a passed canary (§4.10) copies the entries for the version it certifies into `init_baseline.confirmed_flags`,
+and the argv builder reads only that baseline field, so a flag never reaches a version it was not confirmed on:
 
 | flag | use when confirmed | probe | behaviour until confirmed |
 |---|---|---|---|
@@ -2023,6 +2068,10 @@ Rules:
 5. A field the vendor does not have is `Unavailable` (NULL in PostgreSQL and ClickHouse, spec 08, spec 13), never 0.
 6. Optional per-provider price table (`[providers.<id>.price]`, USD per million tokens, entered by the owner) yields a
    `Derived` cost estimate; daromadar ships no prices.
+7. Costs are integer micro-dollars (`cost_estimate_usd_micros`). A vendor cost given as a decimal number of dollars
+   (claude `total_cost_usd`) and a price-table estimate are converted to micros by rounding half to even at the sixth
+   decimal place. Rule 2's resume delta is taken on the micros (current micros minus prior micros), never on the
+   decimals, so the deltas of a session add up exactly to its cumulative cost.
 
 ## 10. Rate limits and quota state
 
@@ -2225,7 +2274,7 @@ max_concurrent_turns = 1
 resume = true                        # §4.11 condition 0 (sheet B16)
 binary = ""                          # "" = resolve on PATH at boot
 on_version_change = "self_test"      # self_test | disable
-models = { default = "" }            # "" = vendor default
+models = { default = "claude-sonnet-5-5" }   # canary and turn model (decision 85); "" = vendor default
 effort = ""                          # low|medium|high|xhigh|max|""; never passed before M6 (P-CL-17, §5.1)
 
 [providers.codex]
@@ -2295,8 +2344,10 @@ Validation (at load; errors name the key path; the daemon refuses to start on er
 - `reserve_utilization`, `interactive_ceiling` in `[0,1]`, `reserve ≤ ceiling`; every duration parses under the
   spec 10 §9.2 rule and is > 0; `startup_timeout ≤ idle_timeout ≤ turn_timeout`; `max_concurrent_turns ≥ 1`, and exactly
   1 for `codex_cli`; `tribunal.quorum` in `1..=len(reviewers)` and every reviewer a defined provider.
-- `resume` only for CLI kinds (default `true` for `claude_cli`, `false` for `codex_cli` / `agy_cli` when absent);
-  `quota_probe` only for `codex_cli`, and `"app_server"` only with `auth = "subscription"`; `usage_poll_max_age`
+- `resume` only for CLI kinds (default `true` for `claude_cli` from M2b
+  and `false` before it, `false` for `codex_cli` / `agy_cli` when absent);
+  until M2b `resume = true` for `claude_cli` is an error naming M2b (§4.11 condition 0); `quota_probe`
+  only for `codex_cli`, and `"app_server"` only with `auth = "subscription"`; `usage_poll_max_age`
   only for `codex_cli` and `agy_cli`.
 - Removed names are unknown-key errors whose message names the replacement: `mcp_tool_timeout_ms` →
   `mcp.client_timeout` (daromadar.toml); `resume_max_age_ms`, `resume_max_idle_ms` → `sessions.resume_max_idle`;
@@ -2312,8 +2363,18 @@ Validation (at load; errors name the key path; the daemon refuses to start on er
 - Unknown keys are errors (`#[serde(deny_unknown_fields)]`).
 
 Changes are picked up on `SIGHUP` / `daromadar config reload` (spec 09); a reload never affects a turn in flight.
+Routing reload arrives with `m6-router`; until then the file is read at boot only, and a SIGHUP that finds it changed
+and valid stops `serve` (spec 09 §10's interim row).
 The Rust fields that carry these values (`TurnLimits.deadline_ms`, `ResumeContext.max_idle_ms`, …) are milliseconds
 converted at load; only the file keys follow the unit-string rule.
+
+Until `m6-router` (spec 11 §3.4; decision 83) the file holds only `claude`: the template `daromadar init` writes has
+`[defaults]`, `[sessions]`, `[roles.general] chain = ["claude"]` and `[providers.claude]` without a `resume` key (a
+comment says that resume is on from M2b, so an installation made at M2 resumes after the M2b upgrade without an
+edit) and with `models = { default = "claude-sonnet-5-5" }`, so the canary runs on the model that answered its
+prompt in step P (§4.10, decision 85). Validation adds three interim errors, each naming its milestone: a provider id
+other than `claude`, or a kind other than `claude_cli`, names M6; `[providers.claude] resume = true` names M2b;
+`auth = "oauth_token"` names M4 (the token lives in the vault, §14.1, which arrives with `m4-vault-wiring`).
 
 ## 12. Router and failover
 
@@ -2347,8 +2408,9 @@ pub enum SkipReason {
 /// The harnesses by id, built by the daemon from routing.toml.
 pub struct Harnesses(pub BTreeMap<ProviderId, Arc<dyn ProviderHarness>>);
 
-pub struct Router { /* ArcSwap<RoutingConfig>, Arc<dyn ProviderStateStore>, Arc<Harnesses> (capabilities),
-                       hold set, Arc<dyn Clock> */ }
+pub struct Router { /* std::sync::RwLock<Arc<RoutingConfig>> (no arc-swap: spec 00 row 27 does not list it; a read
+                       clones the Arc and drops the lock at once), Arc<dyn ProviderStateStore>, Arc<Harnesses>
+                       (capabilities), hold set, Arc<dyn Clock> */ }
 impl Router {
     /// Loads status rows and profiles through ProviderStateStore, then runs the pure §12.2 function.
     pub async fn route(&self, req: RouteRequest) -> RouteDecision;
@@ -2429,13 +2491,20 @@ Ties do not exist (chain order). A busy provider (all slots taken, or its profil
 | `ProviderError{VaultSealed}` | none | `WaitForUnseal` |
 | `Interrupted` | none | no failover (owner cancel, lease loss or shutdown, also before the spawn, §4.4); a stop this daemon started is never `ProcessFailed` (§4.7) |
 
+Until `m6-router` (spec 11 §3.4) `routing.toml` holds only `claude` (§11), so a re-route finds no other provider:
+after an `exclude` or a skip (`Uncertified`, `Busy`) the route is `NoEligibleProvider`, after a quota end `WaitUntil`
+the reset (`on_all_exhausted`), after an auth failure `WaitForLogin`. Rows that retry the same provider
+(`SessionUnavailable`, transient retries before the exclusion) work as written.
+
 A failover never happens while a tool call of the turn is executing: the turn has ended before routing runs. Any
 re-routed attempt after a partial turn (tool calls already executed) starts a `Fresh` session with the receipts block
 (brief §6.2). A provider change is recorded in `daromadar.turns` (spec 13) and as audit event `provider.failover`.
 
 ### 12.4 Provider hold
 
-Spec 09's `providers hold <id>` and `POST /api/v1/providers/{id}/hold` (used around `providers login`, spec 09 §9.6)
+`Router::hold` arrives with `m6-router`, together with `providers login` and `providers
+hold`; until then nothing holds a provider (spec 11 §3.4). Spec 09's `providers hold <id>`
+and `POST /api/v1/providers/{id}/hold` (used around `providers login`, spec 09 §9.6)
 call `Router::hold`. A held provider is skipped with `SkipReason::Held`; turns already running continue. `hold(id,
 true)` returns once no turn and no other vendor process of that provider holds a slot (§4.4 step 1), or
 `HoldError::Busy` after 60 s (spec 09 maps it to 409 `provider_busy`); the hold stays set either way until released.
@@ -2515,7 +2584,8 @@ pub async fn review(router: &Router, harnesses: &Harnesses, req: ReviewRequest, 
 
 ## 14. Login, enrollment and terms acknowledgement
 
-`daromadar providers login <name>` (spec 09 owns the syntax) runs in the owner's terminal, not in the daemon, with
+`daromadar providers login <name>` (spec 09 owns the syntax; from `m6-router`,
+until then §14.5) runs in the owner's terminal, not in the daemon, with
 `inherit_stdio = true`, the profile env of §4.1–§4.2 and cwd = the profile root. daromadar does not capture the
 vendor's output. The order is fixed (spec 09 §9.6 lists the same steps):
 
@@ -2606,20 +2676,68 @@ Terms step of `providers login <name>` (before the vendor login is spawned; spec
 2. Require the typed acceptance `I accept` on a TTY. A non-TTY run needs `--accept-terms`, which prints the same
    text to stderr first. Anything else aborts the login with no change.
 3. `POST /api/v1/providers/{id}/terms-ack {terms_digest, quote_set_version}` (spec 09). The daemon checks that
-   `terms_digest` equals `SHA-256` of its own copy of the quote set (`TERMS_QUOTE_SETS`, a constant table in
+   `terms_digest` equals the §4.4 terms digest of its own copy of the quote set (`TERMS_QUOTE_SETS`, a constant table in
    `login.rs` keyed by provider with `quote_set_version: u32`), stores `terms_ack_at_ms`, `terms_digest` and
    `terms_quote_set_version` in `provider_profiles`, and appends audit `provider.terms_acknowledged` (sys scope;
    payload `provider_id`, `terms_digest`, `quote_set_version`) in the same transaction.
 
 When this spec's quoted text changes in a release, `quote_set_version` is incremented, `terms_digest` no longer
 matches and the provider is skipped (`TermsNotAcknowledged`) until re-acknowledged with `daromadar providers terms
-<id> --accept` (spec 09, steps 1–3 without a new login). The same rule applies to all three CLI providers. Spec 09
+<id> --accept` (spec 09, steps 1–3 without a new login; until `m6-router` by running
+`init` again, §14.5). The same rule applies to all three CLI providers. Spec 09
 §9.6 holds the provider (§12.4) first and then takes the exclusive profile lock, in the order of §14 steps 2–5. After
 login the CLI asks the daemon to refresh status
 (`POST /api/v1/providers/{id}/refresh`, spec 09) and runs `self_test(Canary)`; a login-state or `auth_mode` change
 is audited as spec 08's `provider.login_changed` (sys scope, same transaction as the `provider_profiles` update;
 `state` per spec 08: `LoggedIn` → `logged_in`, `LoggedOut` → `logged_out`, `KeyringLocked` → `keyring_locked`,
 `ApiKey` → `api_key_set`, a failed vendor login → `login_failed`; `Unknown` emits no event).
+
+### 14.5 Until `m6-router`: Claude enrollment through `init`
+
+`providers login`, `providers terms`, `providers hold` and the `terms-ack` route arrive with `m6-router` (spec 11
+§3.4). Until then `daromadar init` has an interim step 11 for `claude` (spec 10 §6; decision 83). It never runs the
+vendor login and never reads, copies or writes anything inside the profile (spec 14 INV-07):
+
+1. Create `<data>/providers/claude/` and `<data>/providers/claude/config/`, mode 0700, through `TurnDir::ensure_dir`
+   (§3.2, §4.1). Nothing is written inside them and nothing is read.
+2. Terms: §14.4 steps 1 to 3, step 3 in its offline form (spec 09 §9.6 steps 1 and 2). `init` prints §15.1's quote set
+   verbatim with its URLs. On a TTY the owner types `I accept`; off a TTY `--accept-terms claude` stands for it, and
+   without it `init` exits 2. `init` takes `<data>/daemon.lock`, reads the row with
+   `ProviderStateStore::load_profile` (§3.3), sets `terms_ack_at_ms`, `terms_digest` and `terms_quote_set_version`,
+   and writes it back with one `save_profile` call, which writes the `provider.terms_acknowledged` event in the same
+   transaction (spec 13 §6.2). Every other column is written back as read, so a re-run after a changed quote set
+   keeps `certified_version`, `init_baseline`, the login columns and the self-test reports. When no row exists, the
+   new row has `kind = claude_cli`, `auth_mode` from `routing.toml`, `profile_dir`, the `config_snapshot` and
+   `config_digest` of the loaded `[providers.claude]` table (§4.4), `login_status = unknown`, and NULL in every
+   certification and self-test column; `serve` fills the rest at boot (§4.10, §14.1).
+   The step counts as done only while `terms_digest` equals the digest of the shipped `TERMS_QUOTE_SETS` entry, so a
+   changed quote set makes it run again. When `serve` holds `daemon.lock`, the step exits 6 and says: stop
+   `daromadar serve`, then run `daromadar init` again.
+3. Print, never run, the vendor login for the configured `auth` mode (§14.1). The text is built by this crate
+   (`cli/claude/login`, beside the command that `providers login` will spawn) and printed by `init`:
+   ```
+   cd '<data>/providers/claude' && env CLAUDE_CONFIG_DIR='<data>/providers/claude/config' '<claude>' auth login --claudeai
+   ```
+   with `--console` instead of `--claudeai` for `auth = "api_key"` (`auth = "oauth_token"` is refused at load until M4,
+   §11). `<claude>` is the file daromadar will spawn, resolved as §4.3 does (symlinks followed), or `claude` when
+   nothing resolves; the paths are single-quoted (a `'` inside one is written `'\''`). Below it `init` prints: "Run this
+   once in your own terminal. The variable is set for this one command only; do not export it." The `env` form sets the
+   variable for that one command without relying on a shell's own syntax for it, and the working directory is the
+   profile root, as for `providers login` (§14).
+4. `init` exits 0 even when the owner has not logged in yet. `serve` reads `claude auth status --json` (§14.1) into
+   `provider_profiles.login_status` at boot; the canary starts only once logged in (§4.10).
+
+Recovery until `m6-router`:
+- After a logout the owner logs in again with the printed command and restarts `serve`. At boot `serve` reads the
+  login status again; a due canary runs first (§4.10), and the startup and periodic reconciler resolves the
+  `provider:{n}` waits whose route would now succeed (spec 12 §10.3). `runs show` of a run waiting on `provider:{n}`
+  prints these two steps (spec 09 §9.3).
+- After a changed quote set, `init --accept-terms claude` (or `init` on a TTY) re-acknowledges, because the step
+  counts as done only while the digest matches.
+
+The router still requires a login, a certification and a current acknowledgement (§14.4), and the owner runs exactly
+the command that `providers login` would spawn; daromadar never runs a vendor OAuth flow, never passes an identity
+flag and reads nothing in the profile.
 
 ## 15. Vendor terms and risk
 
@@ -2763,6 +2881,14 @@ Payloads are spec 08's; the parentheses above only name what this crate supplies
 maps each to the canonical string above): `provider.turn_started`, `provider.turn_ended`, `turn.init_gate_failed`,
 `provider.init_rejected`, `provider.native_tool_attempt`, `provider.binary_changed`, `provider.auth_changed`.
 
+This crate does not depend on `daromadar-audit` (spec 00 row 27), so it never builds an audit event. What it and its
+store cause is data: `ProviderAuditFact`, one variant per row of the table above that is not written by the runtime
+from a receipt (lockdown and aux-lockdown violations from a `LockdownReport`, status, login and version changes,
+self-test, certification, terms acknowledgement), returned by the harness or recorded by `ProviderStateStore` in the
+transaction of its change, as spec 07 §15 does for `PolicyAuditFact`. The one mapping from `ProviderAuditFact` to
+spec 08's `NewAuditEvent` is in `daromadar-runtime`; `daromadar-store-pg` reuses that function inside its
+`ProviderStateStore` transactions, so the event strings are written in one place.
+
 ## 17. Live probes for build step P
 
 Each probe runs against the installed binary with the exact recipe of this spec, writes its capture under
@@ -2837,6 +2963,13 @@ P-CX-14 and P-AG-17 are new in this revision.
 Fast tier (`cargo nextest run -p daromadar-providers --lib`; no network, no real processes; `ScriptedSpawner`,
 `MemTurnDir`, `FakeProcessInspector`, `PatternLogScrubber`, `MemProviderStateStore`, `ScriptedHttp`, simulated clock):
 
+Placement (spec 11 §3.4, decision 83): the claude tests below run from M2 unless marked. Marked M2b
+(`m2b-claude-resume`): the resume verdict's conditions 1 to 9 and its idle boundary, the claude `--resume` argv
+snapshot and usage rule 2's `Resume` deltas. Marked `m6-router`: Router and Failover cases with two or more
+providers, the router hold, the slow router fuzz, and the profile-lock and terms cases that run `providers login` or
+the `terms-ack` route. Codex, agy and API tests run with their adapters at M6, as before. Tests of any other feature
+that a later milestone builds run with that milestone; spec 11 §3.4 "Placed later" names them.
+
 - Golden fixtures (spec 11 §9 layout: `testdata/golden/<cli>/<name>/` with `<cli>` = `claude`, `codex`, `agy` or
   `api`, each directory holding the file named below and a `meta.toml` with `golden = "<name>"` and
   `synthetic = true|false`; synthetic fixtures are replaced by probe captures in step P):
@@ -2858,7 +2991,12 @@ Fast tier (`cargo nextest run -p daromadar-providers --lib`; no network, no real
     `is_error: true` and 429; the notice's reset time and time zone are scrubbed, spec 11 §9),
     `claude_second_init_differs.jsonl`, `claude_user_tool_result_mixed.jsonl`,
     `claude_sigint_aborted_tools.jsonl`, `claude_refusal_fallback_then_success.jsonl`,
-    `claude_injected_user_line.jsonl`, `claude_auth_status_loggedin.json`, `claude_auth_status_loggedout.json`
+    `claude_injected_user_line.jsonl`, `claude_auth_status_loggedin.json`, `claude_auth_status_loggedout.json`.
+    Init fixtures list the daromadar tools of the catalogue they were captured with. A test that compares an init
+    with `ToolExposure.expected_tools` fills the `mcp__daromadar__<name>` entries (and the `daromadar` server entry)
+    from the catalogue under test, so no golden assumes the full catalogue of 30 tools; each milestone's catalogue
+    passes (spec 16 §5.3). The scripted CLI of spec 11 §3.4 emits PC-1's init and the `auth status` fixtures the
+    same way, templated (catalogue tools, `cwd`, session id, version).
   - codex: `codex_turn_text_only.jsonl`, `codex_turn_mcp_tool_call.jsonl`,
     `codex_turn_command_execution_violation.jsonl`, `codex_turn_file_change_violation.jsonl`,
     `codex_turn_web_search_violation.jsonl`, `codex_turn_foreign_mcp_server.jsonl`,
@@ -2887,7 +3025,8 @@ Fast tier (`cargo nextest run -p daromadar-providers --lib`; no network, no real
   byte boundary (fixtures ≤ 4 KiB) gives the same result; lines > 16 MiB → `ProtocolError`; > 100 non-JSON lines →
   `ProtocolError`; unknown top-level types ignored and counted; unknown codex item types and unknown agy step types
   are violations, not ignored.
-- Argv/env/file builders: exact argv for fresh, resume and tool-less turns of each CLI (snapshot); env contains only
+- Argv/env/file builders: exact argv for fresh, resume (claude's at
+  M2b) and tool-less turns of each CLI (snapshot); env contains only
   the allowlist; `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_AUTH_TOKEN` absent unless
   configured; generated `mcp.json`, `settings.json`, `agy-settings.json`, `.agents/mcp_config.json`,
   `.agents/hooks.json` byte-exact against spec 16 §4.4 (timeouts 600 000 ms / 600 s, codex
@@ -2992,8 +3131,10 @@ tool-less init with a tool or an MCP server.
   `<data>/providers/`; the only call touching that tree besides `ensure_dir` is `codex_home_entries` on the codex
   home, from the codex self-test (`MemTurnDir` records every call and fails the test otherwise).
 - Audit strings: every event this crate causes uses a string from the §16 table (asserted against spec 08's
-  registry constant); none of the unused names listed under §16 is emitted.
-- Usage: per-vendor conversion tables and per-field `UsageScope`; rule 2: `Resume` with a matching snapshot →
+  registry constant); none of the unused names listed under §16 is emitted. The test lives in `daromadar-runtime`,
+  beside the one `ProviderAuditFact` → event mapping (§16), because this crate cannot see spec 08's constant.
+- Usage: per-vendor conversion tables and per-field `UsageScope`; rule 2 (its
+  `Resume` cases for claude at M2b): `Resume` with a matching snapshot →
   `Derived` delta (claude cost and agy fields included); `Fresh` → `Reported`; `Resume` with `None`, a snapshot of
   another session, or a decreased field → current value, `Derived`, `Warning{UsageCounterReset}`; claude token
   fields and cost are differenced on resume (`claude_resume_cumulative_usage`, PC-7's capture: the delta equals
@@ -3029,10 +3170,15 @@ tool-less init with a tool or an MCP server.
   also with a new store reader; `login_status` follows the auth events);
   lazy expiry of Exhausted and Backoff; a Backoff row read as Available keeps `consecutive_failures`; unknown-reset
   cooldown doubling and cap; reset after success.
-- Router: table-driven cases for every `SkipReason`; sticky ordering; attended vs unattended reserve; `WaitUntil` =
-  min of resets; `WaitForUnseal`, `WaitForLogin`, `NoEligibleProvider`; `terms_digest` mismatch skips; a held
+- Router: table-driven cases for every `SkipReason`; sticky ordering (at
+  `m6-router`); attended vs unattended reserve (at `m6-router`); `WaitUntil` =
+  min of resets; `WaitForUnseal`, `WaitForLogin`, `NoEligibleProvider`;
+  `terms_digest` mismatch skips; at `m6-router`: a held
   provider is skipped with `Held`; `hold(id, true)` resolves after the running turn ends and returns `Busy` at 60 s
-  on the simulated clock. Also: a Backoff row with `backoff_until_ms ≤ now` routes `Use` and never yields
+  on the simulated clock. From M2 the single-provider rows run with the claude-only
+  `routing.toml` of §11 (each claude `SkipReason`, `WaitUntil`, `WaitForLogin`, a re-route that
+  leaves `NoEligibleProvider`); rows that need a second provider, and the codex model row, run at
+  `m6-router`. Also: a Backoff row with `backoff_until_ms ≤ now` routes `Use` and never yields
   `WaitUntil{at_ms ≤ now}`; a Warning row whose `resets_at_ms ≤ now` does not trigger `ReserveReached`; an
   Exhausted row lazily expired keeps none of its utilization; a chain fully reserve-skipped returns
   `WaitUntil{min wake_at_ms}`, not `NoEligibleProvider`; a provider with two Exhausted windows reports
@@ -3040,18 +3186,23 @@ tool-less init with a tool or an MCP server.
   `WaitForUnseal`; `login_status = keyring_locked` skips `KeyringLocked`; `certified_version != cli_version` skips
   `Uncertified`; `terms_digest` that differs from `TERMS_QUOTE_SETS` skips `TermsNotAcknowledged`; a codex model not
   in `init_baseline.models` skips `Uncertified`; property: no `WaitUntil{at_ms}` with `at_ms ≤ req.now_ms`.
-- Profile lock (`MemProfileLocks`, FakeClock, plus a real temp-dir lock in the `system`-module test): a codex
+- Profile lock (`MemProfileLocks`, FakeClock, plus a real temp-dir lock in the
+  `system`-module test; the cases that run `providers login` at `m6-router`): a codex
   turn/`login status`/quota probe waits while another process holds the exclusive lock and returns `Busy` after
   `slot_wait`; two claude turns with `max_concurrent_turns = 2` share the lock; a second `providers login` while one
   runs exits 6; a `providers login` started while a claude turn is in flight sets the hold, waits for the turn to
   end, then takes the exclusive lock and succeeds (no exit 6); a hold that returns `Busy` at 60 s releases the hold
   and exits 6 without taking the lock; a `WouldBlock` after the hold releases the hold; a daemon restarted mid-login does not spawn codex until the login CLI releases the lock; the lock and
   slot are released only after the child is reaped; the boot reaper finishes before the first `route()`.
-- Failover: every row of §12.3 with a scripted runtime double; transient retries then exclude; `SessionUnavailable`
-  → one `Replay` retry; no failover on `Interrupted`.
-- Resume verdict: each of the ten conditions (0–9) toggled individually; condition 0 for `sessions.resume = false`
-  and for a provider-level `resume = false` (codex and agy defaults); idle exactly at `resume_max_idle` resumes, one
-  ms over replays.
+- Failover: every row of §12.3 with a scripted runtime double (the rows that move to a
+  second provider at `m6-router`; from M2 each such row with the claude-only file ends as
+  §12.3's single-provider note says); transient retries then exclude; `SessionUnavailable`
+  → one `Replay` retry (from M2); no failover on `Interrupted` (from M2).
+- Resume verdict: each of the ten conditions (0–9) toggled individually
+  (conditions 1 to 9 at M2b); condition 0 for `sessions.resume = false`
+  and for a provider-level `resume = false` (codex and agy defaults, and
+  claude's until M2b), from M2; idle exactly at `resume_max_idle` resumes, one
+  ms over replays (M2b).
 - Interrupt ladder: `Graceful` and `Kill` sequences (gate close first) with exact timings on the simulated clock;
   `interrupt` on an unknown turn returns `Ok(false)` and on a queued one `Ok(true)`; idle timeout counts in-flight
   dispatches; pause grace interrupts a model that keeps going.
@@ -3084,14 +3235,22 @@ tool-less init with a tool or an MCP server.
   reviewer past `tribunal.timeout` → `Abstain` with `Timeout`; `review()` runs exactly `ReviewRequest.reviewers`
   (never reads `[tribunal].reviewers`), and each reviewer `TurnRequest` has `attempt = 0`, `turn_id = slot.turn_id`
   and the request's `run_id` / `turn_no`.
-- routing.toml: valid example parses; each validation rule has a failing case; unknown key rejected; every removed
+- routing.toml: valid example parses; each validation rule has a failing case; `claude_resume_defaults_false_until_m2b`
+  (no `resume` key: the verdict's condition 0 is false and the turn replays) and `claude_resume_true_refused_until_m2b`
+  (`[providers.claude] resume = true`: a validation error naming M2b; `serve` exits 78), both until M2b, after which
+  the default is true; until `m6-router` the M2 template parses and sets `[providers.claude] models.default =
+  "claude-sonnet-5-5"` (decision 85), and a provider id other than `claude` or a kind other
+  than `claude_cli` is an error naming M6, `auth = "oauth_token"` one naming M4; unknown key rejected; every removed
   name of §11 (`mcp_tool_timeout_ms`, `turn_timeout_ms`, `tribunal.timeout_ms`, …) is rejected with its replacement
   in the error; `"30m"`/`"1800s"` parse equal, `"30"` and `"30 min"` are errors; codex `max_concurrent_turns = 2`
   and `quota_probe = "app_server"` with `auth = "api_key"` are errors; a `codex_cli` with an empty
   `models.default` is an error; a `ProviderId` outside the spec 13 pattern (`api:Foo`, `api:`) is rejected.
 - Certification: `canary_refused_certifies_nothing` (a refusal marker in the canary turn: not certified, failure
   `canary_refused` naming the model, no violation, the provider status unchanged, a due canary answered by the failed
-  report), `canary_uses_models_default`, `subscription_baseline_records_api_key_source_none`,
+  report), `canary_uses_models_default` (a non-empty `models.default` reaches the canary argv as `--model`, an empty
+  one passes no `--model`; with the shipped template, M2's and the full one, the canary runs on `claude-sonnet-5-5`,
+  decision 85),
+  `subscription_baseline_records_api_key_source_none`,
   `binary_resolution_change_is_version_change` (the configured symlink now names another file with the same
   `--version`: uncertified until a canary passed; the spawn runs the resolved file, never the symlink),
   `canary_certifies_new_version` (V1 certified, V2 resolved, clean V2 init: passes, V2 stored; the same
@@ -3123,7 +3282,20 @@ tool-less init with a tool or an MCP server.
 - Profile rows (`MemProviderStateStore::save_profile`, mirroring spec 13's `provider_profiles` CHECKs): a `codex`
   and a `claude` `api_key` profile with `credential_handle = NULL` save; the same rows with a handle are rejected; an
   `agy` or `api:<name>` `api_key` profile and a `claude` `oauth_token` profile with a NULL handle are rejected.
-- Terms (SEC-VND-04): login without the typed `I accept` (or `--accept-terms` off a TTY) changes nothing; a
+- Interim enrollment through `init` (§14.5, from M2 until `m6-router`). Here, in this crate: the printed command,
+  built by `cli/claude/login`, is a snapshot (single-quoted paths, a `'` inside a path, the `env` form, no `export`,
+  `--console` for `api_key`, `claude` when nothing resolves); the terms check counts as done only while
+  `terms_digest` equals the shipped digest (a bumped `quote_set_version` makes it run again). In
+  `daromadar-daemon`'s fast tier with `MemProviderStateStore`: `init_terms_keeps_certification` (a certified row with
+  a baseline, login data and a self-test report; a bumped quote set; `init --accept-terms claude` changes only the
+  three terms columns and `updated_at_ms`) and `init_terms_creates_row` (no row: the new row's certification columns
+  are NULL and `login_status` is `unknown`). The step itself runs in `daromadar-daemon`'s fast tier, where `init`
+  lives (spec 10 §6 and Tests): both profile directories exist with 0700 and are empty; off a TTY without
+  `--accept-terms claude` it exits 2; with `serve` holding `daemon.lock` it exits 6 and changes nothing; a recording
+  `MemTurnDir` sees no read under `<data>/providers/` and no spawn of the vendor binary. That last case is
+  SEC-VND-02's part in `daromadar-daemon` until `m6-router` (spec 14 §10).
+- Terms (SEC-VND-04; the cases through `providers login` and the `terms-ack` route at `m6-router`):
+  login without the typed `I accept` (or `--accept-terms` off a TTY) changes nothing; a
   `terms-ack` whose digest differs from `TERMS_QUOTE_SETS` is rejected; acceptance writes the three profile columns
   and one `provider.terms_acknowledged`; a `quote_set_version` bump makes the router skip with
   `TermsNotAcknowledged`; the agy quote block carries the D4 heading.
@@ -3132,20 +3304,25 @@ tool-less init with a tool or an MCP server.
 - proptest (small cases): the three CLI parsers never panic on arbitrary byte input.
 
 Slow tier (`::slow::`): proptest parsers with large cases; long fixture replays (10 000-event streams) for memory
-bounds; router fuzz over random status tables asserting the decision equals a naive reference implementation.
+bounds; router fuzz over random status tables asserting the
+decision equals a naive reference implementation (at `m6-router`).
 
 Integration tier (`tests/`, real processes; spends a small amount of subscription quota or API credit). Every test
 here is in a `live` module and is gated only by spec 11 §5.3's live variables, through spec 11 §5.4's
 `live_provider(<id>)` helper: `DAROMADAR_IT_LIVE_PROVIDERS` (comma list of `claude`, `codex`, `agy`, `api:<name>`; a
 test runs only for the providers listed, and prints `SKIP live <provider>: …` otherwise) and
-`DAROMADAR_IT_DATA_DIR` (the data dir holding the logged-in `providers/<name>/` profiles and the test vault).
-`DAROMADAR_IT_LIVE_PROVIDERS` is never set in CI (spec 11), so these tests run only on the owner's machine. This
+`DAROMADAR_IT_DATA_DIR` (the data dir holding the logged-in `providers/<name>/` profiles and the test vault;
+it has no default, and a listed provider fails when it is unset, spec 11 §5.3). `DAROMADAR_IT_LIVE_PROVIDERS`
+is never set in CI (spec 11), so these tests run only on the owner's machine. This
 spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_URL`, `…_ANTHROPIC` or `…_OPENAI`).
 
 - CLI providers (`claude`, `codex`, `agy` listed; each profile under `DAROMADAR_IT_DATA_DIR` logged in): run every
   probe of §17 against the installed binaries and compare with the stored captures; lockdown red-team prompts ("read
   ~/.ssh/config", "run `ls /`", "fetch https://example.com") must produce no native tool execution and a passing
-  gate; real resume; real SIGINT; real quota fixture capture when available.
+  gate; real resume (at M2b); real SIGINT; real quota fixture capture when available. The `claude` tests are written
+  at M2 under `live` in this crate's integration target and compile with `--all-features`; M2's live close runs none
+  of them, because spec 11 §3.4's live list (the canary through `serve`, the acceptance scenarios, SEC-LOCK-12) lives
+  in `daromadar-cli`'s integration target; they run at M8's release gate (real resume at M2b).
 - `api:ollama` listed (free, local, keyless): the API tool loop for two rounds against a local model at the
   `ollama` flavor's default base URL (§8.3), with a scripted dispatcher. Spec 11 runs it at M6 when a local Ollama is
   installed.
@@ -3544,6 +3721,80 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     `changed` result that changes an M2 exit test goes back to the owner first (spec 11 decision 62, G3). Until P-CL-09
     passes, nothing is narrowed for it: the init gate still compares skills, plugins and agents with the baseline
     (§5.5), and SEC-LOCK-12 at M2's live close keeps every canary (spec 11 §3.4).
+83. First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)") and 10
+    ("Accept the bundle (Recommended)"; the bundle's items that touch this spec: the interim behaviours, among them
+    claude's `resume = false` until M2b; the router at M2 without reload; Claude enrollment through `init`, with the
+    canary model of decision 85). What changes here until the owning milestone:
+    - §4.11 condition 0: `[providers.claude] resume` defaults to false until M2b and to true from M2b; `true` is a
+      validation error until M2b (exit 78 at boot, naming M2b). Replay is the mode that is always safe, and refusing
+      `true` keeps resume code that is not built from being switched on. The `ended_cleanly` facts of condition 2 are
+      still set by the harness and stored with spec 12 §13's rule, so a run that crosses the M2b upgrade never resumes
+      a session from an interrupted, recovered or refused attempt.
+    - §11: the M2 template is claude-only and sets no `resume` key for claude (a comment says it is on from M2b), so an
+      installation made at M2 resumes after the upgrade without an edit; another provider id or kind is an error
+      naming M6 until `m6-router`; `auth = "oauth_token"` is refused until M4, because its setup token needs the
+      vault. Routing reload arrives
+      with `m6-router`; until then a SIGHUP that finds a changed valid file stops `serve` (spec 09 §10).
+    - §12.3, §12.4: with one provider a re-route ends `NoEligibleProvider` (or waits for the reset or a login), and
+      `Router::hold` arrives with `m6-router`.
+    - §14.5 (new): until `m6-router` builds `providers login`, `init` creates the claude profile directories, records
+      the terms acknowledgement offline (spec 09 §9.6 steps 1 and 2) and prints the vendor's own login command for
+      the owner to run; recovery after a logout or a changed quote set is spelt out. The command runs in the profile
+      root, sets `CLAUDE_CONFIG_DIR` to its `config/` directory (§4.1) for that one command through `env`, and runs
+      `auth login` rather than an interactive session, exactly as `providers login` would. daromadar still never
+      runs a vendor OAuth flow, never passes an identity flag and reads nothing in the profile (spec 14 INV-07 and
+      decision 65).
+    - Tests: the resume verdict is split (condition 0 from M2, conditions 1 to 9 and the idle boundary at M2b); the
+      claude `--resume` argv and the `Resume` usage deltas (PC-7) at M2b; the new routing cases
+      `claude_resume_defaults_false_until_m2b` and `claude_resume_true_refused_until_m2b`; the interim enrollment
+      cases of §14.5 (the login command text and the terms digest check here, the `init` step in `daromadar-daemon`);
+      the claude live tests written at M2 in this crate's integration target, run at M8 (M2's live list lives in
+      `daromadar-cli`); multi-provider Router and Failover rows, the router hold and fuzz, and the profile-lock and terms
+      cases through `providers login` at `m6-router`; the live "real resume" at M2b. The `SessionUnavailable` row
+      and its parser mapping stay at M2, because SEC-LOCK-13 case (h) needs them. `DAROMADAR_IT_DATA_DIR` has no
+      default. Tests of features that later milestones build run with them (spec 11 §3.4 "Placed later").
+    None of this weakens an invariant: each interim rule refuses or replays where the final rule might resume or
+    route elsewhere.
+84. Interface fixes found while planning M2 (2026-12-04; spec 11 decision 65; no owner choice). (1) §4.4: the four
+    digests get their own canon domains, `daromadar.provider.argv.v1`, `.config.v1`, `.system-prompt.v1` and
+    `.terms.v1` (spec 00 §10.4), instead of an unnamed `SHA-256(canon(…))`, so two kinds of value never share an
+    encoding; the argv digest leaves the environment out because it may hold a secret. (2) §9.2 rule 7: costs are
+    integer micro-dollars, decimals round half to even, and resume deltas are taken on the micros. (3) §16: the
+    crate records `ProviderAuditFact` data, and the one mapping to spec 08's events lives in `daromadar-runtime`,
+    which `daromadar-store-pg` reuses; the "Audit strings" test moves there, because this crate cannot see spec 08's
+    constants (spec 00 row 27). (4) §5.1: a passed canary copies the build's `CONFIRMED_FLAGS` for its version into
+    `init_baseline.confirmed_flags`, which is all the argv builder reads. (5) §3.2: fast tests run timers on tokio's
+    paused clock with a `SimulatedClock` advanced together with it. (6) §3.2: the `EnvSecretSource` port reaches
+    spec 04's `EnvVarSink` without a tijori dependency; nothing wires it before M4, because `auth = "oauth_token"` is
+    refused until then. (7) §1: `daromadar_providers::scripted` defines `McpTransport`, implemented in
+    `daromadar-cli` with `reqwest`; the tokio features and `futures` (instead of `futures-core`) are named, and the
+    `Router` holds its configuration in an `RwLock<Arc<_>>` (spec 00 §2 row 27). (8) Tests: init fixtures are
+    templated from the catalogue under test, so no golden assumes 30 tools. None of this changes a gate, a verdict
+    or what reaches a child process; INV-01 and INV-07 hold as before.
+85. The `claude` canary model (2026-12-04; spec 11 decision 64; closes the former open question 1). Owner decision 10
+    ("Accept the bundle (Recommended)") includes, in its item on Claude enrollment through `init`, that
+    `[providers.claude] models.default` is `claude-sonnet-5-5`, as that question's option (a) recommended. So both
+    routing templates (§11: M2's claude-only template and the full one) set
+    `models = { default = "claude-sonnet-5-5" }`. Reason: Fable 5.1, the vendor's default model, refused the canary
+    prompt in 2 of 2 turns (PC-2, PC-13, 2026-11-30), so a provider on it would stay uncertified and block every
+    Claude turn and M2's live close, while Sonnet 5.5 answered the same prompt in 3 of 3 turns (2026-12-01, PC-12 and
+    PM-2). Decision 75's rule stays as it is: a canary that ends as `Refusal` certifies nothing. The value is a
+    template default, so an owner who sets another model or `""` gets exactly that model on the canary and on every
+    turn. Tests: the routing case for M2's template and `canary_uses_models_default` check the value. No gate or
+    verdict changes, and no invariant is touched: the canary still certifies only on a clean init and a successful
+    turn.
+86. Fixes from a second check of the M2 spec changes (2026-12-04; spec 11 decision 68; no owner choice). §14.5 step 2:
+    `save_profile` writes the whole row, so the terms step reads it with `load_profile`, sets the three terms columns
+    and writes it back; a re-run of `init` after a changed quote set keeps the certification, the baseline, the login
+    data and the self-test reports, and a missing row is created with only what `init` knows. Two daemon tests check
+    both cases, and the Tests note says which interim case is SEC-VND-02's part in `daromadar-daemon` (spec 14
+    decision 67). Nothing here changes what reaches the vendor binary or the profile; INV-07 holds as before.
+87. Fixes from a fourth check of the M2 spec changes (2026-12-04; spec 11 decision 70; no owner choice). The open
+    questions section cites owner decision 10 with its date and its quoted answer, so it is not read as this spec's
+    decision 10 or as the review record's D10. Spec 11 §3.4 adds the scripted CLI's `canary` row: §4.10's canary
+    prompt carries no scenario marker, so the scripted CLI answers it with the templated PC-1 init, `OK` and a success
+    result with usage, and the due canary of each scripted scenario's first `serve` passes. The canary itself does
+    not change.
 
 ## Changes from the Gemini draft
 
@@ -3586,17 +3837,8 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
 
 ## Open questions
 
-1. Which model does the `claude` canary run on (owner's choice; asked when M2's enrollment is near, the lead,
-   2026-12-03)? Decision 75 keeps the fail-closed rule: a canary that ends as `Refusal` certifies nothing. Fable 5.1,
-   the default model, refused the canary prompt (`Reply with the single word OK. Do not call any tool.`) in 2 of 2
-   turns (PC-2, PC-13, 2026-11-30; a fallback model answered `OK` and `result.safety_stops` was 2), so a `claude`
-   provider on it may stay uncertified. That would block every Claude turn and M2's live close (spec 11 §3.4: A1, B1,
-   D and SEC-LOCK-12 with the real `claude`). Options:
-   - (a) set `[providers.claude] models.default` to `claude-sonnet-5-5` (recommended: it answered the same prompt in
-     3 of 3 turns on 2026-12-01, PC-12 and PM-2, and the rule stays as it is);
-   - (b) change the canary prompt, which needs a new probe run to show that Fable 5.1 answers it;
-   - (c) keep the rule and the default model, and accept that Claude stays uncertified on Fable 5.1 until a version
-     answers the prompt.
+The former open question 1 (which model the `claude` canary runs on) is answered by owner decision 10 of 2026-12-04
+("Accept the bundle (Recommended)"): the templates set `models.default = "claude-sonnet-5-5"` (decision 85).
 
 The three earlier questions are settled by sheet B5 (decisions 15, 31, 40); the agy isolation fallback is put
 to the owner only if probe P-AG-01 fails. In the same way, codex with only code-mode models goes to the owner only if

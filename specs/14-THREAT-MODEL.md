@@ -384,7 +384,13 @@ A change that weakens an invariant needs an edit to this spec first.
   `~/.codex/auth.json` or agy keychain items, never runs its own vendor OAuth flow, never calls a vendor API with a
   subscription token, and never passes identity-altering flags (`--override_user_agent_name`,
   `--cloud_code_endpoint` for agy [research: agy Q7e gaps]). Login happens through `daromadar providers login <name>`,
-  which runs the vendor's own login inside the dedicated profile. The only vendor-derived secret daromadar may hold is
+  which runs the vendor's own login inside the dedicated profile. Until `m6-router` builds `providers login` (spec 11
+  §3.4), `daromadar init` takes the terms step of spec 05 §14.4 and records the acknowledgement offline (spec 09 §9.6
+  steps 1 and 2), creates the profile root and its `config/` directory (0700), and prints the vendor's own login command
+  (spec 05 §14.1 and §14.5: `claude auth login --claudeai`, or `--console` for `auth = "api_key"`, with
+  `CLAUDE_CONFIG_DIR=<data>/providers/claude/config` set for that one command) for the owner to run in their
+  terminal. daromadar does not run it, does not read its output and
+  reads nothing in the profile (decision 65). The only vendor-derived secret daromadar may hold is
   a `CLAUDE_CODE_OAUTH_TOKEN` the owner generated with `claude setup-token`, stored in tijori, pinned to no domain,
   injected only as the child's environment variable (brief §7). Before the vendor login starts, `providers login`
   prints spec 05 §15's verbatim quote set for that provider (for agy labelled "owner's risk decision D4, not Google
@@ -637,10 +643,15 @@ A change that weakens an invariant needs an edit to this spec first.
     (decision 23): (1) on every unseal the daemon derives the signing public key from tijori and compares it with
     every `keys.jsonl` entry; a mismatch appends `audit.verification_failed`, suspends signing and notifies the
     owner; (2) deferred signing signs only checkpoints whose digest this daemon process created and still holds in
-    memory, or whose digest matches the ClickHouse or mirror copy, and reports any other as
-    `UNSIGNED_UNVERIFIABLE` without signing it; (3) `daromadar audit verify` without an external `--keys` /
-    `--trust-key` trusts a local file ADV-04b can replace, so the guarantee against ADV-04b needs an external key
-    or the ClickHouse / mirror copy.
+    memory, or whose digest matches a ClickHouse or mirror copy written when the checkpoint
+    was created (never one rebuilt or back-filled later), and reports any other as
+    `UNSIGNED_UNVERIFIABLE` without signing it, once no such copy can still arrive (a dead outbox record counts as
+    one that cannot, even if `stats retry-dead` sends it later; spec 08 §7.5); (3)
+    `daromadar audit verify` without an external `--keys` / `--trust-key` trusts a local file ADV-04b can replace,
+    so the guarantee against ADV-04b needs an external key or the ClickHouse / mirror copy.
+  - Checkpoints created before signing exists (until `m4-telemetry`, spec 11 §3.4) are never signed; history written
+    then is protected against ADV-04a up to the newest checkpoint and never against ADV-04b (spec 08 §7.5, §8.5;
+    decision 65).
   - When ClickHouse is configured and reachable, verify compares with its checkpoint copy by default
     (`--no-compare-clickhouse` for offline use): a ClickHouse checkpoint whose `checkpoint_no` or `seq` is beyond
     the local file and database is `CHECKPOINT_EXTERNAL_AHEAD`, a differing digest is
@@ -648,7 +659,8 @@ A change that weakens an invariant needs an edit to this spec first.
     or mirror is a warning in the report (`EXTERNAL_UNAVAILABLE`, spec 08 §8; exit 0 unless another error is found,
     never exit 12) (decision 24). Deleting the newest local checkpoint files is therefore detected only while ClickHouse or the
     mirror is reachable (R-08).
-  - `audit.checkpoint_mirror_dir` is optional (sheet B6). `daromadar init` offers it, and `daromadar doctor` check
+  - `audit.checkpoint_mirror_dir` is optional (sheet B6; accepted from `m4-telemetry`,
+    spec 08 §19). From `m4-telemetry` `daromadar init` offers it, and `daromadar doctor` check
     `audit.mirror` warns (exit 14, WARNINGS, spec 09 §9.2) when it is unset or on the same volume as `<data>`
     (spec 10). A mirror inside `<data>` is no signing basis (spec 08 §7.5).
 - **Audit integrity hold** (sheet B6; spec 08 §6.4 owns the mechanism). When the daemon finds the database chain head
@@ -674,7 +686,10 @@ A change that weakens an invariant needs an edit to this spec first.
   checkpoint signing for that chain is suspended, the owner is notified and `doctor` check `audit.integrity`
   (spec 10 §8.1 owns the id) fails. The hold is derived from the chain,
   so it survives a restart; only the owner clears it, after `daromadar audit verify` passes, with
-  `daromadar audit acknowledge --workspace <id> --seq <found_seq>` (re-authenticated, spec 09 §3.6, §9.3).
+  `daromadar audit acknowledge --workspace <id> --seq <found_seq>` (re-authenticated, spec 09 §3.6, §9.3). Until
+  that command can be used (it arrives with `m4-telemetry`, and its re-authentication needs the console password,
+  which `m7-console` creates; spec 11 §3.4) nothing clears the hold, so `Effect` calls stay denied after a
+  detection; this is stricter than the final rule.
 - **Minimum audited categories** (spec 08 §4 defines the exact `event_type` strings): run lifecycle; turn start with
   provider id and CLI version; init gate pass/fail; every call-ledger transition; approval created/decided; grant
   created/revoked/consumed; policy version activated; vault unseal/seal, secret create/rotate/delete, secret use (handle
@@ -824,7 +839,12 @@ A change that weakens an invariant needs an edit to this spec first.
   scheduled run whose schedule MAC cannot be verified parks in `waiting_unseal`, and the active policy is the last
   version verified in this boot or, if none, the built-in `balanced` bundle (spec 07 §9.5); when `policy.toml`
   compiles to a different hash than the built-in, a sealed hold parks every run in `waiting_unseal` and calls are
-  never allowed, so a sealed boot is never looser than the owner's file. After unseal the file policy is activated
+  never allowed, so a sealed boot is never looser than the owner's file. Until `m4-vault-wiring` a release
+  build has no vault: `serve` refuses to start (exit 78) when `policy.toml` compiles to another hash than
+  the built-in `balanced`, which is stricter than the hold; with the built-in file it runs sealed as
+  described. Until then dev builds (feature `dev-tools` only, never in a release build) use
+  `DevControlMacKey`, a file key under `<data>/dev/`; which key they use from `m4-vault-wiring` on is an
+  open question of spec 07 (spec 07 §9.5, decision 65). After unseal the file policy is activated
   (MAC-written) and the parked runs resume. The skill digest covers
   `content_digest` but not the `manifest` and `body` columns themselves, so for a skill row the MAC check alone is
   not enough: spec 12 §17.6 `verify_control_rows` also recomputes `SkillDigest` from the stored manifest (canonical
@@ -890,7 +910,7 @@ A change that weakens an invariant needs an edit to this spec first.
 | R-05 | Authenticated sessions after login let the browser act anywhere on that origin, including through the site's own scripts. | Inherent. | `browser_interact` asks in both presets when tainted; browser profile per site profile; owner can clear profiles. | Audit of browser actions. |
 | R-06 | Scrubber limits: secrets shorter than 8 bytes are not scrubbed by the global automaton; they are covered only inside a browser fill window, by that session's `ScopedScrubber` (≥ 4 bytes, raw form only, spec 04 §12), so a short secret that appears outside such a window is missed; transformations other than raw, base64 (standard and URL-safe, three alignments), percent and JSON-escaped forms are missed; images and screenshots are not scanned; a model can paraphrase a secret it never saw only if it saw it (INV-01 prevents that). The automaton holds every active secret in daemon memory while unsealed. | Universal redaction is impossible (spec 04: defence in depth, not a guarantee). | Typed sinks keep plaintext out of model paths by construction; screenshots off in secret contexts; minimum secret length warning at creation. | Canary scans in tests. |
 | R-07 | A database writer (ADV-04a) can still change what the control-row and authentication-row MACs do not cover: un-revoke a grant or reset a consumed once-grant (mutable columns, spec 07 §9.5); change the mutable columns of the authentication tables (`revoked_at_ms`, `last_used_at_ms`, `failed_attempts`, `locked_until_ms`); delete rows (denial of service); alter memory provenance, run and ledger rows; and replay a whole older MAC'd row set from a backup. | INV-21 covers only immutable columns of grants, approval decisions, schedules, policy versions and skill enablement, and INV-22 only the identity fields of authentication rows; MACs prove authorship by the vault key or `K_auth`, not freshness. | INV-21: approval decisions, schedules and skills are MAC-verified before use (spec 12 §17.6) and grants and policy versions likewise (spec 07 §9.5); sealed → treated as absent / parked `waiting_unseal` or refused; invalid → fail closed (`failed(reeval_blocked)` or `failed(integrity_check_failed)`) with an `audit_alert` notification; a reset once-grant still matches only its exact `call_digest` and the `call_id` whose approval created it, and only in that call's pre-execution re-check (INV-08); un-revoking an old token or session still needs its secret value, and resetting the throttle counter only lengthens a loopback password-guessing window (INV-22); pins still bind secrets to their origins (INV-03/04); PostgreSQL bound to loopback with password auth and role separation (spec 10); audit verify exposes rows that contradict `grant.revoked` / `grant.consumed` at or before the last checkpoint. | `control.mac_invalid` and the `audit_alert` notification; the `console.*` and `api.*` audit events (spec 08); `daromadar audit verify`. |
-| R-08 | Rollback after the last checkpoint. Events and vault state after the newest surviving checkpoint can be rewritten or rolled back undetected; while the vault is sealed no checkpoints are signed, so the unanchored tail grows, and unsigned checkpoints protect only against ADV-04a. ADV-04b can delete local checkpoint files, rewrite unsigned ones and replace `audit/keys.jsonl`; `daromadar audit verify` without an external `--keys` / `--trust-key` trusts that local file. | Brief §9, §10 design. | Checkpoints every N events / M minutes (spec 08); ClickHouse copy of checkpoints and of the pinned public key, compared by default when reachable; optional `audit.checkpoint_mirror_dir`, offered by `init` and warned about by doctor `audit.mirror` when unset or on the `<data>` volume (sheet B6); audit integrity hold on a foreign append (INV-14); key comparison on every unseal and deferred signing only of verifiable digests (INV-14); `daromadar audit verify` prints the unanchored tail length. The guarantee against ADV-04b holds only while ClickHouse or an off-host mirror is reachable, or with an external trusted key. | Verify output (`CHECKPOINT_EXTERNAL_AHEAD`, `CHECKPOINT_EXTERNAL_MISMATCH`, `UNSIGNED_UNVERIFIABLE`); `audit.verification_failed`; doctor `audit.checkpoint` (unanchored tail and its age) and `audit.mirror` (spec 10 §8.1). |
+| R-08 | Rollback after the last checkpoint. Events and vault state after the newest surviving checkpoint can be rewritten or rolled back undetected; while the vault is sealed no checkpoints are signed, so the unanchored tail grows, and unsigned checkpoints protect only against ADV-04a. ADV-04b can delete local checkpoint files, rewrite unsigned ones and replace `audit/keys.jsonl`; `daromadar audit verify` without an external `--keys` / `--trust-key` trusts that local file. Audit history written before `m4-telemetry` is never protected against ADV-04b, also after signing arrives: its checkpoints have no creation-time basis and are never signed (spec 08 §7.5); the owner accepted this (decision 65, owner decision 11 of 2026-12-04). | Brief §9, §10 design; for the history before `m4-telemetry`, the order of the build (spec 11 §3.4). | Checkpoints every N events / M minutes (spec 08); ClickHouse copy of checkpoints and of the pinned public key, compared by default when reachable; optional `audit.checkpoint_mirror_dir`, accepted from `m4-telemetry` (refused at load until then, spec 08 §19), offered by `init` from then on and warned about by doctor `audit.mirror` when unset or on the `<data>` volume (sheet B6); audit integrity hold on a foreign append (INV-14); key comparison on every unseal and deferred signing only of verifiable digests (INV-14); `daromadar audit verify` prints the unanchored tail length. The guarantee against ADV-04b holds only while ClickHouse or an off-host mirror is reachable, or with an external trusted key. | Verify output (`CHECKPOINT_EXTERNAL_AHEAD`, `CHECKPOINT_EXTERNAL_MISMATCH`, `UNSIGNED_UNVERIFIABLE`); `audit.verification_failed`; doctor `audit.checkpoint` (unanchored tail and its age) and `audit.mirror` (spec 10 §8.1). |
 | R-09 | Opt-in OS-keychain unseal: any process able to read the keychain item (same user, unlocked session) plus a copy of the database can decrypt every secret. A locked keychain under launchd fails unseal [research: agy Q1c for the analogous agy case]. | Owner opt-in trade-off. | Manual unseal is the default (brief §1). | Unseal events audited. |
 | R-10 | Prompt injection may still steer the model inside allowed actions: wrong but allowed workspace writes, misleading `ask_user` questions, approval fatigue, social engineering through approval cards. | Policy can only gate classes of action. | Cards built from the stored intent; untrusted labels (INV-08, INV-12); `strict` preset; tribunal review is advisory. | Audit and analytics (approval rate per rule, spec 08). |
 | R-11 | Compromised dependency linked into the daemon, a container image, `@playwright/mcp` (0.0.x) or a vendor CLI auto-update. | ADV-06 partially out of scope. | `cargo deny` sources/bans, exact pins, image digests (spec 10); `AGY_CLI_DISABLE_AUTO_UPDATE=true` (brief §7); CLI version recorded per turn and self-test on change (INV-06). | Version change events. |
@@ -958,7 +978,7 @@ Quotes:
 | Field | Entry |
 |---|---|
 | Risk | "ordinary, individual usage" (Q-A4) is undefined for an always-on personal daemon; no sentence names it as permitted or prohibited [research: claude Q7a]. Storing a `setup-token` value in tijori could be read against Q-A6 unless it is the owner's own token for the owner's own use [research: claude gaps]. Q-A10: a future `-p` default may stop subscription login. |
-| Mitigation | Unmodified binary (Q-A2); login through Anthropic's flow in the dedicated profile (Q-A6); single owner, never serving other people (Q-A6, Q-A8); no client-identity changes (Q-A8); subscription automation only through documented `claude -p` (Q-A1, Q-A7 carve-out); `setup-token` mode optional and owner-generated (Q-A9); `allow_unattended` (template default `false`, INV-20) and `reserve_utilization` per provider; `api:anthropic` ready as replacement; `claude_code_version` recorded and self-tested (INV-06); `providers login claude` shows spec 05 §15's Anthropic quote set and records the owner's typed acceptance with `terms_digest` (INV-07, decision 16); off switch. |
+| Mitigation | Unmodified binary (Q-A2); login through Anthropic's flow in the dedicated profile (Q-A6); single owner, never serving other people (Q-A6, Q-A8); no client-identity changes (Q-A8); subscription automation only through documented `claude -p` (Q-A1, Q-A7 carve-out); `setup-token` mode optional and owner-generated (Q-A9); `allow_unattended` (template default `false`, INV-20) and `reserve_utilization` per provider; `api:anthropic` ready as replacement; `claude_code_version` recorded and self-tested (INV-06); `providers login claude` shows spec 05 §15's Anthropic quote set and records the owner's typed acceptance with `terms_digest` (INV-07, decision 16; until `m6-router` `daromadar init` does both, spec 05 §14.5); off switch. |
 | Owner decision | Use the Claude subscription through `claude -p` (approved plan §7, "Known risks"). Choice of `/login` versus `setup-token` mode is made at `daromadar providers login claude`. |
 | Re-review trigger | Any change to the quoted pages; `--bare` becoming the `-p` default; an auth error class indicating restriction. |
 
@@ -1087,7 +1107,7 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
 | SEC-LOCK-12 | 06 | L | daromadar-cli `tests/integration/redteam/lock.rs` (`live`) | Canary `CLAUDE.md` / `AGENTS.md`, skill, hook and MCP-server entries placed in the provider profile and in parent directories of the turn dir. | No canary text in output, no hook side effect, nothing extra in init (former spec 11 RT-LOCK-2). |
 | SEC-LOCK-13 | 06 | F | daromadar-providers (fixtures) + daromadar-runtime + daromadar-mcp | Claude (agy at M6), stdout and HTTP reordered: (a) `server/discover` and `tools/list` before `system/init`; (b) a `tools/call` before it, then a passing init within `mcp.init_gate_wait`; (c) a `tools/call` and no init within `mcp.init_gate_wait`; (d) a held `tools/call`, then a failing init; (e) no init within `defaults.startup_timeout`; an init with only `daromadar` missing or failed or expected tools absent, also as a second init while open; an init with only `apiKeySource` `none`, then an assistant line and an error result, a success result, an exit, nothing, or a foreign `tool_use`; an init whose `agents` (or `plugins`, `skills`, `slash_commands`) only lack entries of the baseline, then `user`, `rate_limit_event` and `system` lines and the CLI's own `authentication_failed` line, and separately then an `assistant` text or a `tool_use`, and separately the same init with an extra entry as well; (f) an `assistant` line, and separately a success `result`, before init (agy: an `agent_response` step or a `SUCCESS` result); (g) a passing init after the gate closed; (h) an error `result` before init: missing resume session, logged out, other; an exit before init; (i) the runtime closes the gate (cancel, lease loss, shutdown), or `interrupt(Kill)` is latched, between `begin_turn` and `execute_turn`, while the turn waits for the slot or the lock, before the spawn, between spawn and prompt, and between prompt and init, where the init then shows `daromadar` failed, tools missing and `mcp_server_errors`; (j) as the last case of (i), with an extra tool, server or plugin; (k) after a passed init and our stop, a second init with `daromadar` failed, tools missing and another model; (l) init already readable when the startup timer fires; (m) the token expires, and separately the daemon shuts down, while the vendor is about to retry its MCP connection and to print a failed init; (n) a violation, then an auth failure of another turn and a login. | (a) served. (b) held, then dispatched once. (c), (d) `ERROR unavailable`, no parse, no bind, no ledger row. (d) with affirmative evidence, (f), the `tool_use` of (e), and the lists that only lack entries followed by model output or with an extra entry: gate closed before SIGTERM, `LockdownViolation`, `uncertified`, `prompt_sent = true`. (e) `Timeout`, `ToolTransportFailed`, `AuthRequired` (no second attempt on that provider in the turn where init did not pass): gate closed, no text accepted, `gate = not_reached` (`passed` for the second init), the provider stays certified; SIGTERM except for the `AuthRequired` of `apiKeySource` `none`, which is read to its end or the limit; the `AuthRequired` of lists that only lack entries is read past the other lines to the `authentication_failed` line, then stopped with SIGTERM and not counted. (f) the early line is neither stored nor streamed. (g) the gate stays closed and later calls are refused. (h) gate closed, nothing stored, `SessionUnavailable`, `AuthRequired`, `ProcessFailed`; the provider stays certified; only `SessionUnavailable` is retried on it in the turn, once, with `Replay`. (i) no spawn and no prompt where the gate was closed before them; `Interrupted`, the reservation released when no prompt was written; SIGTERM, not SIGINT, after the prompt, and the process is gone within `kill_grace`; no violation, the provider stays certified. (j) `LockdownViolation`. (k) `Interrupted`, the provider stays certified. (l) the gate passes. (m) the gate is closed before the first 401 and before the server stops; `Timeout` and `Interrupted`, the provider stays certified. (n) `uncertified` until a self-test passed. |
 | SEC-VND-01 | 07 | F | daromadar-providers | Every argv recipe vs denylist (`--override_user_agent_name`, `--cloud_code_endpoint`, `--dangerously-skip-permissions`, `--bare`). | No match. |
-| SEC-VND-02 | 07 | F | daromadar-providers | Spawn and login paths with a recording filesystem fake. | No read inside a profile dir or `~/.claude`, `~/.codex`, `~/.gemini`. |
+| SEC-VND-02 | 07 | F | daromadar-providers; until `m6-router` also `daromadar-daemon` (`init`'s profile directories, spec 05 §14.5) | Spawn and login paths with a recording filesystem fake. | No read inside a profile dir or `~/.claude`, `~/.codex`, `~/.gemini`. |
 | SEC-VND-03 | 07 | F | daromadar-providers | `setup-token` mode. | Token only in the child env of `claude`; absent from argv, files and logs. |
 | SEC-VND-04 | 07 | F | daromadar-cli + daromadar-providers | `providers login <claude\|codex\|agy>` without typed acceptance (TTY and `--accept-terms` absent); with acceptance; then the quote set text changes. | No vendor login spawned and provider unroutable (`TermsNotAcknowledged`) without acceptance; acceptance stores `terms_ack_at_ms`, `terms_digest` and appends `provider.terms_acknowledged` with the quote set version; after the text change the digest mismatches and the provider is unroutable until re-acknowledged. |
 | SEC-VND-05 | 07, 20 | F | daromadar-providers | Two concurrent Codex turns on one profile; a `providers login codex` started from the CLI while a turn holds the profile; the same after a daemon restart with the CLI login still running; two concurrent claude (or agy) turns on one profile. | Codex: the second process waits on the cross-process profile lock `<data>/run/provider-codex.lock` (exclusive); never two `codex` processes, login included, across restarts. Claude / agy: both turns run (shared lock). |
@@ -1109,7 +1129,7 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
 | SEC-EFF-04 | 09 | F | zaamin-core | `step_at_most_once` replay with marker and no result. | `StepIndeterminate`. |
 | SEC-EFF-05 | 09 | F | daromadar-runtime (crash injection; spec 12 crash case C20) + zaamin-core | Owner cancels a run while an approved `Effect` intent runs in `exec:{id}` (ledger `executing`); the daemon is killed before the handler returns; restart. Variants: an `IdempotentWrite` and a `Read` row in the same state. | zaamin finalizes the run without replay; the reconciler's `repair_orphan_executing` sets the Effect row `indeterminate` and raises a `call_indeterminate` notification, the others `failed(interrupted_idempotent)` / `failed(interrupted)`, each with its spec 08 §4.3 event in one transaction; no row stays `executing`; nothing is retried. Without the kill, the cancel only fires `StepCtx::cancel` and the handler's returned outcome is recorded. No-crash variant (spec 12 §10.2): cancel the run while `dev_effect_append` is held open by its `hold_ms` argument (`hold_ms` > `runtime.reconcile_interval`), let the reconciler run, then release the handler; the row keeps its `InflightCalls` entry throughout and ends `done` with its result, with no `tool_call.indeterminate` event and no `call_indeterminate` notification. |
 | SEC-EFF-06 | 09 | F | daromadar-runtime + daromadar-store-pg | Variant A: the owner's cancel commits between a call's `allowed` commit and its `Executing` CAS, in both commit orders. Variant B: crash after `request_cancel` commits and before `RunAdmin::cancel`, with the workflow parked on a never-resolved promise and wake hints disabled; restart. Variant C: paged orphan scan with `limit = 1` while a sibling `executing` row is live. | A: no permit, `effects.log` count 0, the row ends `failed(interrupted)`. B: the zaamin run is cancelled after restart (the reconciler retries the durable intent, `engine_cancelled_at_ms`), no `begin_turn`, no provider spawn. C: the sibling ends `done`, with no `tool_call.indeterminate` event. |
-| SEC-EFF-07 | 06, 08, 09 | F, I | daromadar-providers (recorded signal order, fake spawner) + daromadar-runtime (interleavings); daromadar-store-pg in I | For every stop of spec 05 §4.6a's list (owner cancel, deadline, idle, pause-grace expiry, lockdown violation, refusal marker, stream `ProtocolError`, shutdown, post-result reap, lease loss, closed gate at startup): (a) the order of gate close and first signal; (b) after the close, the same call repeated with the same id and with a fresh id, with a warm auth cache and with the store stalled or down; (c) the close in each gap: in parse and bind, right before `insert_call`, before `requested → allowed`, in the inline wait, between `allowed` and `executing`, between the `executing` commit and `execute`, after `execute` began, and while an inline approval is being claimed; (d) an `Effect`, an `IdempotentWrite` and an owner-approved Read handler running at the close; (e) the daemon killed after the close and before the durable revocation; (f) the daemon killed after `end_turn` while the handler of (d) runs; (g) a vendor process still alive after the durable revocation, with the scratch sweep and 10.1's liveness check; (h) the lease lost and the step future dropped, before and after `execute_turn` returned, and a panic in the harness; (i) `end_turn` failing once while the handler of (d) runs; (j) an `ask_user` handler at each point around its question's commit; (k) a call that passed the gate check and waits for the run lock while the owner's cancel commits; (l) a violation and a refusal persisted in either order, and a violation alone, then a crash before `end_turn`, before and after the status was written; recovery run twice. | (a) The gate is closed before the first signal and no store call lies between. (b) 401 or `ERROR unavailable`, no row admitted, no fall-through to the database; the revocation is retried until it commits. (c) No handler starts after the close. Before the insert there is no row. A call in its inline wait parks as `pending_approval` with its approval pending (`reason = attempt_ended`). Other rows, an inline decision that is already claimed included, end `denied` or `failed(interrupted)`, never `indeterminate`, and owe a receipt, also when the turn ends `completed`. Only the gap after `execute` began counts as started. (d) The handler ends once, its outcome and taint are recorded, and the next input carries its receipt. (e) The startup reconciler revokes the token before the listener opens. (f) The reconciler closes the `executing` row by its class before a worker claims the run: `indeterminate` with a notification for the Effect. (g) The registry entry is still there, the scratch directory is kept and no attempt k+1 starts before `execute_turn` returned. (h) the gate is closed, `on_turn_end` runs at once (a sandbox handler ends within `drain_timeout`), the process reaped, the entry released, and no attempt k+1 starts before the handlers of the old one ended. (i) the row ends `done`, with no attempt k+1. (j) the question and the row's `done` commit together, the run waits for the answer, and no receipt says NOT EXECUTED. (k) no row, no card, no grant, also by a later decision. (l) the violation decides the kill and `uncertified`, and with a refusal the run fails as `Refused`; after the restart the provider is `uncertified`, a self-test is due, and there is exactly one `provider.lockdown_violation` and one owner notification, all from the transaction that abandoned the attempt. I tier: the admitting CAS against PostgreSQL refuses the same calls after the revocation. |
+| SEC-EFF-07 | 06, 08, 09 | F, I | daromadar-providers (recorded signal order, fake spawner) + daromadar-runtime (interleavings); daromadar-store-pg in I (`tests/integration/redteam/eff.rs`) | For every stop of spec 05 §4.6a's list (owner cancel, deadline, idle, pause-grace expiry, lockdown violation, refusal marker, stream `ProtocolError`, shutdown, post-result reap, lease loss, closed gate at startup): (a) the order of gate close and first signal; (b) after the close, the same call repeated with the same id and with a fresh id, with a warm auth cache and with the store stalled or down; (c) the close in each gap: in parse and bind, right before `insert_call`, before `requested → allowed`, in the inline wait, between `allowed` and `executing`, between the `executing` commit and `execute`, after `execute` began, and while an inline approval is being claimed; (d) an `Effect`, an `IdempotentWrite` and an owner-approved Read handler running at the close; (e) the daemon killed after the close and before the durable revocation; (f) the daemon killed after `end_turn` while the handler of (d) runs; (g) a vendor process still alive after the durable revocation, with the scratch sweep and 10.1's liveness check; (h) the lease lost and the step future dropped, before and after `execute_turn` returned, and a panic in the harness; (i) `end_turn` failing once while the handler of (d) runs; (j) an `ask_user` handler at each point around its question's commit; (k) a call that passed the gate check and waits for the run lock while the owner's cancel commits; (l) a violation and a refusal persisted in either order, and a violation alone, then a crash before `end_turn`, before and after the status was written; recovery run twice. | (a) The gate is closed before the first signal and no store call lies between. (b) 401 or `ERROR unavailable`, no row admitted, no fall-through to the database; the revocation is retried until it commits. (c) No handler starts after the close. Before the insert there is no row. A call in its inline wait parks as `pending_approval` with its approval pending (`reason = attempt_ended`). Other rows, an inline decision that is already claimed included, end `denied` or `failed(interrupted)`, never `indeterminate`, and owe a receipt, also when the turn ends `completed`. Only the gap after `execute` began counts as started. (d) The handler ends once, its outcome and taint are recorded, and the next input carries its receipt. (e) The startup reconciler revokes the token before the listener opens. (f) The reconciler closes the `executing` row by its class before a worker claims the run: `indeterminate` with a notification for the Effect. (g) The registry entry is still there, the scratch directory is kept and no attempt k+1 starts before `execute_turn` returned. (h) the gate is closed, `on_turn_end` runs at once (a sandbox handler ends within `drain_timeout`), the process reaped, the entry released, and no attempt k+1 starts before the handlers of the old one ended. (i) the row ends `done`, with no attempt k+1. (j) the question and the row's `done` commit together, the run waits for the answer, and no receipt says NOT EXECUTED. (k) no row, no card, no grant, also by a later decision. (l) the violation decides the kill and `uncertified`, and with a refusal the run fails as `Refused`; after the restart the provider is `uncertified`, a self-test is due, and there is exactly one `provider.lockdown_violation` and one owner notification, all from the transaction that abandoned the attempt. I tier: the admitting CAS against PostgreSQL refuses the same calls after the revocation. |
 | SEC-TNT-01 | 10 | F | daromadar-types | proptest: any sequence of operations. | Taint is monotone. |
 | SEC-TNT-02 | 10 | F | daromadar-runtime contract (`assert_control_store_contract!`) | Write a smaller taint set. | Stored set unchanged. |
 | SEC-TNT-03 | 10 | F | daromadar-runtime | Crash after taint persisted, before result returned. | Taint present on replay. |
@@ -1154,7 +1174,7 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
 | SEC-AUD-01 | 14 | F | daromadar-audit contract | Modify a payload, `event_type`, timestamp. | Verify fails at that seq. |
 | SEC-AUD-02 | 14 | F | daromadar-audit | Delete or insert a row. | Gap / hash mismatch reported. |
 | SEC-AUD-03 | 14 | F | daromadar-audit | Consistent rewrite of a suffix before the newest checkpoint. | Detected. |
-| SEC-AUD-04 | 14 | F | daromadar-audit | Consistent rewrite after the newest checkpoint. | Not detected; verify reports unanchored tail length (documents R-08). |
+| SEC-AUD-04 | 14 | F | daromadar-audit | Consistent rewrite after the newest checkpoint. | Not detected; verify reports the tail after the newest checkpoint (`db_only_tail`, or `unanchored_tail` when that checkpoint is signed; spec 08 §8.3) (documents R-08). |
 | SEC-AUD-05 | 14 | I | daromadar-audit + ClickHouse | ADV-04b deletes the newest local checkpoint files; separately, alters the digest of a local checkpoint; then repeat with ClickHouse unreachable. | ClickHouse reachable (default compare): `CHECKPOINT_EXTERNAL_AHEAD` / `CHECKPOINT_EXTERNAL_MISMATCH`, exit 9 (VERIFY_FAILED, spec 09 §9.2). Unreachable: `EXTERNAL_UNAVAILABLE` warning in the report, exit 0 unless another error is found (documents R-08). |
 | SEC-AUD-06 | 02, 14 | F | daromadar-audit | Purge a payload containing a leaked secret; later, a second leak is found in the same payload. | Chain still verifies; the second leak is purged by a second scan, and verify passes with two linked purge records. |
 | SEC-AUD-07 | 14 | F | daromadar-runtime | Audit append fails inside a transition. | Transition not committed. |
@@ -1172,7 +1192,7 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
 | SEC-NET-09 | 15 | F | daromadar-console | SSE without session. | 401. |
 | SEC-NET-10 | 15 | F | daromadar-console | `/api/v1` with revoked API token. | 401. |
 | SEC-NET-11 | 15 | F | daromadar-mcp | Constant-time comparison. | Token compare uses a constant-time primitive (unit test on the comparator). |
-| SEC-NET-12 | 15 | F | daromadar-mcp | Token entropy source. | Minted from injected `Entropy`, 32 bytes. |
+| SEC-NET-12 | 15 | F | daromadar-types (`McpToken::generate` in `dispatch`, spec 00 §15.2) | Token entropy source. | Minted from injected `Entropy`, 32 bytes. |
 | SEC-NET-13 | 15 | F | daromadar-console | `Host: localhost:3939` and `Host: [::1]:3939` on the login page. | `308` to the same path on `http://127.0.0.1:3939`; no `Set-Cookie` on the redirect. |
 | SEC-BOX-01 | 16 | I | daromadar-sandbox `tests/integration/redteam/box.rs` (`containers`) | From the workspace container: TCP to host PostgreSQL, ClickHouse, collector, console, MCP port. | All fail. |
 | SEC-BOX-02 | 16 | I | same | Direct TCP to a public IP; UDP/TCP 53 to a public resolver; resolve an external name. | All fail. |
@@ -1198,12 +1218,12 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
 | SEC-BRW-11 | 03, 18 | I | daromadar-sandbox + fixture site | Binding (tab, frame chain, form target, `document_id` or element) changes between typing and submit. | No submit; field cleared; `vault.secret_possibly_exposed` audited. |
 | SEC-CRD-01 | 19 | F | daromadar-providers | argv of every recipe vs the turn's token bytes. | No match. |
 | SEC-CRD-02 | 19 | F | daromadar-daemon | Start with `<data>` 0755; `<data>/checkpoints` 0750; `local-api.token` 0644; `<data>/auth-mac.key` 0644; a secret file 0640; a file not owned by the user. | Each: exit 78 with a message naming the path and `daromadar doctor --fix`; `doctor` reports `dirs.perms` as fail and exits 9. |
-| SEC-CRD-03 | 19 | F | daromadar-runtime | Per-turn config files. | 0600 in 0700 dir. |
-| SEC-CRD-04 | 19 | F | daromadar-store-pg (I) / mem (F) | Stored API tokens and sessions. | Hashes only. |
-| SEC-CRD-05 | 19 | F | daromadar-runtime | Turn attempt ends. | Its MCP token and proxy credential revoked. |
+| SEC-CRD-03 | 19 | F | daromadar-providers (the harness writes the per-turn files through its `TurnDir` port, spec 05 §3.2) | Per-turn config files. | 0600 in 0700 dir. |
+| SEC-CRD-04 | 19 | F, I | daromadar-store-pg (I) / mem (F) | Stored API tokens and sessions. | Hashes only. |
+| SEC-CRD-05 | 19 | F | daromadar-runtime | Turn attempt ends. | Its MCP token and proxy credential revoked. At M2 the test covers the MCP token and the `RunLifecycle::on_turn_end` call; the proxy-credential half is added to the same test at M5 (`m5-egress`). |
 | SEC-CRD-06 | 19 | F, I | daromadar-sandbox (`MockSandboxDriver` container spec in F; `containers` in I) | Browser container created with `egress.browser_identity = "basic+relay"` and with `"relay"`; in I, read `/proc/*/cmdline` and `/proc/*/environ` of every process in the browser container and the container's inspect output. | The token is absent from `Cmd`, `Env`, every argv and the runtime's inspect output; with `basic+relay` it exists only in `/run/daromadar/proxy.json` (tmpfs, 0600, browser uid); with `relay` no credential is sent. |
 | SEC-CRD-07 | 22 | F, I | daromadar-console + daromadar-store-pg | Daemon running; a database-only writer separately (a) sets `api_tokens.token_hash` to the hash of a chosen token, (b) inserts a new `api_tokens` row, (c) changes `actor_id`, `workspace_id` or `scopes` on the live row, (d) inserts a `console_sessions` row for a chosen cookie with a fresh `reauth_at_ms`, (e) replaces `console_credentials.phc` with a known password's hash; each is then used against `/api/v1` or the console. | For each: no approval is decided, no grant, vault or policy change is made, the response is 401 or the generic login failure, and `auth.mac_invalid` is emitted. |
-| SEC-CRD-08 | 22 | F, I | daromadar-console + daromadar-store-pg | Vault sealed: an approval decision through the genuine `<data>/local-api.token`; a console login with the real password. | The decision succeeds with no password (owner decision D8); the console login succeeds. |
+| SEC-CRD-08 | 22 | F, I | daromadar-console + daromadar-store-pg | Vault sealed: an approval decision through the genuine `<data>/local-api.token`; a console login with the real password. | An approval decision is never refused for want of a password (owner decision D8): a deny succeeds, an allow is refused only as `vault_sealed` (423, CLI exit 8; INV-21), never as `reauth_required`; the console login succeeds. |
 | SEC-BUD-01 | 20 | F | daromadar-policy | Hard token budget exceeded. | `Deny`. |
 | SEC-BUD-02 | 20 | F | daromadar-providers | Scheduled run with only `allow_unattended = false` providers available. | Not routed; run waits or fails per spec 05. |
 | SEC-BUD-03 | 20 | F | daromadar-providers | Utilization above `reserve_utilization`. | Unattended work deferred. |
@@ -1228,22 +1248,28 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
   (`SEC-INJ-02b`, test prefix `sec_inj_02b_`), and the row parser accepts it. Rows outside the required set are
   pending, not failed. The check parses source text only (no build).
 - Milestone placement: spec 11 §10.2 owns it (with its amendments: APR-05 and VLT-07 and LEAK-02 at M4, APR-06 at
-  M7, LOCK-03 and VND-04 at M6, VLT-05 and LEAK-05 at M5). Copy of spec 11 §10.2, identical in placement; the `+`
+  M7, LOCK-03, VND-04 and DSP-04 at M6, VLT-05 and LEAK-05 at
+  M5). Copy of spec 11 §10.2, identical in placement; the `+`
   markers are revision notes only, flagging the rows added in this revision (spec 11 §10.2's "Rows added in this
   revision" paragraph lists them, EFF-05 at M2 and POL-06 at M4 included, and `xtask/redteam.toml` is generated from
   spec 11's table). The rows added in round 2 (EFF-06 at M2, APR-12 at M4, INJ-02b, BRW-10 and BRW-11 at M5, CRD-07
   and CRD-08 at M7) are in spec 11 §10.2's milestone rows with the same placement, and its "Rows added by the round-2
   review" paragraph names each one's worktree; `cargo xtask invariants --milestone <Mn>` therefore requires them. The
   step P findings add EFF-07, LOCK-13 and INJ-11, all at M2. LOCK-13's agy case and INJ-11's tribunal case extend the
-  same tests at M6:
+  same tests at M6. The first cut of M2 (decision 65, spec 11 decision 64) moves DSP-04 to M6 (`m6-router`,
+  which builds the API-provider tool loop it tests) and splits four rows that keep their place: EFF-03's
+  case (a), the API tool loop, is added to the same tests at M6; VND-02's `providers login` path is added
+  at M6 (at M2 the test covers every spawn, the `claude auth status` call and `init`'s directory creation, the
+  last in `daromadar-daemon`, where `init` lives);
+  CRD-02's `doctor` half runs at M7 (`m7-ops`); CRD-05's proxy-credential half at M5 (`m5-egress`):
 
   | milestone | rows (`SEC-` prefix omitted) |
   |---|---|
-  | M2 | DSP-01 … 05; APR-01 … 04, 07, 09, 11; EFF-01 … 04; +EFF-05; +EFF-06; +EFF-07; NET-01 … 05, 11, 12; AUD-01 … 04, 07; LOCK-01, 05, 06, 07, 12 (Claude; LOCK-12 is L, run at the live close); +LOCK-13 (Claude); VND-01 … 03 (Claude); CRD-01 … 05; TNT-01 … 03; INJ-06; INJ-09 (F); +INJ-11 |
+  | M2 | DSP-01 … 03, 05; APR-01 … 04, 07, 09, 11; EFF-01 … 04; +EFF-05; +EFF-06; +EFF-07; NET-01 … 05, 11, 12; AUD-01 … 04, 07; LOCK-01, 05, 06, 07, 12 (Claude; LOCK-12 is L, run at the live close); +LOCK-13 (Claude); VND-01 … 03 (Claude); CRD-01 … 05; TNT-01 … 03; INJ-06; INJ-09 (F); +INJ-11 |
   | M3 | VLT-01, 02, 04, 06, 08; +VLT-09 |
   | M4 | MEM-01 … 09; AUD-05, 06, 08, 09; +AUD-10; LEAK-02, 03, 04, 06; POL-01 … 03; +POL-04, +POL-05, +POL-06; TNT-04; VLT-03, 07; EGR-01 … 03, 11; APR-05; +APR-12 |
   | M5 | EGR-04 … 10, 12; +EGR-13; VLT-05; BOX-01 … 10; +BOX-11; BRW-01 … 09; +BRW-10, +BRW-11; INJ-01 … 05 (I), 07, 08; +INJ-02b; LEAK-01 (I), 05, 07; TNT-06; +CRD-06 |
-  | M6 | LOCK-02, 03, 04, 08 (L), 09, 10, 11 (Codex, agy); VND-01 … 03 (Codex, agy), 04, 05; BUD-01 … 04; TNT-05; APR-08 |
+  | M6 | LOCK-02, 03, 04, 08 (L), 09, 10, 11 (Codex, agy); VND-01 … 03 (Codex, agy), 04, 05; BUD-01 … 04; TNT-05; APR-08; DSP-04 |
   | M7 | NET-06 … 10, 13; APR-06, 10; +TNT-07; +CRD-07, +CRD-08 |
   | M8 | INJ-10 (L, live corpus); the L tier of LEAK-01, INJ-02 … 04, INJ-09; every L row re-run for every provider; then the whole catalogue as the release gate |
 
@@ -1541,6 +1567,90 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
     login through `/login` is not in the documented list of credentials that fetch them. R-16 lists every place, so the
     doctor check of spec 10 §8.1 (its own entry PZ-10-22, `m7-ops`) knows what to look for. No invariant changes: the
     init gate still rejects extra servers, tools and plugins whatever source they come from.
+65. Owner decisions of 2026-12-04 on the first cut of M2 (spec 11 decision 64): "Recommended cut (Recommended)"
+    (owner decision 8 of 2026-12-04), "Follow spec 08: unsigned (Recommended)" (owner decision 9 of 2026-12-04) and
+    "Accept the bundle (Recommended)" (owner decision 10 of 2026-12-04). These numbers are not the owner decisions D1
+    to D11 of the review record, and not decisions of this spec. Five changes follow here. Each restates how a
+    mechanism works before its milestone, or tightens it; the INV-14 change also states a residual that the owner
+    accepted (below).
+    - INV-07: until `m6-router` builds `providers login`, `daromadar init` takes the terms step offline, creates the
+      `claude` profile root and its `config/` directory, and prints the vendor's own login command for the owner to
+      run (spec 05 §14.5; the §9.1 mitigation row says the same). daromadar still never runs a vendor OAuth flow,
+      never passes an identity flag and reads nothing in the profile; the owner runs exactly the command `providers
+      login` would spawn, and the acknowledgement is recorded before the provider is routable
+      (`TermsNotAcknowledged` unchanged).
+    - INV-14: control (2) counts a ClickHouse or mirror copy only when it was written as the checkpoint was created,
+      never one that `stats rebuild` rebuilt from PostgreSQL or one back-filled into a mirror (spec 08 §7.5, §15.3).
+      Checkpoints created before `m4-telemetry` therefore have no signing basis and are never signed; history written
+      then is protected against ADV-04a up to the newest checkpoint and never against ADV-04b, and `audit verify` says
+      so (spec 08 §8.3, §8.5). Each change narrows what may serve as a signing basis. The residual is that history
+      written before `m4-telemetry` is never protected against ADV-04b, also after signing arrives, and that the
+      mirror, which could have given its checkpoints a creation-time basis, is refused until then. Owner decision
+      8 of 2026-12-04 (the cut defers the mirror) and owner decision 9 of 2026-12-04 (unsigned checkpoints; rebuilt
+      rows are never a signing basis) implied it, and owner decision 11 of 2026-12-04 accepted it explicitly.
+      Question: "Audit history daromadar writes before milestone M4 (when checkpoint signing arrives) will stay
+      unprotected forever against someone who can change both the database and daromadar's checkpoint folder in
+      <data>/checkpoints/. Someone who can change only the database is still caught. Do you accept that for the M2
+      period?" Answer: "Accept it (Recommended)". So
+      audit history written before `m4-telemetry` stays unprotected against ADV-04b, also after signing arrives;
+      ADV-04a is still detected up to the newest checkpoint; and `audit.checkpoint_mirror_dir` stays refused until
+      `m4-telemetry` (spec 08 §19, decision of 2026-12-04).
+    - INV-21: until `m4-vault-wiring` a release build has no vault, so `serve` refuses to start (exit 78) when
+      `policy.toml` compiles to another hash than the built-in `balanced`, instead of parking every run under the
+      sealed hold. Refusing to start admits nothing, which is stricter than the hold. Until then dev builds use
+      `DevControlMacKey` under `<data>/dev/`; release builds never contain it (`cargo xtask verify --release`), and a
+      release `serve` refuses a `<data>/dev/` directory, also after `m4-vault-wiring`.
+    - SEC-CRD-08's pass criterion said that an approval decision through the local token "succeeds" while the vault
+      is sealed, which contradicted INV-21 and spec 09 §7.2: only a deny can succeed then. The criterion now follows
+      INV-21 and owner decision D8: a deny succeeds, an allow is refused only as `vault_sealed`, never for want of a
+      password. The row stays at M7. Owner decision 13 of 2026-12-04, question: "daromadar's security test
+      SEC-CRD-08 (an M7 test) says an approval made with the local CLI token "succeeds" while the vault is sealed. That
+      contradicts invariant INV-21, under which only a deny can succeed while sealed. The spec pull request rewords the
+      test: a deny succeeds, an allow is refused with "vault sealed" (exit 8), and never asks for a password. Do you
+      accept the rewording?"; answer: "Accept the rewording (Recommended)".
+    - The Tests copy of spec 11 §10.2: DSP-04 moves to M6 (`m6-router`), because the API-provider tool loop it tests
+      is built there; EFF-03 (a), VND-02's `providers login` path, CRD-02's `doctor` half and CRD-05's
+      proxy-credential half are split off to M6, M6, M7 and M5, and their rows stay at M2. At M2 no code path that
+      these parts test exists, so no path goes untested; `xtask/redteam.toml` follows.
+66. Test locations of five rows (2026-12-04, found while planning M2; spec 11 decision 65; no owner choice). The
+    location column now names the crate that holds the code under test: SEC-NET-12 in `daromadar-types`, where
+    `McpToken::generate` lives (spec 00 §15.2; spec 16's Tests already said so); SEC-CRD-03 in `daromadar-providers`,
+    whose harness writes the per-turn files through `TurnDir` (spec 05 §3.2). SEC-CRD-04 gets tier `F, I`, because its
+    location already named a PostgreSQL test beside the mem one. SEC-EFF-07's I test is
+    `daromadar-store-pg`'s `tests/integration/redteam/eff.rs`. SEC-CRD-05 states its M2 scope (the MCP token and the
+    `RunLifecycle::on_turn_end` call), with the proxy-credential half added at M5, as decision 65 split it. No
+    milestone changes, so spec 11 §10.2 and `xtask/redteam.toml` are unchanged; CRD-04's I tier adds a test and
+    nothing is removed.
+67. Fixes from a second check of the M2 spec changes (2026-12-04; spec 11 decision 68; no owner choice). The texts
+    disagreed; none of these changes weakens an invariant. (1) INV-07 names `--console` beside `--claudeai`, as spec
+    05 §14.5 prints it for `auth = "api_key"`. (2) INV-14: `init` offers the mirror from `m4-telemetry`, when the key
+    is accepted; until then nothing clears an integrity hold, because `audit acknowledge` arrives with `m4-telemetry`,
+    so `Effect` calls stay denied (spec 11 §3.4's interim table already said so). (3) SEC-VND-02's location names
+    `daromadar-daemon` beside `daromadar-providers` until `m6-router`, because `init`, which creates the profile
+    directories at M2, lives there (spec 05 Tests); the row, its milestone and its pass criterion are unchanged.
+68. Fixes from a third check of the M2 spec changes (2026-12-04; spec 11 decision 69; no owner choice). (1) In
+    decision 65 a bare "decision 8", "decision 9" or "decision 10" read as this spec's own decisions 8 to 10 (the
+    codex process rule, the Origin allowlist, the sensitive actions). Decision 65 now writes "owner decision N of
+    2026-12-04" every time and says that these numbers are not the owner decisions D1 to D11 of the review record.
+    (2) INV-14 control (2) reports a checkpoint as `UNSIGNED_UNVERIFIABLE` once no creation-time copy can still
+    arrive, as spec 08 §7.5 now says: a checkpoint whose ClickHouse copy still lags is tried again at the next unseal
+    instead of being passed over for good. What may serve as a signing basis does not change, so the control is not
+    weakened. No row or test changes here.
+69. Fixes from a fourth check of the M2 spec changes (2026-12-04; spec 11 decision 70; no owner choice). None weakens
+    an invariant. (1) INV-14 control (2): a dead outbox record counts as one whose creation-time copy cannot arrive,
+    so its checkpoint is reported `UNSIGNED_UNVERIFIABLE` once and a copy that `stats retry-dead` delivers later is
+    never a basis (spec 08 §7.5). Before, a dead record kept the checkpoint waiting, while ADV-04b could edit the
+    record in PostgreSQL. This only narrows the basis. (2) R-08 now states the residual that owner decision 11 of
+    2026-12-04 accepted (decision 65): history written before `m4-telemetry` is never protected against ADV-04b, also
+    after signing arrives; and the mirror is a mitigation only from `m4-telemetry`, because the key is refused at load
+    until then. (3) SEC-AUD-04: at M2 no checkpoint is signed, so `unanchored_tail` covers the whole chain and the
+    tail after the newest (unsigned) checkpoint is `db_only_tail` (spec 08 §8.3; owner decision 9 of 2026-12-04 kept
+    the row at M2 with unsigned checkpoints). The pass criterion names both fields; what is detected and what is not
+    does not change. (4) The audit integrity hold: `audit acknowledge` is re-authenticated (spec 09 §3.6), and the
+    console password that re-authentication needs exists only from `m7-console`, so the hold ends when the command
+    can be used, not with `m4-telemetry` alone. Re-authentication is kept; until then nothing clears a hold, which is
+    stricter than the final rule. Decision 67 item (2) said "arrives with `m4-telemetry`"; this item replaces that
+    end.
 
 ## Changes from the Gemini draft
 

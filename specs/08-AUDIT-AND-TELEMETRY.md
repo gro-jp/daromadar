@@ -125,7 +125,10 @@ Every chain entry carries these fields. All of them are covered by `entry_hash`:
   - `tx`: same transaction as the state change it records.
   - `before`: standalone append that must commit before the action proceeds; on failure the action is denied.
   - `after`: best-effort append after the fact, retried from a bounded in-memory queue (1,000 events, 5 min). When
-    the queue overflows, the dropped count is logged and shown by `daromadar doctor`.
+    the queue overflows, the dropped count is logged and shown by `daromadar doctor`. The queue is a pure structure
+    in `daromadar-audit` (`after::AfterQueue`: push, the entries due at a given time by the §6.3 backoff, the drop
+    counter; no task, no clock of its own). The daemon owns the one instance and drives it: it takes the due entries
+    with its injected `Clock`, appends them through `AuditLog::append` and publishes `AuditChanged` after each commit.
 - Every committed `before` / `after`-queue append and every `sys` fan-out append publishes `AuditChanged { ws }` on
   the daemon bus for each chain written (§6.3, spec 09 §8.3).
 
@@ -187,6 +190,11 @@ pub const EVENT_TYPES: &[&str];                   // every event_type of §4, so
 Each payload struct is `#[serde(deny_unknown_fields)]`, and its fields are exactly those in §4. Adding a field means
 bumping that type's `payload_version`, and the verifier accepts every version it knows. An emitter that needs an
 event not in §4 gets it added here first; no other spec defines event_type strings (spec 14 INV-14).
+
+By milestone: `EVENT_TYPES` lists every §4 row from M2, so spec 13's `audit_events` CHECK, the verifier's
+`UNKNOWN_EVENT_TYPE` check and the catalogue tests work unchanged from the start. A typed `AuditEvent` variant, its
+payload struct, its insta snapshot and its payload-shape cases land with the first emitter of that event (spec 11
+§3.4 lists what M2 emits); until then no code can append it.
 
 ## 4. Audit event catalog
 
@@ -297,7 +305,7 @@ rule 3) is `tool_call.failed { error_class: reeval_blocked, blocked_by: audit_in
 | `grant.consumed` | ws/tx | `grants` consumed (`consume_once`, same tx as `tool_call.executing`) | `grant_id`, `call_id` |
 | `budget.reserved` | ws/tx | `budget_reservations` insert | `reservation_id`, `turn_id?`, `turn_no?:u32`, `attempt?:u16`, `aux_key?:string`, `provider_id`, `tokens:u64`. The three turn fields are all present for a turn attempt's reservation and all absent for an auxiliary reservation (compaction, tribunal review; spec 12 D-10, spec 13 `budget_reservations.turn_id` NULL). `aux_key` is present iff the three turn fields are absent: the auxiliary reservation's key, `compact:<n>`, `tribunal:approval:<id>` or `tribunal:plan:<message_id>` (spec 07 §12.3) |
 | `budget.reconciled` | ws/tx | `budget_reservations` → terminal | `reservation_id`, `state` (`reconciled\|released\|charged_unknown`), `charged_tokens:u64`, `cache_read_input_tokens?`, `usage_source`, `soft_crossed?:u64`, `hard_reached:bool` |
-| `budget.breaker_open` | ws/tx | `runs` budget counters | `kind` (`run_tokens\|turns\|consecutive_tool_errors\|unknown_usage`), `value:u64`, `limit:u64` |
+| `budget.breaker_open` | ws/tx | `runs` budget counters | `kind` (`run_tokens\|turns\|consecutive_tool_errors\|unknown_usage`), `observed:u64`, `limit:u64` |
 | `budget.breaker_reset` | ws/tx | `runs` budget counters (`reset_error_breaker`) | `kind` |
 | `control.mac_invalid` | ws/after | — (emitted by the read that detects it: `GrantStore`, `PolicyVersionStore` and `ControlStore` reads; spec 07 §9.5, spec 13 §6.10, spec 14 INV-21) | `table` (`grants\|policy_versions\|approvals\|schedules\|skills`, spec 07 `ControlTable`), `row_id` (uuid), `status` (`invalid\|missing`, spec 07 `MacStatus`). Recorded once per row per daemon process; never while the MAC key is unavailable (sealed vault: `KeyUnavailable` is not a finding) |
 | `control.mac_rekeyed` | sys/tx | the `remac_rows` transaction of one table (spec 13 `ControlStore::remac_rows`, §6.10 host-root rotation step 3; spec 07 §9.5 step 3; spec 12 §17.6; spec 14 INV-21, SEC-POL-06) | `table` (`grants\|policy_versions\|approvals\|schedules\|skills`, spec 07 `ControlTable`), `rows:u32` (MACs rewritten in that transaction; 0 when no row of the table verified `Valid` under the previous key). One event per table per rotation, written by `daromadar-daemon`. Scope `sys`: one `remac_rows` transaction covers the rows of every workspace, and `policy_versions` is installation-wide; each chain's copy carries that workspace's daemon actor in the header |
@@ -382,7 +390,7 @@ row, where purge (§9) can remove it. "tx with" for facts is the silsila write t
 | `schedule.changed` | ws/tx | `schedules` update | `schedule_id`, `change` (`cancelled\|paused\|resumed`) |
 | `skill.registered` | ws/tx | `skills` insert | `name`, `version`, `digest`, `enabled:bool` |
 | `skill.enabled_changed` | ws/tx | `skills` update (`SkillStore::set_skill_enabled`, spec 13; disabling via `daromadar skills remove`, re-enabling, spec 09) | `name`, `version`, `digest`, `enabled:bool` (the new value), `via` (`console\|cli\|api`). Header `actor_id` = the owner |
-| `data.redacted` | ws/tx | the redacted row | `table` (`messages\|tool_calls\|notifications\|artifacts`), `row_id`, `column?`, `reason` (`leaked_secret\|personal_data\|operator`), `scan_id?`. Emitted by spec 13's `TranscriptStore::redact_message`, `LedgerStore::redact_call` and `MaintenanceStore::redact_matches` (which covers messages, tool_calls and notifications), and by the artifact rewrite (§9.2). Never for `memory_notes`: notes are purged whole and write `memory.purged` (spec 15 §9.3) |
+| `data.redacted` | ws/tx | the redacted row | `table` (`messages\|tool_calls\|notifications\|artifacts`), `row_id`, `column?`, `reason` (`leaked_secret\|personal_data\|operator`), `scan_id?`. Emitted by spec 13's `TranscriptStore::redact_message`, `LedgerStore::redact_call` and `HousekeepingStore::redact_matches` (which covers messages, tool_calls and notifications), and by the artifact rewrite (§9.2). Never for `memory_notes`: notes are purged whole and write `memory.purged` (spec 15 §9.3) |
 
 ### 4.10 Console and API authentication (spec 09)
 
@@ -661,11 +669,28 @@ A `parking_lot::Mutex<BTreeMap<WorkspaceId, MemChain>>` (or `std::sync::Mutex`) 
 change, so mem atomicity matches PG. It uses the same `HeadTracker` protocol: `committed()` when the change is
 applied, drop when an injected failure (test hook) aborts it, so the §6.4 rules are tested in the fast tier.
 
+The transaction API that `MemControlStore` uses is named, so both crates code against one shape:
+
+```rust
+impl MemAuditLog {
+    /// Takes the mutex; the guard lives in the transaction. Never held across `.await`.
+    pub fn begin_tx(&self) -> MemAuditTx<'_>;
+}
+impl MemAuditTx<'_> {
+    /// Like `append_in_tx` (§6.1 rule 4): seals in order, keeps the `PendingHead` of each chain written, returns the
+    /// receipts. `IntegrityHold` as in §6.4 rule 3.
+    pub fn append(&mut self, target: AuditTarget, events: Vec<NewAuditEvent>) -> Result<Vec<AuditReceipt>, AuditError>;
+    /// Applies the sealed entries and calls `committed()` on every `PendingHead`.
+    pub fn commit(self);
+}
+// Dropping a MemAuditTx without commit() discards its entries and drops its PendingHeads (the rollback path).
+```
+
 ### 6.3 Failure behaviour
 
 | class | append fails → |
 |---|---|
-| `tx` | the whole transaction rolls back; the caller gets `ControlStoreError::Audit` and the transition does not happen |
+| `tx` | the whole transaction rolls back and the transition does not happen; the store method returns spec 13 §12's mapping of the `AuditError` (`ChainNotFound` → `NotFound { entity: "audit_chain" }`; `PayloadNotCanonical`, `PayloadTooLarge` → `Constraint { name: "audit_payload" }`; `Storage` → `Unavailable` or `Backend`; `IntegrityHold` → `StaleState { entity: "audit_chain" }`, §6.4 rule 3) |
 | `before` | the action is denied. For vault use the append runs in `UseGate::before_use` (spec 04 §11.2 step 9), before tijori builds any delivery (and, for `leak_scan`, before `Vault::leak_matcher` builds the matcher): tijori returns `UseDenyReason::AuditUnavailable`, the tool gets `VaultUseDenied{reason: audit_unavailable}`, no header, fill, keystroke or child environment is written, and the denial is queued as `after` |
 | `after` | queued in memory; retried with backoff 1 s → 30 s for at most 5 min; then dropped with a counter |
 
@@ -700,7 +725,8 @@ The expected head changes only once the transaction's outcome is known, by these
    transaction commits, and stays true until a committed acknowledgement. If the detecting transaction does not
    commit, the expected head is still the old one, so the next append detects the same foreign append again; in
    addition the drop of an uncommitted detecting `PendingHead` queues a standalone append of `audit.head_mismatch`
-   alone (its own transaction, retried with the §6.3 `after` backoff), so the detection reaches the
+   alone (the tracker keeps the detection until the daemon takes it with `drain_detections()`; the daemon appends
+   it in its own transaction, retried with the §6.3 `after` backoff), so the detection reaches the
    chain even when no other append follows. A detection is therefore never lost to a rollback, and a rolled-back
    normal append never produces a false mismatch.
 3. **No `Effect` marker commits under a detection or a hold.** A transaction whose events include
@@ -749,19 +775,32 @@ pub struct Mismatch { pub expected_seq: u64, pub expected_hash: [u8; 32], pub fo
 pub enum HeadCheck { Match, Mismatch(Mismatch) }
 
 impl HeadTracker {
-    pub fn seed(&self, head: &ChainHead);                          // startup; also seeds the hold from the chain
+    /// Startup: the expected head, and the hold from the chain's latest `audit.head_mismatch` (a detection when its
+    /// expected_* ≠ found_*; resolved when equal; None when the chain has none).
+    pub fn seed(&self, head: &ChainHead, latest_head_mismatch: Option<&Mismatch>);
     /// Under the chain-head lock: promotes an in-flight head equal to `db_head` (rule 1), then compares.
     pub fn check(&self, ws: WorkspaceId, db_head: &ChainHead) -> HeadCheck;
     /// Records the sealed head as in flight; on a detection sets the hold at once (rule 2).
     pub fn begin(&self, ws: WorkspaceId, sealed: &ChainHead, detection: Option<Mismatch>) -> PendingHead;
     pub fn hold(&self, ws: WorkspaceId) -> bool;
     pub fn acknowledge(&self, ws: WorkspaceId, found_seq: u64) -> Result<(), AckError>;   // NotLatestDetection → CONFLICT
+    /// The detections of dropped uncommitted `PendingHead`s (rule 2), oldest first. The daemon drains them and
+    /// queues each `audit.head_mismatch` as a standalone `after` append (§6.3); the tracker keeps the hold set.
+    pub fn drain_detections(&self) -> Vec<(WorkspaceId, Mismatch)>;
 }
 impl PendingHead {
     pub fn committed(self);        // after COMMIT: expected head := sealed head (no-op for a stale ticket)
 }
-impl Drop for PendingHead { /* uncommitted: expected head unchanged; a detection is queued as a standalone append */ }
+impl Drop for PendingHead { /* uncommitted: expected head unchanged; a detection is kept for drain_detections() */ }
 ```
+
+By milestone (spec 11 §3.4): `HeadTracker::acknowledge` and `AckError` arrive with `m4-telemetry`, together with
+`daromadar audit acknowledge`, its API route and the §8.4 quick check that the acknowledgement runs first. From M2
+the tracker has the rest of the interface above: detection, rules 1 to 3, the hold, `seed` and `drain_detections`.
+Until `audit acknowledge` can be used (it arrives with `m4-telemetry`, and its route needs a re-authentication with
+the console password, which `m7-console` creates; spec 09 §3.6) nothing clears a hold once it is set, so `Effect`
+calls stay denied on that chain (fail closed); the hold still survives a restart, because `seed` reads it from the
+chain.
 
 On startup the tracker is seeded from the DB head. It is then verified against the latest signed checkpoint (§8.4
 quick check). Checkpoints are always built from the tracker's committed expected head (§7.4), never from a fresh read
@@ -769,6 +808,13 @@ of the DB head or from an in-flight head, so a checkpoint created by this proces
 committed or adopted.
 
 ## 7. Checkpoints
+
+By milestone (spec 11 §3.4, owner decision 9 of 2026-12-04): from M2 the daemon creates unsigned checkpoints by
+§7.3 to §7.5, exactly as while the vault is sealed, because a release build has no vault until `m4-vault-wiring`: the
+writer and its cadence, the file line first, then the DB row and `audit.checkpoint_written`, the checkpoint at clean
+shutdown, and the startup reconciliation of §7.4 step 5. Signing (§7.2's key, `keys.jsonl`, deferred signing), the
+mirror, the outbox record of §7.4 step 4 and so the ClickHouse copy arrive with `m4-telemetry`, which signs after
+`m4-vault-wiring`'s unseal. Checkpoints created before then have no signing basis and are never signed (§7.5, §8.5).
 
 ### 7.1 Format
 
@@ -885,7 +931,8 @@ Timers use the injected `Clock`, which the daemon's supervisor ticks every 30 s.
    `(chain_id, checkpoint_no) → digest` in the in-memory `CreatedCheckpoints` set (kept for the life of the process).
    If `signing_seed()` is `Some` and signing is not suspended, sign it.
 3. **External first:** append one JSON line to `<data>/checkpoints/audit/<workspace_id>.jsonl` (opened `O_APPEND`,
-   0600, `fsync` file; directory fsync on create). If `audit.checkpoint_mirror_dir` is set, append the same line
+   0600, `fsync` file; directory fsync on create). If `audit.checkpoint_mirror_dir`
+   is set (from `m4-telemetry`, §19), append the same line
    there too. Line format:
    `{"format":1,"chain_id":"…","workspace_id":"…","checkpoint_no":12,"seq":3072,"entry_hash":"<hex>",
    "entry_recorded_at_ms":…,"created_at_ms":…,"prev_digest":"<hex>|null","digest":"<hex>",
@@ -893,7 +940,8 @@ Timers use the injected `Clock`, which the daemon's supervisor ticks every 30 s.
 4. In one PG transaction: insert `daromadar.audit_checkpoints` (PK `(chain_id, checkpoint_no)`), update
    `audit_chains.last_checkpoint_no`, `last_checkpoint_seq` and `last_checkpoint_at_ms` (= the checkpoint's
    `created_at_ms`; spec 13 `put_checkpoint`), append `audit.checkpoint_written`, and insert the
-   `audit_checkpoints` outbox record (ClickHouse copy, §14.2).
+   `audit_checkpoints` outbox record (ClickHouse copy, §14.2). The outbox record is written from
+   `m4-telemetry` on; a checkpoint created before has none, and none is added for it later (§15.3).
 5. Crash between 3 and 4: at startup, file entries missing from the DB are inserted (idempotent on the PK) when
    their `(seq, entry_hash)` exists in `audit_events` and their `checkpoint_no` is `last_checkpoint_no + 1`. They are
    not in the new process's `CreatedCheckpoints`, so §7.5 signs them only with an external basis. File entries beyond
@@ -916,13 +964,33 @@ mirror) and `MemCheckpointStore` (tests).
      that differs from the DB row or the file line is tamper evidence: `audit.verification_failed
      { code: CHECKPOINT_DB_MISMATCH }`, signing suspended for the chain.
   2. `clickhouse`: the ClickHouse copy (§14.2, all rows for that `checkpoint_no`, read with the reader user) exists
-     and every row has the same digest as the DB row and the file line.
+     and every row has the same digest as the DB row and the file line. Only rows delivered from the outbox
+     record that §7.4 step 4 inserted in the checkpoint's own creation transaction count. A copy rebuilt
+     from PostgreSQL is not independent of the database, so `stats rebuild` never re-enqueues an unsigned
+     checkpoint (§15.3), and every ClickHouse row of an unsigned checkpoint comes from that record.
   3. `mirror`: `audit.checkpoint_mirror_dir` is set, lies outside `<data>`, and its line for that `checkpoint_no`
-     has the same digest.
-  Without a basis the checkpoint is left unsigned with `audit.checkpoint_sign_skipped { code: UNSIGNED_UNVERIFIABLE }`
-  and the signer moves on to the next one. A database-and-file writer (ADV-04b) can rewrite unsigned checkpoints
-  together with the DB tail, so a checkpoint whose digest nothing outside `<data>` and the DB confirms is never
-  signed.
+     has the same digest. Only lines that the daemon appended to the mirror when it created the checkpoint count;
+     the daemon never back-fills a mirror with older lines.
+  Without a basis the checkpoint is left unsigned and the signer moves on to the next one. If a basis can still
+  appear, because the checkpoint's outbox record is still pending (neither delivered nor dead, §15.2), or because
+  ClickHouse or the mirror could not be read, nothing is appended and the signer tries the checkpoint again at the
+  next unseal: a lagging ClickHouse copy is normal (§8.2 step 7). Otherwise no basis can ever appear (§7.4 step 4,
+  §15.3: nothing writes a creation-time copy later), and the signer appends `audit.checkpoint_sign_skipped { code:
+  UNSIGNED_UNVERIFIABLE }`. A dead record counts as one whose basis cannot appear: it stays in PostgreSQL, where
+  ADV-04b could edit it together with the DB rows and the file line before `stats retry-dead` sends it again, so a
+  ClickHouse row that arrives after a retry is never a basis for a checkpoint already reported. Each checkpoint is
+  reported once: at a later unseal the signer passes over a checkpoint for which the chain already holds
+  `audit.checkpoint_sign_skipped`. A database-and-file writer (ADV-04b) can rewrite unsigned checkpoints together with
+  the DB tail, so a checkpoint whose digest nothing outside `<data>` and the DB confirms is never signed. Like every
+  PostgreSQL row, a pending record can still be edited by ADV-04b before delivery; that window ends when the record is
+  delivered, or at the first unseal that finds it dead.
+- Checkpoints created before `m4-telemetry` (spec 11 §3.4) have no basis: no process that could sign them held their
+  digest, they have no outbox record and no mirror line, and no key existed. They are never signed; the first unseal
+  of a signing daemon reports each as `UNSIGNED_UNVERIFIABLE` once (a later unseal, if ClickHouse or the mirror cannot
+  be read at the first). A consistent rewrite of the database and `<data>/checkpoints/` made before the first signed
+  checkpoint is therefore never detected: that checkpoint anchors the chain as it is then (the residual below; §8.5).
+  Only such a writer could make one of these checkpoints look as if it had a basis (for example with an outbox row it
+  inserted), and the result is that same residual.
 - With a basis, the signer also verifies the chain segment from the last signed checkpoint to the checkpoint's
   `seq` and checks that the DB row, the file line and the recomputed entry hash agree. Then it signs: a new file
   line (same `checkpoint_no`, signature fields filled; readers take the signed line), `set_checkpoint_signature` (PG
@@ -955,11 +1023,22 @@ gaps.
 
 Key trust, in order: `--trust-key` keys (full 32-byte public keys, repeatable), then `--keys <file>` (a copy the owner
 keeps off the machine), then the local `keys.jsonl`. With only the local file, the report says
-`key trust: local keys.jsonl (trust on first use; a data-dir writer can replace it)`.
+`key trust: local keys.jsonl (trust on first use; a data-dir writer can replace it)`. When
+no key is given and no `keys.jsonl` exists, the key set K is empty and the report says `key
+trust: none (no signing key yet)`; that is not an error while no checkpoint is signed.
+
+Until `m4-telemetry` (spec 11 §3.4) the verifier reads no `keys.jsonl`, no mirror and no ClickHouse copy: K is empty,
+both external sources are reported `disabled`, and `--keys`, `--trust-key` and `--mirror-dir` exit 2 (USAGE) with a
+message naming `m4-telemetry`. A file line or DB row that carries a signature is then `CHECKPOINT_KEY_UNKNOWN` (an
+Error, exit 9): no genuine signature can exist yet.
 
 ClickHouse comparison is on by default whenever `telemetry.clickhouse.enabled = true`. `--no-compare-clickhouse`
-turns it off for offline use; the report then says so. The flag list above is normative for spec 09 §9.3's
-`audit verify` row (there is no `--compare-clickhouse` flag, and `--trust-key` takes the full 64-hex public key, §7.2).
+turns it off for offline use; the report then says so. A source that is not configured (`telemetry.clickhouse.enabled
+= false`, or no `audit.checkpoint_mirror_dir` and no `--mirror-dir`) is reported `disabled`, with no finding; only a
+configured source that cannot be reached is `unavailable` with an `EXTERNAL_UNAVAILABLE` Warning. A chain with no
+checkpoint at all and no key gets the `NO_CHECKPOINT` Warning of §8.2 step 8 and exits 0 when nothing else is wrong.
+The flag list above is normative for spec 09 §9.3's `audit verify` row (there is no `--compare-clickhouse` flag,
+and `--trust-key` takes the full 64-hex public key, §7.2).
 
 ### 8.2 Algorithm (`daromadar_audit::verify::Verifier`, pure, streaming)
 
@@ -987,7 +1066,8 @@ input: chain row C, entries E[1..] streamed in seq order (pages of 10,000, joine
    (each prior_purge_seq must also be lower than the record that names it)              else PURGE_WITHOUT_RECORD
    payload_hash(E[s].event_type, payload_version, stored payload)
        == E[purge_seq].payload.redacted_payload_hash (the newest record)                else PURGED_PAYLOAD_MISMATCH
-5. keys: parse K; each non-first key either endorsed by an earlier key (verify endorsement) or given by --trust-key
+5. keys: parse K (empty when no key is given and no keys.jsonl exists, and always empty before m4-telemetry, §8.1);
+   each non-first key either endorsed by an earlier key (verify endorsement) or given by --trust-key
    else KEY_CHANGE_UNENDORSED
 6. checkpoints, in checkpoint_no order over F:
      digest recomputes; prev_digest == digest(n-1)      else CHECKPOINT_CHAIN_BROKEN
@@ -996,7 +1076,7 @@ input: chain row C, entries E[1..] streamed in seq order (pages of 10,000, joine
         digest(0) := C.genesis_hash, so for N = 0 the jump checkpoint's prev_digest is the genesis hash)
      signed: public_key ∈ K, key_id matches it, signature verifies
                                                          else CHECKPOINT_KEY_UNKNOWN / CHECKPOINT_BAD_SIGNATURE
-     unsigned: warning UNSIGNED_CHECKPOINT
+     unsigned: counted; one warning UNSIGNED_CHECKPOINT per chain (count and checkpoint_no range in detail)
      cp.seq > head seq                                   -> CHECKPOINT_BEYOND_HEAD   (truncation)
      else E[cp.seq].entry_hash == cp.entry_hash && recorded_at matches  else CHECKPOINT_HASH_MISMATCH
    D vs F: every D row equals its F line            else CHECKPOINT_DB_MISMATCH
@@ -1014,7 +1094,9 @@ input: chain row C, entries E[1..] streamed in seq order (pages of 10,000, joine
      S rows missing for checkpoints in F                  -> no finding (the copy lags; count reported)
 8. anchor := latest signed, valid checkpoint found in F, D, M or X (an external signed checkpoint beyond F/D is
    already an Error by step 7); tail := (anchor.seq+1 ..= head_seq)
-   no signed checkpoint at all -> warning NO_CHECKPOINT (whole chain unanchored)
+   no signed checkpoint at all -> warning NO_CHECKPOINT (whole chain unanchored; detail names the unsigned anchor)
+   unsigned_anchor := newest unsigned checkpoint at or below the head that passed step 6 and is newer than anchor
+   db_only_tail := (newer of anchor and unsigned_anchor).seq+1 ..= head_seq
 ```
 
 Step 7 is what makes deletion of the newest local checkpoint files visible: the ClickHouse copy or the mirror still
@@ -1024,7 +1106,8 @@ A legitimate PostgreSQL restore from an older backup (spec 10) also produces `CH
 intended rollback signal, and the owner accepts it with `daromadar audit acknowledge --restore` (§8.6).
 
 The verifier reports every finding in one pass rather than stopping at the first error, capped at 1,000 findings
-per chain. Benchmark target: ≥ 50,000 entries/s on the dev Intel Mac (brief §4c), release build, local PostgreSQL.
+per chain. The cap limits what is listed, never the exit code: an Error found past the cap still gives exit 9.
+Benchmark target: ≥ 50,000 entries/s on the dev Intel Mac (brief §4c), release build, local PostgreSQL.
 
 ### 8.3 Output and exit codes
 
@@ -1034,9 +1117,11 @@ pub struct VerifyReport {
     pub entries_checked: u64, pub head_seq: u64, pub head_hash: [u8; 32],
     pub purged_payloads: u64,
     pub anchor: Option<AnchorInfo>,            // checkpoint_no, seq, signed_at_ms, key_id, source (file|db|mirror|clickhouse)
-    pub unanchored_tail: Option<(u64, u64)>,
+    pub unanchored_tail: Option<(u64, u64)>,   // after `anchor` (signed checkpoints only)
+    pub unsigned_anchor: Option<AnchorInfo>,   // newest unsigned checkpoint passing step 6, newer than `anchor`
+    pub db_only_tail: Option<(u64, u64)>,      // after the newer of `anchor` and `unsigned_anchor`
     pub pending_checkpoints: u32,
-    pub key_trust: KeyTrust,                   // TrustKeyArgs | ExternalFile | LocalFile
+    pub key_trust: KeyTrust,                   // TrustKeyArgs | ExternalFile | LocalFile | None (K empty)
     pub external: Vec<ExternalSourceReport>,   // per source: compared | unavailable | disabled, rows, lag
     pub findings: Vec<Finding>,
 }
@@ -1060,19 +1145,40 @@ workspace 01937a2e-…  chain 01937a2e-…
   anchor       checkpoint #188  seq 48128  signed 2026-11-29T10:41:07Z  key 5a1c09d2e4f37b10 (file)
   tail         seq 48129..48213 (85 entries) not covered by a signed checkpoint
   key trust    local keys.jsonl (trust on first use; a data-dir writer can replace it)
-  external     clickhouse: 188 checkpoints compared, 0 behind; mirror: not configured
+  external     clickhouse: 188 checkpoints compared, 0 behind; mirror: disabled (not configured)
   findings     none
   result       OK: tamper-evident through seq 48128
 ```
 
+With unsigned checkpoints only (as at M2, spec 11 §3.4):
+
+```
+workspace 01937a2e-…  chain 01937a2e-…
+  entries      1..3100 checked
+  head         seq 3100  4be0d7…a2
+  anchor       none signed
+  db anchor    checkpoint #12  seq 3072  unsigned: holds against a database-only writer only
+  tail         seq 3073..3100 (28 entries) after the newest checkpoint; seq 1..3100 not covered by a signed checkpoint
+  key trust    none (no signing key yet)
+  external     clickhouse: disabled; mirror: disabled
+  findings     2 warnings (NO_CHECKPOINT, UNSIGNED_CHECKPOINT: 12 checkpoints, #1..#12)
+  result       OK: no tamper found; a database-only writer is detected through seq 3072; a writer of the database
+               and <data>/checkpoints is not detected (no signed checkpoint)
+```
+
 `--json` prints a `VerifyReport` array with hex digests. Exit codes follow spec 09 §9.2: `0` no Error findings;
-`9` (VERIFY_FAILED) at least one Error finding, i.e. tamper evidence; `12` (UNAVAILABLE) could not verify (database
-unreachable, checkpoint directory or keys missing, I/O error); `2` (USAGE) bad arguments. An unreachable ClickHouse
+`9` (VERIFY_FAILED) at least one Error finding, i.e. tamper evidence; `12` (UNAVAILABLE) verification
+could not run; `2` (USAGE) bad arguments. Exit 12 means only these: PostgreSQL unreachable; an I/O
+error; the checkpoint directory missing while `audit_chains.last_checkpoint_no > 0`; a `--keys` file
+that cannot be read; `keys.jsonl` missing while a file line or DB row carries a signature (the last
+two from `m4-telemetry`, §8.1). A missing `keys.jsonl` when no checkpoint is signed, or none exists,
+is not exit 12: K is empty and verify exits 0 unless it finds an Error. An unreachable ClickHouse
 or mirror is a Warning, not exit 12.
 
 ### 8.4 Quick check
 
-At daemon startup and after every unseal, the daemon verifies, for each chain, the segment from the latest signed
+From `m4-telemetry` (spec 11 §3.6; it guards signing, and nothing is signed before), at daemon startup
+and after every unseal, the daemon verifies, for each chain, the segment from the latest signed
 checkpoint to the head, runs step 7 of §8.2 against ClickHouse and the mirror when they are reachable, and (after
 unseal) runs the key check of §7.2. A failure appends `audit.verification_failed` and suspends signing. `daromadar
 doctor` shows the result.
@@ -1103,6 +1209,8 @@ files in `<data>/checkpoints/`.
 | Events the daemon never wrote (compromised daemon, crash before commit) | **no** |
 | `tx`-class transitions without an audit event | not possible through `ControlStore`; direct SQL by `daromadar_owner` is out of model |
 | ADV-04a or ADV-04b rolls back PostgreSQL and appends a forged `audit.restore_accepted` to hide it | yes: the acceptance counts only when the jump checkpoint after it is signed with a trusted key (§8.6), which needs the vault key; otherwise the superseded rows stay `CHECKPOINT_EXTERNAL_AHEAD` |
+| History written before signing exists (checkpoints created before `m4-telemetry`, spec 11 §3.4): ADV-04a rewrites it consistently | yes through the newest unsigned checkpoint (`CHECKPOINT_HASH_MISMATCH`); entries after it are reported as `db_only_tail` only |
+| The same history: ADV-04b rewrites it together with `<data>/checkpoints/` | **no**, also not after signing arrives: those checkpoints are never signed (§7.5), and the first signed checkpoint anchors the chain as it is then |
 
 ### 8.6 Accepting a legitimate PostgreSQL restore
 
@@ -1407,6 +1515,17 @@ impl TelemetryGuard {
 - Collector down: the exporter fails, batches are dropped, and the SDK internal log is rate-limited by the filter
   above. Nothing else happens.
 
+By milestone (spec 11 §3.4). At M2 `daromadar-otel::setup` builds only layer (a) of the `tracing` integration: the
+JSON log file in the log directory, written through the daemon's size-based writer (spec 10 §12), and the human
+stderr layer, both at `log.level` (spec 10 §9.2 `[log]`, overridden by `DAROMADAR_LOG`). There is no exporter, no
+`tracing_opentelemetry` layer and no log bridge, so the crate needs only `tracing` and `tracing-subscriber` of the
+dependencies in §1 until then. The `[telemetry]` keys of §19 parse and validate but have no effect. `init` returns
+only the guard; the `Telemetry` handle of §12, `NoopTelemetry` and the OTel family arrive with `m4-telemetry`, whose
+only caller of `init` is the daemon. The guard holds no provider (its private provider fields arrive with
+`m4-telemetry`), so `TelemetryGuard::shutdown` returns `Ok(())` at once and the SIGTERM sequence keeps its order. How
+`init` receives the writer and the `[log]` settings is defined by the code that first needs it and written back
+before M2 closes (spec 11 §3.4).
+
 ## 12. Span catalog
 
 ### 12.1 `Telemetry` trait (what daromadar crates call)
@@ -1484,7 +1603,10 @@ Rules:
 3. Error status carries an error class code only.
 4. Unknown usage values are omitted, never written as `0`.
 5. Span names and attribute keys are constants in `daromadar_otel::semconv::daromadar` (custom),
-   `semconv::genai` (§13.1) and `semconv::resource` (§11); no crate spells them inline. There are no OTel metrics in v1 (§1): counters other specs
+   `semconv::genai` (§13.1) and `semconv::resource` (§11); no crate spells them inline. One exception: `daromadar-mcp`
+   depends on `daromadar-types` only (spec 00 R12), so it keeps the S13 name and attribute keys as constants of its
+   own (`daromadar_mcp::semconv`), and a fast test in `daromadar-daemon`, which sees both crates, asserts that each
+   equals its `daromadar_otel::semconv::daromadar` counterpart. There are no OTel metrics in v1 (§1): counters other specs
    name (spec 16 §11 `daromadar.mcp.*`/`daromadar.tools.*`, spec 06 `daromadar.egress.events_dropped`) are
    in-process counters reported by `daromadar doctor` and the health API, or span attributes in this table. MCP
    requests rejected before authentication get an S13 span with `daromadar.mcp.reject_reason` and no parent.
@@ -1906,6 +2028,10 @@ This spec owns the outbox consumer semantics, including the two numbers spec 13 
 than define: delivered rows are kept **24 h** (`outbox.retain_delivered`), and a row goes dead after **12** rejected
 attempts (`outbox.max_attempts`).
 
+By milestone (spec 11 §3.4, §3.6): the table, `Emit.outbox` and the store's insert exist from M2, but no producer
+passes a record before `m4-telemetry`, which adds the producers of rules 1 and 2, the consumer and the backfill of
+§15.3. Rows that M2 wrote reach ClickHouse through that backfill, except unsigned checkpoints.
+
 1. `turns`, `tool_calls` and `approvals` mutations insert a full-row snapshot in the SAME transaction (they pass
    `outbox` to the `ControlStore` method, §6.1 rule 4). The insert happens AFTER the entity row update, while that
    row is locked. A later snapshot of the same entity is therefore allocated a larger `id`, and `version = id`
@@ -1995,7 +2121,9 @@ every 60 s: stats = source.backlog(); if stats.pending > outbox.max_pending_rows
 ### 15.3 Rebuild
 
 `daromadar stats rebuild [--table <t>] [--since <date>]` asks the daemon to re-enqueue snapshots of `turns`,
-`tool_calls`, `approvals` and `audit_checkpoints` rows from PostgreSQL, in batches of 1,000. Because `version` is the
+`tool_calls`, `approvals` and signed `audit_checkpoints` rows from PostgreSQL, in batches of 1,000.
+It never re-enqueues an unsigned checkpoint: a copy rebuilt from PostgreSQL is not independent of
+the database, and §7.5 must not take it as a signing basis. Because `version` is the
 new outbox id, the rebuilt rows supersede older versions (in `audit_checkpoints` they are added beside the existing
 rows with the same digest, §14.1). `egress_events` cannot be rebuilt, since PostgreSQL keeps
 egress denials only as audit events and allowed connections not at all.
@@ -2281,7 +2409,8 @@ checkpoint_every_events = 256
 checkpoint_every        = "10m"
 checkpoint_dir          = ""          # "" = <data>/checkpoints/audit
 checkpoint_mirror_dir   = ""          # optional second copy; counts as a signing basis (§7.5) only outside <data>;
-                                      # doctor warns (exit 14) when unset or on the data dir's volume; init offers it
+                                      # doctor warns (exit 14) when unset or on the data dir's volume; init offers it;
+                                      # a non-empty value is refused at load (exit 78 naming m4-telemetry) until then
 max_payload_size        = "16KiB"
 after_queue_max         = 1000
 
@@ -2340,13 +2469,22 @@ file modes (spec 10).
 
 ## Tests
 
+Placement (spec 11 §3.4, decision of 2026-12-04 below): every test here runs from M2 unless it is marked with a later
+milestone. Tests marked `m4-telemetry` need signing, the mirror, ClickHouse, the leak purge (§9.2), `audit
+acknowledge` or `daromadar-otel`; tests of an `AuditEvent` variant run from the milestone of its first emitter (§3.4).
+`AuditLog::purge_payload` (§9.1) and the verifier's purge check (§8.2 step 4) are M2 code, so contract case 9 and the
+"Purge" cases below run from M2. Tests of any other feature that a later milestone builds run with that milestone;
+spec 11 §3.4 "Placed later" names them.
+
 ### Fast tier (`cargo nextest run --workspace --lib`; no network, DB or containers)
 
 `daromadar-audit`:
 - Payload validation and hashing through `canon` `Value::Json`: key-order independence, nested objects, float
   rejection (`PayloadNotCanonical("float")`) at any depth, u64 above `i64::MAX`, U+0000 normalisation, empty array vs
   empty object distinct.
-- Golden vectors A1–A11 of §5.5 in `testdata/golden/*.json` (inputs → expected hex), frozen. A change of any encoding
+- Golden vectors A1–A11 of §5.5 in `testdata/golden/*.json` (inputs → expected hex), frozen: A1–A7 (A6 and A7
+  are the checkpoint digests that unsigned checkpoints use) and A10 from M2; A8 and A9 (the signing key and
+  `sig_msg`) at `m4-telemetry`; A11 (span id) at `m4-telemetry`, in `daromadar-otel`. A change of any encoding
   fails the test. A test also re-derives each hash with the generic `canon::decode` view and checks the domain label
   in tag 0 and the tag numbers of §5.2–§7.1.
 - `seal`/`advance`: seq increments; `recorded_at` is clamped monotonic; omitting `run_id` (None) changes the hash
@@ -2354,30 +2492,59 @@ file modes (spec 10).
 - Verifier (proptest, default 256 cases): random chains of 1..500 events verify clean. Mutating any single header
   field or payload byte at a random seq yields a finding at that seq. Deleting a random middle entry → `SEQ_GAP`.
   Swapping two entries → `PREV_HASH_MISMATCH`.
-- Checkpoints: with a fixed test seed, the round-trip sign/verify passes. Wrong key → `CHECKPOINT_BAD_SIGNATURE`.
-  Full-suffix recompute after edit → `CHECKPOINT_HASH_MISMATCH`. Truncation below checkpoint →
+- Checkpoints: (at `m4-telemetry`) with a fixed test seed, the
+  round-trip sign/verify passes; wrong key → `CHECKPOINT_BAD_SIGNATURE`.
+  From M2: full-suffix recompute after edit → `CHECKPOINT_HASH_MISMATCH`. Truncation below checkpoint →
   `CHECKPOINT_BEYOND_HEAD`. Broken `prev_digest` → `CHECKPOINT_CHAIN_BROKEN`. DB-only checkpoint →
   `CHECKPOINT_FILE_MISSING`.
-- Documented non-detection: tail rewrite after the anchor passes with `unanchored_tail` reported. The test asserts
-  this behaviour, so a change is visible.
-- Keys: an unendorsed second key → `KEY_CHANGE_UNENDORSED`, and `--trust-key <public key>` clears it; a
+- Documented non-detection (at `m4-telemetry`, because it needs a signed anchor): tail rewrite after the anchor
+  passes with `unanchored_tail` reported. The test asserts this behaviour, so a change is visible. From M2 the same
+  non-detection after an unsigned anchor is asserted by `verify_unsigned_checkpoints_without_keys_exit_0` below (a
+  rewrite after seq N only, with `db_only_tail` reported) and by spec 11's scenario F2.
+- Unsigned checkpoints with an empty key set (M2): `verify_unsigned_checkpoints_without_keys_exit_0` (no
+  `keys.jsonl`, only unsigned checkpoints: exit 0, `key trust: none`, warnings `NO_CHECKPOINT` and
+  `UNSIGNED_CHECKPOINT`, `unsigned_anchor` = the newest checkpoint #k at seq N, `db_only_tail` = (N+1, head),
+  `unanchored_tail` = (1, head); a consistent rewrite at or before seq N gives `CHECKPOINT_HASH_MISMATCH` at #k and
+  exit 9; one after seq N only is not detected and exits 0; no checkpoint at all and no checkpoint directory: exit 0;
+  the directory missing while `last_checkpoint_no > 0`: exit 12); `verify_signed_line_before_signing_is_key_unknown`
+  (a file line or DB row with signature fields: `CHECKPOINT_KEY_UNKNOWN`, exit 9; `--keys`, `--trust-key` and
+  `--mirror-dir` exit 2 naming `m4-telemetry`); `unsigned_checkpoint_warning_aggregated` (2,000 unsigned
+  checkpoints give one `UNSIGNED_CHECKPOINT` per chain with the count and range, and an Error found after the
+  1,000-finding cap still gives exit 9).
+- Keys (at `m4-telemetry`): an unendorsed second key →
+  `KEY_CHANGE_UNENDORSED`, and `--trust-key <public key>` clears it; a
   `--trust-key` given as a 16-hex `key_id` is a usage error. An endorsed key passes.
-- Key file check at unseal (`KeyFile::check_against`): matching file passes; a replaced last key, a bad `key_id`, a
+- Key file check at unseal (`KeyFile::check_against`; at `m4-telemetry`):
+  matching file passes; a replaced last key, a bad `key_id`, a
   broken endorsement, a differing mirror copy, or a ClickHouse public key missing from the file → `KEY_FILE_MISMATCH`,
   signing suspended on every chain, and nothing but `KeyFile::repinned` (the `--repin` path) clears it; `--repin`
   drops the foreign entries, appends `audit.signing_key_pinned { repinned: true, dropped_entries }` and resumes
   signing. (The route's reauth and sealed-vault refusals are spec 09's tests, `repin_requires_reauth`.)
-- ADV-04b key replacement: replace `keys.jsonl` with an attacker key, rewrite the mem chain and re-sign every
+- ADV-04b key replacement (at `m4-telemetry`): replace `keys.jsonl`
+  with an attacker key, rewrite the mem chain and re-sign every
   checkpoint → verify with only the local file passes (documented, asserted), with `--trust-key <real key>` fails
   with `CHECKPOINT_KEY_UNKNOWN`, and with a fake ClickHouse source holding the real key fails with
   `KEY_EXTERNAL_MISMATCH`.
-- Deferred signing with `MemCheckpointStore` and a toggleable `CheckpointKeySource`. Sealed → unsigned lines.
+- Deferred signing (at `m4-telemetry`) with `MemCheckpointStore`
+  and a toggleable `CheckpointKeySource`. Sealed → unsigned lines.
   Unseal → signed in `checkpoint_no` order with correct `deferred_ms` and `basis = process_memory`. A tamper of the
   DB tail plus the unsigned file lines while sealed → not signed, `audit.verification_failed { CHECKPOINT_DB_MISMATCH }`
   appended. Unsigned checkpoints from a previous process (new signer instance, empty `CreatedCheckpoints`): with no
   external source → `audit.checkpoint_sign_skipped { UNSIGNED_UNVERIFIABLE }`, not signed; with a fake ClickHouse
-  source holding equal digests → signed with `basis = clickhouse`; with a mirror inside `<data>` → not a basis.
-- External comparison (§8.2 step 7) with a fake ClickHouse source and a mirror store: deleting the newest local
+  source holding equal digests → signed with `basis = clickhouse`; with a mirror inside `<data>` → not a
+  basis. `rebuild_skips_unsigned_checkpoints` (`stats rebuild` re-enqueues the signed `audit_checkpoints`
+  rows and none of the unsigned ones), `mirror_never_backfilled` (a mirror configured after checkpoints
+  exist gets lines only for checkpoints created from then on, and an older checkpoint without a
+  creation-time mirror line is skipped as `UNSIGNED_UNVERIFIABLE`), `skipped_checkpoint_reported_once`
+  (checkpoints created by a process without signing, such as an M2 daemon, are skipped at the first
+  unseal with one `audit.checkpoint_sign_skipped` each and not processed again at the next unseal; a
+  checkpoint of a previous signing-capable process whose outbox record is still undelivered at the first
+  unseal gets no event and is not signed, and at the next unseal, with its ClickHouse copy delivered, it
+  is signed with `basis = clickhouse`; with ClickHouse unreachable at the first unseal, likewise; a checkpoint
+  whose outbox record is dead at an unseal gets one `audit.checkpoint_sign_skipped`, and after `stats retry-dead`
+  delivers its ClickHouse copy the next unseal still passes it over unsigned).
+- External comparison (§8.2 step 7; at `m4-telemetry`) with a fake
+  ClickHouse source and a mirror store: deleting the newest local
   checkpoint lines and DB rows → `CHECKPOINT_EXTERNAL_AHEAD` (exit 9); a changed digest → `CHECKPOINT_EXTERNAL_MISMATCH`;
   two ClickHouse rows for one `checkpoint_no` with different digests (injected outbox row) →
   `CHECKPOINT_EXTERNAL_MISMATCH`; a lagging copy → no finding; unreachable source → `EXTERNAL_UNAVAILABLE` warning,
@@ -2385,9 +2552,10 @@ file modes (spec 10).
 - Cadence with a simulated clock: 256 events trigger, 10 min with events triggers, an idle chain does not
   re-checkpoint, shutdown triggers.
 - `HeadTracker`: a foreign append → `audit.head_mismatch` precedes the next event, signing is suspended and
-  `hold(ws)` is true; acknowledge with the matching `found_seq` appends the resolving `audit.head_mismatch`, clears
-  the hold and resumes signing; a stale `found_seq` → `CONFLICT`. A fresh tracker seeded from a chain whose latest
-  `audit.head_mismatch` is a detection starts with the hold on (restart case).
+  `hold(ws)` is true. A fresh tracker seeded from a chain whose latest
+  `audit.head_mismatch` is a detection starts with the hold on (restart case). At `m4-telemetry` (with `audit
+  acknowledge`): acknowledge with the matching `found_seq` appends the resolving `audit.head_mismatch`,
+  clears the hold and resumes signing; a stale `found_seq` → `CONFLICT`; the `AckError` paths.
 - `HeadTracker` commit rules (§6.4 rules 1–3): `daromadar-audit` tests `HeadTracker` directly with a local fake
   transaction driver only (seal, `begin`, `committed()` or drop, in-flight promotion, `IntegrityHold` for an `Effect`
   marker under a detection or the hold). The commit rules through `transition_call` run in the ControlStore contract
@@ -2396,8 +2564,9 @@ file modes (spec 10).
   tests): under the hold an `Effect` call ends `tool_call.denied { reason: audit_integrity }` with no `evaluation`
   and no policy evaluation run, an approved `Effect` intent ends `tool_call.failed { error_class: reeval_blocked,
   blocked_by: audit_integrity }`, and `Read` / `IdempotentWrite` calls run normally; `effects_suspended(ws)` equals
-  `hold(ws)` before and after the acknowledgement.
-- Restore acceptance (§8.6) with `MemAuditLog`, `MemCheckpointStore`, a fake ClickHouse source and a mirror: restore
+  `hold(ws)` before the acknowledgement, and (at `m4-telemetry`) after it.
+- Restore acceptance (§8.6; at `m4-telemetry`, except its last sentence on startup recovery, which runs
+  from M2) with `MemAuditLog`, `MemCheckpointStore`, a fake ClickHouse source and a mirror: restore
   an older mem chain under newer checkpoints → verify exit 9 (`CHECKPOINT_BEYOND_HEAD`, `CHECKPOINT_EXTERNAL_AHEAD`);
   `acknowledge --restore` while sealed → `VAULT_SEALED`; with nothing superseded → `CONFLICT`; with an extra
   `PREV_HASH_MISMATCH` in the restored chain → refused, nothing changed; accepted → superseded lines moved to
@@ -2408,19 +2577,22 @@ file modes (spec 10).
   acceptance with a `prev_digest` other than `genesis_hash` → `CHECKPOINT_CHAIN_BROKEN`. A forged `audit.restore_accepted` (appended
   through the tamper handle, jump checkpoint unsigned or signed with an unknown key) → `CHECKPOINT_CHAIN_BROKEN` and
   `CHECKPOINT_EXTERNAL_AHEAD`. Startup recovery (§7.4 step 5) never inserts a file line beyond the DB head.
-- Purge: a purged payload verifies via its record. Purge without record → `PURGE_WITHOUT_RECORD`. A record with the
+- Purge (from M2, with contract case 9; the leak purge that calls it is at `m4-telemetry`): a purged payload
+  verifies via its record. Purge without record → `PURGE_WITHOUT_RECORD`. A record with the
   wrong `target_payload_hash`, or a `prior_purge_seq` chain that names a missing or non-purge entry →
   `PURGE_WITHOUT_RECORD`. Purging a tampered payload → `PayloadAlreadyTampered`. A second purge with a different
   `scan_id` succeeds and verifies with two records; the same `scan_id` dedupes (one record). A purged payload modified
   afterwards → `PURGED_PAYLOAD_MISMATCH`.
-- Leak scan locations (§9.2 steps 2–4): a JSONB payload with the value in a string leaf, in an object key, inside a
+- Leak scan locations (§9.2 steps 2–4; at `m4-telemetry`): a JSONB
+  payload with the value in a string leaf, in an object key, inside a
   JSON-escaped string and in a numeric leaf yields `MatchLocation`s with `json_path` and decoded-string `ranges`
   (the numeric leaf is replaced whole by `"[purged]"`); no `MatchLocation` field holds the value or a matched key;
   the API view holds only `{table, key, column}`; a row changed between scan and purge is counted `stale`, not
   written, and the output asks for a new `purge-scan`; `audit.leak_purge_completed.counts.stale` carries the count;
   `audit.leak_purge_completed` is not appended before the fake memory service reports the spec 15 §9.3 index fence
   and dependent-document regeneration done.
-- Leak purge orchestration (§9.2, fakes for memory, graph-store maintenance and owner pool): a fact match with
+- Leak purge orchestration (§9.2; at `m4-telemetry`; fakes for
+  memory, graph-store maintenance and owner pool): a fact match with
   `graph_store = "redb"` calls `compact()` once and records `physical_removal = compacted_redb`; with `"pg"` and
   owner credentials it calls `rewrite_redacted_tables` once (`rewritten_pg`); without them it records
   `pending_owner`, and `purge --physical --scan` later appends a second `audit.leak_purge_completed` with
@@ -2428,7 +2600,8 @@ file modes (spec 10).
   never through `redact_matches`; a `notifications` match goes through `redact_matches` and writes `data.redacted`
   with `table = notifications`.
 - Catalog: every variant has a unique `event_type` matching the regex, a scope and a class; `EVENT_TYPES` equals the
-  set of §4 rows; payload JSON contains no floats; an insta snapshot per variant; no field name appears in the
+  set of §4 rows (from M2, with every row); payload JSON contains no floats; an insta
+  snapshot per variant (each with its variant, §3.4); no field name appears in the
   forbidden list (§3.3 rule 6).
 - Catalog mapping (§4.12): a table test lists every left-hand string of §4.12 and asserts that it is either in
   `EVENT_TYPES` or mapped to one that is; the strings `tool_call.verdict`, `tool_call.finished`,
@@ -2441,7 +2614,8 @@ file modes (spec 10).
   `vault.integrity_alarm`, `vault.checkpoint_write_failed`, `vault.key_slots_changed`, `vault.rekeyed`,
   `vault.imported`) are. Specs 04, 05, 06, 07, 09, 12, 13, 14, 15 and 16 assert their emitted types against
   `EVENT_TYPES` in their own tests.
-- Payload shapes: `grant.created` round-trips every spec 07 §11.6 constraint kind verbatim and carries `grant_digest`,
+- Payload shapes (each case with its event's variant, §3.4): `grant.created`
+  round-trips every spec 07 §11.6 constraint kind verbatim and carries `grant_digest`,
   and `once_call_id` is present iff `scope = once` (a `once` grant without it, or a `run`/`permanent` grant with it,
   is rejected);
   `question.asked`/`answered`/`expired`/`cancelled` require `notification_id` and `call_id`, `question.expired`
@@ -2498,7 +2672,8 @@ and by `daromadar-store-pg` on PostgreSQL in its integration tier; spec 14 SEC-A
   `tool_call.failed { error_class: reeval_blocked, blocked_by: audit_integrity }`; the same with the hold already on
   (detection committed earlier) → refused the same way; an `IdempotentWrite` marker under the hold commits.
 
-`daromadar-otel`:
+`daromadar-otel` (at `m4-telemetry`, except the `daromadar_types::usage` item, which runs from M2; until then the crate
+holds only `OutboxRecord` and `AnalyticsTable` and is inactive in `xtask/src/crates.rs`):
 - `semconv::genai` constants equal the strings listed in [research: clickstack Q3b] (a table test that fails if
   anyone edits one string without the other); `semconv::resource` constants equal `service.name`,
   `service.version`, `service.instance.id`, and `cargo xtask dag` (spec 00) finds no `opentelemetry-semantic-conventions`
@@ -2563,12 +2738,14 @@ and by `daromadar-store-pg` on PostgreSQL in its integration tier; spec 14 SEC-A
     or `payload = NULL` → rejected; a second purge with a greater `purge_seq` and all five columns set succeeds;
     `audit_checkpoints` guard: changing `digest`/`seq`, or a second signature update → rejected; an
     unsigned insert (four signature columns NULL) succeeds; a partial signature → CHECK violation;
-  - `telemetry_outbox`: `id` is allocated by identity in commit-independent order; the claim SQL of §15.2 with two
+  - `telemetry_outbox` (at `m4-telemetry`): `id` is allocated by identity
+    in commit-independent order; the claim SQL of §15.2 with two
     concurrent consumers never returns one row twice;
   - JSONB round-trip re-hash for every catalog fixture;
   - golden vectors A1–A7 reproduced by `PgAuditLog` for the fixture chain;
   - `daromadar audit verify` binary (in `daromadar-cli`'s integration target, spec 00 §8 / resolution A12) on a DB
-    tampered with by SQL (as owner) → exit 9 with the expected code; with the database stopped → exit 12.
+    tampered with by SQL (as owner) → exit 9 with the expected code; with the database stopped → exit 12; on a
+    fresh installation with unsigned checkpoints and no `keys.jsonl` → exit 0 (spec 11 §3.4 scenarios A, B and F2).
 - `DAROMADAR_IT_CLICKHOUSE_URL`:
   - apply the migrations twice (idempotent);
   - insert every row struct, then insert the same rows again → `SELECT count() … FINAL` equals the entity count;
@@ -2883,6 +3060,94 @@ and by `daromadar-store-pg` on PostgreSQL in its integration tier; spec 14 SEC-A
 - `provider.lockdown_violation` comes from the runtime in `end_turn` and from the store in `abandon_turn` (`phase = unknown`), and
   `provider.aux_lockdown_violation` is new for reviewer, compaction and canary calls, which have no `turns` row to share
   a transaction with (spec 12 D-90).
+
+- First cut of M2 (2026-12-04; spec 11 decision 64). Owner decision 9, on whether M2 writes checkpoints before the vault
+  exists: "Follow spec 08: unsigned (Recommended)"; owner decisions 8 ("Recommended cut (Recommended)") and 10 ("Accept
+  the bundle (Recommended)") for the placements. (1) `EVENT_TYPES` is complete from M2; typed variants, their snapshots
+  and payload-shape cases land with their first emitter (§3.4). (2) From M2 the daemon creates unsigned checkpoints by
+  §7.3 to §7.5; the outbox record of §7.4 step 4, signing, the mirror and the ClickHouse copy arrive with `m4-telemetry`
+  (§7). (3) A signing basis must be independent of the database and written when the checkpoint was created:
+  `clickhouse` counts only rows from the creation-time outbox record, `mirror` only lines appended at creation, and
+  `stats rebuild` never re-enqueues an unsigned checkpoint (§7.5, §15.3). So checkpoints created before `m4-telemetry`
+  are never signed and are reported `UNSIGNED_UNVERIFIABLE` once; history written then is protected against ADV-04a up
+  to the newest checkpoint and never against ADV-04b (§8.5, spec 14 INV-14 and decision 65). Before this, a copy that
+  `stats rebuild` made from a database rewritten during that time could have served as a basis and signed the rewritten
+  history. (4) `audit verify` without keys: K is empty, the report says so, and exit 12 means only that verification
+  could not run, so a fresh installation with unsigned checkpoints exits 0 with warnings; until `m4-telemetry` `--keys`,
+  `--trust-key` and `--mirror-dir` exit 2 and a signed line is `CHECKPOINT_KEY_UNKNOWN` (§8.1, §8.3). This replaces the
+  earlier rule that `audit verify` exits 12 when it finds no key and no checkpoint. (5) `VerifyReport` gains
+  `unsigned_anchor` and `db_only_tail`, so the report states what unsigned checkpoints cover (INV-14's ADV-04a clause)
+  beside `anchor` and `unanchored_tail`, which keep their meaning; `UNSIGNED_CHECKPOINT` is one warning per chain, and
+  the 1,000-finding cap never changes the exit code (§8.2, §8.3). (6) The §8.4 quick check and
+  `audit.checkpoint_mirror_dir` arrive with `m4-telemetry` (§8.4, §19). (7) Tests: vectors A6, A7 and A10 stay at M2,
+  A8, A9 and A11 move to `m4-telemetry` (A7 is a checkpoint digest, not a signing vector); signing, key,
+  deferred-signing, external-comparison, restore-acceptance, acknowledge, leak-scan, leak-purge and `daromadar-otel`
+  tests move to `m4-telemetry`; the `AuditLog` trait stays whole, so `purge_payload` (§9.1), the verifier's purge check
+  (§8.2 step 4), contract case 9 and the "Purge" cases stay at M2; the new tests
+  `verify_unsigned_checkpoints_without_keys_exit_0`, `verify_signed_line_before_signing_is_key_unknown` and
+  `unsigned_checkpoint_warning_aggregated` run at M2, and `rebuild_skips_unsigned_checkpoints`,
+  `mirror_never_backfilled` and `skipped_checkpoint_reported_once` at `m4-telemetry`. Items (1), (2), (4), (5) and (7)
+  restate a mechanism or tighten it. Items (3) and (6) leave a residual: history written before `m4-telemetry` is never
+  protected against ADV-04b, also after signing arrives, and the mirror that could have given its checkpoints a
+  creation-time basis is refused until then. Owner decisions 8 (the cut, which defers the mirror) and 9 (unsigned
+  checkpoints, with rebuilt rows never a signing basis) of 2026-12-04 implied that residual, and owner decision 11 of
+  2026-12-04 accepted it explicitly. Question: "Audit history daromadar writes before milestone M4 (when checkpoint
+  signing arrives) will stay unprotected forever against someone who can change both the database and daromadar's
+  checkpoint folder in <data>/checkpoints/. Someone who can change only the database is still caught. Do you accept
+  that for the M2 period?" Answer: "Accept it (Recommended)". So audit history written before `m4-telemetry` stays
+  unprotected against ADV-04b (a writer of the database and `<data>/checkpoints/`), also after signing arrives;
+  ADV-04a (a writer of the database only) is still detected up to the newest checkpoint; and
+  `audit.checkpoint_mirror_dir` stays refused until `m4-telemetry`. Spec 14 INV-14 and decision 65 state the same.
+- Interface fixes found while planning M2 (2026-12-04; spec 11 decision 65; no owner choice). (1) §6.3: a failed
+  `tx` append returns spec 13 §12's mapping of `AuditError` to `StoreError`; the `ControlStoreError::Audit` named here
+  never existed. (2) §6.4: `HeadTracker::seed` takes the chain's latest `audit.head_mismatch`, so the hold is seeded
+  from the chain as the text already required, and `drain_detections()` is the channel through which the daemon
+  appends the detection of a rolled-back transaction (rule 2); §6.2 names `MemAuditLog`'s transaction API
+  (`begin_tx`, `MemAuditTx::append`, `commit`, rollback on drop), which `MemControlStore` uses. (3) §3.2: the `after`
+  queue is a pure structure in this crate, driven by the daemon, so `daromadar-audit` stays free of tasks and clocks.
+  (4) §8.1, §8.3: a source that is not configured is reported `disabled` with no finding, and a chain with no
+  checkpoint and no key exits 0 with `NO_CHECKPOINT` (the exit-12 rule of item (4) above already said so). (5) §12
+  rule 5: `daromadar-mcp` cannot depend on `daromadar-otel`, so it keeps its own S13 constants and a daemon test
+  compares them with this crate's. Vector A11 is in `daromadar-otel` (Tests). None of this changes what the chain,
+  the hold or the verifier detect.
+- Fixes from a second check of the M2 spec changes (2026-12-04; spec 11 decision 68; no owner choice). §4.9's
+  `data.redacted` row names `HousekeepingStore::redact_matches`: spec 13 §12 split its maintenance trait, and the leak
+  purge's store method is now in the second one, which `m4-telemetry` adds with the leak purge. The event and its
+  payload do not change.
+- Fixes from a third check of the M2 spec changes (2026-12-04; spec 11 decision 69; no owner choice). (1) §7.5: the
+  rule that each checkpoint is reported once and passed over afterwards covered every checkpoint. A checkpoint
+  created after `m4-telemetry` whose ClickHouse copy still lagged at an unseal (normal, §8.2 step 7) would then never
+  have been signed, which narrowed signing, and with it the protection against ADV-04b, beyond the residual that
+  owner decision 11 of 2026-12-04 accepted. Now the signer appends `audit.checkpoint_sign_skipped` only when no basis
+  can still appear, and passes over only those checkpoints at later unseals. A checkpoint whose outbox record still
+  waits for delivery, or whose ClickHouse copy or mirror line could not be read, gets no event and is tried again at
+  the next unseal. Checkpoints created before `m4-telemetry` are still reported once and never signed. Signing still
+  needs a creation-time basis, so INV-14 is unchanged; `skipped_checkpoint_reported_once` gains the lagging case.
+  (2) §6.4: the interface listing named `HeadTracker::acknowledge` and `AckError` without saying that they arrive
+  with `m4-telemetry`, together with `audit acknowledge`, while their tests already moved there. A "By milestone"
+  paragraph now says so; until then a hold, once set, stays set and `Effect` calls stay denied (fail closed; spec 11
+  §3.4's interim table). (3) The first-cut bullet names the decisions of 2026-12-04 "owner decisions" with their
+  date, so they are not read as decisions of this spec.
+- Fixes from a fourth check of the M2 spec changes (2026-12-04; spec 11 decision 70; no owner choice). (1) §11: `serve`
+  needs its log file and stderr at M2 (spec 09 §10 step 4), but §11 put the local layer inside `setup::init` and spec
+  11 §3.4 gave `daromadar-otel` only `OutboxRecord` and `AnalyticsTable`, so no crate set up logging. A "By
+  milestone" paragraph now says that at M2 `setup` builds only the local layers, with no exporter, no
+  `tracing_opentelemetry` layer and no log bridge; the `[telemetry]` keys parse with no effect, `init` returns only
+  the guard, and `TelemetryGuard::shutdown` returns at once. Nothing leaves the machine, so no invariant changes.
+  (2) §7.5: a dead outbox record counted as one whose ClickHouse copy could still arrive, so a checkpoint could wait
+  for a `stats retry-dead` for weeks while ADV-04b could edit the record in PostgreSQL. A dead record now counts as
+  one whose basis cannot appear: the checkpoint is reported `UNSIGNED_UNVERIFIABLE` once, and a copy delivered after a
+  retry is not a basis. §7.5 also states that a pending record can be edited before delivery, as every PostgreSQL row
+  can. This only narrows what may serve as a basis; `skipped_checkpoint_reported_once` gains the dead case. (3) Tests:
+  "Documented non-detection" needs a signed anchor, which M2 does not have, so it runs at `m4-telemetry`; the M2
+  form with an unsigned anchor is already asserted by `verify_unsigned_checkpoints_without_keys_exit_0` and spec 11's
+  scenario F2 (spec 14 SEC-AUD-04). (4) §6.4: the "By milestone" paragraph said that nothing clears a hold until
+  `m4-telemetry`, but `audit acknowledge` is a re-authenticated route (spec 09 §3.6) and the console password exists
+  only from `m7-console`. It now says "until `audit acknowledge` can be used", naming both; reauth is not dropped, so
+  the interim rule stays fail closed.
+- §4.4's `budget.breaker_open` row names its counter field `observed`, not `value`, so that every payload keeps §3.3
+  rule 6 (no field named `value`); spec 07 §15 follows (2026-12-04, found while building the M2 catalogue).
+
 
 ## Changes from the Gemini draft
 

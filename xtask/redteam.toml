@@ -100,7 +100,7 @@ milestone = "M2"
 
 [[row]]
 id = "SEC-DSP-04"
-milestone = "M2"
+milestone = "M6"   # the API-provider tool loop, m6-router (spec 11 decision 64)
 
 [[row]]
 id = "SEC-DSP-05"
@@ -194,7 +194,7 @@ milestone = "M2"   # Claude at M2; extended for Codex and agy at M6
 
 [[row]]
 id = "SEC-VND-02"
-milestone = "M2"   # Claude at M2; extended for Codex and agy at M6
+milestone = "M2"   # Claude at M2; extended for Codex and agy, and the `providers login` path, at M6
 
 [[row]]
 id = "SEC-VND-03"
@@ -270,7 +270,7 @@ milestone = "M2"
 
 [[row]]
 id = "SEC-EFF-03"
-milestone = "M2"
+milestone = "M2"   # case (a), the API tool loop, extended at M6
 
 [[row]]
 id = "SEC-EFF-04"
@@ -656,7 +656,7 @@ milestone = "M2"
 
 [[row]]
 id = "SEC-CRD-02"
-milestone = "M2"
+milestone = "M2"   # doctor half at M7
 
 [[row]]
 id = "SEC-CRD-03"
@@ -668,7 +668,7 @@ milestone = "M2"
 
 [[row]]
 id = "SEC-CRD-05"
-milestone = "M2"
+milestone = "M2"   # proxy-credential half at M5
 
 [[row]]
 id = "SEC-CRD-06"

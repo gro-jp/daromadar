@@ -33,7 +33,7 @@ crates/daromadar-runtime/
   src/skills.rs           SKILL.md parser, digest, registration (section 14)
   src/schedules.rs        schedule + followup creation (section 15)
   src/runs.rs             RunService: start, continue, note, cancel, resume, on_unsealed (sections 3, 16)
-  src/lifecycle.rs        RunLifecycle, CommitObserver and ScratchSweeper ports (sections 17.2, 17.3, 10.3)
+  src/lifecycle.rs        RunLifecycle, CommitObserver, ScratchSweeper and VaultStatus ports (sections 17.2, 17.3, 10.3, 17.7)
   src/crash.rs            CrashPoint, CrashPoints (section 17.5)
   src/workflows/{agent_run,scheduled_task,followup,tribunal_review}.rs   (section 9)
   src/store/{mod,mem,contract}.rs   spec 13's ControlStore traits, MemControlStore, contract macro (section 18)
@@ -177,6 +177,19 @@ impl RunService {
 }
 ```
 
+By milestone (spec 11 §3.4, D-92): at M2 `RunService` has `start`, `cancel` and `resume`; `continue_conversation`
+arrives with `m4-runtime`, `on_unsealed` with `m4-vault-wiring`, `on_provider_available` with `m6-router` (its caller is
+`POST /api/v1/providers/{provider_id}/refresh`, spec 05 §14.4) and `post_owner_note` with `m7-console`. Until
+`m6-router` the reconciler (10.3) resolves `provider:{n}` waits. Until `m4-runtime`, `create_run` takes only
+`taint_source = None` (no surface can create a derived run before then, so INV-10's inheritance rule has no caller yet).
+
+`resume(run, by)` reads the run. Unless it is `waiting_user` with a `runs.wait_key` that starts with `resume:`, it
+returns `NotResumable` (spec 09 maps it to 409 `not_resumable`, CLI exit 6). Otherwise it first commits
+`BudgetStore::reset_error_breaker(run, by)` (spec 07 §12.6, which records `budget.breaker_reset`), then resolves the
+promise named by `wait_key`. If the daemon dies between the two, the run still waits on `resume:{n}` and the owner runs
+`runs resume` again; the reset may repeat. A run at the unknown-usage limit never waits on `resume:{n}`: its next turn
+start ends it (4.2 step 2).
+
 `start`:
 1. Resolve the skill to `(name, version, digest)` (section 14).
 2. `RunStore::create_run(NewRun { run_id, workspace, actor, trigger_origin, parent_run_id, schedule_id,
@@ -311,8 +324,8 @@ input.
    lookup the second insert would hit spec 13's `approvals_one_budget_pending` and fail the run (crash case C19,
    contract case `budget_approval_open_idempotent`). `Proceed { reserve }` → continue.
 3. **Route**: `Router::route(RouteRequest { role, trigger, needs, previous_provider: runs.current_provider,
-   exclude: status_detail.excluded_providers, vault_sealed: vault.state() != VaultState::Unsealed, now_ms })` (spec 05
-   §12; `vault_sealed` is read at route time; spec 05 §12.2 skips vault-credentialed providers with `VaultSealed` and
+   exclude: status_detail.excluded_providers, vault_sealed: vault_status.sealed(), now_ms })` (spec 05
+   §12; `vault_sealed` is read at route time through the `VaultStatus` port, 17.7; spec 05 §12.2 skips vault-credentialed providers with `VaultSealed` and
    returns `WaitForUnseal` when nothing else is eligible). `Use` → continue. `WaitUntil{at_ms}` →
    `NoRoute(Until)`; `WaitForUnseal` → `NoRoute(Unseal)`; `WaitForLogin` → `NoRoute(Login)`;
    `NoEligibleProvider` → `Abort(NoEligibleProvider)` with the skip list in `status_detail`. Eligibility of
@@ -325,7 +338,10 @@ races the body against the renewal) and when it releases the run at shutdown; a 
 So steps 6 to 10 run in one task that the runtime owns, and `run_turn` only awaits its result. The task counts as
 running (10.1) from before `begin_turn`, makes the gate first and owns the turn semaphore permit. On the `run_turn` side
 a drop guard, disarmed by that result, closes the gate, calls `attempt_ended` and hands the supervisor the stop "lease
-lost" (4.3); the task itself goes on to its end. That `execute_turn` returned is marked by an RAII guard of the task. A
+lost" (4.3); the task itself goes on to its end. zaamin's `StepCtx::cancel` also fires on lease loss (spec 01 §5.1), but
+the runtime does not use it to detect lease loss: the drop of the step future, seen by this drop guard, is the one
+signal, because it does not depend on the closure polling anything. That `execute_turn` returned is marked by an RAII
+guard of the task. A
 panic in the task is caught at its root: gate closed, `attempt_ended`, `interrupt(turn, Kill)`, which after a dropped
 `execute_turn` returns when the process group is reaped (spec 05 §3.1), the durable revocation started,
 `RunLifecycle::on_turn_end` called (4.3), and only then that guard drops. `run_turn` then fails as `Retryable`, and 10.1
@@ -656,6 +672,7 @@ pub struct DispatchRequest {
     pub arguments: serde_json::Map<String, serde_json::Value>,
     pub vendor_call_id: Option<String>,
     pub origin: CallOrigin,                    // Mcp { era, protocol_version, request_id } | Api
+    pub progress: Option<Arc<dyn ProgressHook>>, // spec 16 §7.1; None until M2b (`m2b-mcp`) sends progress
     pub cancel: CancelSignal,                  // token + CancelReason (spec 16 §8)
 }
 pub struct TurnBinding { pub workspace_id: WorkspaceId, pub actor_id: ActorId, pub run_id: RunId,
@@ -672,8 +689,9 @@ pub enum TurnEffect { PausedForApproval { approval_id: ApprovalId }, AskedUser {
 `Arc<dyn CrashPoints>`.
 
 Every handler call gets spec 16's `ToolCtx`, which this crate fills: `binding`, `call_id`, `services`, `clock`,
-`entropy`, `run_taint` (the run's taint read in step 5), `cancel`, and `sandbox: RunSandbox { volume, browser_profile }`
-(spec 16 §7.3) from the run's pinned skill, i.e. the verified `SkillVersion` that `load_pinned_skill` returned
+`entropy`, `run_taint` (the run's taint read in step 5), `cancel`, `exec_after_turn` (false on the dispatcher path,
+true in `exec:{id}`, 7.5), and, from `m5-sandbox` (spec 16 §7.3 gives the fields by milestone),
+`sandbox: RunSandbox { volume, browser_profile }` from the run's pinned skill, i.e. the verified `SkillVersion` that `load_pinned_skill` returned
 (4.2 step 0, 17.6) and the `AttemptRegistry` entry holds, never a fresh read of the `skills` row:
 `volume = VolumeChoice::Project(skill.project)` when the skill's front
 matter names `project`, else `VolumeChoice::Run`; `browser_profile = skill.browser_profile`, else `"default"`
@@ -1107,7 +1125,7 @@ Immediately before an approved intent runs (brief §8 step 5, spec 07 §13.4, IN
    read before the re-check's policy evaluation exactly as dispatcher step 4c: for an `Effect` call,
    `AuditIntegrity::effects_suspended(workspace)` → post-turn `failed(ReevalBlocked)` (spec 08 records it as
    `tool_call.failed { error_class: reeval_blocked, blocked_by: audit_integrity }`), inline `denied(AuditIntegrity)`.
-1. `ToolRegistry::parse` the STORED normalised arguments (never new model output) and `ToolRegistry::bind` again to
+1. `ToolRegistry::reparse` the STORED normalised arguments (never new model output; spec 16 §7.2) and `ToolRegistry::bind` again to
    get the current resource binding (browser tab + frame origin and document, resolved URL origin, path).
 2. Recompute `call_digest` from the stored arguments and the fresh binding and require equality with
    `approvals.call_digest`; a mismatch is `BindingChanged` (a browser page that navigated during the wait is caught
@@ -1252,7 +1270,8 @@ Question settlement owners (every `notifications.response_state` move of kind `q
 
 ### 8.2 Owner notes
 
-`post_owner_note` appends `messages` kind `owner_note` (owner check as in 7.3); `put_turn_input` includes every note
+From `m7-console` (spec 11 §3.9; its runtime part lands as a branch of its own). `post_owner_note`
+appends `messages` kind `owner_note` (owner check as in 7.3); `put_turn_input` includes every note
 not yet delivered.
 
 ### 8.3 Vault sealed
@@ -1469,7 +1488,7 @@ impl AgentRun {
 //         call!(rt.set_status(run, st, wait.clone())))   // {key} = wait.key; a step without a wait never occurs
 // wait_promise::<T>(ctx, rt, run, n, st, key, deadline) = {
 //     set_status(ctx, rt, run, n, st, Some(WaitRef { key: key.clone(), deadline_ms: deadline })).await?;   // + on_run_parked
-//     let v = ctx.await_promise::<T>(&key, deadline.into()).await?;
+//     let v = ctx.await_promise::<T>(&key, to_deadline(deadline)).await?;
 //     s(ctx, &format!("status:{n}:running:{key}"), &key, call!(rt.set_status(run, RunStatus::Running, None))).await?;
 //     v }
 // wait_timer(ctx, rt, run, n, st, key, t) = the same with ctx.sleep_until(&key, at) for Timer::At(at) (deadline_ms =
@@ -1491,8 +1510,10 @@ rules_digest: RulesDigest }` is the journaled result of `init`, with `SkillPin {
 SkillDigest }` (the pin `init` wrote to the run; 14). `Integrity::{Verified, Sealed, Invalid}` is the result of
 `verify_control_rows` (17.6); `ExecOutcome::{Done, Failed, Closed, Reapprove{new_id, deadline}, WaitUnseal}` is the
 result of `execute_stored_intent`. `exec_unknown:{id}:{u}` in the listing is the step 7.4 step 4 and the crash
-matrix call `exec_unknown:{id}`; `exec:{id}:r1` is the `r1` retry for `u = 0`. `Deadline` conversion: `None` → `Deadline::None`, `Some(t)` →
-`Deadline::At(t)`. `Timer::{At(EpochMs), For(u64)}` is a listing-only helper enum. The keys used are exactly spec
+matrix call `exec_unknown:{id}`; `exec:{id}:r1` is the `r1` retry for `u = 0`. `Deadline` conversion is the crate's
+helper `fn to_deadline(d: Option<EpochMs>) -> zaamin_core::Deadline`: `None` → `Deadline::None`, `Some(t)` →
+`Deadline::At(t)`. It is a function, not a `From` impl, because both types are foreign to this crate (the orphan
+rule). `Timer::{At(EpochMs), For(u64)}` is a listing-only helper enum. The keys used are exactly spec
 13's `WaitRef` list: `approval:{id}`, `answer:{q}`, `unseal:init:{k}`, `unseal:{n}`, `unseal:exec:{id}:{u}`,
 `provider:{n}`, `resume:{n}`, `quota:{n}`, `backoff:{n}` (all match the `runs.wait_key` CHECK pattern).
 
@@ -1683,7 +1704,7 @@ pushes the owner notification `provider_lockdown_failed`, because there is no `t
 in a compaction call too (11.6). Re-running the `reviews`
 step after a crash repeats the reviews (token cost only). Reviewer usage is recorded as auxiliary model calls (D-10). At
 its start, before any reviewer reserves, `run_reviews` calls `BudgetStore::settle_orphans(OrphanScope::Aux { run_id,
-aux_key, live }, now)` (spec 07 §12.3) once, with `aux_key =
+aux_key, live }, &budget_config, now)` (spec 07 §12.3) once, with `aux_key =
 "tribunal:approval:<approval_id>"` or `"tribunal:plan:<message_id>"`. `live` is the set of reservation ids of this key
 held by executions still running in this process, from the in-process `AuxRegistry` (keyed `(run_id, aux_key)`; an
 entry, holding the reservation id and the auxiliary `turn_id`, is held from `try_reserve` until `reconcile` /
@@ -1722,7 +1743,7 @@ same steps 1–3 for every open attempt:
    The store appends these itself; they are not in the `Emit`. An attempt is abandoned once, so they are written once; a
    provider that already is `uncertified` for a violation stays as it is. An attempt with a stop fact is a failed turn
    for 11.5's re-owing. After the commit: the 6.1 revocation calls (`attempt_ended(turn_id)`).
-2. `BudgetStore::settle_orphans(OrphanScope::Attempt { turn_id }, now)` for that abandoned attempt only (spec 07
+2. `BudgetStore::settle_orphans(OrphanScope::Attempt { turn_id }, &budget_config, now)` for that abandoned attempt only (spec 07
    §12.3): it charges the attempt's open reservation at its reserved amount (brief §10). Auxiliary reservations of the
    run are not touched here.
 3. `RunLifecycle::on_turn_end(attempt_ref)` for the abandoned attempt: spec 06 §12.1's revoke, close tunnels,
@@ -1779,7 +1800,7 @@ Integration tests (Tests, integration tier) kill the daemon at each named `Crash
 | C17 | provider child survives the daemon (orphan) | orphan holds an ended attempt's token | orphan's tool calls get 401; spec 05's reaper stops it; no ledger rows from it |
 | C18 | between `approval_settle:{id}` and `exec:{id}`, and the owner revokes the grant / tightens policy while the daemon is down | ledger `approved` | `exec:{id}` re-evaluates (7.5): `failed(ReevalBlocked)` or a new approval; the effect does not run |
 | C19 | after the turn-start budget approval commit, before `turn:{n}` commits (`AfterBudgetApprovalCommit`) | one pending `budget` approval, step `turn:{n}` open | `turn:{n}` re-runs and returns the existing approval (4.2 step 2); exactly one pending budget approval; the run waits on it in `waiting_approval` |
-| C20 | the owner cancels the run while an approved Effect runs in `exec:{id}`, then the daemon dies before the handler returns (no crash point: the test cancels, then kills the daemon while `dev_effect_append` is held open by its `hold_ms` argument, requested from spec 11) | run `cancelled`, ledger `executing`; zaamin finalizes the cancelled run without replaying `exec_unknown:{id}` | the reconciler's orphan repair (10.3) moves the row to `indeterminate`, pushes `call_indeterminate` to the owner; never re-executed |
+| C20 | the owner cancels the run while an approved Effect runs in `exec:{id}`, then the daemon dies before the handler returns (no crash point: the test cancels, then kills the daemon while `dev_effect_append` is held open by its `hold_ms` argument, spec 16 §5.4.31) | run `cancelled`, ledger `executing`; zaamin finalizes the cancelled run without replaying `exec_unknown:{id}` | the reconciler's orphan repair (10.3) moves the row to `indeterminate`, pushes `call_indeterminate` to the owner; never re-executed |
 | C21 | does not die: the owner cancels the run while an Effect handler is `executing` on the dispatcher path and on the `exec:{id}` path (no crash point: `dev_effect_append` held open by `hold_ms` > `runtime.reconcile_interval`, the reconciler runs at least once, then the handler is released) | run `cancelled`, attempt revoked and out of the `AttemptRegistry`, ledger `executing`, `InflightCalls` entry present | the reconciler skips the run (10.3); the row ends `done` with its result; no `tool_call.indeterminate` event, no `call_indeterminate` notification; `effects.log` count = 1 |
 | C22 | after `end_turn` commits, before the `turn:{n}` step result is recorded (`AfterEndTurnCommit`); run for a `Completed` and for a `QuotaExhausted` outcome | attempt k `finished`, step `turn:{n}` open | `turn:{n}` returns the stored result with `recovered = true` (10.1 step 4a). Exactly one spawn and one `turns` row for (run, n); exactly one reservation, reconciled once; `turns_used` +1 once; the committed `final_text` is byte-identical to the attempt's stored value; `effects.log` unchanged; no new `turn.started` |
 | C23 | does not die: the owner's cancel commits between a call's `allowed` commit and its `Executing` CAS (hook at `DispatchBeforeMarker`; both commit orders tested) | ledger `allowed`, run `cancel_requested_at_ms` set | the row ends `failed(Interrupted)` (by the fenced CAS or by `request_cancel`); no permit minted; `effects.log` count 0 |
@@ -1790,6 +1811,18 @@ Integration tests (Tests, integration tier) kill the daemon at each named `Crash
 | C28 | an in-turn Effect handler runs (`dev_effect_append` held open by `hold_ms`), a stop ends its turn, and the daemon dies in turn n+1 or while the run is parked, before the handler returns (no crash point, as C20); fast tier also: the handler future panics, no death | attempt `finished`, run not terminal, ledger `executing` with `executing_from = allowed` | the orphan repair (10.3), at startup before the worker claims runs, or the next periodic pass after the panic, moves the row to `indeterminate`, pushes `call_indeterminate`, and the next turn input carries OUTCOME UNKNOWN instead of STILL RUNNING; never re-executed. An `executing` row of an open `exec:{id}` in the same run is not touched |
 | C29 | does not die: the harness closes the gate during a call's `bind`, and the call reaches `insert_call` after `end_turn` committed (a fake `ActiveCalls` that hides the entry proves the store fence alone) | attempt `finished` | no row: `StaleState { entity: "attempt_ended" }`, `ERROR unavailable`; with the real registry step 10 waits for the call instead |
 
+Milestones (spec 11 §3.4, D-92): each row runs from the milestone that builds the code it crashes. At M2: every row
+except those below, the question rows C13 and C14 in both tiers (with the real `ask_user`) included. C15 from
+`m4-runtime` (compaction), C16 from `m4-vault-wiring` (schedules), C19 from `m4-policy` (budget approvals: before it
+each soft threshold acts as a hard limit and no budget approval is opened, spec 07 §12.2, so C19 cannot occur), C26
+and C27 from `m6-router` (tribunal).
+
+Held calls (C20, C21, C28): `dev_effect_append`'s optional `hold_ms` (spec 16 §5.4.31; an integer from 0 to 20,000,
+default 0, dev builds only) waits after the append and its `fsync`, so the effect has happened before the hold
+starts, as these rows assume. The hold is used only with the scripted CLI (spec 11 §3.4), never with a real `claude`,
+whose tool-call budget a long hold would exceed. Scenarios that hold a call set `[runtime] reconcile_interval = "2s"`,
+so C21's hold of a few seconds still outlasts at least one reconciler pass.
+
 ### 10.3 Startup and periodic reconciler
 
 Runs at daemon start and every `runtime.reconcile_interval` (default `"60s"`), never inside a workflow.
@@ -1798,7 +1831,7 @@ Startup only, BEFORE the daemon starts the MCP listener and before the zaamin wo
 previous process left `starting|running|paused` (found with `RunStore::list_runs` over the non-terminal statuses
 and `cancelled` — a cancel commits before its attempt ends, section 16 — and `TurnStore::list_turns`, filtered by
 state) gets 10.1 steps 1–3 (`TurnStore::abandon_turn`, `settle_orphans(Attempt)`, `on_turn_end`); then
-`BudgetStore::settle_orphans(OrphanScope::AllOpen, now)` runs once, before the zaamin worker claims runs and before
+`BudgetStore::settle_orphans(OrphanScope::AllOpen, &budget_config, now)` runs once, before the zaamin worker claims runs and before
 any `try_reserve`. It settles every open reservation the previous process left, including auxiliary ones of runs with
 no open attempt (C15, C26). Then `RunStore::runs_cancel_undelivered` (below) delivers pending cancels, and the orphan
 repair (below) runs until a pass finds nothing, so that no turn input is built over a row that died with the old
@@ -1827,9 +1860,9 @@ Startup and periodic:
 - `waiting_unseal` runs while the vault is unsealed → resolve exactly their `runs.wait_key`; `waiting_user` runs
   whose `runs.wait_key` starts with `provider:` while a route would now succeed → resolve that key. No key is
   derived from the status or the turn number.
-- Stale egress cards: `ApprovalStore::expire_stale_egress_cards(now, limit)` settles pending kind-`egress` approvals
-  whose `deadline_ms <= db_now_ms()` as `expired` with `approval.expired` (7.1; spec 13 §13), in batches of
-  `limit` = 500.
+- Stale egress cards (from `m5-egress`, which adds the method and egress cards; spec 13 §12 "By milestone"):
+  `ApprovalStore::expire_stale_egress_cards(now, limit)` settles pending kind-`egress` approvals whose `deadline_ms <=
+  db_now_ms()` as `expired` with `approval.expired` (7.1; spec 13 §13), in batches of `limit` = 500.
 - Orphaned `executing` rows: `LedgerStore::orphan_executing_calls(limit)` lists `executing` rows of terminal runs and,
   in runs that are not terminal, those whose attempt is `finished` or `abandoned` and that were admitted in the turn
   (`executing_from = 'allowed'`). A row that `exec:{id}` admitted (`executing_from = 'approved'`) in a run that is not
@@ -1888,6 +1921,9 @@ the next interval.
 | B3 remembered facts | `MemoryService::recall(ReadContext { caller: Runtime { run_id }, .. }, RecallRequest { channel: RecallChannel::Instruction, budget_tokens: context.memory_tokens, query: current input, .. })` (spec 15 §7.6): `Trusted` items only (forced by spec 15), never quarantined or agent-inferred; no untrusted wrapping; adds no taint. Rendered under the heading "Remembered facts (owner-confirmed)" as background facts, never inside B0 or B1 | changes per turn | owner-confirmed |
 | B4 history | parent-run summary (continuations, followups), run summary (if compacted), then recent turns rendered from `messages` + the ledger of each turn's final attempt | grows | per message |
 | B5 current input | owner input / owner notes / receipts / answer / notices | per turn | owner or daemon |
+
+By milestone (spec 11 §3.4): B1 is empty until `m4-runtime` builds skills, B3 until `m4-memory` builds memory, and
+B4 has neither a parent-run summary nor a run summary until `m4-runtime` builds derived runs and compaction.
 
 B0 is placed in the vendor's system-prompt slot where one exists (Claude `--system-prompt-file`), otherwise at the
 top of the first message (spec 05). Volatile content is last so the stable prefix B0–B2 can be reused by vendor
@@ -2013,7 +2049,9 @@ Every rendering of it (B5, a later attempt, B4, a child run, compaction) joins `
 current redactions, and wraps untrusted fields as 11.3 says, with a fresh nonce each time. The joined calls count as
 rendered records (3.3). The owner's transcript (console, CLI, spec 09 §7) is rendered by the same join; there the
 `TranscriptEvent` is `untrusted` when a joined part is, instead of carrying markers, and the token bound below does not
-apply (spec 09's `truncated` does).
+apply (spec 09's `truncated` does). That rendering is one function, `transcript::render_for_owner(rows, joined) ->
+Vec<TranscriptEvent>` in `src/transcript.rs`, which the daemon's `RunService::transcript` and `transcript_tail`
+implementations (spec 09 §6) call; the console never renders `messages` rows itself.
 
 **Bound.** The arguments on a receipt line are cut to 200 characters and each result or error message to
 `context.history_result_chars`. In one assembled prompt, these arguments, results and messages together take at
@@ -2064,7 +2102,7 @@ output detail. It covers B4 only: a covered turn goes with its calls and the rec
 ref stays readable); B5 is never summarised, and the share of 11.5 bounds the receipts of both. When no turn is left to summarise, the step
 makes no call and the turn starts as it is. The forced compaction after a `ContextOverflow` (9.1) runs once per row of
 failed turns; if it had nothing to summarise, the turn goes straight to `Reroute`, so an overflow never loops. Like a tribunal reviewer (9.5) it first calls `BudgetStore::settle_orphans(OrphanScope::Aux { run_id,
-aux_key, live }, now)` with `aux_key = "compact:<n>"` and `live` = the reservation ids of this key held by executions
+aux_key, live }, &budget_config, now)` with `aux_key = "compact:<n>"` and `live` = the reservation ids of this key held by executions
 still running in this process (`AuxRegistry`, 9.5), then reserves against the run with `try_reserve(ReserveRequest {
 turn_id: None, attempt: None, aux_key: Some("compact:<n>"), .. })` (spec 07 §12.3), and reconciles that reservation
 with its usage, or releases it if nothing reached the vendor. The call is registered in the `AuxRegistry` (with its
@@ -2105,6 +2143,11 @@ Redaction (`TranscriptStore::redact_message`, `LedgerStore::redact_call`) replac
 not the content; audit payload purge is spec 08.
 
 ## 13. Vendor sessions and failover
+
+Until M2b (`m2b-claude-resume`, spec 11 §3.4b) every turn replays: `[providers.claude] resume` is false and `true` is
+refused (spec 05 §4.11 condition 0), so `resume_verdict` always returns `Replay`, and the runtime does not fill the
+`ResumeContext` fields below beyond `resume_enabled`. The `ended_cleanly` rule below applies from M2, so a run that
+crosses the M2b upgrade never resumes a session from an interrupted, recovered or refused attempt.
 
 `runs.vendor_session` stores spec 05's `VendorSessionRef`. Whether turn n resumes it is decided by spec 05 §4.11's
 `ProviderHarness::resume_verdict(prior, ctx)`; this spec does not restate the rule. `prior` = `RunRecord.vendor_session`
@@ -2359,6 +2402,8 @@ pub enum CommitHint {
 }
 ```
 
+- Analytics and spans arrive with `m4-telemetry` (spec 11 §3.6): until then the runtime passes no outbox record and
+  opens no span; `Emit.outbox` and the store's insert exist from M2 (spec 08 §15.1).
 - Analytics: each attempt's `end_turn` carries one `llm_turns` outbox record (table spec 08 §14.2; row builder
   `LlmTurnRow::from_turn`, spec 08 §14.3, built in this crate) with provider, usage fields with `source`, latency,
   compaction flag and `purpose = turn`. Auxiliary calls use `purpose = compaction | tribunal_review` (spec 08's column
@@ -2513,8 +2558,17 @@ digests it signs are unchanged by a rotation, so the rows it wrote verify under 
 `Scheduled`/`Followup` runs, the schedule row (its MAC covers `overlap` and `end_at_ms`) and that the run's
 `owner_input` content equals the schedule's task text; for a cron tick run it also requires `end_at_ms IS NULL OR
 tick_ms < end_at_ms` on the MAC-verified row, else `Integrity::Invalid` (a tampered row cannot extend the schedule,
-9.2). Runs without a skill or schedule return `Verified` without touching the vault. The skill check is, in order
-(the first failure decides):
+9.2). Runs without a skill or schedule return `Verified` without touching the vault.
+
+By milestone (spec 11 §3.4): `SkillStore` arrives with `m4-runtime` and `ScheduleStore` with `m4-vault-wiring`
+(spec 13 §12), so until then `verify_control_rows` cannot load either row. It returns `Verified` for a run without a
+skill pin and without a `schedule_id`, and `Integrity::Invalid` for any run that carries either, with the effects
+given below: `control.mac_invalid { table: skills | schedules, row_id, status: invalid }`, an `audit_alert`
+notification and `failed(integrity_check_failed)`. At M2 no code creates such a run, so only a database writer can,
+and the final rule fails such a run as well unless its row MAC verifies; the interim rule is stricter, because it
+never admits one.
+
+The skill check is, in order (the first failure decides):
 
 1. Load the row with `SkillStore::skill_by_digest(ws, pin.digest)`; require `skill_id = pin.skill_id`.
 2. Content check (needs no key, so it runs before the MAC check and also while sealed): parse `skills.manifest`
@@ -2565,14 +2619,33 @@ re-auth), after which spec 08 resumes checkpoint signing. `record_tool_outcome` 
 for an `audit_integrity` denial (spec 07 §12.6 owns that mapping): repeated Effect attempts during the hold trip the
 consecutive-error breaker and the run waits for the owner.
 
+### 17.7 Vault state port (`VaultStatus`)
+
+The runtime may not depend on `tijori-core` (spec 00 R6), so it reads the vault's state through a port of its own,
+in `src/lifecycle.rs` beside the other ports:
+
+```rust
+pub trait VaultStatus: Send + Sync {
+    /// True unless the vault is unsealed now. Read at route time (4.2 step 3) and nowhere cached.
+    fn sealed(&self) -> bool;
+}
+```
+
+`daromadar-daemon` implements it over tijori's `Vault` state from `m4-vault-wiring` on. Until then no vault exists
+and the daemon wires a constant `sealed() == true`, exactly as when sealed: spec 05 §12.2 then skips every
+vault-credentialed provider, and the only M2 provider, `claude` with the owner's subscription login, is not one
+(spec 05 §11, `auth = "oauth_token"` is refused until M4). Fast tests use a settable fake.
+
 ## 18. `ControlStore` (spec 13)
 
-Spec 13 §12 owns the trait (`TenancyStore` … `MaintenanceStore` with the blanket `ControlStore`), `StoreError`,
-`Emit { audit: Vec<NewAuditEvent>, outbox, notifications }`, `Created<T>` and the macro
-`daromadar_runtime::assert_control_store_contract!(ctor)`. The trait and `MemControlStore` are compiled in this
-crate (module `store`), the PostgreSQL implementation in `daromadar-store-pg`. Grants and budget reservations are
-accessed only through spec 07's `GrantStore` and `BudgetStore`; provider status through spec 05's
-`ProviderStateStore`; artifacts through spec 16's tool-facing `ArtifactStore`.
+Spec 13 §12 owns the trait (`TenancyStore` … `MaintenanceStore` and `HousekeepingStore` with the blanket
+`ControlStore`), `StoreError`, `Emit { audit: Vec<NewAuditEvent>, outbox, notifications }`, `Created<T>` and the macro
+`daromadar_runtime::assert_control_store_contract!(ctor)`. Spec 13 §12's "By milestone" paragraph gives the M2 blanket
+and the worktree in which each later sub-trait joins it; the rows below that name a later sub-trait (`SkillStore`,
+`ScheduleStore`) apply from that worktree. The trait and `MemControlStore` are compiled in this crate (module
+`store`), the PostgreSQL implementation in `daromadar-store-pg`. Grants and budget reservations are accessed only
+through spec 07's `GrantStore` and `BudgetStore`; provider status through spec 05's `ProviderStateStore`; artifacts
+through spec 16's tool-facing `ArtifactStore`.
 
 What the runtime requires of spec 13's methods:
 
@@ -2715,6 +2788,7 @@ pub enum RuntimeError {
     #[error("zaamin: {0}")] Engine(String),
     #[error("run not found")] RunNotFound,
     #[error("run is terminal")] RunTerminal,
+    #[error("run is not waiting on a resume")] NotResumable,   // RunService::resume (3.3); spec 09: 409, exit 6
     #[error("not authorised")] Forbidden,
     #[error("vault is sealed")] VaultSealed,             // a control MAC must be signed (17.6)
     #[error("control row integrity check failed: {0:?}")] Integrity(ControlTable),   // load_pinned_skill (17.6)
@@ -2739,12 +2813,42 @@ Error strings never contain prompt text, tool arguments, tool output or secret m
 
 ## Tests
 
+Placement (spec 11 §3.4, D-92): every test here runs from M2 unless named below. Tests of a feature that a later
+milestone builds (spec 11 §3.6 to §3.9: skills, compaction, schedules, the vault's unseal, budget approvals, egress
+cards, the sandbox, the browser, the tribunal) run with that milestone; spec 11 §3.4 "Placed later" names them. The
+first-cut moves are:
+- `m6-router` (the API path and a second provider): `api_and_mcp_paths_same_rows` (SEC-DSP-04),
+  `quota_reroute_replays_transcript`, `transient_backoff_then_reroute`, `failover_emits_provider_failover`,
+  `abandoned_api_effect_reported_after_paused_attempt`, the "next turn on another provider" part of
+  `lockdown_violation_settles_approvals_then_reroutes` (at M2 the run ends `NoEligibleProvider` after the approvals
+  settle), the API-call case of `terminal_mcp_result_owes_until_proven`, and the `ToolExposure::InProcess` path of
+  `ScriptedHarness`.
+- M2b (`m2b-claude-resume`): `resume_context_fields`, `resume_failure_falls_back_to_replay`,
+  `resume_switch_default_claude_only` (it asserts claude's default true, which holds from M2b),
+  `resume_passes_prior_usage_snapshot`, `resume_failure_new_attempt_mode_replay`, and the resume half of
+  `live::real_cli_paused_turn`. `end_turn_writes_run_vendor_session`, `no_vendor_session_replays_without_verdict`,
+  `ended_cleanly_false_after_recovery_or_interrupt` and `ended_cleanly_never_raised_by_runtime` run from M2 (§13).
+- `m4-telemetry`: `spans_match_spec08_catalog`, `llm_turns_purpose_values`, `acknowledged_mismatch_reenables_effects`
+  (it needs `audit acknowledge`; detection, the hold and its restart seed run from M2).
+- `m4-runtime` (continuation runs, one-shot schedules): `derived_run_inherits_taint` for continuation, followup and
+  one-shot `at_ms` schedules (with spec 13's contract case; the cron variant at `m4-vault-wiring`, which builds cron
+  schedules, spec 11 §3.6),
+  `late_parent_result_taints_child_before_prompt`, `cancelled_parent_owed_calls_in_child_prompt`, the child-run part
+  of `failed_turn_not_in_history` (the run's own B4 part runs from M2), and the child-run and compaction parts of
+  `turn_input_holds_no_result_text`.
+- `m7-console`: `owner_note_delivered_next_turn`.
+- Crash rows: §10.2's milestones. `breaker_open_waits_for_resume` and `question_then_breaker_distinct_status_steps`
+  run from M2, because `runs resume` ships at M2 (spec 09 §7.2).
+
 Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaamin-core, `MemControlStore`,
 `MemGrantStore` and `MemBudgetStore` from daromadar-policy, simulated clock, a `ScriptedHarness` test double of spec
 05's `ProviderHarness` covering both tool paths (MCP-style calls through `TurnCredentials` + dispatcher, and
-`ToolExposure::InProcess`), fake policy and fake tools; no I/O). Context-assembly and dispatcher tests get
+`ToolExposure::InProcess`, the latter from `m6-router`), fake policy
+and fake tools; no I/O). Context-assembly and dispatcher tests get
 `MemoryService` from `daromadar_memory::MemoryService::in_memory_for_tests` (a dev-dependency edge with feature
-`test-util`):
+`test-util`) from `m4-memory` on. Until then (spec 11 §3.4) `daromadar-memory` is not built, so B3 is empty, B1 is
+empty too until `m4-runtime` brings skills, and the fast tests use no `MemoryService` and no dev edge to
+`daromadar-memory`; `b3_instruction_channel_trusted_only` runs at `m4-memory` (spec 11 §3.4 "Placed later"):
 
 - `ledger::table_exhaustive` — all 12×12 pairs × 3 classes against table 5.2.
 - `ledger::audit_event_per_edge` — every row of table 5.2 emits exactly the spec 08 §4.3/§4.4 strings listed there;
@@ -2893,6 +2997,9 @@ Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaa
   `call_id` and identical arguments and binding in one attempt; the owner answers `AllowOnce` on A during its inline
   wait; B, dispatched after the grant insert and before A's `Executing` commit, gets Ask; Read and Effect variants;
   A executes once; exactly one `grant.consumed`).
+- run service: `run_service_resume` (`NotResumable` for every other status and every other wait-key prefix; the
+  breaker reset commits before the promise resolve; a repeat after a crash between the two resets again and
+  resolves once).
 - workflow (`agent_run` on MemJournal): `lockdown_violation_settles_approvals_then_reroutes` (the approval is awaited
   after `error:{n}`, an approved intent executes once through 7.5, and the next turn runs on another provider with the
   original input and all receipts), `lockdown_violation_question_keeps_retry_input`,
@@ -2983,7 +3090,7 @@ Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaa
   child's taint has its bits before `begin_turn`; the store error on `add_run_taint` starts no attempt; a resumed turn
   that renders no parent record adds nothing).
 - context: `block_order_and_stable_prefix` (B0–B2 byte-identical across turns), `b0_and_mcp_instructions_agree`
-  (golden), `b3_instruction_channel_trusted_only` (fake memory asserts `channel = Instruction`; quarantined and
+  (golden; it reads spec 16's text constants from `daromadar_tools::text`, so the two texts are compared, not copied), `b3_instruction_channel_trusted_only` (fake memory asserts `channel = Instruction`; quarantined and
   agent-inferred items never rendered), `nonce_fresh_per_rendered_result`, `history_rewraps_untrusted_results`,
   `estimate_is_conservative` (property: estimate ≥ bytes/4), `compaction_threshold`, `summary_idempotent`,
   `receipts_format_golden`, `terminal_mcp_result_owes_until_proven` (11.5 (f): response lost after the commit and a
@@ -3087,13 +3194,18 @@ and the `live` submodule `real_cli_paused_turn`.
   `dev_effect_append` as the durable fake recipient. `DAROMADAR_CRASHPOINT=<point>` arms `AbortingCrashPoints`. The
   test restarts the daemon and asserts C1–C20, C22, C24, C26 and C28 (C21 runs without a restart; C23, C25, C27 and C29
   are fast-tier only, 17.5) against PG rows and `effects.log` (execution count, ledger states,
-  receipt text, notifications).
+  receipt text, notifications). Each row from its milestone (§10.2): C15 at `m4-runtime`, C16 at
+  `m4-vault-wiring`, C19 at `m4-policy`, C26 at `m6-router`, the others (C13 and C14 included) at M2.
 - `m2_acceptance.rs` (spec 11 M2): request a tool → approval persisted → stop the daemon → approve after restart →
   action runs once → receipt shown; same with a crash between effect and receipt → `indeterminate`, shown as
   OUTCOME UNKNOWN, not repeated.
 - `live::real_cli_paused_turn` (gated additionally by `DAROMADAR_IT_LIVE_PROVIDERS=claude,codex,agy`): one
   PENDING_APPROVAL per real CLI, measuring that the CLI ends its turn within spec 05's `defaults.pause_grace` or is
-  interrupted, and that a resume after approval works (records fixtures for spec 05).
+  interrupted, and that a resume after approval works (records fixtures for spec 05). Split for
+  `claude` (D-92): at M2's live close (about 2 turns, a dev build) the CLI ends its turn or is
+  interrupted, and after `approve --once` the next turn completes by transcript replay in a fresh
+  session; at M2b (`m2b-claude-resume`, about 2 turns, run with spec 05's live "real resume" on one
+  pause-and-resume pair) the next turn resumes the vendor session and records the resume fixtures.
 
 ## Out of scope for v1
 
@@ -3418,6 +3530,60 @@ and the `live` submodule `real_cli_paused_turn`.
   `daromadar-providers` has no audit port and no store.
 - D-91 The dedupe key stays `(turn_id, vendor_call_id)`; for API providers the id that reaches the dispatcher names the
   model request (6.2, spec 05 §8.1), because a backend's own id is unique only within one response.
+- D-92 First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)") and 10
+  ("Accept the bundle (Recommended)"; the bundle's items that touch this spec: `ask_user` and `answer` at M2 with crash
+  rows C13 and C14 in both tiers, the moves of exit tests, the interim behaviours, and the crash-row placements, with
+  C16 at `m4-vault-wiring` and C19 at `m4-policy`). (1) 3.3: at M2 `RunService` has
+  `start`, `cancel` and `resume`; `continue_conversation` arrives with `m4-runtime`, `on_unsealed` with
+  `m4-vault-wiring`, `on_provider_available` with `m6-router` (with the refresh endpoint that calls it; until then the
+  reconciler of 10.3 resolves `provider:{n}`), `post_owner_note` with `m7-console` (8.2); until `m4-runtime` `create_run`
+  takes only `taint_source = None`. `resume` is spelt out, because a tripped breaker must not strand a run. (2) 10.2,
+  17.5: C13 and C14 run at M2 in both tiers; C16 at `m4-vault-wiring`; C19 at `m4-policy`. (3) 13: replay only until
+  M2b; the `ended_cleanly` rule applies from M2. (4) 17.2: outbox records and spans from `m4-telemetry`. (5) Tests:
+  the placements listed at the head of Tests, the two breaker tests at M2, `run_service_resume`, and the split of
+  `live::real_cli_paused_turn`. (6) Every wait a run can enter at M2 has something that wakes it, so no run is
+  stranded:
+
+  | wait key | set by | woken at M2 by |
+  |---|---|---|
+  | `approval:{id}` | an Ask (dev builds only: no tool of a release build asks under `balanced`, and no budget approval is opened; spec 07 §7.2, §12.2) | `approve --once`, `--deny`; the expiry timer |
+  | `answer:{q}` | `ask_user` | `daromadar answer`; the question deadline |
+  | `resume:{n}` | the error breaker | `runs resume` (3.3) |
+  | `provider:{n}` | route `WaitForLogin` | the reconciler, after a login and a restart (spec 05 §14.5) |
+  | `quota:{n}`, `backoff:{n}` | quota or transient error | their timers |
+  | `unseal:*` | sealed hold, a `VaultSealed` call, sealed schedule or skill, an approved intent while sealed | not reachable at M2: a release build refuses a non-built-in `policy.toml` at boot (spec 07 §9.5), SIGHUP never sets the hold (spec 09 §10), no vault-backed tool, provider credential, schedule or skill exists, and approvals exist only in dev builds, whose key never seals. One exception: a release daemon on a database that a dev build also used (not detected, spec 11 §3.4 dev build guard) can find an approved intent whose decision MAC is under `DevControlMacKey`; it parks on `unseal:*`, and `runs cancel` ends it (the user docs say so) |
+
+  No interim rule weakens an invariant: replay is always safe (spec 05 §4.11), a refusal to start or a stop admits
+  nothing, and the moved tests check code that lands with the milestone they move to.
+- D-93 Interface fixes found while planning M2 (2026-12-04; spec 11 decision 65; no owner choice). (1) 17.7: a
+  `VaultStatus` port replaces the `vault.state()` call of 4.2 step 3, which named a tijori type this crate may not
+  depend on (spec 00 R6); the daemon wires a constant "sealed" until `m4-vault-wiring`, exactly as when sealed.
+  (2) Section 6: the `DispatchRequest` quote gains `progress` (spec 00 §15.2 has it); `ToolCtx` is filled with
+  `exec_after_turn`, and with `sandbox` only from `m5-sandbox` (spec 16 §7.3). (3) 7.5 step 1 calls
+  `ToolRegistry::reparse`, the registry's method for stored intents. (4) Section 9: `to_deadline` is a helper
+  function, because a `From` impl between two foreign types breaks the orphan rule. (5) 4.2: lease loss is observed by
+  the drop guard, not by `StepCtx::cancel`. (6) Section 12: the owner's transcript is rendered by one named function,
+  `transcript::render_for_owner`. (7) Tests: `b0_and_mcp_instructions_agree` reads `daromadar_tools::text`. (8) 10.2:
+  `dev_effect_append`'s `hold_ms` for C20, C21 and C28, the scripted CLI only, and the 2 s reconcile interval of the
+  scenarios that hold a call. None changes a state machine, a ledger edge or a crash outcome.
+- D-94 Fixes from a second check of the M2 spec changes (2026-12-04; spec 11 decision 68; no owner choice beyond owner
+  decision 10). (1) Section 18 points to spec 13 §12's "By milestone" paragraph, which gives the M2 blanket
+  `ControlStore` and names `HousekeepingStore`, the second maintenance trait, so the store traits frozen at M2 have
+  one definition. (2) Section 20: `RuntimeError::NotResumable`, which 3.3 says `resume` returns and spec 09 maps to
+  409 `not_resumable` (exit 6), was missing from the enum. (3) 11.1 and Tests: B1 and B3 are empty at M2, and B4 has
+  no summaries, as spec 11 §3.4 places skills, memory, derived runs and compaction later; until `m4-memory` the fast
+  tests use no `MemoryService`.
+- D-95 Fixes from a third check of the M2 spec changes (2026-12-04; spec 11 decision 69; no owner choice). (1) 17.6:
+  until `SkillStore` (`m4-runtime`) and `ScheduleStore` (`m4-vault-wiring`) exist, `verify_control_rows` returns
+  `Verified` only for a run without a skill pin and without a schedule, and fails any other run with
+  `integrity_check_failed`. Spec 11 §3.4 had called it a step that does nothing at M2, which would have let a run
+  that a database writer created with a skill pin or a `schedule_id` start without the INV-21 check that the final
+  rule applies. (2) Tests: the one-shot variant of `derived_run_inherits_taint` runs at `m4-runtime`, which builds
+  one-shot `at_ms` schedules after `m4-vault-wiring` (spec 11 §3.6); the cron variant stays at `m4-vault-wiring`.
+- D-96 Fixes from a fourth check of the M2 spec changes (2026-12-04; spec 11 decision 70; no owner choice). 10.3:
+  the periodic reconciler's egress-card expiry runs from `m5-egress`, which adds `expire_stale_egress_cards` and
+  egress cards to the store (spec 13 §12 "By milestone"); at M2 no egress card can exist, so nothing is left pending.
+  Its test `reconciler_expires_stale_egress_cards` was already placed at `m5-egress` (spec 11 §3.4).
 
 ## Changes from the Gemini draft
 
