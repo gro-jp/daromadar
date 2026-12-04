@@ -127,12 +127,13 @@ pub struct Migration { pub version: i32, pub name: &'static str, pub sql: &'stat
 pub static MIGRATIONS: &[Migration];          // built from include_str! of each file, in order
 pub const EXPECTED_VERSION: i32 = 9;
 
-pub async fn migrate(owner: &sqlx::PgPool) -> Result<MigrationReport, MigrateError>;
-pub async fn apply_grants(owner: &sqlx::PgPool, app_role: &str) -> Result<(), MigrateError>;
-pub async fn check_schema(app: &sqlx::PgPool) -> Result<SchemaStatus, MigrateError>;
+pub async fn migrate(owner: &PgPool) -> Result<MigrationReport, MigrateError>;
+pub async fn apply_grants(owner: &PgPool, app_role: &str) -> Result<(), MigrateError>;
+pub async fn check_schema(app: &PgPool) -> Result<SchemaVersion, MigrateError>;
 
 pub struct MigrationReport { pub applied: Vec<i32>, pub already: Vec<i32> }
-pub struct SchemaStatus { pub db_version: i32, pub expected: i32 }
+/// Named `SchemaVersion`, so it never clashes with the per-schema `SchemaStatus` of spec 10 §5.4.
+pub struct SchemaVersion { pub db_version: i32, pub expected: i32 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum MigrateError {
@@ -141,9 +142,46 @@ pub enum MigrateError {
     #[error("database schema {db} is older than this binary ({binary}); run `daromadar db migrate`")] DatabaseBehind { db: i32, binary: i32 },
     #[error("applied migrations are not contiguous: missing {missing}")] Gap { missing: i32 },
     #[error("migration {version} failed: SQLSTATE {sqlstate}")] Sql { version: i32, sqlstate: String },
+    #[error("migration lock not acquired within 60 s")] LockTimeout,       // OuterMigrationLock::acquire only
     #[error("database unavailable")] Unavailable,
 }
 ```
+
+Exports for the composition root. `daromadar-daemon` and `daromadar-cli` never name `sqlx` (spec 00 §3.3: the
+cargo-deny wrapper list of `sqlx` holds the adapters only). This crate therefore exports everything they need to
+reach PostgreSQL, from `src/exports.rs`, re-exported at the crate root:
+
+```rust
+pub use sqlx::PgPool;                        // the one pool type; the daemon passes clones to every pg adapter
+pub struct PgConfig {                        // built by the daemon from spec 10 §9.2's `[db]` keys
+    pub url: String,                         // `db.url` or `db.owner_url`; never carries a password
+    pub password_file: Option<PathBuf>,      // `db.password_file` or `db.owner_password_file`, read at connect time
+    pub sslmode: String,
+    pub pool_max: u32,
+    pub pool_min: u32,
+    pub connect_timeout_ms: u64,
+}
+pub async fn connect_pool(cfg: &PgConfig) -> Result<PgPool, MigrateError>;
+/// Spec 10 §5.2 step 1: the outer advisory lock, on its own owner connection (never taken from a pool) and polled
+/// as that step says. Dropping it closes the connection, which releases the lock.
+pub struct OuterMigrationLock { /* one dedicated connection */ }
+impl OuterMigrationLock {
+    pub async fn acquire(owner: &PgConfig, key: i64) -> Result<OuterMigrationLock, MigrateError>;
+    pub async fn release(self) -> Result<(), MigrateError>;
+}
+/// §4.2: renders `sql/bootstrap.sql` for `db_name` and runs it as the administrator (`init --db-admin-url`). The two
+/// passwords are read from the files that spec 10 §6 step 4 writes first (`secrets/pg-owner.pass`, `pg-app.pass`).
+pub async fn run_bootstrap(admin: &PgConfig, db_name: &str, owner_password_file: &Path, app_password_file: &Path)
+    -> Result<(), MigrateError>;
+/// §4.3's generic engine rule for one engine schema (`zaamin`, `nuqta`, `silsila`, `tijori`); §3.4 step 6.
+pub async fn apply_engine_grants(owner: &PgPool, schema: &str, app_role: &str) -> Result<(), MigrateError>;
+```
+
+A password is read from its file and handed to the connection options. It never appears in a URL, argv, a log line
+or an error (spec 14 INV-02, spec 00 §11.3). The engine migrators (`zaamin_pg::migrate` and the others) take
+`&sqlx::PgPool`, which is the same type as this crate's `PgPool`, so the daemon calls them with this crate's pool
+without naming `sqlx`. `schema` in `apply_engine_grants` is checked against the four engine names and `app_role`
+against the role regex below before either is substituted.
 
 Algorithm of `migrate` (one dedicated connection from the owner pool):
 1. `SELECT pg_advisory_lock(hashtextextended('daromadar._migrations', 0))` — serialises concurrent migrators of this
@@ -2209,13 +2247,19 @@ from a join with `actors`, so a changed `actors.role` no longer verifies. Not co
 `locked_until_ms`. Revocation and lockout only narrow authority; restoring an earlier value of those columns is not
 detected here, as for the control rows (§6.10).
 
-The store never holds `K_auth`. The console layer computes the MAC and passes it in: `bootstrap_workspace` (the
-owner credential), `update_password` (new `phc` and `updated_at_ms` with their MAC), `create_session`,
-`mark_session_reauth` (new `reauth_at_ms` with its MAC, one update) and `create_api_token`. `session_by_token_hash`,
-`api_token_by_hash` and `credential_by_login` return the stored `auth_mac` and the joined role; the console layer
-verifies them before the row confers anything, and on failure records `auth.mac_invalid` (spec 08; table and row id
-only) and treats the request as unauthenticated (spec 09 §3.1, §3.3, §3.4, §3.7). The MAC'd fields are the only
-source of the `Caller`'s workspace, actor and role.
+The store never holds `K_auth` and never verifies an `auth_mac`. Its caller computes the MAC and passes it in:
+`bootstrap_workspace` (the owner credential, when the input has one), `update_password` (new `phc` and
+`updated_at_ms` with their MAC), `create_session`, `mark_session_reauth` (new `reauth_at_ms` with its MAC, one update)
+and `create_api_token`. `session_by_token_hash`, `api_token_by_hash` and `credential_by_login` return the stored
+`auth_mac` and the joined role verbatim. The caller is the daemon's `AuthStore` adapter (spec 09 §6), which holds
+`K_auth`: it verifies the MAC before the row confers anything, and on failure records `auth.mac_invalid` (spec 08;
+table and row id only) and treats the request as unauthenticated (spec 09 §3.1, §3.3, §3.4, §3.7). `daromadar-console`
+never holds `K_auth`. The MAC'd fields are the only source of the `Caller`'s workspace, actor and role.
+
+The three row digests, the `daromadar.auth-mac.v1` envelope and their test vectors live in `daromadar_types::auth_mac`
+(spec 00 §15.7), not in this crate or the daemon, so the daemon's adapter, the mem store's contract cases and the pg
+tests compute the same bytes from one implementation. That module computes digests and the MAC input only; the
+HMAC under `K_auth` is computed by the daemon, which holds the key.
 
 ## 7. State machines enforced by the store
 
@@ -2705,8 +2749,22 @@ pub enum StoreError {
 //   every other variant → Backend { sqlstate } with the failing statement's SQLSTATE (23514 for a guard trigger).
 // decide_approval with an Allow* decision returns KeyUnavailable while sealed and writes nothing (§6.10).
 
+// An `Emit.audit` append fails with spec 08's `AuditError` (spec 08 §6.1 rule 4, §6.3). The method rolls back its
+// whole transaction and returns this mapping; there is no `Audit` variant:
+//   ChainNotFound(_)                       → NotFound { entity: "audit_chain" }
+//   PayloadNotCanonical(_), PayloadTooLarge(_) → Constraint { name: "audit_payload" }
+//   IntegrityHold                          → StaleState { entity: "audit_chain", expected: vec!["no_audit_hold"],
+//                                                         actual: "audit_hold".into() }   (spec 08 §6.4 rule 3)
+//   Storage(_)                             → Unavailable when the connection was lost, else Backend { sqlstate }
+//   PayloadAlreadyTampered, CheckpointConflict, Signature: never returned by an append (they belong to
+//   `purge_payload` and the checkpoint methods); mapped like Storage if one ever is.
+// `MemControlStore` applies the same mapping to `MemAuditLog`'s errors.
+
 #[async_trait::async_trait]
 pub trait TenancyStore: Send + Sync {
+    /// `req.owner_credential` is optional: an M2 `init` bootstraps without a console credential (spec 10 §6 step 6);
+    /// `m7-console` adds the credential to an existing workspace with an idempotent insert of its own (a workspace
+    /// that already has one is left unchanged).
     async fn bootstrap_workspace(&self, req: BootstrapWorkspace, emit: Emit) -> StoreResult<WorkspaceBundle>;
     async fn workspace(&self, id: WorkspaceId) -> StoreResult<WorkspaceRecord>;
     async fn workspace_by_slug(&self, slug: &str) -> StoreResult<WorkspaceRecord>;
@@ -2727,6 +2785,9 @@ pub trait TenancyStore: Send + Sync {
     async fn revoke_session(&self, id: SessionId, now: EpochMs, emit: Emit) -> StoreResult<()>;
     async fn create_api_token(&self, t: NewApiToken, emit: Emit) -> StoreResult<ApiTokenRecord>;
     async fn api_token_by_hash(&self, h: &Sha256, now: EpochMs) -> StoreResult<Option<ApiTokenRecord>>;
+    /// Sets `last_used_at_ms = now` (not MAC'd, §6.11); spec 09's `AuthStore::touch_token` calls it at most once per
+    /// 60 s per token. A revoked or unknown token: nothing written, `Ok(())`.
+    async fn touch_api_token(&self, id: ApiTokenId, now: EpochMs) -> StoreResult<()>;
     async fn revoke_api_token(&self, ws: WorkspaceId, id: ApiTokenId, now: EpochMs, emit: Emit) -> StoreResult<()>;
     async fn list_api_tokens(&self, ws: WorkspaceId) -> StoreResult<Vec<ApiTokenRecord>>;
 }
@@ -2845,7 +2906,7 @@ pub trait TurnStore: Send + Sync {
 pub struct AttemptEnd {
     pub outcome: AttemptOutcome,                     // turns.outcome
     pub outcome_detail: serde_json::Value,           // object: provider error class, resets_at_ms, cached_cap_exceeded
-    pub usage: daromadar_providers::Usage,           // spec 05 §9; stored unavailable for NotStarted
+    pub usage: daromadar_types::usage::Usage,        // spec 00 §15.3, spec 05 §9; stored unavailable for NotStarted
     pub vendor_session: Option<daromadar_providers::VendorSessionRef>,   // turns.vendor_session_id = its vendor_session_id
     pub run_vendor_session: Option<daromadar_providers::VendorSessionRef>, // runs.vendor_session (spec 12 §13), written by
                                                      // end_turn under the run lock; NotStarted must pass None and leaves
@@ -3235,6 +3296,10 @@ trait (including the three spec 07 supertraits, delegating to spec 07's mem sema
 tables, the same dedupe keys and the same `Emit` atomicity, uses its injected `Clock` as the store clock, and keeps its
 audit chain through `daromadar_audit::MemAuditLog` so chain hashes match the PG implementation byte for byte. It is
 built with the `MemProviderStateStore` (spec 05 §3.3) that its `abandon_turn` writes to, under the same lock.
+`MemControlStore` and the other mem impls are always compiled, with no feature, because other crates' fast tests use them.
+Test helpers are compiled only under `#[cfg(any(test, feature = "test-util"))]` (spec 00 §3.4):
+`assert_control_store_contract!` and its case files, and `MemControlStore::force_call_state`, which sets a call's
+`state` without the §7.1 checks and exists only for dispatcher tests that need a row in a given state.
 
 Vendor session (spec 12 §13, owner decision B16). `runs.vendor_session` is the canonical JSON of spec 05's
 `VendorSessionRef` (including its usage snapshot) and has exactly one writer: `end_turn`, from
@@ -3266,12 +3331,13 @@ skill approval / enablement from the caller's input).
 
 | method | reads | writes | locks / notes |
 |---|---|---|---|
-| `bootstrap_workspace` | — | workspaces, actors (owner + daemon), console_credentials (`auth_mac` from the input, §6.11), audit_chains (genesis, `audit.chain_created` seq 1) | slug UNIQUE → `AlreadyExists` |
+| `bootstrap_workspace` | — | workspaces, actors (owner + daemon), console_credentials only when the input carries one (`auth_mac` from the input, §6.11), audit_chains (genesis, `audit.chain_created` seq 1) | slug UNIQUE → `AlreadyExists` |
 | `record_login_attempt` | console_credentials | console_credentials (`failed_attempts`, `locked_until_ms`; not MAC'd) | row `FOR UPDATE` |
 | `update_password` | console_credentials | console_credentials (`phc`, `updated_at_ms`, `auth_mac` from the caller, one update) | row `FOR UPDATE` |
 | `create_session` / `revoke_session` / `mark_session_reauth` | — | console_sessions (`create_session`: `auth_mac` from the input; `mark_session_reauth`: `reauth_at_ms` and the caller's new `auth_mac` together; revoke: `revoked_at_ms` only) | |
-| `session_by_token_hash` / `api_token_by_hash` / `credential_by_login` | the table ⋈ actors (`role`) | — | session filter `revoked_at_ms IS NULL AND expires_at_ms > now AND idle_expires_at_ms > now`; token filter not revoked, not expired; each returns the stored `auth_mac` and the joined `role` for the console layer to verify (§6.11) |
+| `session_by_token_hash` / `api_token_by_hash` / `credential_by_login` | the table ⋈ actors (`role`) | — | session filter `revoked_at_ms IS NULL AND expires_at_ms > now AND idle_expires_at_ms > now`; token filter not revoked, not expired; each returns the stored `auth_mac` and the joined `role` verbatim for the daemon's `AuthStore` to verify (§6.11) |
 | `create_api_token` / `revoke_api_token` | — | api_tokens (`create`: `auth_mac` from the input) | one live `local_cli` per workspace (partial unique) |
+| `touch_api_token` | — | api_tokens (`last_used_at_ms` only; not MAC'd) | `WHERE token_id = $1 AND revoked_at_ms IS NULL`; zero rows → `Ok`, nothing written |
 | `PolicyVersionStore::record_and_activate` (spec 07) | policy_versions by `policy_hash` | policy_versions (old `active=false, deactivated_at_ms`; new or existing row `active=true, activated_at_ms`; a new row's `control_mac` from `ControlMacKey`, NULL only for the built-in bundle) | advisory lock; `version_no = max + 1` for a new hash; sealed and not built-in → `KeyUnavailable` (spec 07 §9.5) |
 | `create_run` | runs (dedupe), parent run, schedule | runs (taint inheritance §10.3), messages (seq 1..n), runs.last_message_seq | run lock on the parent (if any); duplicate → `Existing` without applying `emit` |
 | `mark_engine_started` | — | runs.engine_started_at_ms | no-op if set |
@@ -3614,9 +3680,13 @@ Fast tier (`cargo nextest run --workspace --lib`, no database):
   `daromadar.schedule.v1` including fields 15 `overlap` and 16 `end_at_ms`, `daromadar.skill.v1`), digest byte-exact
   against `crates/daromadar-runtime/testdata/control_mac/*.hex`; `auth_row_digest_vectors`: the same for the §6.11
   domains (`daromadar.api-token.v1`, `daromadar.console-session.v1` with and without `reauth_at_ms`,
-  `daromadar.console-credential.v1`) and the `daromadar.auth-mac.v1` envelope.
-- `check_regex_bounds_within_re_dupmax`: a static test over `migrations/*.sql` that extracts every `~ '...'` literal
-  and fails on any `{m,n}` or `{n}` with a count above 255 (§2).
+  `daromadar.console-credential.v1`) and the `daromadar.auth-mac.v1` envelope. It lives in `daromadar-types`, beside
+  the one implementation of those digests (`daromadar_types::auth_mac`, spec 00 §15.7), against
+  `crates/daromadar-types/testdata/auth_mac/*.hex`.
+- `check_regex_bounds_within_re_dupmax`: a static test over every `crates/*/migrations/*.sql` file of the workspace
+  (daromadar's and the engines') that extracts every `~ '...'` literal and fails on any `{m,n}` or `{n}` with a count
+  above 255 (§2). It is a fast-tier unit test of `xtask` (module `sql_lint`), because it reads files of several
+  crates and no single crate owns them; it compiles no SQL.
 - `grant_constraint_json_roundtrip`: every `GrantConstraint` variant serialises to the §6.4 form and back unchanged;
   unknown fields are rejected.
 - Migrator unit tests (no DB): file-name parsing, contiguous numbering, checksum with CRLF normalisation,
@@ -3627,7 +3697,13 @@ Fast tier (`cargo nextest run --workspace --lib`, no database):
 Slow tier (`slow` profile): the same model-based proptest with large case counts and long sequences.
 
 Integration tier (`tests/pg_*.rs` in `daromadar-store-pg`, gated by `DAROMADAR_IT_PG_URL` (owner) and
-`DAROMADAR_IT_PG_APP_URL`; each test creates and drops its own database through `DAROMADAR_IT_PG_ADMIN_URL`):
+`DAROMADAR_IT_PG_APP_URL`; each test creates and drops its own database through `DAROMADAR_IT_PG_ADMIN_URL`, cloned
+from a migrated template database as spec 11 §5.4 says):
+- Row-inspection and tamper helper: module `test_util` of this crate (feature `test-util`, spec 00 §3.4). As owner, it
+  reads rows by id, edits an audit payload or its `payload_hash`, edits a MAC'd field and revokes a grant, so the
+  red-team and acceptance tests can tamper without SQL of their own. `daromadar-cli`'s integration tests reach it
+  through `daromadar-daemon`'s `test-util` feature, which re-exports it (spec 00 §3.3); no test outside this crate
+  names `sqlx`.
 - `assert_control_store_contract!(PgControlStore::connect_fresh)`, plus the spec 07, 05, 08 and 15 contract macros
   against `PgControlStore` / `PgAuditLog`.
 - `grant_constraint_roundtrip_matches_mem`: per `GrantConstraint` variant, insert through `PgControlStore`, read back
@@ -3990,6 +4066,26 @@ Integration tier (`tests/pg_*.rs` in `daromadar-store-pg`, gated by `DAROMADAR_I
   `migrate_from_empty_matches_snapshot` always writes the actual catalogue dump under `CARGO_TARGET_TMPDIR`, which
   `cargo xtask schema-snapshot` copies over the snapshot, so no new integration variable is needed (spec 11 §3.1).
   No DDL changes.
+- Interface fixes found while planning M2 (2026-12-04; spec 11 decision 65; no owner choice, each item restates or
+  tightens a mechanism). (1) §6.11: the store returns `auth_mac` and the joined role verbatim and never verifies; the
+  daemon's `AuthStore` adapter holds `K_auth` and verifies, as spec 09 §6 already said (this spec had named "the
+  console layer"). The three row digests, the `daromadar.auth-mac.v1` envelope and their vectors move to
+  `daromadar_types::auth_mac` (spec 00 §15.7), so the daemon and every test compute them with one implementation.
+  (2) §12: `BootstrapWorkspace`'s owner credential is optional, because M2's `init` sets no console password (spec 10
+  §6 step 6); `m7-console` adds the credential to an existing workspace idempotently. (3) §12, §13:
+  `TenancyStore::touch_api_token`, which spec 09's `AuthStore::touch_token` needs, writes `last_used_at_ms` only.
+  (4) §12: the `AuditError` → `StoreError` mapping replaces spec 08 §6.3's `ControlStoreError::Audit`, which no type
+  defined; an integrity hold keeps spec 08 §6.4 rule 3's `StaleState { entity: "audit_chain" }`. (5) §12:
+  `AttemptEnd.usage` is `daromadar_types::usage::Usage` (spec 00 §15.3), the one usage type. (6) §3.3: this crate
+  exports `PgPool`, `PgConfig`, `connect_pool`, `OuterMigrationLock`, `run_bootstrap` and `apply_engine_grants`, so
+  the daemon and the CLI never name `sqlx` (spec 00 §3.3, spec 10 §5.4); its `SchemaStatus` is renamed
+  `SchemaVersion`, because spec 10 §5.4 has a `SchemaStatus` of its own. (7) Tests: `check_regex_bounds_within_re_dupmax`
+  is an `xtask` fast test over every crate's migrations, because no single crate owns them; `auth_row_digest_vectors`
+  runs in `daromadar-types`; mem impls are always compiled, while the contract macro and `force_call_state` are
+  `test-util` only (spec 00 §3.4); the row-inspection and tamper helper is this crate's `test-util` module, which
+  `daromadar-daemon` re-exports for the CLI's tests; integration tests clone a migrated template database (spec 11
+  §5.4). No DDL changes. INV-22 is unchanged: no `Caller` comes from a row whose `auth_mac` fails; only the text now
+  names the one component that checks.
 
 ## Changes from the Gemini draft
 
