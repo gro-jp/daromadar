@@ -562,6 +562,16 @@ To simulate a crash, drop the future of `run_once` while a step closure is block
 `lease_ms`, and run a second worker: it reclaims the run and replays it. `MemWake::set_drop_hints(true)` drops every
 hint, to prove a scenario does not depend on them.
 
+### Red-team tests
+
+daromadar's security catalogue (spec 14 §10) has three rows whose engine part is tested here, in
+`src/redteam/`: SEC-APR-02 (a promise resolved before the workflow awaits it is delivered once; the
+first write wins), SEC-EFF-04 (an at-most-once step replayed with a start marker and no result is
+`StepIndeterminate` and is never run again) and the engine part of SEC-EFF-05 (a cancel during an
+at-most-once step only fires `StepCtx::cancel` and the returned outcome is recorded; a cancel followed by
+a crash finalizes the run without replaying the body). Their names start with the row id, so
+daromadar's `cargo xtask invariants` finds them.
+
 ### Your own store: the contract macro
 
 A new `JournalStore` (another database, a cache, a remote service) is correct when it passes the same contract as

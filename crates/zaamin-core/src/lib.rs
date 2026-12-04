@@ -19,6 +19,8 @@ mod interrupt;
 pub mod limits;
 mod mem;
 mod promise;
+#[cfg(test)]
+mod redteam;
 mod retry;
 pub mod state;
 mod step;
