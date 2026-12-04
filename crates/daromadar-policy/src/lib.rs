@@ -16,6 +16,8 @@
 //! | [`versions`] | [`PolicyVersionStore`], [`NewPolicyVersion`], [`PolicyVersionInfo`], [`version_digest`] (§9.1, §9.5) |
 //! | [`facts`] | [`PolicyAuditFact`], the audit facts the stores record (§15) |
 //! | [`error`] | [`StoreError`], [`ConsumeError`] (§2) |
+//! | [`mem`] | [`MemGrantStore`], [`MemBudgetStore`], [`MemPolicyVersionStore`] and their state structs |
+//! | `contract` | the store contract macros (feature `test-util`) |
 //!
 //! The crate is pure: it performs no file, network or database I/O (spec 00 §2 row 20). Control-row MACs
 //! are computed behind [`daromadar_types::control_mac::ControlMacKey`], never here (§9.5).
@@ -29,10 +31,13 @@ mod hex;
 pub mod action;
 pub mod approval;
 pub mod budget;
+#[cfg(any(test, feature = "test-util"))]
+pub mod contract;
 pub mod error;
 pub mod facts;
 pub mod grants;
 pub mod matches;
+pub mod mem;
 pub mod request;
 pub mod versions;
 pub mod vocab;
@@ -51,6 +56,7 @@ pub use grants::{
     GrantStore, grant_digest,
 };
 pub use matches::matches;
+pub use mem::{MemBudgetStore, MemGrantStore, MemPolicyVersionStore};
 pub use request::{
     ConnSource, EvalInput, HandleView, InvalidOrigin, MemoryOp, NormOrigin, PolicyRequest,
     ResourceBinding, RunPolicyState, ScheduleOp,
