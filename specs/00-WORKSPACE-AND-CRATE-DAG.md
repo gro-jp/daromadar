@@ -507,7 +507,7 @@ sha2             = { version = "<pin at scaffold>" }
 sha1             = { version = "<pin at scaffold>" }      # TOTP SHA-1 only; Probe: line
 ed25519-dalek    = { version = "3", default-features = false, features = ["zeroize"] }  # tijori-core, daromadar-audit; 3.x has no "std" feature (PZ-00-6)
 zeroize          = { version = "<pin at scaffold>", features = ["derive"] }
-subtle           = { version = "<pin at scaffold>" }      # direct in daromadar-mcp (constant-time token compare)
+subtle           = { version = "2" }                      # direct in daromadar-mcp (constant-time token compare)
 getrandom        = { version = "<pin at scaffold>" }      # called only in `system` modules
 base64           = { version = "<pin at scaffold>" }      # daromadar-types (hash_presented), daromadar-audit, daromadar-mcp, daromadar-runtime; not tijori-core (spec 04); Probe: line
 ring             = { version = "<pin at scaffold>" }      # rustls provider only; Probe: default features
@@ -1379,7 +1379,7 @@ recorded here in the M0 review.
 | age | 0.12 | MIT OR Apache-2.0 | — | 0.12.1; still requires chacha20poly1305 ^0.10, hkdf ^0.12, hmac ^0.12, sha2 ^0.10, rand ^0.8 → duplicate RustCrypto line (§6 skip); 0.12 unaffected by RUSTSEC-2024-0433 |
 | zeroize | 1 | Apache-2.0 OR MIT | — | 1.9.2 |
 | aho-corasick | 1 | Unlicense OR MIT | — | 1.1.5 |
-| subtle (direct: daromadar-mcp, spec 16) | **Probe** | BSD-3-Clause | — | licence from [research: deps Q2-license-sweep]; line and features at scaffold |
+| subtle (direct: daromadar-mcp, spec 16) | 2 | BSD-3-Clause | — | 2.6.1, no features (settled 2026-12-04 by its first user, daromadar-mcp at M2); licence from [research: deps Q2-license-sweep] |
 | ring (rustls provider) | 0.17 (≥ 0.17.12) | Apache-2.0 AND ISC | — | 0.17.14 licence [research: deps Q2-license-sweep]; RUSTSEC-2025-0009 floor reported, not skeptic-checked [research: deps Q6-advisories]; no workspace crate calls ring's signature API |
 | rustls | **Probe** | Apache-2.0 OR ISC OR MIT | — | licence from research; line and feature names at scaffold |
 | cedar-policy | 4.15 | Apache-2.0 | 1.89 | 4.15.0; partial-eval/tpe experimental, not used; `protobufs` needs protoc; pulls chrono 0.4 through cedar-policy-core `datetime` (§6 wrapper) [research: deps Q4-cedar] |
@@ -2249,6 +2249,8 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   decision 88; no owner choice): spec 08's `provider.version_certified` carries a `baseline_digest`, which had no
   domain, so its encoding was unnamed. Spec 05 §4.4 defines it over the provider id and the stored `init_baseline`.
   It is a new domain with its own label, so no existing digest changes and no two kinds of value share an encoding.
+- `subtle`'s §12 row, left "line and features at scaffold", is settled by its first user (daromadar-mcp at M2,
+  2026-12-04): line 2, version 2.6.1 (already in `Cargo.lock`), no features; its licence was checked before.
 
 ## Changes from the Gemini draft
 

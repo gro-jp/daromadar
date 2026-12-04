@@ -2526,7 +2526,8 @@ spec 11 §3.4 "Placed later" names them.
   in tag 0 and the tag numbers of §5.2–§7.1.
 - `seal`/`advance`: seq increments; `recorded_at` is clamped monotonic; omitting `run_id` (None) changes the hash
   (A5 vs A5b).
-- Verifier (proptest, default 256 cases): random chains of 1..500 events verify clean. Mutating any single header
+- Verifier (proptest; fast tier 32 cases over chains of 1..32 events, slow tier 256 cases over 1..500): random chains
+  verify clean. Mutating any single header
   field or payload byte at a random seq yields a finding at that seq. Deleting a random middle entry → `SEQ_GAP`.
   Swapping two entries → `PREV_HASH_MISMATCH`.
 - Checkpoints: (at `m4-telemetry`) with a fixed test seed, the
@@ -2545,9 +2546,9 @@ spec 11 §3.4 "Placed later" names them.
   exit 9; one after seq N only is not detected and exits 0; no checkpoint at all and no checkpoint directory: exit 0;
   the directory missing while `last_checkpoint_no > 0`: exit 12); `verify_signed_line_before_signing_is_key_unknown`
   (a file line or DB row with signature fields: `CHECKPOINT_KEY_UNKNOWN`, exit 9; `--keys`, `--trust-key` and
-  `--mirror-dir` exit 2 naming `m4-telemetry`); `unsigned_checkpoint_warning_aggregated` (2,000 unsigned
-  checkpoints give one `UNSIGNED_CHECKPOINT` per chain with the count and range, and an Error found after the
-  1,000-finding cap still gives exit 9).
+  `--mirror-dir` exit 2 naming `m4-telemetry`); `unsigned_checkpoint_warning_aggregated` (unsigned
+  checkpoints give one `UNSIGNED_CHECKPOINT` per chain with the count and range: 60 in the fast tier, 2,000 in the slow
+  tier; and an Error found after the 1,000-finding cap still gives exit 9).
 - Keys (at `m4-telemetry`): an unendorsed second key →
   `KEY_CHANGE_UNENDORSED`, and `--trust-key <public key>` clears it; a
   `--trust-key` given as a 16-hex `key_id` is a usage error. An endorsed key passes.
@@ -2691,7 +2692,8 @@ spec 11 §3.4 "Placed later" names them.
   `vault.secret_used.version` equals the `UseRecord.version` even when a rotation commits between verification and
   delivery. `leak_scan` with a failing store builds no matcher.
 - `assert_audit_log_contract!` with a `MemAuditLog` environment (§10; case 3 runs in the slow tier).
-- Verify output: text and `--json` insta snapshots; exit codes 0 / 9 / 12 / 2 (spec 09 §9.2).
+- Verify output: text and `--json` snapshots, kept as golden files under `testdata/verify/` and compared whole; exit
+  codes 0 / 9 / 12 / 2 (spec 09 §9.2).
 
 ControlStore contract cases this spec requires (`HeadTracker` commit rules through `transition_call`, §6.4 rules
 1–3; spec 13's contract cases, run by `daromadar-runtime` on `MemControlStore` with its failure hook in the fast tier
@@ -3204,6 +3206,13 @@ holds only `OutboxRecord` and `AnalyticsTable` and is inactive in `xtask/src/cra
   change (the trait, every implementation and case 8); until then an implementation records `process_memory`.
   Neither weakens a rule or an invariant: every contract case still runs on both stores, and no checkpoint is signed
   before a real basis exists (INV-14 as before).
+- Test sizes and snapshots that fit the fast tier (2026-12-04, found while building M2's verifier; no owner choice):
+  the verifier proptest runs 32 cases over chains of up to 32 events in the fast tier and the full 256 cases over
+  1..500 in the slow tier, and `unsigned_checkpoint_warning_aggregated` uses 60 checkpoints in the fast tier and 2,000
+  in the slow tier; at full size they took about 2 s and 465 ms, over spec 11 §5.1's 100 ms per test. Nothing is
+  dropped: the full sizes still run before every milestone closes. Where this spec says "insta snapshot", a fast-tier
+  test may keep the snapshot as a golden file under `testdata/` compared whole, because insta runs `cargo metadata` in
+  each test process (about 115 ms on the dev machine).
 
 
 ## Changes from the Gemini draft

@@ -73,8 +73,8 @@ are no direct `SystemTime::now`, `Uuid::now_v7` or `getrandom` calls (brief §3)
 ### 2.1 Listener
 
 - `console.listen` defaults to `127.0.0.1:3939` (brief §3). This spec owns the key (§11); spec 10 §9.2 lists it, and
-  there is no `console.bind`. Config validation REJECTS any address that is not a loopback address (`127.0.0.0/8`,
-  `::1`). The error is `ConfigError::NonLoopbackListen`. v1 has no TLS and no remote
+  there is no `console.bind`. Config validation REJECTS any address other than `127.0.0.1` (any port), the
+  only address spec 14 INV-15 lets the console bind; the error is `ConfigError::NonLoopbackListen`. v1 has no TLS and no remote
   access. Remote/mobile access needs TLS and device tokens (§3.8) and is out of scope.
 - The canonical origin is `http://127.0.0.1:<port>`. A request whose `Host` is `localhost:<port>` or
   `[::1]:<port>` gets `308` to the same path on the canonical origin before any cookie is set, so the session cookie
@@ -1577,8 +1577,9 @@ inputs and assert sequences, never durations.
 15. `api_content_type`: POST with `text/plain` → 415.
 16. `host_guard`: `Host: evil.example:3939` → 421 on every route group, including `/static` and health.
     `Host: localhost:3939` → 308 to `127.0.0.1`.
-17. `non_loopback_listen_rejected`: `ConsoleConfig` validation rejects `console.listen = "0.0.0.0:3939"` and
-    `"192.168.1.2:3939"` with `NonLoopbackListen`; `console.bind` is an unknown-key error.
+17. `non_loopback_listen_rejected`: `ConsoleConfig` validation rejects `console.listen = "0.0.0.0:3939"`,
+    `"192.168.1.2:3939"`, `"127.0.0.5:4000"` and `"[::1]:3939"` with `NonLoopbackListen` and accepts
+    `"127.0.0.1:<port>"`; `console.bind` is an unknown-key error.
 18. `security_headers_everywhere`: CSP (exact string), nosniff, frame-options, `no-store` on authenticated responses,
     `immutable` on static.
 19. `no_inline_script_style_handlers`: render every page and partial with fixtures. Rendered HTML contains no
@@ -2128,6 +2129,12 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
     54's message check has one milestone to look for. The planning item quoted in decision 60 keeps its words. (3)
     Decision 57's citation of owner decision 10's bundle carries its date. No route, exit code or authentication rule
     changes.
+62. `console.listen` accepts only `127.0.0.1` with a port (2026-12-04, found while building M2's API; no owner
+    choice). §2.1 had allowed any loopback address (`127.0.0.0/8`, `::1`), while spec 14 INV-15 says the console binds
+    `127.0.0.1` only and §2.1's own Host guard redirects every other loopback name to that canonical origin. The
+    stricter text of spec 14 wins; test 17 covers `127.0.0.5` and `::1`. This narrows what is accepted and loosens
+    nothing.
+
 
 ## Changes from the Gemini draft
 
