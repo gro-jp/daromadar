@@ -11,3 +11,21 @@ publish = false                # daromadar-* crates are not published (spec 00 R
 
 [lints]
 workspace = true
+
+[features]
+# The dev-only Cedar action `dev_effect` (spec 07 §1, §3; spec 00 §3.4). Only the daemon's own `dev-tools`
+# feature forwards it; rule R8 keeps it out of release builds.
+dev-tools = []
+
+[dependencies]
+# Spec 00 §2 row 20 and spec 07 §1, plus the general-purpose crates allowed everywhere (spec 00 §2).
+# cedar-policy, arc-swap, toml and url arrive with the engine and the compiler.
+async-trait     = { workspace = true }
+daromadar-types = { workspace = true }
+serde           = { workspace = true }
+serde_json      = { workspace = true }
+thiserror       = { workspace = true }
+uuid            = { workspace = true }
+
+[dev-dependencies]
+daromadar-types = { workspace = true, features = ["test-util"] }   # FakeControlMacKey, SeededIdGen
