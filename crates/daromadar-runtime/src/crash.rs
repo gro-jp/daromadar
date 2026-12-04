@@ -1,7 +1,7 @@
 //! The crash-injection seam (spec 12 §17.5, spec 11 §3.4, spec 00 §3.4).
 //!
 //! The runtime calls [`CrashPoints::hit`] at each named point and stops the current operation when it returns
-//! `Err(Crashed)`. Production wires [`NoCrashPoints`]. The fast tier uses [`ScriptedCrashPoints`] (feature
+//! `Err(Crashed)`. Production wires [`NoCrashPoints`]. The fast tier uses `ScriptedCrashPoints` (feature
 //! `test-util`): an armed point returns `Err(Crashed)` once, so the test drops its in-memory worker and replays
 //! against `MemJournal` and the mem store; a hooked point runs the test's hook (for interleavings such as crash row
 //! C23) and returns `Ok`. `AbortingCrashPoints`, which calls `std::process::abort()`, is the daemon's (feature

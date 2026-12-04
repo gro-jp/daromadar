@@ -14,7 +14,7 @@
 //! | [`harness`] | [`ProviderHarness`], [`ResumeContext`], [`ResumeVerdict`], [`ProviderCapabilities`], [`LoginStatus`], [`TurnSignal`] (§3.1, §4.9, §14.4) |
 //! | [`ports`] | [`ProcessSpawner`], [`TurnDir`], [`ProfileLocks`], [`LogScrubber`], [`ProcessInspector`], [`EnvSecretSource`] (§3.2) |
 //! | [`quota`] | [`QuotaWindow`], [`ProviderState`], [`ProviderStatusRow`], [`StatusEvent`], [`transition`], [`effective_state`], [`blocked_until`] (§10) |
-//! | [`state`] | [`ProviderStateStore`], [`ProviderProfileRow`], [`MemProviderStateStore`] (§3.3, §4.10) |
+//! | [`state`] | [`ProviderStateStore`] (with `certify`), [`ProviderProfileRow`], [`MemProviderStateStore`], [`config_digest`], [`baseline_digest`] (§3.3, §4.4, §4.10) |
 //! | [`facts`] | [`ProviderAuditFact`], the audit facts the harness and the store cause (§16) |
 //! | [`reports`] | [`SelfTestReport`], [`InitBaseline`] (§4.10) |
 //! | [`router_api`] | [`RouteRequest`], [`RouteNeeds`], [`RouteDecision`], [`SkipReason`], [`Harnesses`] (§12.1) |

@@ -1,6 +1,6 @@
 //! Spec 13's `ControlStore`: the one definition of the control-plane store traits, compiled in this crate (spec 13
 //! §12, spec 12 §18). `MemControlStore` (module [`mem`]) and `daromadar-store-pg`'s `PgControlStore` implement them;
-//! [`contract`] holds `assert_control_store_contract!`, which runs the same cases against both (feature `test-util`).
+//! `contract` holds `assert_control_store_contract!`, which runs the same cases against both (feature `test-util`).
 //!
 //! The blanket [`ControlStore`] has its M2 shape (spec 13 §12 "By milestone"): `ScheduleStore`
 //! (`m4-vault-wiring`), `SkillStore` (`m4-runtime`), `VolumeTrustStore` (`m5-sandbox`) and `HousekeepingStore` (M4)
@@ -351,8 +351,10 @@ pub trait TurnStore: Send + Sync {
     /// `StaleState { entity: "turn" }`), with no vendor session and no `llm_turns` outbox record (else `Constraint`).
     async fn end_turn(&self, turn: TurnId, end: AttemptEnd, emit: Emit) -> StoreResult<TurnRecord>;
     /// Recovery (spec 12 §10.1 steps 1 and 3): `abandoned`, token revoked and the ledger repair in one transaction;
-    /// with `stop_violation` also the provider's `uncertified`, its audit events and the owner notification. An
-    /// attempt already ended: nothing written (an empty report).
+    /// with `stop_violation` also the provider's `uncertified`, its audit events and the owner notification. A
+    /// `provider` row already `uncertified` for a violation keeps its state and class and only its `observed_at_ms`
+    /// moves to `now`, which is no state change: no `provider.status_changed` and no outbox row for it (spec 05
+    /// §10.3). An attempt already ended: nothing written (an empty report).
     async fn abandon_turn(
         &self,
         turn: TurnId,

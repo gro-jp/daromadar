@@ -1,7 +1,7 @@
 //! `MemControlStore`, spec 13's in-memory `ControlStore` (spec 13 §12, spec 12 §18): its parts, its constructors and
 //! the one transaction every write method runs in.
 //!
-//! **Which package adds which trait impl.** The struct, its constructors and [`MemControlStore::transact`] are this
+//! **Which package adds which trait impl.** The struct, its constructors and `MemControlStore::transact` are this
 //! module's. The `ControlStore` sub-traits are implemented on `MemControlStore` by the M2 packages that own their
 //! behaviour (spec 11 §3.4; the package entries of the M2 plan), each whole, with its contract cases:
 //!
@@ -16,10 +16,10 @@
 //!
 //! `MemControlStore` is a `ControlStore` once every row of the table has landed; `MemControlStore::new_for_tests`,
 //! the `async fn(Arc<dyn ControlMacKey>) -> Arc<dyn ControlStore>` that `assert_control_store_contract!` takes (spec
-//! 13 Tests), is then a one-line wrapper of [`MemControlStore::for_tests`], added by the package that completes it.
+//! 13 Tests), is then a one-line wrapper of `MemControlStore::for_tests` (feature `test-util`), added by the package that completes it.
 //! Until then this module has no trait impl, so no method of a later package exists as a stub.
 //!
-//! **Locks.** One transaction holds, in this order: the state mutex ([`MemControlStore::state`]), the audit log's
+//! **Locks.** One transaction holds, in this order: the state mutex (`MemControlStore::state`), the audit log's
 //! mutex ([`MemAuditLog::begin_tx`]) and, inside `abandon_turn` only, the provider store's mutex
 //! ([`MemProviderStateStore::apply_sync_with`]). This is spec 13 §9.1's order (run-scoped rows, then
 //! `provider_profiles` / `provider_status`, then the audit chains last) as far as the mem store has locks; no code
@@ -329,12 +329,12 @@ pub(crate) fn map_audit_error(err: AuditError) -> StoreError {
     })
 }
 
-/// The `notifications` row an `Emit` inserts, checked against the keys, foreign keys and `CHECK`s of spec 13 §6.5
-/// that concern a new row with no response: no stored row shares a unique key with it (`AlreadyExists`);
-/// the recipient actor, the run and the source call belong to the row's workspace; a question is never inserted
-/// through an `Emit` (only `record_question` writes one, with its response state); the title has 1 to 300
-/// characters, the body at most 20 000, `ref` is an object, a tainted row is `untrusted` and only questions and
-/// `notify_user` rows are (spec 14 INV-12). A foreign key or `CHECK` failure → `Constraint` with its name.
+/// The `notifications` row an `Emit` inserts, checked, in this order, against the `CHECK`s, unique keys and foreign
+/// keys of spec 13 §6.5 that concern a new row with no response: a question is never inserted through an `Emit`
+/// (only `record_question` writes one, with its response state); the title has 1 to 300 characters, the body at most
+/// 20 000, `ref` is an object, a tainted row is `untrusted` and only questions and `notify_user` rows are (spec 14
+/// INV-12); no stored row shares a unique key with it (`AlreadyExists`); the recipient actor, the run and the source
+/// call belong to the row's workspace. A `CHECK` or foreign key failure → `Constraint` with its name.
 pub(crate) fn notification_row(
     state: &MemState,
     n: NewNotification,
@@ -343,29 +343,6 @@ pub(crate) fn notification_row(
         name: name.to_owned(),
     };
     let ws = n.workspace_id;
-    if !state
-        .actors
-        .get(&n.recipient_actor_id)
-        .is_some_and(|a| a.workspace_id == ws)
-    {
-        return Err(constraint(
-            "notifications (workspace_id, recipient_actor_id) REFERENCES actors",
-        ));
-    }
-    if n.run_id
-        .is_some_and(|run| !state.runs.get(&run).is_some_and(|r| r.workspace_id == ws))
-    {
-        return Err(constraint(
-            "notifications (workspace_id, run_id) REFERENCES runs",
-        ));
-    }
-    if n.source_call_id
-        .is_some_and(|call| !state.calls.get(&call).is_some_and(|c| c.workspace_id == ws))
-    {
-        return Err(constraint(
-            "notifications (workspace_id, source_call_id) REFERENCES tool_calls",
-        ));
-    }
     let title_chars = n.title.chars().count();
     let rules: [(bool, &str); 6] = [
         (
@@ -422,6 +399,32 @@ pub(crate) fn notification_row(
             entity: "notifications",
         });
     }
+    // The foreign keys last, as PostgreSQL checks them after the row's CHECKs and unique indexes.
+    if !state
+        .actors
+        .get(&row.recipient_actor_id)
+        .is_some_and(|a| a.workspace_id == ws)
+    {
+        return Err(constraint(
+            "notifications (workspace_id, recipient_actor_id) REFERENCES actors",
+        ));
+    }
+    if row
+        .run_id
+        .is_some_and(|run| !state.runs.get(&run).is_some_and(|r| r.workspace_id == ws))
+    {
+        return Err(constraint(
+            "notifications (workspace_id, run_id) REFERENCES runs",
+        ));
+    }
+    if row
+        .source_call_id
+        .is_some_and(|call| !state.calls.get(&call).is_some_and(|c| c.workspace_id == ws))
+    {
+        return Err(constraint(
+            "notifications (workspace_id, source_call_id) REFERENCES tool_calls",
+        ));
+    }
     Ok(row)
 }
 
@@ -440,8 +443,8 @@ fn same_key(a: &NotificationRecord, b: &NotificationRecord) -> bool {
 /// among the stored rows and the new ones (`AlreadyExists`), the workspace present, `row` an object (`Constraint`).
 fn check_outbox(state: &MemState, rows: &[OutboxRecord]) -> StoreResult<()> {
     for (i, r) in rows.iter().enumerate() {
-        let seen = state.outbox.iter().chain(&rows[..i]);
-        if seen.into_iter().any(|o| o.event_id == r.event_id) {
+        let mut seen = state.outbox.iter().chain(&rows[..i]);
+        if seen.any(|o| o.event_id == r.event_id) {
             return Err(StoreError::AlreadyExists {
                 entity: "telemetry_outbox",
             });
