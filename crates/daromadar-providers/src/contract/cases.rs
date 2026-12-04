@@ -11,7 +11,7 @@ use crate::quota::{
     RlStatus, StatusEvent, StatusWindow,
 };
 use crate::reports::{ClaudeBaseline, InitBaseline, SelfTestKind, SelfTestReport};
-use crate::state::{ProviderProfileRow, ProviderStateStore, baseline_digest};
+use crate::state::{ProviderProfileRow, ProviderStateStore, baseline_digest, certifies};
 use crate::types::{AuthMode, ProviderErrorClass, ProviderKind};
 
 const COOLDOWN: CooldownPolicy = CooldownPolicy {
@@ -1238,10 +1238,16 @@ pub async fn certify_is_one_transaction(env: &dyn ProviderStateContractEnv) {
         }
         assert_eq!(env.facts().await.len(), 1, "{what}: facts");
     };
+    // The certified pair stays intact, so the fact is the row's and only the CHECK can refuse the call.
     let broken = ProviderProfileRow {
-        certified_binary_sha256: None,
+        cli_version: Some("9".repeat(65)),
         ..certified.clone()
     };
+    assert!(certifies(&broken, &fact), "the fact rule must pass");
+    assert!(
+        broken.constraint_violation().is_some(),
+        "the row must break a CHECK"
+    );
     check_refused(
         store.certify(&broken, pass(), at, fact.clone()).await,
         "a row that breaks a CHECK",
