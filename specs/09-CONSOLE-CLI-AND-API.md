@@ -759,6 +759,7 @@ deserialisation.
 | `expired` | 410 | 13 | approval expired |
 | `unsupported_media_type` | 415 | 1 | body not JSON |
 | `validation_failed` (`details.field`) | 422 | 2 | |
+| `decision_not_offered` (`details.milestone`) | 422 | 2 | an approval decision kind that this build does not offer yet; until `m4-policy`, `allow_for_run` and `always_allow_scoped` (§7.2) |
 | `vault_sealed` | 423 | 8 | vault data routes and the control-MAC writes of §7.2 (Allow* decisions, policy activation: message "unseal the vault to activate a policy", spec 07 §9.2) |
 | `policy_denied` | 403 | 7 | e.g. a schedule the owner policy forbids |
 | `rate_limited` | 429 (`Retry-After`) | 4 | login/reauth/unseal throttle |
@@ -771,9 +772,9 @@ deserialisation.
 Auth column: `—` none, `T` bearer token, `R` token + fresh reauth (§3.6).
 
 At M2 (spec 11 §3.4, decision 57) the API is the subset the CLI needs, among it `POST /api/v1/runs/{run_id}/cancel`,
-`…/resume` and `…/answer`. A decision of kind `allow_for_run` or `always_allow_scoped` gets 422 `validation_failed`
-(`details.field = "decision"`, the message naming `m4-policy`) until `m4-policy`; the routes of later milestones are
-added with them.
+`…/resume` and `…/answer`. A decision of kind `allow_for_run` or `always_allow_scoped` gets 422
+`decision_not_offered` (`details.milestone = "m4-policy"`, the message naming `m4-policy`) until `m4-policy`, and
+nothing is written; the routes of later milestones are added with them.
 
 | method | path | auth | request | response |
 |---|---|---|---|---|
@@ -1210,7 +1211,7 @@ semantics; this table fixes its name, flags, daemon requirement and exit codes.
 
 | command | flags / args | daemon | behaviour, output, exit (owner) |
 |---|---|---|---|
-| `init` | `--non-interactive`; `--db-admin-url <url>` (env `DAROMADAR_DB_ADMIN_URL`; superuser URL used once for roles and database, never written to disk); `--infra compose\|native\|external`; `--providers <id,…>` \| `--no-providers`; `--accept-terms <id,…>` (non-interactive terms acknowledgement, §9.6); `--install-service`; `--start`; `--download-models`; `--age-recipient <recipient>`; `--keychain-slot`; `--checkpoint-mirror-dir <dir>` (sets `audit.checkpoint_mirror_dir`; interactive `init` offers it and warns when the directory is on the same volume as `<data>`, spec 08 §7.5); `--password-file <p>`, `--vault-passphrase-file <p>` (both 0600); `--preset balanced\|strict`; `--reset-password`; `--rotate-token`; `--yes` | no | The idempotent step engine of spec 10 §6: dirs (0700), config templates (never overwritten), infra, DB roles and database, migrations and grants (as `db migrate`), workspace and owner actor, console password (§3.1), vault, audit genesis, seal, providers (`providers login` §9.6 + self-test), models, service unit, doctor. This spec adds: `local-api.token` is written (§3.7) when no active local token exists or with `--rotate-token`; `--reset-password` runs only the password step (§3.1) and revokes all sessions; `--preset` picks the `policy.toml` template. At M2 (spec 11 §3.4, decision 57) `init` runs the minimal step list of spec 11 §3.4 with the interim Claude step of spec 05 §14.5 (`--accept-terms claude` off a TTY). Its flags at M2: accepted are `--db-admin-url`, `--accept-terms claude`, `--providers claude`, `--no-providers` (skips the interim Claude step), `--preset balanced` and `--yes` (no M2 step asks for a confirmation, so it changes nothing); each other flag exits 2 before any step runs, with a message naming its milestone: `--accept-terms` or `--providers` naming `codex` or `agy` (M6, `m6-codex`, `m6-agy`), `--preset strict` (`m4-policy`), `--vault-passphrase-file`, `--age-recipient` and `--keychain-slot` (`m4-vault-wiring`), `--checkpoint-mirror-dir` (`m4-telemetry`), `--password-file`, `--reset-password` and `--rotate-token` (`m7-console`), `--non-interactive`, `--infra`, `--install-service`, `--start` and `--download-models` (`m7-ops`; `--non-interactive` acts only in steps 3 and 14, spec 10 §6). Exit: 0; 11 bootstrap SQL or the compose command printed for the owner to run; 12 PostgreSQL / infra / container runtime not answering, or PostgreSQL < 16; 6 a migration is pending while the daemon runs; 78 `SchemaTooNew`; with `--non-interactive` the doctor result (9 / 14); 1 any other step failure (spec 10) |
+| `init` | `--non-interactive`; `--db-admin-url <url>` (env `DAROMADAR_DB_ADMIN_URL`; superuser URL used once for roles and database, never written to disk); `--infra compose\|native\|external`; `--providers <id,…>` \| `--no-providers`; `--accept-terms <id,…>` (non-interactive terms acknowledgement, §9.6); `--install-service`; `--start`; `--download-models`; `--age-recipient <recipient>`; `--keychain-slot`; `--checkpoint-mirror-dir <dir>` (sets `audit.checkpoint_mirror_dir`; interactive `init` offers it and warns when the directory is on the same volume as `<data>`, spec 08 §7.5); `--password-file <p>`, `--vault-passphrase-file <p>` (both 0600); `--preset balanced\|strict`; `--reset-password`; `--rotate-token`; `--yes` | no | The idempotent step engine of spec 10 §6: dirs (0700), config templates (never overwritten), infra, DB roles and database, migrations and grants (as `db migrate`), workspace and owner actor, console password (§3.1), vault, audit genesis, seal, providers (`providers login` §9.6 + self-test), models, service unit, doctor. This spec adds: `local-api.token` is written (§3.7) when no active local token exists or with `--rotate-token`; `--reset-password` runs only the password step (§3.1) and revokes all sessions; `--preset` picks the `policy.toml` template. At M2 (spec 11 §3.4, decision 57) `init` runs the minimal step list of spec 11 §3.4 with the interim Claude step of spec 05 §14.5 (`--accept-terms claude` off a TTY). Its flags at M2: accepted are `--db-admin-url`, `--accept-terms claude`, `--providers claude`, `--no-providers` (skips the interim Claude step), `--preset balanced` and `--yes` (no M2 step asks for a confirmation, so it changes nothing); each other flag exits 2 before any step runs, with a message naming its milestone: `--accept-terms` or `--providers` naming `codex` or `agy` (M6, `m6-codex`, `m6-agy`), `--preset strict` (`m4-policy`), `--vault-passphrase-file`, `--age-recipient` and `--keychain-slot` (`m4-vault-wiring`), `--checkpoint-mirror-dir` (`m4-telemetry`), `--password-file`, `--reset-password` and `--rotate-token` (`m7-console`), `--non-interactive`, `--infra`, `--install-service`, `--start` and `--download-models` (`m7-ops`; `--non-interactive` acts only in steps 3 and 14, spec 10 §6). The interim Claude step adds two exits at M2 (spec 05 §14.5): off a TTY without `--accept-terms claude` it exits 2, and while `serve` holds `<data>/daemon.lock` it exits 6 and says to stop `daromadar serve` and run `daromadar init` again; neither records an acknowledgement. Exit: 0; 11 bootstrap SQL or the compose command printed for the owner to run; 12 PostgreSQL / infra / container runtime not answering, or PostgreSQL < 16; 6 a migration is pending while the daemon runs; 78 `SchemaTooNew`; with `--non-interactive` the doctor result (9 / 14); 1 any other step failure (spec 10) |
 | `serve` | `--check` (validate config and permissions, then exit 0 or 78), `--log-level <lvl>` | no | foreground daemon, §10 |
 | `doctor` | `--live` (also run provider self-tests; spends a little quota; delegated to the daemon when it runs), `--only <id-prefix>`, `--skip <check-id>` (repeatable), `--timeout <dur>` (default `5s`), `--fix` (repair file and directory modes and other offline-fixable findings, then re-check) | no (partial) | Local checks plus daemon checks (`GET /api/v1/doctor`) when reachable; catalogue in spec 10 §8.1. Output: table id / status / summary / fix. Exit 0 all `pass`/`skip`; 14 any `warn` and no `fail`; 9 any `fail` (spec 10) |
 | `infra render` | `--out <dir>` (default `<config>/infra/`), `--update` (rewrite compose and templates, never secrets) | no | writes the compose file, collector / ClickHouse / Valkey configs and fresh secrets (never overwrites a secret), sets the matching `daromadar.toml` keys, prints the next commands (spec 10 §4) |
@@ -1235,7 +1236,7 @@ semantics; this table fixes its name, flags, daemon requirement and exit codes.
 | `ask` | `<prompt>` or `-` (stdin), `--provider <id>`, `--skill <name>`, `--trust <origin>` (repeatable; exact `https://host[:port]` origin added to the run's trusted host set as `trusted_origins`, spec 07 §10.4), `--continue <run-id>` (Followup run), `--title <t>`, `--watch`, `--exit-on-wait` | api | `POST /runs` with `Idempotency-Key`. Without `--watch`: prints run id, exit 0. With `--watch`: as `runs watch`. Exit 0 on `completed`, 10 on failed/cancelled, 11 with `--exit-on-wait`. At M2 (decision 57): `<prompt>`, `-` and `--title`; `--provider` other than `claude` (M6), `--skill`, `--continue` (`m4-runtime`), `--trust` (`m4-policy`), `--watch` and `--exit-on-wait` (`m7-console`) exit 2 naming their milestone |
 | `answer` | `<run-id>`, `<text>` or `-` | api | `GET` run → `open_question` (prints the question, sanitised and trust-labelled per §4.5) → `POST …/answer` with `question_id` = the question's `notification_id` (spec 13 §6.5, spec 12 §8); exit 6 `no_open_question` |
 | `runs list` | `--status <s>` (repeatable), `--origin <o>`, `--provider <id>`, `--since <time>`, `--limit <n>` (default 20), `--cursor <c>` | api | table: id (short), status, origin, title, providers, updated, pending approvals |
-| `runs show` | `<run-id>`, `--transcript`, `--ledger`, `--usage`, `--all` | api | header + selected sections; untrusted text sanitised; the transcript shows receipts as joined text (§7). It lists the run's notifications and, for a run that waits, one next-step line from `RunDetail.wait.key`: `answer:` → the `daromadar answer` command with the question; `approval:` → `daromadar approve`; `resume:` → the `breaker_open` notification and "continue with `daromadar runs resume <run-id>`, or end with `daromadar runs cancel <run-id>`"; `provider:` → log in again (the command `init` printed, spec 05 §14.5) and restart `serve`; `quota:` → the reset time |
+| `runs show` | `<run-id>`, `--transcript`, `--ledger`, `--usage`, `--all` | api | header + selected sections; untrusted text sanitised; the transcript shows receipts as joined text (§7). It lists the run's notifications and, for a run that waits, one next-step line from `RunDetail.wait.key`: `answer:` → the `daromadar answer` command with the question; `approval:` → `daromadar approve`; `resume:` → the `breaker_open` notification and "continue with `daromadar runs resume <run-id>`, or end with `daromadar runs cancel <run-id>`"; `provider:` → log in again (the command `init` printed, spec 05 §14.5) and restart `serve`; `quota:` → the reset time; `backoff:` → "retrying by itself after a provider error", with no command (the timer stores no deadline, spec 12 §9.1's listing); `unseal:` → `daromadar vault unseal`, and until `m4-vault-wiring`, where only a release daemon on a database that a dev build also used can reach it (spec 12 D-92), "this run cannot continue before milestone m4-vault-wiring; end it with `daromadar runs cancel <run-id>`" |
 | `runs watch` | `<run-id>`, `--no-prompt`, `--exit-on-wait` | api | subscribes to the run stream; prints transcript and state changes; interactive approval prompt (§9.4) on a TTY unless `--no-prompt`; exits on `end` with 0/10 |
 | `runs cancel` | `<run-id>`, `--reason <text>`, `--with-schedules`, `--yes` | api | confirm prompt on a TTY unless `--yes`; `--with-schedules` also cancels the schedules the run owns (spec 12 §16 step 5; recorded as `run.finished.with_schedules`, spec 08) and the prompt lists them; prints new status. `--with-schedules` arrives with `m4-vault-wiring` and exits 2 naming it before |
 | `runs resume` | `<run-id>` | api | `POST /runs/{id}/resume` → spec 12 `RunService::resume`: resets the consecutive-error breaker (spec 07 §12.6) of a run waiting on `resume:{n}` and lets it continue; prints the new status. Exit 6 `not_resumable` when the run is not waiting on a resume |
@@ -1793,12 +1794,13 @@ inputs and assert sequences, never durations.
     - `run_detail_wait_and_notifications`: `RunDetail.wait` equals the run's `wait_key` and `wait_deadline_ms` (null
       when the run waits on nothing); `notifications` lists the run's notifications newest first, at most 100,
       trust-labelled (§4.5); `runs show` prints the next-step line for each wait-key prefix (`answer:`, `approval:`,
-      `resume:`, `provider:`, `quota:`) and nothing for a run that does not wait.
+      `resume:`, `provider:`, `quota:`, `backoff:`, and `unseal:` with M2's `runs cancel` text, one case each for
+      `unseal:{n}` and `unseal:exec:{id}:{u}`) and nothing for a run that does not wait.
     - `refused_flags_name_their_milestone`: `ask --continue`, `--skill`, `--trust`, `--watch`, `--exit-on-wait` and
       `--provider codex`; `approve --run` and `--always`; `init --rotate-token` and `--checkpoint-mirror-dir`; `runs
       cancel --with-schedules`; `audit verify --keys`, `--trust-key` and `--mirror-dir`: each exits 2 before any
       request, with a message naming its milestone; `POST …/decision` with `allow_for_run` or `always_allow_scoped`
-      → 422 `validation_failed` naming `m4-policy`.
+      → 422 `decision_not_offered` with `details.milestone = "m4-policy"`, and the approval stays `pending`.
     - `init_flags_at_m2`: every `init` flag of §9.3's M2 list, one case each: the accepted flags run (`--no-providers`
       creates no profile directory, records no terms and prints no login command; `--yes` changes nothing); each
       refused flag, alone and beside accepted ones, exits 2 before step 1 with a message naming its milestone, and
@@ -2083,7 +2085,7 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
       `--checkpoint-mirror-dir` and the other `init` flags of later steps that §9.3 lists; `runs cancel
       --with-schedules`; `audit verify --keys`, `--trust-key`,
       `--mirror-dir`); the API answers an `allow_for_run` or `always_allow_scoped` decision with 422
-      `validation_failed` (an existing code of this spec; no new code such as `decision_not_offered` is added).
+      `decision_not_offered` (`details.milestone`), the code that owner decision 10's bundle names (decision 60).
     - §9.6: inside `init`, steps 1 and 2 run in their offline form for `claude`; steps 3 to 7 arrive with
       `m6-router` (spec 05 §14.5).
     - §10: step 1 refuses a non-built-in `policy.toml` in a release build and the dev build guard's inputs; step 2's
@@ -2106,6 +2108,17 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
     same check as `auth-mac.key`; spec 10 §6 step 6 now creates it. A dev build only gains a refusal (exit 78); a
     release build is unchanged. (2) §9.6 step 2: the offline acknowledgement reads the profile row before its one
     `save_profile` call, so certification and login data survive a re-acknowledgement (spec 05 §14.5).
+60. Fixes from a third check of the M2 spec changes (2026-12-04; spec 11 decision 69). (1) §7.1, §7.2, test 54: an
+    `allow_for_run` or `always_allow_scoped` decision gets 422 `decision_not_offered` (`details.milestone`), a new
+    error code, instead of `validation_failed`. Owner decision 10 of 2026-12-04 ("Accept the bundle (Recommended)")
+    accepted the planning item that names this code: "`approve --run` and `--always` refused at M2 with API 422
+    `decision_not_offered` and CLI exit 2 naming M4". Decision 57 had departed from it to avoid a new code. A new
+    code is an additive change within v1 (§7.1). (2) §9.3 `runs show`: next-step lines for `backoff:` (the run
+    retries by itself; its timer stores no deadline) and `unseal:` (`daromadar vault unseal`; until
+    `m4-vault-wiring`, where only a release daemon on a database that a dev build also used can reach it, `daromadar
+    runs cancel`), so every wait key a run can enter at M2 has a line (spec 12 D-92); test 54 covers both. (3) §9.3
+    `init`: the row names the two exits that spec 05 §14.5's interim Claude step adds: 2 off a TTY without
+    `--accept-terms claude`, and 6 while `serve` holds `daemon.lock`. No authentication rule changes.
 
 ## Changes from the Gemini draft
 

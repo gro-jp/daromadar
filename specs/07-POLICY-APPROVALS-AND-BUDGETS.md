@@ -2277,9 +2277,12 @@ already exists, or if it has no narrowing condition (for example any `workspace_
 
 Placement (spec 11 §3.4): tests of a feature that a later milestone builds run with that milestone, as L2, V2, V3 and
 B2 say for their cases. Among them, with `m4-policy`: the `strict` half of S2, C3, C2's override cases and E1 row 18
-(overrides), L1 and E4 (raw `.cedar` files), V3's `preset = "strict"` boot case (its case with an extra forbid runs
-from M2; §6.1 "By milestone"), and T3 to T5b (the trusted host set and the step-up arms other than `DevEffect`,
-§10.3); S3's `dev_effect` step-up case runs from M2. `until_m4_policy_refusals` runs at M2 until `m4-policy` removes
+(overrides), L1 and the raw-file case of E4 (raw `.cedar` files), V3's `preset = "strict"` boot case (its case with an
+extra forbid runs from M2; §6.1 "By milestone"), and T3 to T5b (the trusted host set and the step-up arms other than
+`DevEffect`, §10.3); S3's `dev_effect` step-up case runs from M2. E4 itself and E1 row 2 run from M2, because they
+test §5.1 step 3, which M2 builds: they get the erroring forbid from a crate-internal `#[cfg(test)]` constructor that
+builds a policy set from Cedar text, since `policy.toml` cannot express it; only E4's case that loads the same forbid
+from a `cedar_files` entry waits for `m4-policy`. `until_m4_policy_refusals` runs at M2 until `m4-policy` removes
 it: a `policy.toml` with `preset = "strict"`, with a rule that has `overrides`, and with a non-empty `cedar_files`
 each fail `load` with `UntilM4Policy` naming the feature, and a non-default `[lint]` list loads and changes the hash.
 Fast tier (`cargo nextest run -p daromadar-policy --lib`; no I/O; fixtures inline or under `testdata/`):
@@ -2343,9 +2346,10 @@ Fast tier (`cargo nextest run -p daromadar-policy --lib`; no I/O; fixtures inlin
 - E2 forbid beats everything: for each guardrail, a request satisfying it with every grant kind present and a
   matching plain permit and user allow rule → `Deny(Forbidden)`.
 - E3 Deny reasons: forbid-caused Deny lists the forbid ids (pins Probe on `reason()`); no-permit Deny lists none.
-- E4 evaluation error: a raw-file forbid that passes strict validation but errors at runtime (Long overflow:
+- E4 evaluation error: a forbid that passes strict validation but errors at runtime (Long overflow:
   `context.run_tokens_used + 9223372036854775807 > 0` with `run_tokens_used ≥ 1`) → `Deny(EvaluationError)` even
-  though a plain permit matches.
+  though a plain permit matches. From M2 the forbid comes from the `#[cfg(test)]` constructor (placement above); from
+  `m4-policy` a second case loads it from a raw `.cedar` file.
 - E5 mixed permits: P+A, A+B with partial grants, A+B with both grants (rows 6–9) on several actions.
 - E6 every determining permit is reported in `Evaluation.determining`, sorted.
 - E7 `unattended`: `true` for `scheduled` and `followup`, `false` for `interactive` and `api`; a rule
@@ -2683,6 +2687,13 @@ executed) are spec 12's.
   at M2, so the rule is the final one for the only M2 action in the step-up set; the other arms and the trusted host
   set stay at `m4-policy`. Each item refuses or asks where an M2 build could otherwise have acted, so nothing is
   looser.
+- Fixes from a third check of the M2 spec changes (2026-12-04; spec 11 decision 69; no owner choice). Test E4 had
+  moved to `m4-policy` with raw `.cedar` files, but it tests §5.1 step 3 (an evaluation error gives
+  `Deny(EvaluationError)`), which M2 builds and on which INV-05's "fails closed" rests, so the move was a test move
+  that no owner decision names. E4 runs from M2 again, and so does E1 row 2: both get the erroring forbid from a
+  crate-internal `#[cfg(test)]` constructor that builds a policy set from Cedar text, because `policy.toml` cannot
+  express it. Only E4's case that loads the forbid from a `cedar_files` entry waits for `m4-policy` (Tests,
+  placement). This adds a test at M2 and moves none.
 
 ## Changes from the Gemini draft
 

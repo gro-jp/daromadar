@@ -1566,9 +1566,11 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
     doctor check of spec 10 §8.1 (its own entry PZ-10-22, `m7-ops`) knows what to look for. No invariant changes: the
     init gate still rejects extra servers, tools and plugins whatever source they come from.
 65. Owner decisions of 2026-12-04 on the first cut of M2 (spec 11 decision 64): "Recommended cut (Recommended)"
-    (decision 8), "Follow spec 08: unsigned (Recommended)" (decision 9) and "Accept the bundle (Recommended)"
-    (decision 10). Five changes follow here. Each restates how a mechanism works before its milestone, or tightens
-    it; the INV-14 change also states a residual that the owner accepted (below).
+    (owner decision 8 of 2026-12-04), "Follow spec 08: unsigned (Recommended)" (owner decision 9 of 2026-12-04) and
+    "Accept the bundle (Recommended)" (owner decision 10 of 2026-12-04). These numbers are not the owner decisions D1
+    to D11 of the review record, and not decisions of this spec. Five changes follow here. Each restates how a
+    mechanism works before its milestone, or tightens it; the INV-14 change also states a residual that the owner
+    accepted (below).
     - INV-07: until `m6-router` builds `providers login`, `daromadar init` takes the terms step offline, creates the
       `claude` profile root and its `config/` directory, and prints the vendor's own login command for the owner to
       run (spec 05 §14.5; the §9.1 mitigation row says the same). daromadar still never runs a vendor OAuth flow,
@@ -1581,12 +1583,13 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
       then is protected against ADV-04a up to the newest checkpoint and never against ADV-04b, and `audit verify` says
       so (spec 08 §8.3, §8.5). Each change narrows what may serve as a signing basis. The residual is that history
       written before `m4-telemetry` is never protected against ADV-04b, also after signing arrives, and that the
-      mirror, which could have given its checkpoints a creation-time basis, is refused until then. Decision 8 (the
-      cut defers the mirror) and decision 9 (unsigned checkpoints; rebuilt rows are never a signing basis) implied
-      it, and owner decision 11 (2026-12-04) accepted it explicitly. Question: "Audit history daromadar writes
-      before milestone M4 (when checkpoint signing arrives) will stay unprotected forever against someone who can
-      change both the database and daromadar's checkpoint folder in <data>/checkpoints/. Someone who can change only
-      the database is still caught. Do you accept that for the M2 period?" Answer: "Accept it (Recommended)". So
+      mirror, which could have given its checkpoints a creation-time basis, is refused until then. Owner decision
+      8 of 2026-12-04 (the cut defers the mirror) and owner decision 9 of 2026-12-04 (unsigned checkpoints; rebuilt
+      rows are never a signing basis) implied it, and owner decision 11 of 2026-12-04 accepted it explicitly.
+      Question: "Audit history daromadar writes before milestone M4 (when checkpoint signing arrives) will stay
+      unprotected forever against someone who can change both the database and daromadar's checkpoint folder in
+      <data>/checkpoints/. Someone who can change only the database is still caught. Do you accept that for the M2
+      period?" Answer: "Accept it (Recommended)". So
       audit history written before `m4-telemetry` stays unprotected against ADV-04b, also after signing arrives;
       ADV-04a is still detected up to the newest checkpoint; and `audit.checkpoint_mirror_dir` stays refused until
       `m4-telemetry` (spec 08 §19, decision of 2026-12-04).
@@ -1619,6 +1622,10 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
     so `Effect` calls stay denied (spec 11 §3.4's interim table already said so). (3) SEC-VND-02's location names
     `daromadar-daemon` beside `daromadar-providers` until `m6-router`, because `init`, which creates the profile
     directories at M2, lives there (spec 05 Tests); the row, its milestone and its pass criterion are unchanged.
+68. Owner decision references (2026-12-04; spec 11 decision 69; no owner choice). In decision 65 a bare "decision
+    8", "decision 9" or "decision 10" read as this spec's own decisions 8 to 10 (the codex process rule, the Origin
+    allowlist, the sensitive actions). Decision 65 now writes "owner decision N of 2026-12-04" every time and says that
+    these numbers are not the owner decisions D1 to D11 of the review record. No invariant, row or test changes.
 
 ## Changes from the Gemini draft
 
