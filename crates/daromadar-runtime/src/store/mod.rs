@@ -348,7 +348,8 @@ pub trait TurnStore: Send + Sync {
     /// `NotStarted`, or `Interrupted` without a sent prompt, or another attempt of the same `turn_no` already counted;
     /// the receipts of spec 12 §11.5 (d) and (f); `receipt_turn_no` cleared after a failed outcome. An attempt already
     /// `finished` returns the stored record unchanged and writes nothing. `NotStarted` only from `starting` (else
-    /// `StaleState { entity: "turn" }`), with no vendor session and no `llm_turns` outbox record (else `Constraint`).
+    /// `StaleState { entity: "turn" }`), with `run_vendor_session = None` and no `llm_turns` outbox record (else
+    /// `Constraint`).
     async fn end_turn(&self, turn: TurnId, end: AttemptEnd, emit: Emit) -> StoreResult<TurnRecord>;
     /// Recovery (spec 12 §10.1 steps 1 and 3): `abandoned`, token revoked and the ledger repair in one transaction;
     /// with `stop_violation` also the provider's `uncertified`, its audit events and the owner notification. A

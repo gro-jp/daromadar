@@ -19,11 +19,14 @@
 //! 13 Tests), is then a one-line wrapper of `MemControlStore::for_tests` (feature `test-util`), added by the package that completes it.
 //! Until then this module has no trait impl, so no method of a later package exists as a stub.
 //!
-//! **Locks.** One transaction holds, in this order: the state mutex (`MemControlStore::state`), the audit log's
+//! **Locks.** One transaction takes, in this order: the state mutex (`MemControlStore::state`), the audit log's
 //! mutex ([`MemAuditLog::begin_tx`]) and, inside `abandon_turn` only, the provider store's mutex
-//! ([`MemProviderStateStore::apply_sync_with`]). This is spec 13 §9.1's order (run-scoped rows, then
-//! `provider_profiles` / `provider_status`, then the audit chains last) as far as the mem store has locks; no code
-//! takes them in another order, and none is held across an `.await`.
+//! ([`MemProviderStateStore::apply_sync_with`]). The last two are the reverse of spec 13 §9.1's row order
+//! (`provider_profiles` / `provider_status`, then the audit chains last): the mem store needs the audit transaction
+//! open before the provider rows are written, so that their events commit with them. The rule that keeps this free
+//! of deadlocks: no code takes the audit log's mutex while it holds the provider store's mutex, so the commit
+//! closure of `apply_sync_with` appends only through the [`MemAuditTx`] it is given, never through
+//! [`MemAuditLog`] itself. No lock is held across an `.await`.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -165,13 +168,14 @@ impl MemControlStore {
     }
 
     /// One transaction of a write method (spec 13 §13, §12 "Emit"): under the state lock `plan` reads the tables
-    /// and returns its change; then `emit.audit` is appended to the audit chains, `emit.notifications` and
-    /// `emit.outbox` are checked as spec 13's keys and `CHECK`s check them, and only when all of that passed is the
-    /// change applied, the notifications and outbox rows inserted and the audit transaction committed. Any error
-    /// writes nothing: no row, no event, no notification. A [`Planned::nothing`] (a replay, a refused CAS) writes
-    /// nothing and applies no `Emit`. A change's [last step](Planned::last_step) runs after those checks, right
-    /// before the rows are written, so its own writes (the provider rows of `abandon_turn`) happen only when nothing
-    /// else can fail and only if it succeeds itself.
+    /// and returns its change; then `emit.notifications` and `emit.outbox` are checked as spec 13's keys and
+    /// `CHECK`s check them, then `emit.audit` is appended to the audit chains (the chains last, spec 13 §9.1), and
+    /// only when all of that passed is the change applied, the notifications and outbox rows inserted and the audit
+    /// transaction committed. Any error writes nothing: no row, no event, no notification. A [`Planned::nothing`] (a
+    /// replay, a refused CAS) writes nothing and applies no `Emit`. A change's [last step](Planned::last_step) runs
+    /// after the append, right before the rows are written, so its own writes (the provider rows of `abandon_turn`)
+    /// happen only when nothing else can fail and only if it succeeds itself; its own events follow `emit.audit` on
+    /// the chains.
     ///
     /// `ws` is the workspace whose chain the `ws`-scoped events go to; `sys`-scoped events go to every chain (spec
     /// 08 §3.2). An audit error is mapped by [`StoreError::from_audit_append`], with [`MEM_STORAGE_SQLSTATE`] for a
@@ -195,19 +199,16 @@ impl MemControlStore {
         let Some(apply) = apply else {
             return Ok(value);
         };
-        let mut tx = self.audit.begin_tx();
-        append_audit(&mut tx, ws, emit.audit)?;
+        // The rows first, the audit chains last (spec 13 §9.1, §13 "chain lock last"): a refused notification or
+        // outbox row fails before any append, as in PostgreSQL.
         let mut notifications: Vec<NotificationRecord> = Vec::new();
         for n in emit.notifications {
-            let row = notification_row(&state, n)?;
-            if notifications.iter().any(|o| same_key(o, &row)) {
-                return Err(StoreError::AlreadyExists {
-                    entity: "notifications",
-                });
-            }
+            let row = notification_row(&state, &notifications, n)?;
             notifications.push(row);
         }
         check_outbox(&state, &emit.outbox)?;
+        let mut tx = self.audit.begin_tx();
+        append_audit(&mut tx, ws, emit.audit)?;
         if let Some(step) = last_step {
             step(&mut tx, ws)?;
         }
@@ -329,14 +330,19 @@ pub(crate) fn map_audit_error(err: AuditError) -> StoreError {
     })
 }
 
-/// The `notifications` row an `Emit` inserts, checked, in this order, against the `CHECK`s, unique keys and foreign
-/// keys of spec 13 §6.5 that concern a new row with no response: a question is never inserted through an `Emit`
-/// (only `record_question` writes one, with its response state); the title has 1 to 300 characters, the body at most
-/// 20 000, `ref` is an object, a tainted row is `untrusted` and only questions and `notify_user` rows are (spec 14
-/// INV-12); no stored row shares a unique key with it (`AlreadyExists`); the recipient actor, the run and the source
-/// call belong to the row's workspace. A `CHECK` or foreign key failure → `Constraint` with its name.
+/// The `notifications` row an `Emit` inserts, checked in PostgreSQL's order against the `CHECK`s, unique keys and
+/// foreign keys of spec 13 §6.5 that concern a new row with no response (the names are those of
+/// `crates/daromadar-store-pg/testdata/schema.snapshot`). First the `CHECK`s, in constraint-name order as PostgreSQL
+/// runs them: the body has at most 20 000 characters (`notifications_body_check`); a question is never inserted
+/// through an `Emit`, only `record_question` writes one, with its response state (`notifications_check`); a tainted
+/// row is `untrusted` (`notifications_check3`) and only questions and `notify_user` rows are (`notifications_check4`,
+/// spec 14 INV-12); `ref` is an object (`notifications_ref_check`); the title has 1 to 300 characters
+/// (`notifications_title_check`). Then the unique keys, against the stored rows and the rows of the same `Emit`
+/// already accepted (`accepted`) → `AlreadyExists`. Then the foreign keys: the recipient actor, the run and the
+/// source call belong to the row's workspace. A `CHECK` or foreign key failure → `Constraint` with its name.
 pub(crate) fn notification_row(
     state: &MemState,
+    accepted: &[NotificationRecord],
     n: NewNotification,
 ) -> StoreResult<NotificationRecord> {
     let constraint = |name: &str| StoreError::Constraint {
@@ -345,23 +351,20 @@ pub(crate) fn notification_row(
     let ws = n.workspace_id;
     let title_chars = n.title.chars().count();
     let rules: [(bool, &str); 6] = [
-        (
-            n.kind != NotificationKind::Question,
-            "(kind = 'question') = (response_state IS NOT NULL)",
-        ),
-        (
-            (1..=300).contains(&title_chars),
-            "length(title) BETWEEN 1 AND 300",
-        ),
-        (n.body.chars().count() <= 20_000, "length(body) <= 20000"),
-        (n.r#ref.is_object(), "jsonb_typeof(ref) = 'object'"),
+        (n.body.chars().count() <= 20_000, "notifications_body_check"),
+        (n.kind != NotificationKind::Question, "notifications_check"),
         (
             n.source_taint.is_empty() || n.trust == NotificationTrust::Untrusted,
-            "source_taint = 0 OR trust = 'untrusted'",
+            "notifications_check3",
         ),
         (
             n.trust != NotificationTrust::Untrusted || n.kind == NotificationKind::NotifyUser,
-            "trust <> 'untrusted' OR kind IN ('question','notify_user')",
+            "notifications_check4",
+        ),
+        (n.r#ref.is_object(), "notifications_ref_check"),
+        (
+            (1..=300).contains(&title_chars),
+            "notifications_title_check",
         ),
     ];
     if let Some((_, rule)) = rules.into_iter().find(|(ok, _)| !ok) {
@@ -394,7 +397,12 @@ pub(crate) fn notification_row(
         redaction_reason: None,
         redaction_no: 0,
     };
-    if state.notifications.values().any(|o| same_key(o, &row)) {
+    if state
+        .notifications
+        .values()
+        .chain(accepted)
+        .any(|o| same_key(o, &row))
+    {
         return Err(StoreError::AlreadyExists {
             entity: "notifications",
         });
@@ -406,24 +414,20 @@ pub(crate) fn notification_row(
         .is_some_and(|a| a.workspace_id == ws)
     {
         return Err(constraint(
-            "notifications (workspace_id, recipient_actor_id) REFERENCES actors",
+            "notifications_workspace_id_recipient_actor_id_fkey",
         ));
     }
     if row
         .run_id
         .is_some_and(|run| !state.runs.get(&run).is_some_and(|r| r.workspace_id == ws))
     {
-        return Err(constraint(
-            "notifications (workspace_id, run_id) REFERENCES runs",
-        ));
+        return Err(constraint("notifications_workspace_id_run_id_fkey"));
     }
     if row
         .source_call_id
         .is_some_and(|call| !state.calls.get(&call).is_some_and(|c| c.workspace_id == ws))
     {
-        return Err(constraint(
-            "notifications (workspace_id, source_call_id) REFERENCES tool_calls",
-        ));
+        return Err(constraint("notifications_workspace_id_source_call_id_fkey"));
     }
     Ok(row)
 }
@@ -439,10 +443,18 @@ fn same_key(a: &NotificationRecord, b: &NotificationRecord) -> bool {
         || (review(a) && review(b) && (a.workspace_id, a.run_id) == (b.workspace_id, b.run_id))
 }
 
-/// The keys and `CHECK`s of spec 13 §6.7's `telemetry_outbox` for the rows an `Emit` inserts: `event_id` unique
-/// among the stored rows and the new ones (`AlreadyExists`), the workspace present, `row` an object (`Constraint`).
+/// The keys and `CHECK`s of spec 13 §6.7's `telemetry_outbox` for the rows an `Emit` inserts, each row in
+/// PostgreSQL's order: `row` an object (`telemetry_outbox_row_check` → `Constraint`), then `event_id` unique among the
+/// stored rows and the earlier new ones (`AlreadyExists`), then the workspace present
+/// (`telemetry_outbox_workspace_id_fkey` → `Constraint`).
 fn check_outbox(state: &MemState, rows: &[OutboxRecord]) -> StoreResult<()> {
+    let constraint = |name: &str| StoreError::Constraint {
+        name: name.to_owned(),
+    };
     for (i, r) in rows.iter().enumerate() {
+        if !r.row.is_object() {
+            return Err(constraint("telemetry_outbox_row_check"));
+        }
         let mut seen = state.outbox.iter().chain(&rows[..i]);
         if seen.any(|o| o.event_id == r.event_id) {
             return Err(StoreError::AlreadyExists {
@@ -452,14 +464,7 @@ fn check_outbox(state: &MemState, rows: &[OutboxRecord]) -> StoreResult<()> {
         if r.workspace_id
             .is_some_and(|ws| !state.workspaces.contains_key(&ws))
         {
-            return Err(StoreError::Constraint {
-                name: "telemetry_outbox (workspace_id) REFERENCES workspaces".to_owned(),
-            });
-        }
-        if !r.row.is_object() {
-            return Err(StoreError::Constraint {
-                name: "jsonb_typeof(row) = 'object'".to_owned(),
-            });
+            return Err(constraint("telemetry_outbox_workspace_id_fkey"));
         }
     }
     Ok(())
@@ -723,11 +728,16 @@ mod tests {
         assert!(format!("{:?}", Planned::nothing(1)).contains("writes: false"));
     }
 
+    /// `notification_row` for a row that is the first of its `Emit`.
+    fn first_row(store: &MemControlStore, n: NewNotification) -> StoreResult<NotificationRecord> {
+        notification_row(&store.state(), &[], n)
+    }
+
     #[test]
     fn notification_rows_follow_spec_13_keys_and_checks() {
         let store = store();
-        assert!(notification_row(&store.state(), notice(90)).is_ok());
-        let stored = notification_row(&store.state(), notice(91)).unwrap();
+        assert!(first_row(&store, notice(90)).is_ok());
+        let stored = first_row(&store, notice(91)).unwrap();
         store
             .state()
             .notifications
@@ -740,13 +750,20 @@ mod tests {
                 name: name.to_owned(),
             })
         };
+        let exists = || {
+            Err::<(), _>(StoreError::AlreadyExists {
+                entity: "notifications",
+            })
+        };
         let cases: Vec<(&str, NewNotification, Result<(), StoreError>)> = vec![
+            ("stored id", notice(91), exists()),
             (
-                "stored id",
-                notice(91),
-                Err(StoreError::AlreadyExists {
-                    entity: "notifications",
-                }),
+                "stored id and an unknown run: the unique key before the foreign key",
+                NewNotification {
+                    run_id: Some(run_id(51)),
+                    ..notice(91)
+                },
+                exists(),
             ),
             (
                 "recipient of another workspace",
@@ -754,7 +771,7 @@ mod tests {
                     recipient_actor_id: ActorId::from_uuid(uuid(4)),
                     ..notice(93)
                 },
-                constraint("notifications (workspace_id, recipient_actor_id) REFERENCES actors"),
+                constraint("notifications_workspace_id_recipient_actor_id_fkey"),
             ),
             (
                 "unknown run",
@@ -762,7 +779,7 @@ mod tests {
                     run_id: Some(run_id(51)),
                     ..notice(93)
                 },
-                constraint("notifications (workspace_id, run_id) REFERENCES runs"),
+                constraint("notifications_workspace_id_run_id_fkey"),
             ),
             (
                 "unknown call",
@@ -770,7 +787,7 @@ mod tests {
                     source_call_id: Some(call_id(71)),
                     ..notice(93)
                 },
-                constraint("notifications (workspace_id, source_call_id) REFERENCES tool_calls"),
+                constraint("notifications_workspace_id_source_call_id_fkey"),
             ),
             (
                 "a question",
@@ -778,7 +795,7 @@ mod tests {
                     kind: NotificationKind::Question,
                     ..notice(93)
                 },
-                constraint("(kind = 'question') = (response_state IS NOT NULL)"),
+                constraint("notifications_check"),
             ),
             (
                 "empty title",
@@ -786,7 +803,7 @@ mod tests {
                     title: String::new(),
                     ..notice(93)
                 },
-                constraint("length(title) BETWEEN 1 AND 300"),
+                constraint("notifications_title_check"),
             ),
             (
                 "long title",
@@ -794,7 +811,7 @@ mod tests {
                     title: "é".repeat(301),
                     ..notice(93)
                 },
-                constraint("length(title) BETWEEN 1 AND 300"),
+                constraint("notifications_title_check"),
             ),
             (
                 "long body",
@@ -802,7 +819,7 @@ mod tests {
                     body: "b".repeat(20_001),
                     ..notice(93)
                 },
-                constraint("length(body) <= 20000"),
+                constraint("notifications_body_check"),
             ),
             (
                 "ref not an object",
@@ -810,7 +827,7 @@ mod tests {
                     r#ref: serde_json::json!([]),
                     ..notice(93)
                 },
-                constraint("jsonb_typeof(ref) = 'object'"),
+                constraint("notifications_ref_check"),
             ),
             (
                 "tainted daemon notice",
@@ -818,7 +835,7 @@ mod tests {
                     source_taint: TaintSet::WEB,
                     ..notice(93)
                 },
-                constraint("source_taint = 0 OR trust = 'untrusted'"),
+                constraint("notifications_check3"),
             ),
             (
                 "untrusted run notice",
@@ -826,15 +843,48 @@ mod tests {
                     trust: NotificationTrust::Untrusted,
                     ..notice(93)
                 },
-                constraint("trust <> 'untrusted' OR kind IN ('question','notify_user')"),
+                constraint("notifications_check4"),
+            ),
+            // A row that breaks two CHECKs reports the first by name, as PostgreSQL runs them.
+            (
+                "a question with a long body",
+                NewNotification {
+                    kind: NotificationKind::Question,
+                    body: "b".repeat(20_001),
+                    ..notice(93)
+                },
+                constraint("notifications_body_check"),
+            ),
+            (
+                "an untrusted run notice with an empty title",
+                NewNotification {
+                    trust: NotificationTrust::Untrusted,
+                    title: String::new(),
+                    ..notice(93)
+                },
+                constraint("notifications_check4"),
+            ),
+            (
+                "a tainted daemon notice with a list as ref",
+                NewNotification {
+                    source_taint: TaintSet::WEB,
+                    r#ref: serde_json::json!([]),
+                    ..notice(93)
+                },
+                constraint("notifications_check3"),
+            ),
+            (
+                "an empty title and a list as ref",
+                NewNotification {
+                    title: String::new(),
+                    r#ref: serde_json::json!([]),
+                    ..notice(93)
+                },
+                constraint("notifications_ref_check"),
             ),
         ];
         for (what, n, want) in cases {
-            assert_same!(
-                notification_row(&store.state(), n).map(|_| ()),
-                want,
-                "{what}"
-            );
+            assert_same!(first_row(&store, n).map(|_| ()), want, "{what}");
         }
         // A title of 300 characters and a tainted untrusted notify_user row pass.
         let edge = NewNotification {
@@ -845,43 +895,56 @@ mod tests {
             source_taint: TaintSet::WEB,
             ..with_call.clone()
         };
-        assert!(notification_row(&store.state(), edge).is_ok());
+        assert!(first_row(&store, edge).is_ok());
         // One memory review per workspace and run; reviews without a run never clash.
         let review = |id: u128, run: Option<daromadar_types::RunId>| NewNotification {
             kind: NotificationKind::MemoryReview,
             run_id: run,
             ..notice(id)
         };
-        let stored = notification_row(&store.state(), review(94, Some(run_id(50)))).unwrap();
+        let stored = first_row(&store, review(94, Some(run_id(50)))).unwrap();
         store
             .state()
             .notifications
             .insert(stored.notification_id, stored);
         assert_same!(
-            notification_row(&store.state(), review(95, Some(run_id(50)))).map(|_| ()),
-            Err::<(), _>(StoreError::AlreadyExists {
-                entity: "notifications"
-            })
+            first_row(&store, review(95, Some(run_id(50)))).map(|_| ()),
+            exists()
         );
-        let unbound = notification_row(&store.state(), review(96, None)).unwrap();
+        let unbound = first_row(&store, review(96, None)).unwrap();
         store
             .state()
             .notifications
             .insert(unbound.notification_id, unbound);
-        assert!(notification_row(&store.state(), review(97, None)).is_ok());
-        // A stored row with the same source call, and two new rows with one key, are refused whole.
-        let before = snapshot(&store);
-        let dup = Emit {
-            notifications: vec![with_call.clone(), NewNotification { ..with_call }],
-            ..Emit::audit([ws_event()])
+        assert!(first_row(&store, review(97, None)).is_ok());
+        // An earlier row of the same Emit is a unique key like a stored one, checked before the foreign keys.
+        let accepted = first_row(&store, notice(93)).unwrap();
+        let again = NewNotification {
+            run_id: Some(run_id(51)),
+            ..notice(93)
         };
         assert_same!(
-            retitle(&store, dup),
-            Err::<(), _>(StoreError::AlreadyExists {
-                entity: "notifications"
-            })
+            notification_row(&store.state(), &[accepted], again).map(|_| ()),
+            exists()
         );
-        assert_eq!(snapshot(&store), before);
+        // Two new rows with one key, also when the second has an unknown run, are refused whole.
+        let before = snapshot(&store);
+        for second in [
+            NewNotification {
+                ..with_call.clone()
+            },
+            NewNotification {
+                run_id: Some(run_id(51)),
+                ..with_call.clone()
+            },
+        ] {
+            let dup = Emit {
+                notifications: vec![with_call.clone(), second],
+                ..Emit::audit([ws_event()])
+            };
+            assert_same!(retitle(&store, dup), exists());
+            assert_eq!(snapshot(&store), before);
+        }
     }
 
     #[test]
@@ -889,45 +952,73 @@ mod tests {
         let store = store();
         store.state().outbox.push(outbox(80));
         let before = snapshot(&store);
+        let exists = || StoreError::AlreadyExists {
+            entity: "telemetry_outbox",
+        };
+        let constraint = |name: &str| StoreError::Constraint {
+            name: name.to_owned(),
+        };
+        let unknown_ws = Some(WorkspaceId::from_uuid(uuid(6)));
+        let text = serde_json::json!("text");
         let refused = [
+            ("stored event id", vec![outbox(80)], exists()),
             (
-                vec![outbox(80)],
-                StoreError::AlreadyExists {
-                    entity: "telemetry_outbox",
-                },
-            ),
-            (
+                "one new event id twice",
                 vec![outbox(81), outbox(81)],
-                StoreError::AlreadyExists {
-                    entity: "telemetry_outbox",
-                },
+                exists(),
             ),
             (
+                "unknown workspace",
                 vec![OutboxRecord {
-                    workspace_id: Some(WorkspaceId::from_uuid(uuid(6))),
+                    workspace_id: unknown_ws,
                     ..outbox(82)
                 }],
-                StoreError::Constraint {
-                    name: "telemetry_outbox (workspace_id) REFERENCES workspaces".into(),
-                },
+                constraint("telemetry_outbox_workspace_id_fkey"),
             ),
             (
+                "row not an object",
                 vec![OutboxRecord {
-                    row: serde_json::json!("text"),
+                    row: text.clone(),
                     ..outbox(83)
                 }],
-                StoreError::Constraint {
-                    name: "jsonb_typeof(row) = 'object'".into(),
-                },
+                constraint("telemetry_outbox_row_check"),
+            ),
+            // PostgreSQL's order: the CHECK, then the unique key, then the foreign key.
+            (
+                "a stored event id whose row is not an object",
+                vec![OutboxRecord {
+                    row: text.clone(),
+                    ..outbox(80)
+                }],
+                constraint("telemetry_outbox_row_check"),
+            ),
+            (
+                "a repeated new event id whose row is not an object",
+                vec![
+                    outbox(81),
+                    OutboxRecord {
+                        row: text,
+                        ..outbox(81)
+                    },
+                ],
+                constraint("telemetry_outbox_row_check"),
+            ),
+            (
+                "a stored event id of an unknown workspace",
+                vec![OutboxRecord {
+                    workspace_id: unknown_ws,
+                    ..outbox(80)
+                }],
+                exists(),
             ),
         ];
-        for (rows, want) in refused {
+        for (what, rows, want) in refused {
             let emit = Emit {
                 outbox: rows,
                 ..Emit::none()
             };
-            assert_same!(retitle(&store, emit), Err::<&str, _>(want));
-            assert_eq!(snapshot(&store), before);
+            assert_same!(retitle(&store, emit), Err::<&str, _>(want), "{what}");
+            assert_eq!(snapshot(&store), before, "{what}");
         }
         let daemon_wide = OutboxRecord {
             workspace_id: None,
@@ -939,6 +1030,54 @@ mod tests {
         };
         assert_same!(retitle(&store, emit), Ok::<_, StoreError>("written"));
         assert_eq!(store.state().outbox.len(), 2);
+    }
+
+    #[test]
+    fn rows_are_checked_before_the_audit_append() {
+        let store = store();
+        let before = snapshot(&store);
+        let bad_title = NewNotification {
+            title: String::new(),
+            ..notice(90)
+        };
+        // A workspace without a chain: the notification's CHECK fails first, not the append.
+        let no_chain = store.transact(WorkspaceId::from_uuid(uuid(6)), move |_| {
+            let emit = Emit {
+                notifications: vec![bad_title],
+                ..Emit::audit([ws_event()])
+            };
+            Ok(Planned::write((), emit, |_: &mut MemState| {}))
+        });
+        assert_same!(
+            no_chain,
+            Err::<(), _>(StoreError::Constraint {
+                name: "notifications_title_check".into()
+            })
+        );
+        // An armed append failure: the outbox CHECK fails first, and the append is never tried.
+        store.audit_log().fail_next_appends(1);
+        let bad_row = Emit {
+            outbox: vec![OutboxRecord {
+                row: serde_json::json!([]),
+                ..outbox(80)
+            }],
+            ..Emit::audit([ws_event()])
+        };
+        assert_same!(
+            retitle(&store, bad_row),
+            Err::<(), _>(StoreError::Constraint {
+                name: "telemetry_outbox_row_check".into()
+            })
+        );
+        assert_eq!(snapshot(&store), before);
+        assert_same!(
+            retitle(&store, Emit::audit([ws_event()])),
+            Err::<(), _>(StoreError::Backend {
+                sqlstate: MEM_STORAGE_SQLSTATE.into()
+            }),
+            "the hook is still armed"
+        );
+        assert_eq!(snapshot(&store), before);
     }
 
     /// `abandon_turn`'s shape: the provider decertified in the last step through `apply_sync_with`, its facts'
