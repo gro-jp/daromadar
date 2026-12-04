@@ -713,6 +713,8 @@ or provider errors. Failover always replays daromadar's own transcript to the ne
 vendor reasoning text and vendor-side summaries never cross. Unattended runs (schedules and follow-ups) use only
 providers with `allow_unattended = true`, and the shipped templates set it to `false` for all three subscription CLIs,
 so unattended subscription use is an explicit edit you make.
+Until milestone M6 (`m6-router`) the file holds only `claude`: a re-route after an error finds no other provider and
+the run fails, waits for the quota reset, or waits for a login ([spec 05 §11, §12.3](../specs/05-PROVIDERS-AND-ROUTING.md)).
 
 On a quota error the router moves to the next eligible provider. If every provider is exhausted, the run waits in
 `waiting_quota` until the earliest reported reset (or a cooldown when no reset time is known) and then continues.
