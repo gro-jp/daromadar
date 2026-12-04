@@ -26,10 +26,11 @@ For the contribution process (pull requests, review, gates, development environm
 | 8 | [Release process](#8-release-process) | `release-process.md` | M0 (automatic releases), crates.io part in M8 |
 | 9 | [Docs conventions](#9-docs-conventions) | `docs-conventions.md` | now |
 | 10 | [The control-plane schema: migrations, roles and grants](control-plane-schema.md) | [`control-plane-schema.md`](control-plane-schema.md) (**available**, schema part of M2) | M2 |
+| 11 | [The local API (`/api/v1`)](local-api.md) | [`local-api.md`](local-api.md) (**available**, the M2 routes) | M2 |
 
 Apart from [`zaamin.md`](zaamin.md), [`running-live-probes.md`](running-live-probes.md),
-[`red-team-check.md`](red-team-check.md) and [`control-plane-schema.md`](control-plane-schema.md), the chapter files
-do not exist yet. The sections below describe what each one will cover.
+[`red-team-check.md`](red-team-check.md), [`control-plane-schema.md`](control-plane-schema.md) and
+[`local-api.md`](local-api.md), the chapter files do not exist yet. The sections below describe what each one will cover.
 
 ### 1. Repository tour
 
