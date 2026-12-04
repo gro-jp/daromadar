@@ -120,4 +120,65 @@ mod tests {
         );
         assert!(format!("{:?}", McpHttpServer).contains("McpHttpServer"));
     }
+
+    struct NoServer;
+    impl McpServer for NoServer {
+        fn protocol_versions(&self) -> &'static [&'static str] {
+            &["2026-07-28"]
+        }
+        fn service(&self, _backend: Arc<dyn McpBackend>) -> crate::McpService {
+            crate::McpService::new(tower::service_fn(|_req| async {
+                Ok::<_, std::convert::Infallible>(axum::http::Response::new(
+                    axum::body::Body::empty(),
+                ))
+            }))
+        }
+    }
+
+    struct NoBackend(crate::ServerIdentity);
+    #[async_trait::async_trait]
+    impl McpBackend for NoBackend {
+        fn identity(&self) -> &crate::ServerIdentity {
+            &self.0
+        }
+        fn tool_descriptors(&self) -> &[daromadar_types::dispatch::ToolDescriptor] {
+            &[]
+        }
+        async fn call_tool(&self, _call: crate::McpToolCall) -> crate::McpCallOutcome {
+            crate::McpCallOutcome::UnknownTool
+        }
+    }
+
+    #[tokio::test]
+    async fn parts_and_handle_debug_print_no_secrets() {
+        let s = crate::test_support::Setup::new();
+        let parts = McpServerParts {
+            server: Arc::new(NoServer),
+            backend: Arc::new(NoBackend(crate::ServerIdentity {
+                name: "daromadar",
+                version: "0.0.0",
+                instructions: "",
+            })),
+            credentials: s.creds.clone(),
+            auth: s.cache.clone(),
+            inflight: s.hooks.clone(),
+            clock: s.clock.clone(),
+            entropy: s.entropy.clone(),
+        };
+        assert_eq!(parts.server.protocol_versions(), ["2026-07-28"]);
+        assert!(parts.backend.tool_descriptors().is_empty());
+        assert_eq!(parts.backend.identity().name, "daromadar");
+        assert!(format!("{parts:?}").starts_with("McpServerParts"));
+        let handle = McpHandle {
+            endpoint: McpEndpoint::new(4242),
+            watch: s.watch.clone(),
+            canary: s.canary.clone(),
+            inflight: s.hooks.clone(),
+            stop: CancellationToken::new(),
+            task: tokio::spawn(async { Ok(()) }),
+        };
+        let printed = format!("{handle:?}");
+        assert!(printed.contains("http://127.0.0.1:4242/mcp"), "{printed}");
+        assert!(format!("{:?}", s.cache).starts_with("AuthCache"));
+    }
 }
