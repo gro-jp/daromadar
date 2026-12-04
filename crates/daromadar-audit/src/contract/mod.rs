@@ -5,11 +5,12 @@
 //! run against `MemAuditLog` in this crate's fast tier and against `PgAuditLog` in `daromadar-store-pg`'s
 //! integration tier, so both stores agree on every rule of spec 08 §5, §6, §7.1 and §9.1.
 //!
-//! Cases 1 to 10 of spec 08 §10 are here. Case 9 holds the store's side of a purge (the five purge columns, the
-//! redacted payload, `PayloadAlreadyTampered`, `prior_purge_seq`, the `(target_seq, scan_id)` repeat); the verify
-//! assertions of case 9 (`purged_payloads`, `PURGED_PAYLOAD_MISMATCH`) join with the verifier, and case 11 (the
-//! JSONB round trip of every catalogue variant) with the catalogue fixtures. Where a case says the chain "verifies",
-//! it recomputes the genesis, every link, entry hash and unpurged payload hash with this crate's chain functions.
+//! Cases 1 to 10 of spec 08 §10 are here. Case 9 checks a purge on both sides: the store's (the five purge
+//! columns, the redacted payload, `PayloadAlreadyTampered`, `prior_purge_seq`, the `(target_seq, scan_id)` repeat)
+//! and the verifier's (`purged_payloads`, `PURGED_PAYLOAD_MISMATCH`, through [`crate::verify_workspace`]). Case 11
+//! (the JSONB round trip of every catalogue variant) joins with the catalogue fixtures. Where a case says the chain
+//! "verifies", it recomputes the genesis, every link, entry hash and unpurged payload hash with this crate's chain
+//! functions.
 //!
 //! Spec 08 §10 has the factory return the log and a clock controller; here one environment provides both, plus
 //! what a PostgreSQL store needs for its foreign keys (a workspace row) and the one direct row edit case 9 needs.

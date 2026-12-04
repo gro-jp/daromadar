@@ -1,0 +1,19 @@
+workspace 019b76da-a800-7e56-971c-de355897421e  chain 019b76da-a800-715c-8289-ec2d0a9167ec
+  entries      1..3 checked
+  head         seq 3  52d339…68
+  anchor       none signed
+  tail         seq 1..3 (3 entries) not covered by any checkpoint
+  key trust    none (no signing key yet)
+  external     clickhouse: disabled; mirror: disabled
+  findings     1 warning (NO_CHECKPOINT)
+  result       OK: no tamper found; no checkpoint yet, so a consistent rewrite of the chain is not detected
+
+workspace 019b76da-a801-7f53-bedd-bfbc7b9864f6  chain 019b76da-a801-7e55-b2fb-eea293f80bc9
+  entries      1..2 checked
+  head         seq 2  5e4302…f6
+  anchor       none signed
+  tail         seq 1..2 (2 entries) not covered by any checkpoint
+  key trust    none (no signing key yet)
+  external     clickhouse: disabled; mirror: disabled
+  findings     1 warning (NO_CHECKPOINT)
+  result       OK: no tamper found; no checkpoint yet, so a consistent rewrite of the chain is not detected

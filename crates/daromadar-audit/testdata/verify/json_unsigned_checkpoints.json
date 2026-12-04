@@ -1,0 +1,56 @@
+[
+  {
+    "chain_id": "019b76da-a800-715c-8289-ec2d0a9167ec",
+    "workspace_id": "019b76da-a800-7e56-971c-de355897421e",
+    "entries_checked": 28,
+    "head_seq": 28,
+    "head_hash": "197a6c25942748fa74c89a7d180e66c622d489a95636aa412a432939c9e3aa21",
+    "purged_payloads": 0,
+    "anchor": null,
+    "unanchored_tail": [
+      1,
+      28
+    ],
+    "unsigned_anchor": {
+      "checkpoint_no": 2,
+      "seq": 22,
+      "signed_at_ms": null,
+      "key_id": null,
+      "source": "file"
+    },
+    "db_only_tail": [
+      23,
+      28
+    ],
+    "pending_checkpoints": 2,
+    "key_trust": "none",
+    "external": [
+      {
+        "source": "clickhouse",
+        "status": "disabled"
+      },
+      {
+        "source": "mirror",
+        "status": "disabled"
+      }
+    ],
+    "findings": [
+      {
+        "severity": "warning",
+        "code": "NO_CHECKPOINT",
+        "seq": null,
+        "checkpoint_no": null,
+        "detail": "no signed checkpoint; the newest unsigned checkpoint is #2 at seq 22"
+      },
+      {
+        "severity": "warning",
+        "code": "UNSIGNED_CHECKPOINT",
+        "seq": null,
+        "checkpoint_no": null,
+        "detail": "2 checkpoints, #1..#2"
+      }
+    ],
+    "error_count": 0,
+    "warning_count": 2
+  }
+]

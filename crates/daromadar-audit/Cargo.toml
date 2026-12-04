@@ -20,8 +20,9 @@ test-util = ["dep:futures"]
 [dependencies]
 # spec 00 §2 row 18 and spec 08 §1, plus the general-purpose crates allowed everywhere (spec 00 §2). SHA-256 comes
 # through daromadar_types::canon and MemAuditLog uses std::sync::Mutex (spec 08 §6.2 allows either; parking_lot is
-# still a Probe row of spec 00 §12). ed25519-dalek, zeroize and base64 join with signing (m4-telemetry).
+# still a Probe row of spec 00 §12). ed25519-dalek and zeroize join with signing (m4-telemetry).
 async-trait     = { workspace = true }
+base64          = { workspace = true }   # the `sig` field of checkpoint lines (spec 08 §7.4 step 3)
 daromadar-types = { workspace = true }
 futures         = { workspace = true, optional = true }   # join_all in the contract cases (test-util only)
 serde           = { workspace = true }
@@ -32,3 +33,4 @@ uuid            = { workspace = true }
 [dev-dependencies]
 daromadar-types = { workspace = true, features = ["test-util"] }   # SimulatedClock, SeededIdGen
 futures         = { workspace = true }
+proptest        = { workspace = true }   # the verifier proptest (spec 08 Tests)

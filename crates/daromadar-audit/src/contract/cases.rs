@@ -7,10 +7,13 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{AuditLogContractEnv, Must, assert_valid_chain};
+use crate::checkpoint::MemCheckpointStore;
 use crate::payloads::{RunStatusChanged, ToolCallRequested};
+use crate::report::FindingCode;
+use crate::verify::{VerifyOptions, verify_workspace};
 use crate::{
     AuditError, AuditEvent, AuditLog, AuditReceipt, AuditTarget, ChainHead, ChainInfo, Checkpoint,
-    CheckpointSig, HexDigest, NewAuditEvent, PurgeReason, StoredEntry, payload_hash,
+    CheckpointSig, HexDigest, NewAuditEvent, PurgeReason, StoredEntry, VerifyReport, payload_hash,
 };
 
 /// The owner actor the cases name as purge actor and event actor (`purged_by_actor_id` has no foreign key).
@@ -92,6 +95,19 @@ async fn entry(log: &dyn AuditLog, ws: WorkspaceId, seq: u64) -> StoredEntry {
 
 async fn head(log: &dyn AuditLog, ws: WorkspaceId) -> ChainHead {
     log.head(ws).await.must("head")
+}
+
+/// `audit verify` of `ws`'s chain (spec 08 §8.2). The cases write no checkpoint, so an empty checkpoint store
+/// stands for the checkpoint directory.
+async fn verify(log: &dyn AuditLog, ws: WorkspaceId) -> VerifyReport {
+    verify_workspace(
+        log,
+        &MemCheckpointStore::new(),
+        ws,
+        &VerifyOptions::default(),
+    )
+    .await
+    .must("verify")
 }
 
 /// Case 1: `ensure_chain` is idempotent; seq 1 is `audit.chain_created`; genesis recomputes.
@@ -455,11 +471,12 @@ fn purge_record(
     v
 }
 
-/// Case 9 (store side): `purge_payload` sets all five purge columns and stores the redacted JSON, not NULL; purging a
-/// tampered payload gives `PayloadAlreadyTampered`; a second purge of the same seq with a different `scan_id`
-/// succeeds and its record carries `prior_purge_seq` = the first record's seq; a repeat with the same
-/// `(target_seq, scan_id)` returns the existing receipt and appends nothing; a purged payload modified afterwards
-/// gives `PayloadAlreadyTampered` on the next purge.
+/// Case 9: `purge_payload` makes verify pass with `purged_payloads == 1` and sets all five purge columns; the stored
+/// payload is the redacted JSON, not NULL; purging a tampered payload gives `PayloadAlreadyTampered`; a second purge
+/// of the same seq with a different `scan_id` succeeds, its record carries `prior_purge_seq` = the first record's
+/// seq, and verify passes with two records; a repeat with the same `(target_seq, scan_id)` returns the existing
+/// receipt and appends nothing; a purged payload modified afterwards gives `PURGED_PAYLOAD_MISMATCH` on verify and
+/// `PayloadAlreadyTampered` on the next purge.
 pub async fn case09_purge_payload_store_rules(env: &dyn AuditLogContractEnv) {
     let (log, ws, _) = chain_of(env).await;
     let r = append(
@@ -506,6 +523,13 @@ pub async fn case09_purge_payload_store_rules(env: &dyn AuditLogContractEnv) {
     );
     let (info, entries) = whole_chain(&*log, ws).await;
     assert_valid_chain(&info, &entries);
+    let report = verify(&*log, ws).await;
+    assert_eq!(
+        (report.error_count, report.purged_payloads),
+        (0, 1),
+        "verify passes with one purged payload: {:?}",
+        report.findings
+    );
 
     // The same (target_seq, scan_id) again: the existing receipt, nothing appended.
     let before = head(&*log, ws).await;
@@ -552,6 +576,13 @@ pub async fn case09_purge_payload_store_rules(env: &dyn AuditLogContractEnv) {
     assert_eq!(purged2.payload, redacted2);
     assert_eq!(purged2.purge_seq, Some(r2.seq));
     assert_eq!(purged2.purge_reason, Some(PurgeReason::PersonalData));
+    let report = verify(&*log, ws).await;
+    assert_eq!(
+        (report.error_count, report.purged_payloads),
+        (0, 1),
+        "verify passes with two linked records: {:?}",
+        report.findings
+    );
     // The first scan's repeat still finds its own record.
     assert_eq!(
         log.purge_payload(
@@ -598,6 +629,20 @@ pub async fn case09_purge_payload_store_rules(env: &dyn AuditLogContractEnv) {
         Err(AuditError::PayloadAlreadyTampered(seq)) if seq == s
     ));
     assert_eq!(head(&*log, ws).await, before, "nothing appended");
+    let report = verify(&*log, ws).await;
+    assert_eq!(report.exit().code(), 9);
+    assert!(
+        report
+            .findings_with(FindingCode::PurgedPayloadMismatch)
+            .any(|f| f.seq == Some(s)),
+        "{:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings_with(FindingCode::PayloadHashMismatch)
+            .any(|f| f.seq == Some(unpurged))
+    );
 }
 
 /// Case 10: `read_range` paginates at boundaries.

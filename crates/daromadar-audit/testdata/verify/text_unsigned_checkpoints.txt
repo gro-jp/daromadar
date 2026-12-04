@@ -1,0 +1,10 @@
+workspace 019b76da-a800-7e56-971c-de355897421e  chain 019b76da-a800-715c-8289-ec2d0a9167ec
+  entries      1..28 checked
+  head         seq 28  197a6c…21
+  anchor       none signed
+  db anchor    checkpoint #2  seq 22  unsigned: holds against a database-only writer only
+  tail         seq 23..28 (6 entries) after the newest checkpoint; seq 1..28 not covered by a signed checkpoint
+  key trust    none (no signing key yet)
+  external     clickhouse: disabled; mirror: disabled
+  findings     2 warnings (NO_CHECKPOINT, UNSIGNED_CHECKPOINT: 2 checkpoints, #1..#2)
+  result       OK: no tamper found; a database-only writer is detected through seq 22; a writer of the database and <data>/checkpoints is not detected (no signed checkpoint)
