@@ -566,6 +566,14 @@ and the canonical encoding of `PolicyConfig` (§8.4). `policy check` and activat
 `TRUST_SHARED_HOST` for any `tool_origins` entry that also appears in the built-in registry default list of
 `origins` above (these hosts serve third-party content that can carry an injection).
 
+By milestone (spec 11 §3.4; owner decision 10, "Accept the bundle (Recommended)", whose M2 policy scope is the
+`balanced` compiler without `strict`, overrides, raw Cedar files or lint). Until `m4-policy` builds them, `load`
+refuses each of these with `PolicyLoadError::UntilM4Policy` (§8.3), whose message names `m4-policy`, so `serve`
+exits 78 (spec 09 §9.2) in a dev build as in a release build: `preset = "strict"`, a rule with a non-empty
+`overrides` (§6.5), and a non-empty `cedar_files` (§8.1). A `[lint]` table parses into `PolicyConfig` and the policy
+hash as usual and has no effect at M2, because no M2 tool carries the `program` label that §6.6 reads; the M2
+template and the built-in `balanced` keep their default list.
+
 ### 6.2 Rule schema
 
 ```toml
@@ -1060,6 +1068,8 @@ pub enum PolicyLoadError {
     #[error("schema validation failed: {} error(s)", .0.len())] Validation(Vec<String>),
     #[error("budgets: {0}")] Budgets(String),        // e.g. soft threshold ≥ max, zero limits
     #[error("trust origin {0:?} is not a normalised origin")] TrustOrigin(String),
+    /// Interim (§6.1 "By milestone"): "preset = strict", "overrides" or "cedar_files"; removed by `m4-policy`.
+    #[error("{0} arrives with m4-policy")] UntilM4Policy(&'static str),
 }
 ```
 
@@ -1345,6 +1355,11 @@ even to a trusted destination; `egress_connect` from the browser container is no
 "proxy CONNECT" is read as workspace-container connections, resolution B12); a workspace connection to one of the
 run's `workspace_origins` or to a `[trust].origins` entry is not stepped up (§10.4 classes 5 and 3w, resolution
 B11), while those registry origins never make a tool-level GET or navigation trusted.
+
+By milestone (spec 11 §3.4): at M2 `needs_step_up` holds the `DevEffect` arm, so a tainted dev-build run's
+`dev_effect` call carries `TaintStepUp` exactly as above (test S3), and an `AllowOnce` grant created after
+`tainted_at_ms` is the only grant that discharges it (§11.2 rule 8). The other arms name actions that no M2 tool
+has; they, the trusted host set (§10.4) and `destination_trusted` arrive with `m4-policy`.
 
 ### 10.4 Trusted host set and `destination_trusted`
 
@@ -2260,6 +2275,13 @@ already exists, or if it has no narrowing condition (for example any `workspace_
 
 ## Tests
 
+Placement (spec 11 §3.4): tests of a feature that a later milestone builds run with that milestone, as L2, V2, V3 and
+B2 say for their cases. Among them, with `m4-policy`: the `strict` half of S2, C3, C2's override cases and E1 row 18
+(overrides), L1 and E4 (raw `.cedar` files), V3's `preset = "strict"` boot case (its case with an extra forbid runs
+from M2; §6.1 "By milestone"), and T3 to T5b (the trusted host set and the step-up arms other than `DevEffect`,
+§10.3); S3's `dev_effect` step-up case runs from M2. `until_m4_policy_refusals` runs at M2 until `m4-policy` removes
+it: a `policy.toml` with `preset = "strict"`, with a rule that has `overrides`, and with a non-empty `cedar_files`
+each fail `load` with `UntilM4Policy` naming the feature, and a non-default `[lint]` list loads and changes the hash.
 Fast tier (`cargo nextest run -p daromadar-policy --lib`; no I/O; fixtures inline or under `testdata/`):
 
 - S1 `SCHEMA_TEXT` parses with zero warnings; every `PolicyAction::cedar_name` is declared; every action's resource
@@ -2651,7 +2673,16 @@ executed) are spec 12's.
   version that the release job stamps. None changes a verdict, a grant shape or a text; spec 14 is untouched.
 - Fixes from a second check of the M2 spec changes (2026-12-04; spec 11 decision 68; no owner choice). (1) §9.5: the
   dev control-MAC key is 32 bytes, created by `init` step 6 in a dev-tools build (spec 10 §6) and checked at every
-  start like the other secret files (spec 09 §10 step 2); before, no step created it and no check covered it.
+  start like the other secret files (spec 09 §10 step 2); before, no step created it and no check covered it. (2)
+  §6.1, §8.3: owner decision 10's M2 policy scope leaves out `strict`, overrides, raw Cedar files and lint, but this
+  spec did not say what an M2 build does with them in `policy.toml`; a dev build would have compiled them. Until
+  `m4-policy` the first three are a load error naming `m4-policy` (exit 78), and `[lint]` loads without effect; their
+  tests run with `m4-policy` (Tests, placement, which also places T3 to T5b with the trusted host set). (3) §10.3:
+  spec 11 §3.4 deferred taint step-up to `m4-policy`, while test S3 asserts it for `dev_effect`, and a deferral would
+  have let a tainted dev-build run's `dev_effect` through a plain permit. `needs_step_up`'s `DevEffect` arm is built
+  at M2, so the rule is the final one for the only M2 action in the step-up set; the other arms and the trusted host
+  set stay at `m4-policy`. Each item refuses or asks where an M2 build could otherwise have acted, so nothing is
+  looser.
 
 ## Changes from the Gemini draft
 
