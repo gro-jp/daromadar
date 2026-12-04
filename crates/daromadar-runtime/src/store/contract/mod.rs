@@ -9,8 +9,8 @@
 //! daromadar_runtime::assert_control_store_contract!(MemControlStore::new_for_tests);
 //! ```
 //!
-//! The macro expands one module per group and one `#[tokio::test]` per case (the calling crate needs `tokio` with
-//! `macros` and `rt`). Each case gets a fresh [`ContractEnv`]: the store and the [`FakeControlMacKey`] it was built
+//! The macro expands one module `control_store_contract` with one submodule per group and one `#[tokio::test]` per
+//! case (the calling crate needs `tokio` with `macros` and `rt`), so its names never clash with the caller's. Each case gets a fresh [`ContractEnv`]: the store and the [`FakeControlMacKey`] it was built
 //! with, which a case can switch to sealed. Cases live in the group files (`tenancy`, `runs`, …); a case is a
 //! `pub async fn <case>(env: &ContractEnv)` there and one line in that group's macro. Cases of later sub-traits,
 //! methods and approval kinds join with the worktree that builds them (spec 13 §12 "By milestone").
@@ -77,21 +77,25 @@ impl ContractEnv {
 #[macro_export]
 macro_rules! assert_control_store_contract {
     ($ctor:expr) => {
-        $crate::__control_store_group!($ctor, tenancy);
-        $crate::__control_store_group!($ctor, runs);
-        $crate::__control_store_group!($ctor, transcript);
-        $crate::__control_store_group!($ctor, maintenance);
-        $crate::__control_store_group!($ctor, turns);
-        $crate::__control_store_group!($ctor, notifications);
-        $crate::__control_store_group!($ctor, questions);
-        $crate::__control_store_group!($ctor, artifacts);
-        $crate::__control_store_group!($ctor, ledger);
-        $crate::__control_store_group!($ctor, orphans);
-        $crate::__control_store_group!($ctor, policy);
-        $crate::__control_store_group!($ctor, approvals);
-        $crate::__control_store_group!($ctor, cancel);
-        $crate::__control_store_group!($ctor, abandon);
-        $crate::__control_store_group!($ctor, cross);
+        mod control_store_contract {
+            #[allow(unused_imports)]
+            use super::*;
+            $crate::__control_store_group!($ctor, tenancy);
+            $crate::__control_store_group!($ctor, runs);
+            $crate::__control_store_group!($ctor, transcript);
+            $crate::__control_store_group!($ctor, maintenance);
+            $crate::__control_store_group!($ctor, turns);
+            $crate::__control_store_group!($ctor, notifications);
+            $crate::__control_store_group!($ctor, questions);
+            $crate::__control_store_group!($ctor, artifacts);
+            $crate::__control_store_group!($ctor, ledger);
+            $crate::__control_store_group!($ctor, orphans);
+            $crate::__control_store_group!($ctor, policy);
+            $crate::__control_store_group!($ctor, approvals);
+            $crate::__control_store_group!($ctor, cancel);
+            $crate::__control_store_group!($ctor, abandon);
+            $crate::__control_store_group!($ctor, cross);
+        }
     };
 }
 

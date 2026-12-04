@@ -230,7 +230,8 @@ pub trait TenancyStore: Send + Sync {
 #[async_trait]
 pub trait RunStore: Send + Sync {
     /// Dedupe by `run_id`, then `(workspace, client_request_id)` (→ `Existing`, `emit` not applied); applies the
-    /// taint inheritance of `r.taint_source` in the same transaction (spec 13 §10.3).
+    /// taint inheritance of `r.taint_source` in the same transaction (spec 13 §10.3). The trusted origins are stored
+    /// without duplicates.
     async fn create_run(
         &self,
         r: NewRun,
@@ -270,7 +271,8 @@ pub trait RunStore: Send + Sync {
         now: EpochMs,
         emit: Emit,
     ) -> StoreResult<TaintState>;
-    /// `trusted_origins ∪= origins`; the set only grows.
+    /// `trusted_origins ∪= origins`; the set only grows and holds no duplicate, so its length is the version that
+    /// [`RecheckBasis`] compares.
     async fn add_trusted_origins(
         &self,
         run: RunId,

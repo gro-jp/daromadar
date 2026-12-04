@@ -13,6 +13,7 @@
 //! v1 tables never change a role.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 use daromadar_policy::mem::{MemBudgetState, MemGrantState, MemPolicyVersionState};
 use daromadar_types::{
@@ -103,7 +104,10 @@ impl MemState {
         after_seq: u64,
     ) -> impl Iterator<Item = &MessageRecord> {
         self.messages
-            .range((run, after_seq.saturating_add(1))..=(run, u64::MAX))
+            .range((
+                Bound::Excluded((run, after_seq)),
+                Bound::Included((run, u64::MAX)),
+            ))
             .map(|(_, m)| m)
     }
 }
@@ -138,6 +142,10 @@ mod tests {
         let seqs: Vec<u64> = st.messages_after(run, 1).map(|m| m.seq).collect();
         assert_eq!(seqs, [2, 3]);
         assert_eq!(st.messages_after(run, u64::MAX).count(), 0);
+        st.messages
+            .insert((run, u64::MAX), fixtures::message(run, u64::MAX));
+        assert_eq!(st.messages_after(run, u64::MAX).count(), 0);
+        assert_eq!(st.messages_after(run, u64::MAX - 1).count(), 1);
     }
 
     #[test]
