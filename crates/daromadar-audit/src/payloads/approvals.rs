@@ -287,7 +287,11 @@ code_enum! {
 #[serde(deny_unknown_fields)]
 pub struct BudgetBreakerOpen {
     pub kind: BreakerKind,
-    pub value: u64,
+    /// The counter when the limit was met (spec 07 §15). It is named `observed`, not `value`, because spec 08 §3.3
+    /// rule 6 forbids the field name `value` in every payload.
+    pub observed: u64,
+    /// The limit the counter met. Until `m4-policy`, for the soft run-token case, the lowest soft threshold
+    /// (spec 07 §12.2, §15).
     pub limit: u64,
 }
 

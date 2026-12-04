@@ -185,6 +185,62 @@ fn every_sample_builds_and_round_trips() {
     }
 }
 
+/// Payload subtrees whose keys spec 08 does not name, so §3.3 rule 6 does not reach inside them: `args` holds the
+/// tool's own argument names (§3.3 rule 4), and `constraint` is spec 07 §11.6's `GrantConstraint`, copied verbatim
+/// (§4, common object `constraint`: spec 07 owns its kinds and fields). The key itself is still checked.
+const FREE_FORM_SUBTREES: &[&str] = &["args", "constraint"];
+
+/// Pushes the JSON path of every object key in `v` that is in [`payload::FORBIDDEN_FIELD_NAMES`], at any depth
+/// outside the [`FREE_FORM_SUBTREES`].
+fn forbidden_keys(v: &serde_json::Value, path: &str, found: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, item) in map {
+                let here = format!("{path}.{k}");
+                if payload::FORBIDDEN_FIELD_NAMES.contains(&k.as_str()) {
+                    found.push(here.clone());
+                }
+                if !FREE_FORM_SUBTREES.contains(&k.as_str()) {
+                    forbidden_keys(item, &here, found);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                forbidden_keys(item, &format!("{path}[{i}]"), found);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn no_payload_uses_a_forbidden_field_name() {
+    // The walk finds a forbidden key at any depth, in objects and arrays, but not inside a free-form subtree.
+    let mut found = Vec::new();
+    forbidden_keys(
+        &json!({
+            "a": [{"value": 1}],
+            "args": {"token": "t"},
+            "constraint": {"kind": "any_resource", "secret": 1},
+            "prompt": 2,
+        }),
+        "$",
+        &mut found,
+    );
+    assert_eq!(found, ["$.a[0].value", "$.prompt"]);
+    // Spec 08 §3.3 rule 6, over the stored payload of every typed variant.
+    for ev in samples() {
+        let t = ev.event_type();
+        let mut found = Vec::new();
+        forbidden_keys(&ev.payload_json().unwrap(), "$", &mut found);
+        assert!(
+            found.is_empty(),
+            "{t} uses forbidden field names {found:?} (spec 08 §3.3 rule 6)"
+        );
+    }
+}
+
 #[test]
 fn key_order_does_not_change_the_payload() {
     let a: serde_json::Value = serde_json::from_str(
@@ -1327,7 +1383,7 @@ fn samples() -> Vec<AuditEvent> {
         .into(),
         BudgetBreakerOpen {
             kind: BreakerKind::RunTokens,
-            value: 120_000,
+            observed: 120_000,
             limit: 100_000,
         }
         .into(),
