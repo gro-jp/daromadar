@@ -1,0 +1,10 @@
+{
+  "id": "A1",
+  "spec": "spec 08 §5.3 and §5.5: genesis_hash(chain, ws, T0), the prev_hash of seq 1",
+  "input": {
+    "chain_id": "01937a2e-0000-7000-8000-000000000001",
+    "workspace_id": "01937a2e-0000-7000-8000-000000000002",
+    "created_at_ms": 1764000000000
+  },
+  "sha256": "b8a9961c7937d451f1c4e5e02bf96d940948834a2ba39622eee9b240b5421444"
+}

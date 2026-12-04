@@ -1,0 +1,15 @@
+{
+  "id": "A3",
+  "spec": "spec 08 §5.3 and §5.5: entry_hash of seq 1 (audit.chain_created, run and actor absent, payload A2, prev A1)",
+  "input": {
+    "chain_id": "01937a2e-0000-7000-8000-000000000001",
+    "seq": 1,
+    "recorded_at_ms": 1764000000000,
+    "event_type": "audit.chain_created",
+    "run_id": null,
+    "actor_id": null,
+    "payload_hash": "7cb87644aaf456a461bc199c8b578ad11523db2aea2e8a052ddd67695d47e8a4",
+    "prev_hash": "b8a9961c7937d451f1c4e5e02bf96d940948834a2ba39622eee9b240b5421444"
+  },
+  "sha256": "543c66d0f5b6e54bca778156de109d443b1fcc99c54b4f44006b3c469de5a68b"
+}

@@ -1,0 +1,15 @@
+{
+  "id": "A5",
+  "spec": "spec 08 §5.3 and §5.5: entry_hash of seq 2 (run.status_changed with run and actor, payload A4, prev A3)",
+  "input": {
+    "chain_id": "01937a2e-0000-7000-8000-000000000001",
+    "seq": 2,
+    "recorded_at_ms": 1764000000005,
+    "event_type": "run.status_changed",
+    "run_id": "01937a2e-0000-7000-8000-000000000003",
+    "actor_id": "01937a2e-0000-7000-8000-000000000004",
+    "payload_hash": "c43cbbfacf588d4c19d9c72eede429a81947f18188539cc925a309b9296697b4",
+    "prev_hash": "543c66d0f5b6e54bca778156de109d443b1fcc99c54b4f44006b3c469de5a68b"
+  },
+  "sha256": "64795acdc9c63fe2264d01c1bf99d390fb28cd1df6113ba0add4a9201f3fa088"
+}

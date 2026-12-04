@@ -1,0 +1,10 @@
+{
+  "id": "A10",
+  "spec": "spec 08 §3.3 rule 1, §5.2 and §5.5: a float in a payload is rejected before hashing",
+  "input": {
+    "event_type": "x.y",
+    "payload_version": 1,
+    "payload": {"a": 1.5}
+  },
+  "error": "payload not canonical: float"
+}

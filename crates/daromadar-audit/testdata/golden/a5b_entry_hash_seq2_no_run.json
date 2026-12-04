@@ -1,0 +1,15 @@
+{
+  "id": "A5b",
+  "spec": "spec 08 §5.3 and §5.5: A5 with run_id absent (field 5 omitted)",
+  "input": {
+    "chain_id": "01937a2e-0000-7000-8000-000000000001",
+    "seq": 2,
+    "recorded_at_ms": 1764000000005,
+    "event_type": "run.status_changed",
+    "run_id": null,
+    "actor_id": "01937a2e-0000-7000-8000-000000000004",
+    "payload_hash": "c43cbbfacf588d4c19d9c72eede429a81947f18188539cc925a309b9296697b4",
+    "prev_hash": "543c66d0f5b6e54bca778156de109d443b1fcc99c54b4f44006b3c469de5a68b"
+  },
+  "sha256": "bc65ec4955f555dfd0266f4fdab2b2a4c2b2fd5e6cd866f3a538b3e0614ec8e6"
+}

@@ -1,0 +1,14 @@
+{
+  "id": "A2",
+  "spec": "spec 08 §5.2 and §5.5: payload_hash of audit.chain_created; identical for any key order",
+  "input": {
+    "event_type": "audit.chain_created",
+    "payload_version": 1,
+    "payload": {
+      "chain_id": "01937a2e-0000-7000-8000-000000000001",
+      "workspace_id": "01937a2e-0000-7000-8000-000000000002",
+      "format_version": 1
+    }
+  },
+  "sha256": "7cb87644aaf456a461bc199c8b578ad11523db2aea2e8a052ddd67695d47e8a4"
+}

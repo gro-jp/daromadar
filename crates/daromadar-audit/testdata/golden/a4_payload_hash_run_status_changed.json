@@ -1,0 +1,15 @@
+{
+  "id": "A4",
+  "spec": "spec 08 §5.2 and §5.5: payload_hash of run.status_changed",
+  "input": {
+    "event_type": "run.status_changed",
+    "payload_version": 1,
+    "payload": {
+      "run_id": "01937a2e-0000-7000-8000-000000000003",
+      "from": "running",
+      "to": "waiting_approval",
+      "reason_code": "approval_pending"
+    }
+  },
+  "sha256": "c43cbbfacf588d4c19d9c72eede429a81947f18188539cc925a309b9296697b4"
+}
