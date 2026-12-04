@@ -1603,7 +1603,11 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
     - SEC-CRD-08's pass criterion said that an approval decision through the local token "succeeds" while the vault
       is sealed, which contradicted INV-21 and spec 09 §7.2: only a deny can succeed then. The criterion now follows
       INV-21 and owner decision D8: a deny succeeds, an allow is refused only as `vault_sealed`, never for want of a
-      password. The row stays at M7.
+      password. The row stays at M7. Owner decision 13 of 2026-12-04, question: "daromadar's security test
+      SEC-CRD-08 (an M7 test) says an approval made with the local CLI token "succeeds" while the vault is sealed. That
+      contradicts invariant INV-21, under which only a deny can succeed while sealed. The spec pull request rewords the
+      test: a deny succeeds, an allow is refused with "vault sealed" (exit 8), and never asks for a password. Do you
+      accept the rewording?"; answer: "Accept the rewording (Recommended)".
     - The Tests copy of spec 11 §10.2: DSP-04 moves to M6 (`m6-router`), because the API-provider tool loop it tests
       is built there; EFF-03 (a), VND-02's `providers login` path, CRD-02's `doctor` half and CRD-05's
       proxy-credential half are split off to M6, M6, M7 and M5, and their rows stay at M2. At M2 no code path that
