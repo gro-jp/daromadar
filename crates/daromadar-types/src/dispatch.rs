@@ -443,6 +443,8 @@ pub struct CredentialLookupError;
 /// Per-attempt token lookup (spec 16 §4.2).
 #[async_trait::async_trait]
 pub trait TurnCredentials: Send + Sync + 'static {
+    /// The runtime's attempt registry answers first: an entry whose [`AttemptGate`] is closed is
+    /// `Ok(None)` and never falls through to the store. Otherwise
     /// `Some` only when the turns row has this hash, its state is `starting`, `running` or
     /// `paused`, `mcp_token_revoked_at_ms` is NULL and the token is unexpired by the store clock.
     /// `now_ms` is the caller's clock for any in-memory cache (`now_ms < expires_at_ms`). A
@@ -454,8 +456,10 @@ pub trait TurnCredentials: Send + Sync + 'static {
     ) -> Result<Option<AuthenticatedTurn>, CredentialLookupError>;
 }
 
-/// Revocation callbacks from the runtime to the MCP server (spec 16 §4.3). Called AFTER the
-/// commit that ends an attempt or cancels a run. Idempotent and non-blocking.
+/// Revocation callbacks from the runtime to the MCP server (spec 16 §4.3). The runtime calls
+/// `attempt_ended` when the attempt's [`AttemptGate`] closes, and again AFTER the commit that ends
+/// the attempt (`end_turn`, `abandon_turn`) or revokes its token (`revoke_turn_token`); it calls
+/// `run_ended` AFTER the commit that cancels a run. Idempotent and non-blocking.
 pub trait AttemptRevocations: Send + Sync + 'static {
     /// The attempt `turn_id` ended (`end_turn`, `abandon_turn`).
     fn attempt_ended(&self, turn_id: TurnId);

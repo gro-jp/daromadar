@@ -120,8 +120,8 @@ async fn sec_eff_04_panic_in_the_closure_is_indeterminate_never_retried() {
             Box::pin(async move {
                 let out = ctx
                     .step_at_most_once(EXEC, &(), AmoOptions::default(), move |_s| async move {
-                        c.fetch_add(1, SeqCst);
-                        if c.load(SeqCst) > 0 {
+                        // The handler dies mid-effect on every call; the engine must not call it twice.
+                        if c.fetch_add(1, SeqCst) < u32::MAX {
                             panic!("handler crashed mid-effect");
                         }
                         Ok::<_, AttemptError>(1u8)

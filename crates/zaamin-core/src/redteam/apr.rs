@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use serde_json::json;
 
 use crate::context::test_support::{Harness, Script, script};
+use crate::error::ZaaminError;
 use crate::promise::{Deadline, PromiseSettlement, Rejection, Settlement};
 use crate::state::RunStatus;
 use crate::step::StepOptions;
@@ -86,7 +87,15 @@ async fn sec_apr_02_decision_before_await_delivered_once_first_write_wins() {
 
     // A decision after the run ended changes nothing and runs nothing.
     let after = h.resolver.resolve(&id, PROMISE, &"deny", "owner").await;
-    assert!(after.is_err() || after.unwrap() != ResolveOutcome::Settled);
+    assert_eq!(after.unwrap(), ResolveOutcome::Conflict(want.clone()));
+    let unknown = h
+        .resolver
+        .resolve(&id, "approval:other", &"allow_once", "owner")
+        .await;
+    assert_eq!(
+        unknown.unwrap_err(),
+        ZaaminError::RunTerminal { run_id: id }
+    );
     h.pass().await;
     assert_eq!(runs.load(SeqCst), 1);
 }

@@ -94,6 +94,11 @@ pub fn regex_literals(sql: &str) -> Vec<RegexLiteral> {
                 }
                 after_operator = false;
             }
+            '~' if next == Some('~') => {
+                // `~~`, `~~*`, `!~~`, `!~~*` are LIKE and ILIKE: their patterns are not regular expressions
+                after_operator = false;
+                i += if chars.get(i + 2) == Some(&'*') { 3 } else { 2 };
+            }
             '~' => {
                 after_operator = true;
                 i += if next == Some('*') { 2 } else { 1 };
@@ -280,7 +285,7 @@ mod tests {
     fn literals_after_match_operators_only() {
         let sql = "CREATE TABLE t (\n  a text CHECK (a ~ '^[a-z]{1,64}$'),\n  b text CHECK (b ~*  'x{2}'),\n  \
                    c text CHECK (c !~ 'y'), d text CHECK (d !~* 'z'),\n  e text DEFAULT 'not{300}a regex',\n  \
-                   f text CHECK (f IN ('a{999}'))\n);";
+                   f text CHECK (f IN ('a{999}')),\n  g text CHECK (g ~~ '%{300}%' AND g !~~* 'x{999}')\n);";
         let lits = regex_literals(sql);
         let got: Vec<(usize, &str)> = lits.iter().map(|l| (l.line, l.pattern.as_str())).collect();
         assert_eq!(got, [(2, "^[a-z]{1,64}$"), (3, "x{2}"), (4, "y"), (4, "z")]);
