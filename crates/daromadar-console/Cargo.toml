@@ -11,3 +11,30 @@ publish = false                # daromadar-* crates are not published (spec 00 R
 
 [lints]
 workspace = true
+
+[features]
+# test_util: FakeServices, FakeAuthStore and FakeConsole for the fast tier (spec 09 §1, decision 30); only dev
+# edges and other test features enable it (spec 00 R8)
+test-util = ["daromadar-types/test-util"]
+
+[dependencies]
+# spec 00 §2 row 30 and spec 09 §1; maud, the HTML pages and SSE arrive with m7-console
+async-trait     = { workspace = true }
+axum            = { workspace = true }
+base64          = { workspace = true }   # local API token text, cursors of the fakes
+daromadar-types = { workspace = true }
+serde           = { workspace = true }
+serde_json      = { workspace = true }
+sha2            = { workspace = true }   # SHA-256 of the presented bearer (spec 09 §3.7)
+thiserror       = { workspace = true }
+tokio           = { workspace = true, features = ["net"] }   # the listener handed to serve()
+tower-http      = { workspace = true, features = ["sensitive-headers"] }   # spec 09 §2.2, decision 56
+tracing         = { workspace = true }
+uuid            = { workspace = true }
+zeroize         = { workspace = true }   # LocalApiToken
+
+[dev-dependencies]
+daromadar-types = { workspace = true, features = ["test-util"] }
+tokio           = { workspace = true, features = ["macros", "rt"] }
+toml            = { workspace = true }   # ConsoleConfig tests parse the real file format
+tower           = { workspace = true }   # ServiceExt::oneshot
