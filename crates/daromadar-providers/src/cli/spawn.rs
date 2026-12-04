@@ -170,6 +170,8 @@ struct Attempt {
     ladder: Ladder,
     closed_before_prompt: bool,
     terminal_handled: bool,
+    /// `wait` failed: the exit is unknown, so cleanup still sends the `Kill` ladder.
+    wait_failed: bool,
     // resources, released by `cleanup`
     permit: Option<OwnedSemaphorePermit>,
     lock: Option<Box<dyn ProfileLockGuard>>,
@@ -266,6 +268,7 @@ impl Attempt {
             ladder: Ladder::new(t.interrupt_grace_ms, t.kill_grace_ms),
             closed_before_prompt: false,
             terminal_handled: false,
+            wait_failed: false,
             permit: None,
             lock: None,
             turn_dir: None,
@@ -502,10 +505,15 @@ impl Attempt {
         binary: &Path,
     ) -> Result<(), ProviderError> {
         let inspector = Arc::clone(&self.shared.ports.inspector);
-        let (Ok(Some(identity)), Ok(boot_id)) =
-            (inspector.identity(pid).await, inspector.boot_id().await)
-        else {
-            return Ok(());
+        let (identity, boot_id) = match (inspector.identity(pid).await, inspector.boot_id().await) {
+            // already gone: nothing is left for a boot reaper to stop
+            (Ok(None), _) => return Ok(()),
+            (Ok(Some(identity)), Ok(boot_id)) => (identity, boot_id),
+            // without a record the boot reaper could not stop this child after a crash (spec 14 R-01): fail closed
+            (Err(e), _) | (_, Err(e)) => {
+                self.st.record(StopCause::Interrupted);
+                return Err(io_error("child identity", &e));
+            }
         };
         let record = ChildPidRecord {
             pid,
@@ -517,11 +525,19 @@ impl Attempt {
             binary: binary.to_path_buf(),
         };
         let path = dir.join(CHILD_PID);
+        let text = record.to_toml();
+        if text.is_empty() {
+            self.st.record(StopCause::Interrupted);
+            return Err(ProviderError::new(
+                ProviderErrorClass::ProcessFailed,
+                "child.pid: a path is not UTF-8",
+            ));
+        }
         let written = self
             .shared
             .ports
             .turn_dir
-            .write_private(&path, record.to_toml().as_bytes())
+            .write_private(&path, text.as_bytes())
             .await;
         match written {
             Ok(()) => {
@@ -544,7 +560,7 @@ impl Attempt {
         if self.exit.is_none()
             && let Some(control) = self.control.as_mut()
         {
-            let _ = control.signal_group(sig).await;
+            let _ = super::close_gate_then_signal(&self.gate, control.as_mut(), sig).await;
         }
     }
 
@@ -722,7 +738,10 @@ impl Attempt {
     /// The process exited: the gate closes (an exit before init closes it too, §5.5 rule 5), no timer is left, and the
     /// pipes are drained for at most `kill_grace`.
     fn on_exit(&mut self, r: std::io::Result<ExitInfo>, timers: &mut Timers) -> Instant {
-        self.exit = Some(r.unwrap_or_default());
+        match r {
+            Ok(exit) => self.exit = Some(exit),
+            Err(_) => self.wait_failed = true,
+        }
         self.gate.close();
         self.st.self_closed = true;
         self.ladder.on_exit();
@@ -735,6 +754,16 @@ impl Attempt {
         let Some(kind) = self.latch.get() else {
             return;
         };
+        if self.exit.is_some() || self.wait_failed {
+            return;
+        }
+        if self.st.terminal {
+            // the result arrived: its end stands (§4.4 step 8); the interrupt only reaps the process now
+            self.st.record(StopCause::ReapAfterResult);
+            self.st.pending_ladder = Some(LadderKind::Kill);
+            self.apply(timers).await;
+            return;
+        }
         let ladder = if self.st.prompt_sent {
             LadderKind::from_interrupt(kind)
         } else {
@@ -753,7 +782,7 @@ impl Attempt {
         if self.latch.get().is_some() {
             return self.on_latch(timers).await;
         }
-        if self.st.self_closed {
+        if self.st.self_closed || self.st.terminal || self.exit.is_some() {
             return;
         }
         if !self.st.prompt_sent {
@@ -860,11 +889,18 @@ impl Attempt {
         );
         let s = *self.signal_rx.borrow_and_update();
         timers.on_signal(now, s.inflight_calls, s.paused || s.asked_user);
+        if self.st.prompt_sent && self.shared.cfg.reports_tool_inventory {
+            // the prompt went with the spawn (no input line): the startup limit runs from now
+            timers.start_startup(now);
+        }
         let mut signal_open = true;
         let mut gate_seen = false;
         let mut drain_until: Option<Instant> = None;
         loop {
-            if self.exit.is_some() && self.stdout.is_none() && self.stderr.is_none() {
+            if (self.exit.is_some() || self.wait_failed)
+                && self.stdout.is_none()
+                && self.stderr.is_none()
+            {
                 break;
             }
             if self.input.is_some() && self.closed_or_latched() {
@@ -893,7 +929,7 @@ impl Attempt {
                 r = read_some(&mut self.stderr, &mut self.err_buf), if self.stderr.is_some() => {
                     self.on_stderr_read(p, &mut timers, r).await;
                 }
-                r = wait_child(&mut self.control), if self.exit.is_none() => {
+                r = wait_child(&mut self.control), if self.exit.is_none() && !self.wait_failed => {
                     drain_until = Some(self.on_exit(r, &mut timers));
                 }
                 () = self.latch.notified() => self.on_latch(&mut timers).await,
@@ -955,8 +991,10 @@ impl Attempt {
                 None => wait_child(&mut self.control).await,
                 Some(at) => {
                     match tokio::time::timeout_at(at, wait_child(&mut self.control)).await {
-                        Ok(r) => r,
-                        Err(_) => {
+                        Ok(Ok(exit)) => Ok(exit),
+                        // still running, or its exit cannot be read: SIGKILL at `kill_grace`
+                        _ => {
+                            tokio::time::sleep_until(at).await;
                             self.signal(Signal::Kill).await;
                             wait_child(&mut self.control).await
                         }

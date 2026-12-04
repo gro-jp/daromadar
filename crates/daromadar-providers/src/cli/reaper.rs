@@ -33,6 +33,8 @@ pub struct ReapReport {
     pub warnings: Vec<WarningCode>,
     /// Files that could not be deleted (their path; the I/O error kind).
     pub delete_errors: Vec<(PathBuf, std::io::ErrorKind)>,
+    /// Records kept, unsignalled, because the process identity could not be read (the next start tries again).
+    pub unchecked: Vec<(PathBuf, std::io::ErrorKind)>,
 }
 
 fn same_process(record: &ChildPidRecord, now: &ProcessIdentity) -> bool {
@@ -61,7 +63,14 @@ pub async fn reap_orphans(
     for (path, bytes) in files {
         let record = ChildPidRecord::parse(&bytes).filter(|r| r.boot_id.trim() == boot_id.trim());
         let identity = match &record {
-            Some(r) => inspector.identity(r.pid).await.ok().flatten(),
+            Some(r) => match inspector.identity(r.pid).await {
+                Ok(identity) => identity,
+                // not known to be gone: keep the record (step 3 deletes only when no process has the pid)
+                Err(e) => {
+                    report.unchecked.push((path, e.kind()));
+                    continue;
+                }
+            },
             None => None,
         };
         match (record, identity) {
@@ -80,18 +89,20 @@ pub async fn reap_orphans(
     if !matched.is_empty() {
         tokio::time::sleep(Duration::from_millis(kill_grace_ms)).await;
     }
-    for (_, r) in &matched {
-        let alive = inspector.identity(r.pid).await.ok().flatten();
-        if alive.is_some_and(|now| same_process(r, &now)) {
-            let _ = inspector.signal_group(r.pgid, Signal::Kill).await;
-            report.killed.push(r.pgid);
+    let mut done = Vec::new();
+    for (path, r) in matched {
+        match inspector.identity(r.pid).await {
+            Ok(Some(now)) if same_process(&r, &now) => {
+                let _ = inspector.signal_group(r.pgid, Signal::Kill).await;
+                report.killed.push(r.pgid);
+                done.push(path);
+            }
+            Ok(_) => done.push(path),
+            // unknown whether it is the same process: no SIGKILL, and the record stays for the next start
+            Err(e) => report.unchecked.push((path, e.kind())),
         }
     }
-    let to_delete = report
-        .deleted_unsignalled
-        .clone()
-        .into_iter()
-        .chain(matched.into_iter().map(|(p, _)| p));
+    let to_delete = report.deleted_unsignalled.clone().into_iter().chain(done);
     for path in to_delete {
         if let Err(e) = turn_dir.remove_all(&path).await {
             report.delete_errors.push((path, e.kind()));
@@ -161,6 +172,8 @@ mod tests {
         insp.dies_on(16, Signal::Term);
         let stubborn = put(&fs, 17, record(17).to_toml().as_bytes());
         insp.set_process(17, identity("Thu Jan  1 00:00:00 2026", None));
+        let unreadable = put(&fs, 18, record(18).to_toml().as_bytes());
+        insp.fail_identity(18);
 
         let start = tokio::time::Instant::now();
         let report = reap_orphans(&fs, &insp, Path::new("/d/run"), 5_000)
@@ -187,9 +200,38 @@ mod tests {
             [(16, Signal::Term), (17, Signal::Term), (17, Signal::Kill)]
         );
         assert_eq!(signals[2].at - start, Duration::from_millis(5_000));
-        assert!(fs.files_under(Path::new("/d/run")).is_empty());
+        assert_eq!(
+            fs.files_under(Path::new("/d/run")),
+            std::slice::from_ref(&unreadable)
+        );
+        assert_eq!(report.unchecked, [(unreadable, std::io::ErrorKind::Other)]);
         assert!(report.delete_errors.is_empty());
         assert!(!fs.exists(&dies) && !fs.exists(&stubborn));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_recheck_sends_no_sigkill_and_keeps_the_record() {
+        let fs = MemTurnDir::new();
+        let insp = FakeProcessInspector::new(BOOT);
+        let path = put(&fs, 30, record(30).to_toml().as_bytes());
+        insp.set_process(30, identity("Thu Jan  1 00:00:00 2026", Some("/bin/sh")));
+        let probe = insp.clone();
+        let fail_later = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            probe.fail_identity(30);
+        };
+        let (report, ()) = tokio::join!(
+            reap_orphans(&fs, &insp, Path::new("/d/run"), 5_000),
+            fail_later
+        );
+        let report = report.unwrap();
+        assert_eq!(report.terminated, [30]);
+        assert!(report.killed.is_empty());
+        assert_eq!(
+            report.unchecked,
+            [(path.clone(), std::io::ErrorKind::Other)]
+        );
+        assert!(fs.exists(&path));
     }
 
     #[tokio::test(start_paused = true)]
