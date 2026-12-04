@@ -60,3 +60,33 @@ pub(crate) async fn security_headers(req: Request, next: Next) -> Response {
     apply(response.headers_mut());
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{SPEC_CSP, SPEC_PERMISSIONS_POLICY};
+
+    #[test]
+    fn apply_sets_the_spec_values() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("max-age=60"),
+        );
+        apply(&mut h);
+        assert_eq!(h[header::CONTENT_SECURITY_POLICY], SPEC_CSP);
+        assert_eq!(h["permissions-policy"], SPEC_PERMISSIONS_POLICY);
+        assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(h[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(h["cross-origin-opener-policy"], "same-origin");
+        assert_eq!(h["cross-origin-resource-policy"], "same-origin");
+        assert_eq!(
+            h[header::CACHE_CONTROL],
+            "no-store",
+            "replaces, not appends"
+        );
+        assert_eq!(h.get_all(header::CACHE_CONTROL).iter().count(), 1);
+        assert!(h.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    }
+}

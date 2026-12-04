@@ -8,7 +8,7 @@ use crate::wire::{
 };
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
-use daromadar_types::{ApprovalId, NotificationId, RunId, TaintSet, TrustLevel};
+use daromadar_types::{ApprovalId, NotificationId, RunId, TaintSet, TrustLevel, WorkspaceId};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -88,6 +88,13 @@ fn add_run(app: &FakeConsole) -> RunId {
 fn digest_text(b: u8) -> String {
     format!("sha256:{}", format!("{b:02x}").repeat(32))
 }
+
+/// `Content-Security-Policy`, copied from the spec 09 §2.2 table, not from the crate's constant.
+pub(crate) const SPEC_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+/// `Permissions-Policy`, copied from the spec 09 §2.2 table.
+pub(crate) const SPEC_PERMISSIONS_POLICY: &str =
+    "camera=(), microphone=(), geolocation=(), clipboard-read=()";
 
 #[tokio::test]
 async fn api_auth() {
@@ -314,20 +321,13 @@ async fn security_headers_everywhere() {
         public,
     ] {
         let h = &r.headers;
-        assert_eq!(
-            h[header::CONTENT_SECURITY_POLICY],
-            crate::http::headers::CSP
-        );
-        assert!(crate::http::headers::CSP.contains("frame-ancestors 'none'"));
+        assert_eq!(h[header::CONTENT_SECURITY_POLICY], SPEC_CSP);
         assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
         assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
         assert_eq!(h[header::REFERRER_POLICY], "no-referrer");
         assert_eq!(h["cross-origin-opener-policy"], "same-origin");
         assert_eq!(h["cross-origin-resource-policy"], "same-origin");
-        assert_eq!(
-            h["permissions-policy"],
-            crate::http::headers::PERMISSIONS_POLICY
-        );
+        assert_eq!(h["permissions-policy"], SPEC_PERMISSIONS_POLICY);
         assert_eq!(h[header::CACHE_CONTROL], "no-store");
         assert!(h.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
     }
@@ -719,14 +719,29 @@ async fn runs_resume_and_cancel_with_schedules() {
         assert_eq!(r.json()["error"]["code"], "conflict");
         assert_eq!(r.json()["error"]["details"]["kind"], "not_resumable");
     }
-    let other_ws = FakeConsole::new();
+    // Another workspace's run in the same store, waiting on a breaker: 404, never 403, and it stays waiting.
+    let foreign: RunId = app.new_id();
+    let mut theirs = FakeRun::new(app.new_id(), foreign, "theirs", FakeConsole::START_MS);
+    theirs.detail.summary.status = RunStatus::WaitingUser;
+    theirs.detail.wait = Some(WaitView {
+        key: "resume:1".into(),
+        deadline_ms: None,
+    });
+    app.services.insert_run(theirs);
     let r = call(
-        &other_ws,
+        &app,
         Method::POST,
-        &format!("/api/v1/runs/{breaker}/resume"),
+        &format!("/api/v1/runs/{foreign}/resume"),
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.code(), "not_found");
+    let r = call(&app, Method::GET, &format!("/api/v1/runs/{foreign}")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.code(), "not_found");
+    let after = app.services.run(foreign).unwrap();
+    assert_eq!(after.detail.summary.status, RunStatus::WaitingUser);
+    assert!(after.detail.wait.is_some());
 }
 
 #[tokio::test]
@@ -889,10 +904,23 @@ async fn approval_decision_rules() {
     assert_eq!(gone.status, StatusCode::GONE);
     assert_eq!(gone.code(), "expired");
 
-    let other_ws = FakeConsole::new();
+    // Another workspace's card in the same store: 404, never 403, and it stays pending (spec 09 §3.9).
+    let foreign_ws: WorkspaceId = app.new_id();
+    let foreign_run: RunId = app.new_id();
+    app.services.insert_run(FakeRun::new(
+        foreign_ws,
+        foreign_run,
+        "theirs",
+        FakeConsole::START_MS,
+    ));
+    let foreign: ApprovalId = app.new_id();
+    app.services.insert_approval(
+        foreign_ws,
+        approval_fixture(foreign, foreign_run, [7; 32], FakeConsole::START_MS),
+    );
     let r = decide(
-        &other_ws,
-        id,
+        &app,
+        foreign,
         json!({"decision": "allow_once", "expected_call_digest": digest_text(7)}),
     )
     .await;
@@ -901,6 +929,24 @@ async fn approval_decision_rules() {
         StatusCode::NOT_FOUND,
         "another workspace's approval"
     );
+    assert_eq!(r.code(), "not_found");
+    let r = call(&app, Method::GET, &format!("/api/v1/approvals/{foreign}")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.code(), "not_found");
+    let all = call(&app, Method::GET, "/api/v1/approvals?state=all")
+        .await
+        .json();
+    assert!(
+        all["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["approval_id"] != foreign.to_string()),
+        "not listed"
+    );
+    let card = app.services.approval(foreign).unwrap();
+    assert_eq!(card.state, ApprovalState::Pending);
+    assert!(card.decided.is_none());
 }
 
 #[tokio::test]
