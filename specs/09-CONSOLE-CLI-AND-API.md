@@ -21,8 +21,8 @@ The offline commands (spec 10's `init`, `doctor`, `db`, `service`, `backup`, `re
 `config upgrade`, and this spec's `audit verify`, `audit pubkey` (without `--repin`), `policy check --file`, the offline terms
 acknowledgement of §9.6 and the owner-role step of `audit purge --physical`, §9.3.7, which also needs the running
 daemon for its second half) call library functions in `daromadar_daemon::offline`, for example
-`offline::audit_verify(&Dirs, &DaromadarConfig, AuditVerifyArgs) -> Result<VerifyReport, OfflineError>` (spec 08 §8
-verifier) and `offline::policy_check_file(&Path) -> Result<PolicyCompileReport, OfflineError>` (spec 07 §9.2). The
+`offline::audit_verify(&Dirs, &DaromadarConfig, AuditVerifyArgs) -> Result<Vec<VerifyReport>, OfflineError>` (spec 08
+§8 verifier; one report per chain, because `--all` verifies every workspace's chain) and `offline::policy_check_file(&Path) -> Result<PolicyCompileReport, OfflineError>` (spec 07 §9.2). The
 daemon crate is the composition root and already depends on `daromadar-audit`, `daromadar-policy` and
 `daromadar-store-pg`, so the CLI needs no direct edge to them. The hidden hook command of §9.3.8 calls
 `daromadar_providers::agy::hook::decide` through a re-export in `daromadar-daemon` in the same way, and touches no
@@ -701,7 +701,7 @@ pub enum PurgeScanRequest { Handle(VaultHandle), Value(SecretInput) }   // Value
 }
 #[async_trait] pub trait LifecycleService: Send + Sync {
     fn health(&self) -> Health;          // Starting | Ok | Degraded(Vec<Dependency>) | Stopping
-    fn meta(&self) -> MetaView;          // versions, boot_id, started_at_ms
+    fn meta(&self) -> MetaView;          // versions, boot_id, started_at_ms, dev_build (feature dev-tools)
     async fn rotate_local_token(&self, c: &Caller) -> Result<ApiTokenId, ServiceError>;
     /// Same as SIGHUP (§10): re-reads routing.toml and policy.toml; dry_run returns the diffs only.
     async fn reload_config(&self, c: &Caller, dry_run: bool) -> Result<ConfigReloadResult, ServiceError>;
@@ -777,8 +777,8 @@ added with them.
 
 | method | path | auth | request | response |
 |---|---|---|---|---|
-| GET | `/api/v1/health` | — | | `{"status":"starting\|ok\|degraded\|stopping"}` |
-| GET | `/api/v1/meta` | T | | `{"daemon_version","api_version":1,"schema_versions":{"daromadar":n,"zaamin":n,…},"boot_id","started_at_ms","workspace_id","console_url"}` |
+| GET | `/api/v1/health` | — | | `{"status":"starting\|ok\|degraded\|stopping"}`; a build with feature `dev-tools` adds `"dev_build":true` (absent in a release build), the surface of spec 00 §3.4's "development build" notice that the CLI and the acceptance tests read until the console and `doctor` exist |
+| GET | `/api/v1/meta` | T | | `{"daemon_version","api_version":1,"schema_versions":{"daromadar":n,"zaamin":n,…},"boot_id","started_at_ms","workspace_id","console_url","dev_build":bool}` |
 | POST | `/api/v1/auth/reauth` | T | `{"password"}` | `{"reauth_token","expires_at_ms"}` |
 | GET | `/api/v1/auth/sessions` | T | | `{"items":[{"session_id","created_at_ms","last_seen_at_ms","user_agent","current":false}]}` |
 | POST | `/api/v1/auth/sessions/{session_id}/revoke` | T | | 204 |
@@ -1320,7 +1320,7 @@ semantics; this table fixes its name, flags, daemon requirement and exit codes.
 
 | command | flags / args | daemon | behaviour, output, exit (owner) |
 |---|---|---|---|
-| `audit verify` | `--workspace <uuid>` \| `--all`, `--from-checkpoint <n>`, `--checkpoint-dir <path>`, `--mirror-dir <path>` (default `audit.checkpoint_mirror_dir`), `--keys <keys.jsonl>`, `--trust-key <public_key_hex>` (the full 64-hex public key, repeatable; a 16-hex `key_id` is a usage error, exit 2), `--no-compare-clickhouse`, `--json` (global flag) | no | spec 08 §8.1 owns the flag list (there is no `--compare-clickhouse`: comparison with ClickHouse is on by default whenever `telemetry.clickhouse.enabled = true`). Runs IN the CLI process against PostgreSQL (app role from config), the checkpoint directory and the mirror (spec 08 §8 verifier), so it works while the daemon is down. Prints the per-chain report, including the key-trust source and, with unsigned checkpoints, what they cover (spec 08 §8.3). Exit 0 no Error finding; 9 tamper evidence; 12 could not verify (spec 08 §8.3 lists the cases; a missing `keys.jsonl` with no signed checkpoint is not one). Until `m4-telemetry`, `--mirror-dir`, `--keys` and `--trust-key` exit 2 naming it (spec 08 §8.1) |
+| `audit verify` | `--workspace <uuid>` \| `--all`, `--from-checkpoint <n>`, `--checkpoint-dir <path>`, `--mirror-dir <path>` (default `audit.checkpoint_mirror_dir`), `--keys <keys.jsonl>`, `--trust-key <public_key_hex>` (the full 64-hex public key, repeatable; a 16-hex `key_id` is a usage error, exit 2), `--no-compare-clickhouse`, `--json` (global flag) | no | spec 08 §8.1 owns the flag list (there is no `--compare-clickhouse`: comparison with ClickHouse is on by default whenever `telemetry.clickhouse.enabled = true`). Runs IN the CLI process against PostgreSQL (app role from config), the checkpoint directory and the mirror (spec 08 §8 verifier), so it works while the daemon is down. Prints the per-chain report, including the key-trust source and, with unsigned checkpoints, what they cover (spec 08 §8.3); a ClickHouse or mirror source that is not configured is reported `disabled`, with no finding (spec 08 §8.1). Exit 0 no Error finding; 9 tamper evidence; 12 could not verify (spec 08 §8.3 lists the cases; a missing `keys.jsonl` with no signed checkpoint is not one). Until `m4-telemetry`, `--mirror-dir`, `--keys` and `--trust-key` exit 2 naming it (spec 08 §8.1) |
 | `audit export` | `--from-seq`, `--to-seq`, `--include-payloads`, `-o <file>`, `--force` | api | NDJSON; refuses to overwrite without `--force` |
 | `audit checkpoint` | `--workspace <id>` | api | writes a checkpoint now (spec 08 §7.3) |
 | `audit acknowledge` | `--workspace <id>`, `--seq <found_seq>` \| `--restore` (with `--workspace <id>` or `--all`; clap: `--restore` conflicts with `--seq`, `--all` requires `--restore`) | api R | Without `--restore`: resolves an `audit.head_mismatch` after `audit verify` passed (spec 08 §6.4). Until then `Effect` tool calls are denied with reason `audit_integrity` (Read and IdempotentWrite tools keep working) and checkpoint signing is suspended; the acknowledgement clears that Effect-tool hold and signing resumes. Exit 6 `not_latest_detection` when `--seq` is not the latest unresolved detection. `--restore` accepts a legitimate PostgreSQL restore per spec 08 §8.6 (`POST /api/v1/audit/acknowledge {restore:true}`, vault unsealed; spec 10 §10.3 step 5 runs it after `vault unseal --accept-rollback`): archives the superseded checkpoints and signs a new one. Exit 8 sealed, 6 `nothing_superseded`, 9 `verify_failed` (another Error finding; nothing changed) |
@@ -2092,6 +2092,13 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
       that a sealed daemon never runs on a policy looser than the changed file holds.
     - Tests: 46o is split (its `--with-schedules` half at `m4-vault-wiring`); test 54 is new, with
       `init_flags_at_m2` among its cases.
+58. Interface fixes found while planning M2 (2026-12-04; spec 11 decision 65; no owner choice). (1) §7.2: `GET
+    /api/v1/health` carries `"dev_build": true` in a build with feature `dev-tools` (the field is absent otherwise),
+    and `GET /api/v1/meta` carries `dev_build`, because spec 00 §3.4's "development build" notice needs a surface
+    before the console banner (`m7-console`) and `doctor` (`m7-ops`, spec 10 §8.1 `build.dev`) exist; spec 11 §3.4's
+    scenario A step 1 asserts it there. (2) §1: `offline::audit_verify` returns one `VerifyReport` per chain, as
+    `--all` needs. (3) §9.3.7: an unconfigured ClickHouse or mirror is reported `disabled` with no finding (spec 08
+    §8.1). Nothing here changes authentication or an exit code.
 
 ## Changes from the Gemini draft
 

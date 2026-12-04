@@ -518,6 +518,10 @@ only crate allowed to depend on every adapter, brief §2), and the CLI calls it.
 Rows 6–7 (spec 13 §3.4 step 6) run on every pass, also when no migration was pending, and are idempotent. They are
 the only source of `daromadar_app` privileges in every schema.
 
+At M2 (spec 11 §3.4) the pass runs rows 1, 5, 6 (schema `zaamin` only) and 7. The `nuqta`, `silsila` and `tijori`
+adapters are not wired before `m4-memory` and `m4-vault-wiring`, so the conditions of rows 2 to 4 are false and the
+M2 template sets none of their keys to `pg`.
+
 ### 5.3 Invariants checked by doctor (`db.roles`)
 
 - `daromadar_app` and `daromadar_owner` are not superuser and have no `CREATEDB`, `CREATEROLE`, `REPLICATION`,
@@ -535,7 +539,7 @@ pub const MIGRATE_LOCK_KEY: i64 = 0x6461_726f_6d61_6472;
 pub struct SchemaStatus { pub schema: &'static str, pub applied: Option<i64>, pub embedded_latest: i64 }
 pub enum MigratePlan { UpToDate, Apply(Vec<&'static str>), SchemaTooNew { schema: &'static str, db: i64, binary: i64 } }
 pub struct PassReport { pub applied: Vec<(&'static str, Vec<i64>)>, pub pre_migration_dump: Option<PathBuf>, pub grants_applied: Vec<&'static str> }
-pub async fn status(app_pool: &sqlx::PgPool, stores: &StoresConfig) -> Result<Vec<SchemaStatus>, MigrateError>;
+pub async fn status(app_pool: &daromadar_store_pg::PgPool, stores: &StoresConfig) -> Result<Vec<SchemaStatus>, MigrateError>;
 pub fn plan(status: &[SchemaStatus]) -> MigratePlan;
 pub async fn run_pass(owner: &OwnerConnector, stores: &StoresConfig, backup: &BackupConfig) -> Result<PassReport, MigrateError>;
 #[derive(Debug, thiserror::Error)]
@@ -548,6 +552,12 @@ pub enum MigrateError {
   #[error("migration lock not acquired within 60 s")] LockTimeout,
 }
 ```
+
+The daemon never names `sqlx` (spec 00 §3.3): the pool type, the connection settings (`PgConfig`, built from
+`[db]`), the outer lock of §5.2 step 1 (`OuterMigrationLock`), the §5.1 bootstrap (`run_bootstrap`) and the generic
+engine grants of row 6 (`apply_engine_grants`) are `daromadar-store-pg` exports (spec 13 §3.3); `OwnerConnector` wraps
+the owner's `PgConfig`. The `SchemaStatus` above is this module's per-schema row; spec 13's single-schema type is
+`SchemaVersion`.
 
 `status` reads each used schema's `<schema>._migrations` as the app role (every grant routine leaves `SELECT` on it)
 and compares with the adapter's embedded migration list. A schema whose migrator reports "database ahead" (spec 13
@@ -824,6 +834,7 @@ Summaries never contain secrets, passwords, tokens or prompt text (brief §3).
 | id | what | pass | warn | fail | startup role |
 |---|---|---|---|---|---|
 | `platform` | OS, arch, macOS ≥ 14 / systemd present | supported | — | unsupported | Required |
+| `build.dev` | the binary was built with feature `dev-tools` (spec 00 §3.4) | release build | dev build ("development build"; it must use its own data directory and database, §7.3) | — | DoctorOnly; until `doctor` exists (`m7-ops`) `serve` logs the same warning at every start and `GET /api/v1/health` carries `"dev_build": true` (spec 09 §7.2) |
 | `dirs.perms` | config, data, logs, `<config>/secrets`, `<config>/infra/secrets`, `<data>/checkpoints` exist, owned by the user, mode 0700; `local-api.token`, `auth-mac.key` and every secret file of §4 0600 | ok | — | missing, not owned by the user, or group/other-accessible (spec 14; `--fix` repairs the mode) | Required |
 | `auth.rows` | every live `daromadar.api_tokens`, `daromadar.console_sessions` and `daromadar.console_credentials` row verifies its `auth_mac` under K_auth (`<data>/auth-mac.key`, §6 step 6); live = not revoked and not expired | all verify | — | any row fails (forged or edited by a database writer, or K_auth replaced, e.g. after a restore from another host: run `daromadar init --reset-password --rotate-token`); the summary gives counts per table, never token or hash values | Required |
 | `config` | parse + validate `daromadar.toml`, `policy.toml`, `routing.toml` | ok | `.new` template pending | invalid | Required |
@@ -872,6 +883,15 @@ Summaries never contain secrets, passwords, tokens or prompt text (brief §3).
 `daromadar serve` runs every check whose role is `Required` or `Degrades` before it reports ready (systemd `READY=1`).
 A `Required` failure exits (codes in §7.3). A `Degrades` failure disables the dependent feature and is reported by the
 health endpoint until a periodic re-check (every 60 s) passes.
+
+By milestone (spec 11 §3.4). A check runs at start from the milestone that builds what it checks; `doctor` itself
+arrives with `m7-ops`. At M2 `serve` runs the `Required` checks `platform`, `dirs.perms`, `config`, `db.reachable`,
+`db.version`, `db.roles`, `db.encoding`, `db.schema.zaamin`, `db.schema.daromadar` and `auth.rows`, then the
+`claude` steps of spec 09 §10 step 10 (binary resolution, `claude auth status`, and the canary when one is due),
+which cover `providers.claude.binary`. `egress.bind` arrives with `m5-egress`, and the `Degrades` checks with the
+milestones of their subjects: `audit.checkpoint` with `m4-telemetry`, beside spec 08 §8.4's quick check; `db.notify`,
+`clock.db_skew` and `disk.free` with `m7-ops`, which builds the health page and `doctor` that report them. None of
+the deferred `Degrades` checks guards an invariant: each only reports a degraded feature.
 
 ## 9. Configuration reference (`daromadar.toml`)
 
@@ -1469,7 +1489,8 @@ Fast tier (`daromadar-daemon`, `daromadar-cli`, `xtask`; no network, no database
   `egress.bind` left `"auto"` is rejected (spec 06 §15); relative path resolution for `*_file` keys.
 - `[zaamin]` → `WorkerConfig`: every default maps to spec 01's struct defaults (durations to ms, `payload_max` to
   bytes); `retention = "0"` → `None`; `renew_every = "20s"` with `lease = "30s"` → exit 78; `zaamin.shutdown_grace`
-  ≥ `daemon.shutdown_grace` → exit 78; a duration that overflows `u64` ms → exit 78.
+  ≥ `daemon.shutdown_grace` → exit 78; `mcp.shutdown_grace` ≥ `daemon.shutdown_grace` → exit 78 (spec 16 §10); a
+  duration that overflows `u64` ms → exit 78.
 - `[memory.embedder] model_id` default equals spec 02 §20.2's default model id (`BAAI/bge-small-en-v1.5`),
   and every listed option is a model id in spec 02's manifest (fixture shared with spec 02).
 - `discover_socket`: each precedence level with a fake `FsProbe`; `tcp://` DOCKER_HOST rejected; none found.
@@ -1786,6 +1807,16 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
   instead of reloading it (spec 09 §10). (3) §9.2: `mcp.sse_keep_alive` and `mcp.progress_interval` are refused at load
   until M2b, and a non-empty `audit.checkpoint_mirror_dir` until `m4-telemetry`. Every interim row refuses or stops
   where the final one would act, so none is looser.
+- Interface fixes found while planning M2 (2026-12-04; spec 11 decision 65; no owner choice). (1) §5.4: the
+  migration module takes `daromadar_store_pg::PgPool` and uses `daromadar-store-pg`'s exports for the outer lock, the
+  bootstrap and the engine grants, so the daemon never names `sqlx` (spec 00 §3.3, spec 13 §3.3). (2) §5.2: at M2 the
+  pass migrates and grants `zaamin` and `daromadar` only, because no other engine adapter is wired yet. (3) §8.2: the
+  checks `serve` runs at start at M2 are named; every `Required` check whose subject M2 builds runs, `db.roles`
+  included, and the `Degrades` checks arrive with their subjects. (4) §8.1: `build.dev` reports a dev build; until
+  `doctor` exists the start-up warning and `GET /api/v1/health`'s `dev_build` carry the notice (spec 09 §7.2).
+  (5) Tests: `mcp.shutdown_grace ≥ daemon.shutdown_grace` exits 78, as the template comment already required
+  (spec 16 §10). No startup check that guards an invariant is dropped; the deferred ones only report a degraded
+  feature, and `egress.bind` has nothing to check before `m5-egress` binds the proxy.
 
 ## Changes from the Gemini draft
 
