@@ -29,15 +29,19 @@ crates/daromadar-providers/
   src/tribunal.rs       review transport (§13)
   src/login.rs          login/enrollment helpers shared with daromadar-cli (§14)
   src/scripted.rs       feature `scripted-cli` only: the fake Claude-compatible CLI logic behind spec 11 §3.4's
-                        `daromadar-scripted-cli` binary (test feature, kept off shipped builds by spec 00 R8)
+                        `daromadar-scripted-cli` binary (test feature, kept off shipped builds by spec 00 R8). It
+                        reaches daromadar's MCP server through its own `McpTransport` trait (one HTTP request in,
+                        status, headers and body out), which the binary in `daromadar-cli` implements with
+                        `reqwest`, because this crate has no HTTP client
   src/system.rs         TokioProcessSpawner, FsTurnDir, FsProfileLocks, OsProcessInspector (the only module allowed
                         to spawn, signal, read /proc or sysctl, lock files, or touch fs; §3.2)
   testdata/             golden/<cli>/<name>/ (§Tests) and probes/<cli>/<id>/ (§17); layout and meta.toml: spec 11 §9
 ```
 
 Dependencies (normal): the only workspace crate is `daromadar-types`. External: `tokio` (`process`, `io-util`,
-`time`, `sync`, `macros`), `async-trait`, `serde`, `serde_json`, `toml`, `thiserror`, `tracing`, `sha2`, `url`,
-`uuid`, `bytes` and `futures-core` (the `ByteStream` body type, §3.3; no HTTP client), `rustix` (feature `process`, safe signal wrappers for process-group SIGINT/SIGTERM/SIGKILL; spec 00 lists
+`time`, `sync`, `macros`, `rt`; `io-std` and `signal` only under feature `scripted-cli`, for the fake CLI's stdin,
+stdout and signal handling), `async-trait`, `serde`, `serde_json`, `toml`, `thiserror`, `tracing`, `sha2`, `url`,
+`uuid`, `bytes` and `futures` (the `ByteStream` body type, §3.3; no HTTP client), `rustix` (feature `process`, safe signal wrappers for process-group SIGINT/SIGTERM/SIGKILL; spec 00 lists
 it as a **Probe** row). No HTTP client, no `daromadar-egress`, no `daromadar-tools`, no `daromadar-otel`, no
 `tijori-core`, no `daromadar-runtime`, no database crate: HTTP goes through the injected `ModelHttpClient` (§3.3),
 state through the injected `ProviderStateStore` (§3.3), log scrubbing through the injected `LogScrubber` (§3.2),
@@ -465,7 +469,29 @@ left to end by itself, and its token is revoked at startup (spec 16 §4.3), so i
 `ScriptedSpawner` (replays a fixture's stdout/stderr with per-chunk
 delays on the simulated clock, records stdin, simulates exit codes and signals), `MemTurnDir`, `MemProfileLocks`
 (in-memory shared/exclusive table; a test can hold a lock "from another process"), `FakeProcessInspector` and
-`PatternLogScrubber` (replaces a configured list of byte strings, split-safe).
+`PatternLogScrubber` (replaces a configured list of byte strings, split-safe). Timers (the interrupt ladder, §4.8's
+timeouts, pause grace) are `tokio::time` timers, so fast tests run on tokio's paused clock
+(`#[tokio::test(start_paused = true)]`, tokio's `test-util` feature on the dev edge) and advance it; the injected
+`Clock` is a `SimulatedClock` that the test advances by the same amount, so a timeout and the epoch time it records
+agree. No test sleeps for real (spec 11 §5.1).
+
+Secret environment values. This crate does not depend on `tijori-core` (spec 00 row 27), so it reaches spec 04's
+`EnvVarSink` through a port:
+
+```rust
+/// Implemented by daromadar-daemon over the vault (spec 04 §11.1). Inside the sink's closure it adds `var` = the
+/// secret of `handle` to `spec`'s environment and calls `spawner.spawn(spec)`, so the value exists only there.
+#[async_trait::async_trait]
+pub trait EnvSecretSource: Send + Sync {
+    async fn spawn_with_secret(&self, handle: &str /* vault:// handle, brief §4 regex */, var: &'static str,
+                               spec: SpawnSpec, spawner: &dyn ProcessSpawner) -> Result<SpawnedChild, EnvSecretError>;
+}
+pub enum EnvSecretError { VaultSealed, AuditUnavailable, Denied(String /* reason code only */), Spawn(SpawnError) }
+```
+
+The errors map as §5.2 says (`vault_use_denied:audit_unavailable`, `VaultSealed`; nothing is spawned). Until M4 no
+implementation is wired: `auth = "oauth_token"` is refused at config load (§11), and no other M2 path needs a secret.
+agy's `auth = "api_key"` uses the same port from M6.
 
 ### 3.3 HTTP and state injection
 
@@ -500,7 +526,7 @@ pub enum AuthScheme {
     Bearer,                               // `authorization: Bearer …`; tijori kind BearerToken (openai_chat)
     Header { name: &'static str },        // e.g. "x-api-key"; tijori kind ApiKeyHeader { header } (anthropic_messages)
 }
-pub type ByteStream = std::pin::Pin<Box<dyn futures_core::Stream<Item = Result<bytes::Bytes, ModelHttpError>> + Send>>;
+pub type ByteStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes, ModelHttpError>> + Send>>;
 pub struct ModelHttpResponse { pub status: u16, pub headers: Vec<(String, String)>, pub body: ByteStream }
 pub enum ModelHttpError {
     VaultSealed, PinMismatch, Connect(String), Timeout, Policy(String), ApprovalRequired(String),
@@ -666,7 +692,7 @@ version moves the provider to `uncertified` (§10) and triggers §4.10.
 4. Open one `ChunkScrubber` each for stdout and stderr from the injected `LogScrubber` (§3.2). The runtime has
    already registered the per-turn MCP token as an ephemeral scrub pattern (spec 16 §4.1), so it is redacted from
    both logs.
-5. Build argv + env; emit `Spawned` with `argv_digest = SHA-256(canon(argv))`.
+5. Build argv + env; emit `Spawned` with `argv_digest` (digests below).
 6. Check `gate.state()` (closed-gate rule below), then spawn with `new_process_group = true`; read
    `ProcessInspector::identity(pid)` and `boot_id()` immediately; write `<turn-dir>/child.pid` (0600, TOML): `pid`,
    `pgid`, `spawned_at_ms`, `boot_id`, `start_time`, `exe` (as read for the child, so a vendor binary that is a script
@@ -710,6 +736,17 @@ has no live gate (§4.6a); the token revocation described next takes its place. 
 restart, but the startup reconciler abandons every attempt left open (revoking its token) before the MCP listener
 starts (spec 16 §4.3, spec 12 §10.3), so a surviving child's tool calls fail with 401 even when the reaper could not
 signal it.
+
+Digests. Each is `canon::digest` (spec 00 §10) with its own domain, which spec 00 §10.4 lists:
+- `argv_digest = digest("daromadar.provider.argv.v1", 1 List<Str> argv)`: the argv exactly as passed to
+  `ProcessSpawner::spawn`, program path first. The environment is not included, because it may hold a secret.
+- `config_digest = digest("daromadar.provider.config.v1", 1 Str provider_id, 2 Json config_snapshot)` (§4.10's
+  profile column).
+- `system_prompt_digest = digest("daromadar.provider.system-prompt.v1", 1 Str text)`: the exact system prompt text the
+  harness delivers (claude's `--system-prompt-file` content, codex's and agy's instructions text, an API provider's
+  system message).
+- `terms_digest = digest("daromadar.provider.terms.v1", 1 Str provider_id, 2 U32 quote_set_version, 3 List<Str>
+  quotes)` over the shipped `TERMS_QUOTE_SETS` entry (§14.4, §15), quotes in their listed order.
 
 ### 4.5 Stream framing
 
@@ -966,7 +1003,7 @@ vendor's terminal event; if the model keeps going, the harness interrupts with `
 | `binary_path` | text NULL | resolved absolute path (§4.3); NULL for API kinds |
 | `credential_handle` | text NULL | vault handle (brief §4 regex): `vault://providers/claude-oauth-token` for `oauth_token`; the `api_key_handle` for `api_key` on `agy_cli` and API kinds; NULL otherwise, including `api_key` on `claude_cli` / `codex_cli`, where the vendor's own login stores the key (§14.1, §14.2). Spec 13 CHECKs: `auth_mode NOT IN ('api_key','oauth_token') OR credential_handle IS NOT NULL OR (auth_mode = 'api_key' AND kind IN ('claude_cli','codex_cli'))`, and `NOT (auth_mode = 'api_key' AND kind IN ('claude_cli','codex_cli')) OR credential_handle IS NULL` |
 | `config_snapshot` | jsonb NOT NULL | the `routing.toml` `[providers.<id>]` table applied at boot; display and audit only, never read for decisions |
-| `config_digest` | bytea NOT NULL, 32 bytes | SHA-256 of `canon(config_snapshot)` |
+| `config_digest` | bytea NOT NULL, 32 bytes | `config_digest` of §4.4 (domain `daromadar.provider.config.v1`) over `config_snapshot` |
 | `cli_version` | text NULL | version observed at the last resolution (§4.3); NULL for API kinds |
 | `binary_sha256` | bytea NULL, 32 bytes | SHA-256 observed at the last resolution (§4.3); NULL for API kinds |
 | `certified_version` | text NULL | last version whose self-test passed (`daromadar doctor` reads this, spec 10) |
@@ -976,7 +1013,7 @@ vendor's terminal event; if the model keeps going, the harness interrupts with `
 | `login_status` | text NOT NULL CHECK in (`logged_in`, `logged_out`, `keyring_locked`, `api_key`, `unknown`) | `LoginStatus` variant (§14.4), snake_case |
 | `login_detail` | jsonb NOT NULL DEFAULT `{}` | `method`, `expires_at_ms` from `LoginStatus`; never credentials |
 | `terms_ack_at_ms` | bigint NULL | §14.4 |
-| `terms_digest` | bytea NULL, 32 bytes | SHA-256 of the quote set the owner accepted |
+| `terms_digest` | bytea NULL, 32 bytes | `terms_digest` of §4.4 (domain `daromadar.provider.terms.v1`) of the quote set the owner accepted |
 | `terms_quote_set_version` | integer NULL | version of the §15 quote set shown; CHECK `(terms_ack_at_ms IS NULL) = (terms_quote_set_version IS NULL)` (and the same for `terms_digest`) |
 | `context_window_tokens` | bigint NULL, > 0 | owner override of the context window used by spec 12 §11.4 |
 | `last_selftest_at_ms` | bigint NULL | last `self_test` of either kind |
@@ -1144,7 +1181,10 @@ Sources: [research: claude Q1a, Q1b, Q1e, Q3a, recommendations]; `--permission-p
 
 Probe-gated flags. These appear in local `claude --help` 2.1.332 but not in the research record, and an unknown flag
 makes `claude -p` exit with an error, so they are NOT in the default argv. Each is added only after its probe
-fixture confirms it on the certified version (the probe result is stored in `init_baseline.confirmed_flags`):
+fixture confirms it on the certified version (the probe result is stored in `init_baseline.confirmed_flags`). The
+build knows the confirmed set as a constant, `CONFIRMED_FLAGS` (flag and certified version, from the settled probe
+registry); a passed canary (§4.10) copies the entries for the version it certifies into `init_baseline.confirmed_flags`,
+and the argv builder reads only that baseline field, so a flag never reaches a version it was not confirmed on:
 
 | flag | use when confirmed | probe | behaviour until confirmed |
 |---|---|---|---|
@@ -2027,6 +2067,10 @@ Rules:
 5. A field the vendor does not have is `Unavailable` (NULL in PostgreSQL and ClickHouse, spec 08, spec 13), never 0.
 6. Optional per-provider price table (`[providers.<id>.price]`, USD per million tokens, entered by the owner) yields a
    `Derived` cost estimate; daromadar ships no prices.
+7. Costs are integer micro-dollars (`cost_estimate_usd_micros`). A vendor cost given as a decimal number of dollars
+   (claude `total_cost_usd`) and a price-table estimate are converted to micros by rounding half to even at the sixth
+   decimal place. Rule 2's resume delta is taken on the micros (current micros minus prior micros), never on the
+   decimals, so the deltas of a session add up exactly to its cumulative cost.
 
 ## 10. Rate limits and quota state
 
@@ -2362,8 +2406,9 @@ pub enum SkipReason {
 /// The harnesses by id, built by the daemon from routing.toml.
 pub struct Harnesses(pub BTreeMap<ProviderId, Arc<dyn ProviderHarness>>);
 
-pub struct Router { /* ArcSwap<RoutingConfig>, Arc<dyn ProviderStateStore>, Arc<Harnesses> (capabilities),
-                       hold set, Arc<dyn Clock> */ }
+pub struct Router { /* std::sync::RwLock<Arc<RoutingConfig>> (no arc-swap: spec 00 row 27 does not list it; a read
+                       clones the Arc and drops the lock at once), Arc<dyn ProviderStateStore>, Arc<Harnesses>
+                       (capabilities), hold set, Arc<dyn Clock> */ }
 impl Router {
     /// Loads status rows and profiles through ProviderStateStore, then runs the pure §12.2 function.
     pub async fn route(&self, req: RouteRequest) -> RouteDecision;
@@ -2629,7 +2674,7 @@ Terms step of `providers login <name>` (before the vendor login is spawned; spec
 2. Require the typed acceptance `I accept` on a TTY. A non-TTY run needs `--accept-terms`, which prints the same
    text to stderr first. Anything else aborts the login with no change.
 3. `POST /api/v1/providers/{id}/terms-ack {terms_digest, quote_set_version}` (spec 09). The daemon checks that
-   `terms_digest` equals `SHA-256` of its own copy of the quote set (`TERMS_QUOTE_SETS`, a constant table in
+   `terms_digest` equals the §4.4 terms digest of its own copy of the quote set (`TERMS_QUOTE_SETS`, a constant table in
    `login.rs` keyed by provider with `quote_set_version: u32`), stores `terms_ack_at_ms`, `terms_digest` and
    `terms_quote_set_version` in `provider_profiles`, and appends audit `provider.terms_acknowledged` (sys scope;
    payload `provider_id`, `terms_digest`, `quote_set_version`) in the same transaction.
@@ -2829,6 +2874,14 @@ Payloads are spec 08's; the parentheses above only name what this crate supplies
 maps each to the canonical string above): `provider.turn_started`, `provider.turn_ended`, `turn.init_gate_failed`,
 `provider.init_rejected`, `provider.native_tool_attempt`, `provider.binary_changed`, `provider.auth_changed`.
 
+This crate does not depend on `daromadar-audit` (spec 00 row 27), so it never builds an audit event. What it and its
+store cause is data: `ProviderAuditFact`, one variant per row of the table above that is not written by the runtime
+from a receipt (lockdown and aux-lockdown violations from a `LockdownReport`, status, login and version changes,
+self-test, certification, terms acknowledgement), returned by the harness or recorded by `ProviderStateStore` in the
+transaction of its change, as spec 07 §15 does for `PolicyAuditFact`. The one mapping from `ProviderAuditFact` to
+spec 08's `NewAuditEvent` is in `daromadar-runtime`; `daromadar-store-pg` reuses that function inside its
+`ProviderStateStore` transactions, so the event strings are written in one place.
+
 ## 17. Live probes for build step P
 
 Each probe runs against the installed binary with the exact recipe of this spec, writes its capture under
@@ -2931,7 +2984,12 @@ that a later milestone builds run with that milestone; spec 11 §3.4 "Placed lat
     `is_error: true` and 429; the notice's reset time and time zone are scrubbed, spec 11 §9),
     `claude_second_init_differs.jsonl`, `claude_user_tool_result_mixed.jsonl`,
     `claude_sigint_aborted_tools.jsonl`, `claude_refusal_fallback_then_success.jsonl`,
-    `claude_injected_user_line.jsonl`, `claude_auth_status_loggedin.json`, `claude_auth_status_loggedout.json`
+    `claude_injected_user_line.jsonl`, `claude_auth_status_loggedin.json`, `claude_auth_status_loggedout.json`.
+    Init fixtures list the daromadar tools of the catalogue they were captured with. A test that compares an init
+    with `ToolExposure.expected_tools` fills the `mcp__daromadar__<name>` entries (and the `daromadar` server entry)
+    from the catalogue under test, so no golden assumes the full catalogue of 30 tools; each milestone's catalogue
+    passes (spec 16 §5.3). The scripted CLI of spec 11 §3.4 emits PC-1's init and the `auth status` fixtures the
+    same way, templated (catalogue tools, `cwd`, session id, version).
   - codex: `codex_turn_text_only.jsonl`, `codex_turn_mcp_tool_call.jsonl`,
     `codex_turn_command_execution_violation.jsonl`, `codex_turn_file_change_violation.jsonl`,
     `codex_turn_web_search_violation.jsonl`, `codex_turn_foreign_mcp_server.jsonl`,
@@ -3066,7 +3124,8 @@ tool-less init with a tool or an MCP server.
   `<data>/providers/`; the only call touching that tree besides `ensure_dir` is `codex_home_entries` on the codex
   home, from the codex self-test (`MemTurnDir` records every call and fails the test otherwise).
 - Audit strings: every event this crate causes uses a string from the §16 table (asserted against spec 08's
-  registry constant); none of the unused names listed under §16 is emitted.
+  registry constant); none of the unused names listed under §16 is emitted. The test lives in `daromadar-runtime`,
+  beside the one `ProviderAuditFact` → event mapping (§16), because this crate cannot see spec 08's constant.
 - Usage: per-vendor conversion tables and per-field `UsageScope`; rule 2 (its
   `Resume` cases for claude at M2b): `Resume` with a matching snapshot →
   `Derived` delta (claude cost and agy fields included); `Fresh` → `Reported`; `Resume` with `None`, a snapshot of
@@ -3680,6 +3739,22 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
       default. Tests of features that later milestones build run with them (spec 11 §3.4 "Placed later").
     None of this weakens an invariant: each interim rule refuses or replays where the final rule might resume or
     route elsewhere.
+84. Interface fixes found while planning M2 (2026-12-04; spec 11 decision 65; no owner choice). (1) §4.4: the four
+    digests get their own canon domains, `daromadar.provider.argv.v1`, `.config.v1`, `.system-prompt.v1` and
+    `.terms.v1` (spec 00 §10.4), instead of an unnamed `SHA-256(canon(…))`, so two kinds of value never share an
+    encoding; the argv digest leaves the environment out because it may hold a secret. (2) §9.2 rule 7: costs are
+    integer micro-dollars, decimals round half to even, and resume deltas are taken on the micros. (3) §16: the
+    crate records `ProviderAuditFact` data, and the one mapping to spec 08's events lives in `daromadar-runtime`,
+    which `daromadar-store-pg` reuses; the "Audit strings" test moves there, because this crate cannot see spec 08's
+    constants (spec 00 row 27). (4) §5.1: a passed canary copies the build's `CONFIRMED_FLAGS` for its version into
+    `init_baseline.confirmed_flags`, which is all the argv builder reads. (5) §3.2: fast tests run timers on tokio's
+    paused clock with a `SimulatedClock` advanced together with it. (6) §3.2: the `EnvSecretSource` port reaches
+    spec 04's `EnvVarSink` without a tijori dependency; nothing wires it before M4, because `auth = "oauth_token"` is
+    refused until then. (7) §1: `daromadar_providers::scripted` defines `McpTransport`, implemented in
+    `daromadar-cli` with `reqwest`; the tokio features and `futures` (instead of `futures-core`) are named, and the
+    `Router` holds its configuration in an `RwLock<Arc<_>>` (spec 00 §2 row 27). (8) Tests: init fixtures are
+    templated from the catalogue under test, so no golden assumes 30 tools. None of this changes a gate, a verdict
+    or what reaches a child process; INV-01 and INV-07 hold as before.
 
 ## Changes from the Gemini draft
 
