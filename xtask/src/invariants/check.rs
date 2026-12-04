@@ -26,7 +26,8 @@ pub struct Inputs {
 /// A location a row needs a test in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Need {
-    /// Tiers F and S: under `crates/*/src/` or `xtask/src/`.
+    /// Tiers F and S: under `crates/*/src/` or `xtask/src/` (a `compile_fail` doctest only inside
+    /// `#[cfg(doctest)] pub mod redteam`, [`Kind::CompileFail`]).
     Src,
     /// Tier I: under `crates/*/tests/`, outside a `live` module.
     Tests,
@@ -268,7 +269,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::super::catalogue::{parse_placement, parse_redteam, parse_threat_model};
-    use super::super::scan::scan_source;
+    use super::super::scan::{scan_package, scan_source};
     use super::*;
 
     const SPEC14: &str = "### INV-01 Secrets\n### INV-08 Approvals\n### INV-11 Taint step-up\n\
@@ -286,12 +287,26 @@ mod tests {
         [[row]]\nid = \"SEC-INJ-02\"\nmilestone = \"M5\"\n[[row]]\nid = \"SEC-INJ-02b\"\nmilestone = \"M5\"\n\
         [[row]]\nid = \"SEC-DSP-01\"\nmilestone = \"M2\"\n";
 
+    const DSP_01_DOCTEST: &str =
+        "/// ```compile_fail\n/// x\n/// ```\npub fn sec_dsp_01_permit_not_constructible() {}";
+
     fn src(name: &str, text: &str) -> Vec<Found> {
-        scan_source("demo", &PathBuf::from(name), Location::Src, text)
+        scan_source("demo", &PathBuf::from(name), Location::Src, text, false)
     }
 
     fn tests_dir(name: &str, text: &str) -> Vec<Found> {
-        scan_source("cli", &PathBuf::from(name), Location::Tests, text)
+        scan_source("cli", &PathBuf::from(name), Location::Tests, text, false)
+    }
+
+    /// The package `crates/<package>/src` made of `files` (paths relative to `src/`), scanned as
+    /// `scan_tree` scans it, so its `lib.rs` decides where rustdoc collects doctests.
+    fn package(package: &str, files: &[(&str, &str)]) -> Vec<Found> {
+        let dir = PathBuf::from(format!("crates/{package}/src"));
+        let map = files
+            .iter()
+            .map(|(p, t)| (dir.join(p), (*t).to_owned()))
+            .collect();
+        scan_package(package, &dir, Location::Src, &map)
     }
 
     /// A tree in which every M2 row and the M5 rows have their non-live tests.
@@ -300,9 +315,12 @@ mod tests {
             "crates/zaamin-core/src/redteam/apr.rs",
             "#[tokio::test] async fn sec_apr_02_first_write_wins() {}",
         );
-        found.extend(src(
-            "crates/daromadar-tools/src/redteam.rs",
-            "/// ```compile_fail\n/// x\n/// ```\npub fn sec_dsp_01_permit_not_constructible() {}",
+        found.extend(package(
+            "daromadar-tools",
+            &[
+                ("lib.rs", "#[cfg(doctest)]\npub mod redteam;\n"),
+                ("redteam.rs", DSP_01_DOCTEST),
+            ],
         ));
         found.extend(tests_dir(
             "crates/daromadar-cli/tests/integration/redteam/apr.rs",
@@ -427,6 +445,35 @@ mod tests {
         ));
         let report = check(&base(found), Some("M2"));
         assert_eq!(report.errors.len(), 2, "{:?}", report.errors);
+    }
+
+    /// rustdoc never collects doctests from `cfg(test)` items, so a `compile_fail` doctest counts only
+    /// inside `#[cfg(doctest)] pub mod redteam` (spec 11 §5.1, §10.3 check 3).
+    #[test]
+    fn a_compile_fail_doctest_outside_a_cfg_doctest_module_does_not_count() {
+        let mut found: Vec<Found> = complete()
+            .into_iter()
+            .filter(|f| !f.name.starts_with("sec_dsp_01"))
+            .collect();
+        found.extend(package(
+            "daromadar-tools",
+            &[
+                ("lib.rs", "#[cfg(test)]\nmod redteam;\n"),
+                ("redteam.rs", DSP_01_DOCTEST),
+            ],
+        ));
+        let report = check(&base(found.clone()), Some("M2"));
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(
+            report.errors[0].starts_with("SEC-DSP-01 (M2): missing test, F/S:"),
+            "{:?}",
+            report.errors
+        );
+        // Without --milestone the row is pending; the item still matches its id, so it is no orphan.
+        let report = check(&base(found), None);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let pending: Vec<&str> = report.pending.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(pending, ["SEC-DSP-01"]);
     }
 
     #[test]

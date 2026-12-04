@@ -7,8 +7,9 @@
 //! 2. a SEC id of spec 14 without a `redteam.toml` row, a row whose id spec 14 does not define, a duplicate
 //!    row, or a milestone that differs from spec 11 §10.2's placement;
 //! 3. a required row without its test: a `#[test]` / `#[tokio::test]` function, or an item with a
-//!    `compile_fail` doctest, named after the lowercase id (`sec_apr_03` or `sec_apr_03_…`), in a file with
-//!    a `redteam` path component, in each location its tiers need ([`check::Need`]);
+//!    `compile_fail` doctest inside `#[cfg(doctest)] pub mod redteam` ([`scan::doctest_files`]), named
+//!    after the lowercase id (`sec_apr_03` or `sec_apr_03_…`), in a file with a `redteam` path component,
+//!    in each location its tiers need ([`check::Need`]);
 //! 4. a function or doctest item named `sec_*` in a red-team file that matches no SEC id (an orphan).
 //!
 //! The required set is every row whose milestone `redteam.toml` lists as `closed`, plus the rows of
