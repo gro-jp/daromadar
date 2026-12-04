@@ -532,7 +532,7 @@ tokenizers          = { version = "<pin at scaffold>", default-features = false,
 # nuqta-embed's StaticEmbedder re-implements the inference with its own safetensors reader (spec 02 §20.4).
 
 # ---- policy ----
-cedar-policy = { version = "<pin at scaffold>" }   # default features (ipaddr, decimal, datetime); never partial-eval/tpe/protobufs
+cedar-policy = { version = "<pin at scaffold>" }   # default features (ipaddr, decimal, datetime); datetime pulls chrono through cedar-policy-core and cannot be turned off in 4.15.0; never partial-eval/tpe/protobufs
 
 # ---- http / web / tls ----
 rustls      = { version = "<pin at scaffold>", default-features = false, features = ["ring", "std", "tls12", "logging"] }  # Probe: line + features
@@ -861,7 +861,7 @@ deny = [
   { crate = "ring", deny-multiple-versions = true, reason = "exactly one ring" },
   { crate = "rustls", deny-multiple-versions = true, reason = "one rustls, one installed CryptoProvider" },
   # ---- replaced or unmaintained ----
-  { crate = "chrono",     use-instead = "jiff", reason = "RUSTSEC-2026-0543 unmaintained [research: deps Q6-chrono]" },
+  { crate = "chrono",     use-instead = "jiff", wrappers = ["cedar-policy-core"], reason = "RUSTSEC-2026-0543 unmaintained [research: deps Q6-chrono]; only cedar-policy-core may use it (its default datetime feature, always on in cedar-policy 4.15.0)" },
   { crate = "chrono-tz",  use-instead = "jiff", reason = "chrono-bound" },
   { crate = "fred",       use-instead = "redis", reason = "MIT, no release or commit since 2025-02-27 [research: deps Q2-fred-license]" },
   { crate = "saffron",    reason = "licence field non-standard, depends on chrono [research: deps Q7-support-crates]" },
@@ -921,6 +921,7 @@ unsound = "all"
 yanked = "deny"
 # Every entry needs an id, a reason and an expiry (review) date (key name per the installed cargo-deny).
 ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono (unmaintained) reaches the tree only through cedar-policy-core's default datetime feature, which cedar-policy 4.15.0 always enables; the bans wrapper keeps every other path out; review by 2027-06-01 or when a cedar release makes chrono optional" },
   { id = "RUSTSEC-2024-0436", reason = "paste (unmaintained, archived, no patched version; proc-macro only) is a normal dependency of gemm 0.19 (candle-core) and tokenizers 0.23, both under nuqta-embed features candle/model2vec; review by 2027-06-01 or when candle/tokenizers move to pastey" },
 ]
 ```
@@ -1423,7 +1424,7 @@ recorded here in the M0 review.
 | cargo-llvm-cov (tool) | 0.9 | Apache-2.0 OR MIT | 1.87 | 0.9.2; `cargo llvm-cov nextest` |
 | cargo-nextest (tool) | 0.9 | Apache-2.0 OR MIT | 1.91 | 0.9.152 |
 
-Not used, with reason: `chrono`, `chrono-tz`, `cron` (hard chrono dependency), `saffron`, `fred`, `fastembed`, `ort`,
+Not used, with reason: `chrono` (except inside `cedar-policy-core`, see §6), `chrono-tz`, `cron` (hard chrono dependency), `saffron`, `fred`, `fastembed`, `ort`,
 `hf-hub`, `hnsw_rs`, `totp-rs`, `dirs`/`directories`, `tokio-test` (tokio `test-util` covers it), `sqlx` macros
 [research: deps Q1-other-majors, Q7-support-crates; vector Q1a, Q3a, Q4g]; `model2vec-rs`, `petgraph`, `slotmap`,
 `safetensors` (spec 02 has its own reader), `bitflags` (`TaintSet` is a hand-rolled newtype, §15.1) and `globset`
@@ -2277,27 +2278,18 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   and every test/dev feature is kept out of shipped builds (R8, release check).
 - `expect_used` raised from warn to deny (brief §3); members must opt into workspace lints (R10)
   [consult: codex P1 specs/00].
+- cedar-policy 4.15.0 enables cedar-policy-core's default `datetime` feature, which pulls in `chrono` 0.4
+  (RUSTSEC-2026-0543, unmaintained), and no 4.x release avoids it (found 2026-12-04 while settling PZ-07-1:
+  `cedar-policy-core` has `default = ["ipaddr", "decimal", "datetime"]`, and `cedar-policy` and
+  `cedar-policy-formatter` depend on it without `default-features = false`). `chrono` is allowed only as a dependency
+  of `cedar-policy-core` (a `wrappers` entry on its §6 ban) and the advisory is ignored with a reason and a review
+  date of 2027-06-01; every other path to `chrono` stays banned, and daromadar code never names it. Owner decision of
+  2026-12-04, question: "The Cedar policy engine that daromadar's policy layer is built on (cedar-policy 4.15.0, the
+  newest release) always pulls in the `chrono` date crate, which daromadar's dependency rules ban and flag as
+  unmaintained (RUSTSEC-2026-0543). The policy package in M2's third round cannot build until this is settled. How
+  should it be handled?"; answer: "Allow it only inside Cedar (Recommended)".
 
 ## Open questions
 
 - Whether cargo-deny accepts the deprecated `MIT/Apache-2.0` slash form found in some transitive crates without a
   `[[licenses.clarify]]` entry [research: deps open questions]; answered by the first `cargo deny check`.
-- cedar-policy 4.15.0 brings in `chrono`, which §6 bans with no wrapper and whose advisory RUSTSEC-2026-0543
-  (unmaintained) `[advisories]` reports, so `cargo deny check` fails as soon as `daromadar-policy` depends on
-  `cedar-policy` (found 2026-12-04 while settling PZ-07-1, in a scratch crate outside the workspace). Evidence:
-  `cedar-policy-core` 4.15.0 has `default = ["ipaddr", "decimal", "datetime"]` and `datetime = ["dep:chrono"]`;
-  `cedar-policy` 4.15.0 and `cedar-policy-formatter` 4.15.0 depend on `cedar-policy-core = "=4.15.0"` without
-  `default-features = false`, so `datetime` is on whatever features `daromadar-policy` picks (`cargo tree`:
-  `chrono v0.4.45` under `cedar-policy-core`); the crates.io index lists 4.15.0 as the newest release of both;
-  cargo-deny 0.22.2 reports `banned` (deny.toml line 66) and `unmaintained` for chrono. §12's `cedar-policy` line
-  (default features, `datetime` included) and spec 07 §1 therefore contradict §6's ban and the "Not used" line.
-  Which exception, if any, is the owner's choice (CLAUDE.md §7) and must be made before the policy engine adds
-  `cedar-policy`. Options: (a) allow `chrono` only as a dependency of `cedar-policy-core` (a `wrappers` entry on the
-  ban) and ignore RUSTSEC-2026-0543 with a reason and a review date, editing §6, §12, the "Not used" line,
-  `deny.toml` and the root `Cargo.toml` comment in one change (recommended: no Cedar 4.x release avoids `chrono`,
-  the wrapper still bans every other path, the advisory says "unmaintained", not "vulnerable", and `chrono` is
-  `MIT OR Apache-2.0`; with exactly this change cargo-deny reports `advisories ok` on the scratch crate); (b) patch
-  `cedar-policy` and `cedar-policy-formatter` through `[patch.crates-io]` with forks that turn core's default
-  features off (needs a git source, which `allow-git = []` forbids, and a fork to maintain); (c) keep the ban and
-  wait for a release that makes `datetime` optional (blocks the policy engine for an unknown time); (d) replace
-  Cedar (a spec 07 redesign).
