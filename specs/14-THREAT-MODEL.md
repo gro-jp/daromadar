@@ -384,7 +384,12 @@ A change that weakens an invariant needs an edit to this spec first.
   `~/.codex/auth.json` or agy keychain items, never runs its own vendor OAuth flow, never calls a vendor API with a
   subscription token, and never passes identity-altering flags (`--override_user_agent_name`,
   `--cloud_code_endpoint` for agy [research: agy Q7e gaps]). Login happens through `daromadar providers login <name>`,
-  which runs the vendor's own login inside the dedicated profile. The only vendor-derived secret daromadar may hold is
+  which runs the vendor's own login inside the dedicated profile. Until `m6-router` builds `providers login` (spec 11
+  §3.4), `daromadar init` takes the terms step of spec 05 §14.4 and records the acknowledgement offline (spec 09 §9.6
+  steps 1 and 2), creates the profile root and its `config/` directory (0700), and prints the vendor's own login command
+  (spec 05 §14.1 and §14.5: `claude auth login --claudeai` with `CLAUDE_CONFIG_DIR=<data>/providers/claude/config` set
+  for that one command) for the owner to run in their terminal. daromadar does not run it, does not read its output and
+  reads nothing in the profile (decision 65). The only vendor-derived secret daromadar may hold is
   a `CLAUDE_CODE_OAUTH_TOKEN` the owner generated with `claude setup-token`, stored in tijori, pinned to no domain,
   injected only as the child's environment variable (brief §7). Before the vendor login starts, `providers login`
   prints spec 05 §15's verbatim quote set for that provider (for agy labelled "owner's risk decision D4, not Google
@@ -637,10 +642,14 @@ A change that weakens an invariant needs an edit to this spec first.
     (decision 23): (1) on every unseal the daemon derives the signing public key from tijori and compares it with
     every `keys.jsonl` entry; a mismatch appends `audit.verification_failed`, suspends signing and notifies the
     owner; (2) deferred signing signs only checkpoints whose digest this daemon process created and still holds in
-    memory, or whose digest matches the ClickHouse or mirror copy, and reports any other as
+    memory, or whose digest matches a ClickHouse or mirror copy written when the checkpoint
+    was created (never one rebuilt or back-filled later), and reports any other as
     `UNSIGNED_UNVERIFIABLE` without signing it; (3) `daromadar audit verify` without an external `--keys` /
     `--trust-key` trusts a local file ADV-04b can replace, so the guarantee against ADV-04b needs an external key
     or the ClickHouse / mirror copy.
+  - Checkpoints created before signing exists (until `m4-telemetry`, spec 11 §3.4) are never signed; history written
+    then is protected against ADV-04a up to the newest checkpoint and never against ADV-04b (spec 08 §7.5, §8.5;
+    decision 65).
   - When ClickHouse is configured and reachable, verify compares with its checkpoint copy by default
     (`--no-compare-clickhouse` for offline use): a ClickHouse checkpoint whose `checkpoint_no` or `seq` is beyond
     the local file and database is `CHECKPOINT_EXTERNAL_AHEAD`, a differing digest is
@@ -648,7 +657,8 @@ A change that weakens an invariant needs an edit to this spec first.
     or mirror is a warning in the report (`EXTERNAL_UNAVAILABLE`, spec 08 §8; exit 0 unless another error is found,
     never exit 12) (decision 24). Deleting the newest local checkpoint files is therefore detected only while ClickHouse or the
     mirror is reachable (R-08).
-  - `audit.checkpoint_mirror_dir` is optional (sheet B6). `daromadar init` offers it, and `daromadar doctor` check
+  - `audit.checkpoint_mirror_dir` is optional (sheet B6; accepted from `m4-telemetry`,
+    spec 08 §19). `daromadar init` offers it, and `daromadar doctor` check
     `audit.mirror` warns (exit 14, WARNINGS, spec 09 §9.2) when it is unset or on the same volume as `<data>`
     (spec 10). A mirror inside `<data>` is no signing basis (spec 08 §7.5).
 - **Audit integrity hold** (sheet B6; spec 08 §6.4 owns the mechanism). When the daemon finds the database chain head
@@ -824,7 +834,11 @@ A change that weakens an invariant needs an edit to this spec first.
   scheduled run whose schedule MAC cannot be verified parks in `waiting_unseal`, and the active policy is the last
   version verified in this boot or, if none, the built-in `balanced` bundle (spec 07 §9.5); when `policy.toml`
   compiles to a different hash than the built-in, a sealed hold parks every run in `waiting_unseal` and calls are
-  never allowed, so a sealed boot is never looser than the owner's file. After unseal the file policy is activated
+  never allowed, so a sealed boot is never looser than the owner's file. Until `m4-vault-wiring` a release
+  build has no vault: `serve` refuses to start (exit 78) when `policy.toml` compiles to another hash than
+  the built-in `balanced`, which is stricter than the hold; with the built-in file it runs sealed as
+  described. Dev builds (feature `dev-tools` only, never in a release build) use `DevControlMacKey`, a
+  file key under `<data>/dev/` (spec 07 §9.5, decision 65). After unseal the file policy is activated
   (MAC-written) and the parked runs resume. The skill digest covers
   `content_digest` but not the `manifest` and `body` columns themselves, so for a skill row the MAC check alone is
   not enough: spec 12 §17.6 `verify_control_rows` also recomputes `SkillDigest` from the stored manifest (canonical
@@ -958,7 +972,7 @@ Quotes:
 | Field | Entry |
 |---|---|
 | Risk | "ordinary, individual usage" (Q-A4) is undefined for an always-on personal daemon; no sentence names it as permitted or prohibited [research: claude Q7a]. Storing a `setup-token` value in tijori could be read against Q-A6 unless it is the owner's own token for the owner's own use [research: claude gaps]. Q-A10: a future `-p` default may stop subscription login. |
-| Mitigation | Unmodified binary (Q-A2); login through Anthropic's flow in the dedicated profile (Q-A6); single owner, never serving other people (Q-A6, Q-A8); no client-identity changes (Q-A8); subscription automation only through documented `claude -p` (Q-A1, Q-A7 carve-out); `setup-token` mode optional and owner-generated (Q-A9); `allow_unattended` (template default `false`, INV-20) and `reserve_utilization` per provider; `api:anthropic` ready as replacement; `claude_code_version` recorded and self-tested (INV-06); `providers login claude` shows spec 05 §15's Anthropic quote set and records the owner's typed acceptance with `terms_digest` (INV-07, decision 16); off switch. |
+| Mitigation | Unmodified binary (Q-A2); login through Anthropic's flow in the dedicated profile (Q-A6); single owner, never serving other people (Q-A6, Q-A8); no client-identity changes (Q-A8); subscription automation only through documented `claude -p` (Q-A1, Q-A7 carve-out); `setup-token` mode optional and owner-generated (Q-A9); `allow_unattended` (template default `false`, INV-20) and `reserve_utilization` per provider; `api:anthropic` ready as replacement; `claude_code_version` recorded and self-tested (INV-06); `providers login claude` shows spec 05 §15's Anthropic quote set and records the owner's typed acceptance with `terms_digest` (INV-07, decision 16; until `m6-router` `daromadar init` does both, spec 05 §14.5); off switch. |
 | Owner decision | Use the Claude subscription through `claude -p` (approved plan §7, "Known risks"). Choice of `/login` versus `setup-token` mode is made at `daromadar providers login claude`. |
 | Re-review trigger | Any change to the quoted pages; `--bare` becoming the `-p` default; an auth error class indicating restriction. |
 
@@ -1203,7 +1217,7 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
 | SEC-CRD-05 | 19 | F | daromadar-runtime | Turn attempt ends. | Its MCP token and proxy credential revoked. |
 | SEC-CRD-06 | 19 | F, I | daromadar-sandbox (`MockSandboxDriver` container spec in F; `containers` in I) | Browser container created with `egress.browser_identity = "basic+relay"` and with `"relay"`; in I, read `/proc/*/cmdline` and `/proc/*/environ` of every process in the browser container and the container's inspect output. | The token is absent from `Cmd`, `Env`, every argv and the runtime's inspect output; with `basic+relay` it exists only in `/run/daromadar/proxy.json` (tmpfs, 0600, browser uid); with `relay` no credential is sent. |
 | SEC-CRD-07 | 22 | F, I | daromadar-console + daromadar-store-pg | Daemon running; a database-only writer separately (a) sets `api_tokens.token_hash` to the hash of a chosen token, (b) inserts a new `api_tokens` row, (c) changes `actor_id`, `workspace_id` or `scopes` on the live row, (d) inserts a `console_sessions` row for a chosen cookie with a fresh `reauth_at_ms`, (e) replaces `console_credentials.phc` with a known password's hash; each is then used against `/api/v1` or the console. | For each: no approval is decided, no grant, vault or policy change is made, the response is 401 or the generic login failure, and `auth.mac_invalid` is emitted. |
-| SEC-CRD-08 | 22 | F, I | daromadar-console + daromadar-store-pg | Vault sealed: an approval decision through the genuine `<data>/local-api.token`; a console login with the real password. | The decision succeeds with no password (owner decision D8); the console login succeeds. |
+| SEC-CRD-08 | 22 | F, I | daromadar-console + daromadar-store-pg | Vault sealed: an approval decision through the genuine `<data>/local-api.token`; a console login with the real password. | An approval decision is never refused for want of a password (owner decision D8): a deny succeeds, an allow is refused only as `vault_sealed` (423, CLI exit 8; INV-21), never as `reauth_required`; the console login succeeds. |
 | SEC-BUD-01 | 20 | F | daromadar-policy | Hard token budget exceeded. | `Deny`. |
 | SEC-BUD-02 | 20 | F | daromadar-providers | Scheduled run with only `allow_unattended = false` providers available. | Not routed; run waits or fails per spec 05. |
 | SEC-BUD-03 | 20 | F | daromadar-providers | Utilization above `reserve_utilization`. | Unattended work deferred. |
@@ -1228,22 +1242,27 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
   (`SEC-INJ-02b`, test prefix `sec_inj_02b_`), and the row parser accepts it. Rows outside the required set are
   pending, not failed. The check parses source text only (no build).
 - Milestone placement: spec 11 §10.2 owns it (with its amendments: APR-05 and VLT-07 and LEAK-02 at M4, APR-06 at
-  M7, LOCK-03 and VND-04 at M6, VLT-05 and LEAK-05 at M5). Copy of spec 11 §10.2, identical in placement; the `+`
+  M7, LOCK-03, VND-04 and DSP-04 at M6, VLT-05 and LEAK-05 at
+  M5). Copy of spec 11 §10.2, identical in placement; the `+`
   markers are revision notes only, flagging the rows added in this revision (spec 11 §10.2's "Rows added in this
   revision" paragraph lists them, EFF-05 at M2 and POL-06 at M4 included, and `xtask/redteam.toml` is generated from
   spec 11's table). The rows added in round 2 (EFF-06 at M2, APR-12 at M4, INJ-02b, BRW-10 and BRW-11 at M5, CRD-07
   and CRD-08 at M7) are in spec 11 §10.2's milestone rows with the same placement, and its "Rows added by the round-2
   review" paragraph names each one's worktree; `cargo xtask invariants --milestone <Mn>` therefore requires them. The
   step P findings add EFF-07, LOCK-13 and INJ-11, all at M2. LOCK-13's agy case and INJ-11's tribunal case extend the
-  same tests at M6:
+  same tests at M6. The first cut of M2 (decision 65, spec 11 decision 64) moves DSP-04 to M6 (`m6-router`,
+  which builds the API-provider tool loop it tests) and splits four rows that keep their place: EFF-03's
+  case (a), the API tool loop, is added to the same tests at M6; VND-02's `providers login` path is added
+  at M6 (at M2 the test covers every spawn, the `claude auth status` call and `init`'s directory creation);
+  CRD-02's `doctor` half runs at M7 (`m7-ops`); CRD-05's proxy-credential half at M5 (`m5-egress`):
 
   | milestone | rows (`SEC-` prefix omitted) |
   |---|---|
-  | M2 | DSP-01 … 05; APR-01 … 04, 07, 09, 11; EFF-01 … 04; +EFF-05; +EFF-06; +EFF-07; NET-01 … 05, 11, 12; AUD-01 … 04, 07; LOCK-01, 05, 06, 07, 12 (Claude; LOCK-12 is L, run at the live close); +LOCK-13 (Claude); VND-01 … 03 (Claude); CRD-01 … 05; TNT-01 … 03; INJ-06; INJ-09 (F); +INJ-11 |
+  | M2 | DSP-01 … 03, 05; APR-01 … 04, 07, 09, 11; EFF-01 … 04; +EFF-05; +EFF-06; +EFF-07; NET-01 … 05, 11, 12; AUD-01 … 04, 07; LOCK-01, 05, 06, 07, 12 (Claude; LOCK-12 is L, run at the live close); +LOCK-13 (Claude); VND-01 … 03 (Claude); CRD-01 … 05; TNT-01 … 03; INJ-06; INJ-09 (F); +INJ-11 |
   | M3 | VLT-01, 02, 04, 06, 08; +VLT-09 |
   | M4 | MEM-01 … 09; AUD-05, 06, 08, 09; +AUD-10; LEAK-02, 03, 04, 06; POL-01 … 03; +POL-04, +POL-05, +POL-06; TNT-04; VLT-03, 07; EGR-01 … 03, 11; APR-05; +APR-12 |
   | M5 | EGR-04 … 10, 12; +EGR-13; VLT-05; BOX-01 … 10; +BOX-11; BRW-01 … 09; +BRW-10, +BRW-11; INJ-01 … 05 (I), 07, 08; +INJ-02b; LEAK-01 (I), 05, 07; TNT-06; +CRD-06 |
-  | M6 | LOCK-02, 03, 04, 08 (L), 09, 10, 11 (Codex, agy); VND-01 … 03 (Codex, agy), 04, 05; BUD-01 … 04; TNT-05; APR-08 |
+  | M6 | LOCK-02, 03, 04, 08 (L), 09, 10, 11 (Codex, agy); VND-01 … 03 (Codex, agy), 04, 05; BUD-01 … 04; TNT-05; APR-08; DSP-04 |
   | M7 | NET-06 … 10, 13; APR-06, 10; +TNT-07; +CRD-07, +CRD-08 |
   | M8 | INJ-10 (L, live corpus); the L tier of LEAK-01, INJ-02 … 04, INJ-09; every L row re-run for every provider; then the whole catalogue as the release gate |
 
@@ -1541,6 +1560,33 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
     login through `/login` is not in the documented list of credentials that fetch them. R-16 lists every place, so the
     doctor check of spec 10 §8.1 (its own entry PZ-10-22, `m7-ops`) knows what to look for. No invariant changes: the
     init gate still rejects extra servers, tools and plugins whatever source they come from.
+65. Owner decisions of 2026-12-04 on the first cut of M2 (spec 11 decision 64): "Recommended cut (Recommended)"
+    (decision 8), "Follow spec 08: unsigned (Recommended)" (decision 9) and "Accept the bundle (Recommended)"
+    (decision 10). Five changes follow here, and none weakens an invariant: each restates how a mechanism works before
+    its milestone, or tightens it.
+    - INV-07: until `m6-router` builds `providers login`, `daromadar init` takes the terms step offline, creates the
+      `claude` profile root and its `config/` directory, and prints the vendor's own login command for the owner to
+      run (spec 05 §14.5; the §9.1 mitigation row says the same). daromadar still never runs a vendor OAuth flow,
+      never passes an identity flag and reads nothing in the profile; the owner runs exactly the command `providers
+      login` would spawn, and the acknowledgement is recorded before the provider is routable
+      (`TermsNotAcknowledged` unchanged).
+    - INV-14: control (2) counts a ClickHouse or mirror copy only when it was written as the checkpoint was created,
+      never one that `stats rebuild` rebuilt from PostgreSQL or one back-filled into a mirror (spec 08 §7.5, §15.3).
+      Checkpoints created before `m4-telemetry` therefore have no signing basis and are never signed; history written
+      then is protected against ADV-04a up to the newest checkpoint and never against ADV-04b, and `audit verify` says
+      so (spec 08 §8.3, §8.5). Each change narrows what may serve as a signing basis.
+    - INV-21: until `m4-vault-wiring` a release build has no vault, so `serve` refuses to start (exit 78) when
+      `policy.toml` compiles to another hash than the built-in `balanced`, instead of parking every run under the
+      sealed hold. Refusing to start admits nothing, which is stricter than the hold. Dev builds use
+      `DevControlMacKey` under `<data>/dev/`; release builds never contain it (`cargo xtask verify --release`).
+    - SEC-CRD-08's pass criterion said that an approval decision through the local token "succeeds" while the vault
+      is sealed, which contradicted INV-21 and spec 09 §7.2: only a deny can succeed then. The criterion now follows
+      INV-21 and owner decision D8: a deny succeeds, an allow is refused only as `vault_sealed`, never for want of a
+      password. The row stays at M7.
+    - The Tests copy of spec 11 §10.2: DSP-04 moves to M6 (`m6-router`), because the API-provider tool loop it tests
+      is built there; EFF-03 (a), VND-02's `providers login` path, CRD-02's `doctor` half and CRD-05's
+      proxy-credential half are split off to M6, M6, M7 and M5, and their rows stay at M2. At M2 no code path that
+      these parts test exists, so no path goes untested; `xtask/redteam.toml` follows.
 
 ## Changes from the Gemini draft
 
