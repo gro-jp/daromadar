@@ -131,6 +131,17 @@ fn check_value(schema: &Value, value: &Value, pointer: &str, problems: &mut ArgP
     }
 }
 
+/// The longest model-supplied key a pointer repeats in full (problem lines never echo long values, spec 16 §6.6).
+pub const MAX_ECHOED_KEY_CHARS: usize = 64;
+
+/// An unknown key as a problem pointer repeats it: cut to [`MAX_ECHOED_KEY_CHARS`] characters plus `…`.
+fn shorten_key(key: &str) -> String {
+    match key.char_indices().nth(MAX_ECHOED_KEY_CHARS) {
+        Some((cut, _)) => format!("{}…", &key[..cut]),
+        None => key.to_owned(),
+    }
+}
+
 fn check_object(
     schema: &Value,
     map: &Map<String, Value>,
@@ -150,7 +161,10 @@ fn check_object(
             Some(prop) => {
                 out.insert(key.clone(), check_value(prop, value, &child, problems));
             }
-            None if closed => problems.push(ArgProblem::new(&child, "is not a known property")),
+            None if closed => problems.push(ArgProblem::new(
+                &pointer_child(pointer, &shorten_key(key)),
+                "is not a known property",
+            )),
             None => {
                 out.insert(key.clone(), value.clone());
             }
@@ -387,6 +401,17 @@ mod tests {
         for k in WITHHELD_KEYWORDS {
             assert!(!k.is_empty());
         }
+    }
+
+    #[test]
+    fn long_unknown_keys_are_cut_in_pointers() {
+        let long = "k".repeat(500);
+        let err = validate(&schema(), &obj(json!({"s": "ab", long.clone(): 1}))).unwrap_err();
+        let pointer = &err.problems[0].pointer;
+        assert_eq!(pointer, &format!("/{}…", "k".repeat(MAX_ECHOED_KEY_CHARS)));
+        let exact = "é".repeat(MAX_ECHOED_KEY_CHARS);
+        let err = validate(&schema(), &obj(json!({"s": "ab", exact.clone(): 1}))).unwrap_err();
+        assert_eq!(err.problems[0].pointer, format!("/{exact}"));
     }
 
     #[test]
