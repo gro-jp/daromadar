@@ -32,7 +32,10 @@ run's taint only grows", "an ended attempt is final", "audit rows are append-onl
 
 An administrator creates both roles and the database once (`sql/bootstrap.sql`, spec 13 §4.2). `daromadar init
 --db-admin-url <url>` runs it for you (planned, available from milestone M2); the statements create a role or the
-database only if it is missing, so a second run changes nothing. The app role gets an empty `search_path`, a
+database only if it is missing, so a second run changes nothing. The admin URL must name a superuser (spec 10 §5.1):
+before it sends the `CREATE ROLE … PASSWORD` statements, the bootstrap turns off the server settings that would write
+them, passwords included, to the server log, and only a superuser may change those settings. Any other administrator
+is refused with SQLSTATE 42501 before a password is sent. The app role gets an empty `search_path`, a
 30-second statement timeout and a 60-second idle-in-transaction timeout in that database. Every statement daromadar
 issues therefore names its schema (`daromadar.runs`).
 

@@ -10,7 +10,11 @@
 //! exist already (several worktrees on one integration server), changes nothing that exists.
 //!
 //! Rendered statements carry passwords: [`BootstrapStatements`] never prints them in `Debug`, the connections that
-//! run them log no statement text, and every error is a SQLSTATE.
+//! run them log no statement text on the client side, and every error is a SQLSTATE. On the server side, the admin
+//! session first turns off every setting that writes statement text to the server log ([`QUIET_SESSION`]), so a
+//! failing or logged `CREATE ROLE … PASSWORD` never lands there (spec 14 INV-02). Those settings need a superuser,
+//! which spec 10 §5.1 names for the bootstrap; any other administrator is refused with SQLSTATE `42501` before a
+//! password is sent.
 
 use std::path::Path;
 
@@ -39,6 +43,18 @@ const DATABASE_TOKEN: &str = "DATABASE daromadar ";
 const CONNECTED_MARKER: &str = "-- connected to database daromadar:";
 /// SQLSTATE `23505`: a concurrent `CREATE ROLE` or `CREATE DATABASE` of the same name lost the race.
 const UNIQUE_VIOLATION: &str = "23505";
+
+/// Session settings run on the admin connection before anything else: they keep this session's statement text out of
+/// the server log, whatever the server's configuration (`log_statement`, a failing statement under
+/// `log_min_error_statement`, the duration and sampling logs). All five can only be set by a superuser (or a role
+/// granted `SET` on them), so a plain administrator fails here with `42501`, before any `CREATE ROLE` is sent.
+const QUIET_SESSION: [&str; 5] = [
+    "SET log_statement = 'none'",
+    "SET log_min_error_statement = 'panic'",
+    "SET log_min_duration_statement = -1",
+    "SET log_min_duration_sample = -1",
+    "SET log_transaction_sample_rate = 0",
+];
 
 /// The bootstrap statements for one database name and two passwords.
 #[derive(Clone, PartialEq, Eq)]
@@ -176,14 +192,15 @@ pub fn render_bootstrap_script(
 }
 
 /// Spec 13 §4.2 / spec 10 §5.1: reads the two passwords from their files (written first by `init`, spec 10 §6 step
-/// 4), creates the missing roles and the missing database as the administrator `admin`, then sets the database's
-/// ACL and the app role's settings in it, connected to it as the administrator.
+/// 4), turns the server's statement logging off for the admin session ([`QUIET_SESSION`]), creates the missing roles
+/// and the missing database as the administrator `admin`, then sets the database's ACL and the app role's settings in
+/// it, connected to it as the administrator.
 ///
 /// # Errors
 ///
 /// [`MigrateError::Sql`] (version 0) when a statement fails (`42602` before any connection when `db_name` fails
-/// the name regex); [`MigrateError::Unavailable`] when a password file cannot be read or the server cannot be
-/// reached.
+/// the name regex; `42501` before any `CREATE ROLE` when `admin` is not a superuser); [`MigrateError::Unavailable`]
+/// when a password file cannot be read or the server cannot be reached.
 pub async fn run_bootstrap(
     admin: &PgConfig,
     db_name: &str,
@@ -221,6 +238,12 @@ async fn create_roles_and_database(
     db_name: &str,
     stmts: &BootstrapStatements,
 ) -> Result<(), MigrateError> {
+    for setting in QUIET_SESSION {
+        sqlx::raw_sql(setting)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| sql_err(0, &e))?;
+    }
     for (role, stmt) in [(OWNER_ROLE, &stmts.owner_role), (APP_ROLE, &stmts.app_role)] {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1)",

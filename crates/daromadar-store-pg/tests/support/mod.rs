@@ -123,15 +123,23 @@ pub fn live_provider(provider: &str) -> bool {
     listed
 }
 
-/// Early-returns from the calling test when PostgreSQL is not configured; evaluates to the admin URL: spec 13 Tests
-/// create and drop databases through `DAROMADAR_IT_PG_ADMIN_URL`, which falls back to `DAROMADAR_IT_PG_URL`.
+/// Early-returns from the calling test when the service is not configured; evaluates to its URL (spec 11 §5.4).
+#[macro_export]
+macro_rules! it_require {
+    ($svc:expr) => {
+        match $crate::support::service_url($crate::support::ENGINE, $svc) {
+            Some(u) => u,
+            None => return,
+        }
+    };
+}
+
+/// [`it_require!`] for PostgreSQL, evaluating to the admin URL instead: spec 13 Tests create and drop databases
+/// through `DAROMADAR_IT_PG_ADMIN_URL`, which falls back to `DAROMADAR_IT_PG_URL`.
 #[macro_export]
 macro_rules! it_require_pg {
     () => {
-        match $crate::support::service_url($crate::support::ENGINE, $crate::support::Service::Pg) {
-            Some(url) => $crate::support::admin_url(url),
-            None => return,
-        }
+        $crate::support::admin_url($crate::it_require!($crate::support::Service::Pg))
     };
 }
 
@@ -173,6 +181,72 @@ pub fn rewrite_url(url: &str, user: Option<(&str, &str)>, database: &str) -> Str
         out.push_str(&kept.join("&"));
     }
     out
+}
+
+/// `text` with its `%XX` escapes decoded (a URL's userinfo or query value).
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = bytes
+            .get(i + 1..i + 3)
+            .filter(|h| bytes[i] == b'%' && h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match escaped {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `url` without its password, and that password (decoded) when the userinfo or a `password` parameter held one. A
+/// `PgConfig` URL never carries a password (spec 13 §3.3), so tests that hand the admin URL to the crate move it into
+/// a file.
+pub fn split_password(url: &str) -> (String, Option<String>) {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("postgres", url));
+    let (before_query, query) = match rest.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (rest, None),
+    };
+    let (authority, path) =
+        before_query.split_at(before_query.find('/').unwrap_or(before_query.len()));
+    let mut password = None;
+    let authority = match authority.rsplit_once('@') {
+        Some((userinfo, host)) => match userinfo.split_once(':') {
+            Some((user, pw)) => {
+                password = Some(percent_decode(pw));
+                format!("{user}@{host}")
+            }
+            None => authority.to_owned(),
+        },
+        None => authority.to_owned(),
+    };
+    let mut kept = Vec::new();
+    for pair in query
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+        .filter(|p| !p.is_empty())
+    {
+        match pair.split_once('=') {
+            Some(("password", value)) => password = Some(percent_decode(value)),
+            _ => kept.push(pair),
+        }
+    }
+    let mut out = format!("{scheme}://{authority}{path}");
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    (out, password)
 }
 
 /// `url` with `user` and no password (the password goes in a file, spec 13 §3.3) on database `name`.
@@ -435,6 +509,35 @@ mod tests {
         assert_eq!(
             rewrite_url(url, Some(("o", "p")), "d"),
             "postgres://o:p@h/d?sslmode=disable"
+        );
+    }
+
+    #[test]
+    fn passwords_split_off() {
+        assert_eq!(
+            split_password("postgres://postgres:it@127.0.0.1:5432/postgres"),
+            (
+                "postgres://postgres@127.0.0.1:5432/postgres".to_owned(),
+                Some("it".to_owned())
+            )
+        );
+        assert_eq!(
+            split_password("postgres://u:p%40ss@h/d?sslmode=disable&password=q&x=1"),
+            (
+                "postgres://u@h/d?sslmode=disable&x=1".to_owned(),
+                Some("q".to_owned())
+            )
+        );
+        assert_eq!(
+            split_password("postgres://u:p%40ss@h/d"),
+            ("postgres://u@h/d".to_owned(), Some("p@ss".to_owned()))
+        );
+        assert_eq!(
+            split_password("postgres://postgres@127.0.0.1:55432/postgres"),
+            (
+                "postgres://postgres@127.0.0.1:55432/postgres".to_owned(),
+                None
+            )
         );
     }
 

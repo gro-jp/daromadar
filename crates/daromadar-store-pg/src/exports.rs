@@ -21,9 +21,12 @@ use crate::error::{MigrateError, sql_err};
 pub use sqlx::PgPool;
 
 /// Connection settings, built by the daemon from spec 10 §9.2's `[db]` keys.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` shows the URL only when it carries no password (one that does is refused at connect time anyway).
+#[derive(Clone, PartialEq, Eq)]
 pub struct PgConfig {
-    /// `db.url` or `db.owner_url`. It carries no password; the password comes from [`PgConfig::password_file`].
+    /// `db.url` or `db.owner_url`. It carries no password; the password comes from [`PgConfig::password_file`]. A URL
+    /// with a `user:password@` part or a `password` parameter is refused ([`MigrateError::Unavailable`]).
     pub url: String,
     /// `db.password_file` or `db.owner_password_file`, read at connect time.
     pub password_file: Option<PathBuf>,
@@ -35,6 +38,72 @@ pub struct PgConfig {
     pub pool_min: u32,
     /// How long a connect, or the wait for a pooled connection, may take.
     pub connect_timeout_ms: u64,
+}
+
+impl std::fmt::Debug for PgConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let url = if url_carries_password(&self.url) {
+            "<redacted: carries a password>"
+        } else {
+            self.url.as_str()
+        };
+        f.debug_struct("PgConfig")
+            .field("url", &url)
+            .field("password_file", &self.password_file)
+            .field("sslmode", &self.sslmode)
+            .field("pool_max", &self.pool_max)
+            .field("pool_min", &self.pool_min)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .finish()
+    }
+}
+
+/// `text` with `%XX` escapes decoded and `+` read as a space, as sqlx reads URL query keys.
+fn percent_decoded(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let hex = |b: u8| char::from(b).to_digit(16);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = match bytes.get(i..i + 3) {
+            Some([b'%', hi, lo]) => hex(*hi).zip(hex(*lo)),
+            _ => None,
+        };
+        if let Some((hi, lo)) = escaped {
+            // Two hex digits: at most 255.
+            out.extend(u8::try_from(hi * 16 + lo));
+            i += 3;
+        } else {
+            out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+            i += 1;
+        }
+    }
+    out
+}
+
+/// True when `url` carries a password, which spec 13 §3.3 forbids: a `user:password@` part in its authority (an
+/// empty password included), or a `password` query parameter (its key percent-decoded, as sqlx reads it). Tabs and
+/// line ends are dropped first, as the URL parser drops them.
+fn url_carries_password(url: &str) -> bool {
+    let url: String = url
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let rest = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if rest[..authority_end]
+        .rsplit_once('@')
+        .is_some_and(|(userinfo, _)| userinfo.contains(':'))
+    {
+        return true;
+    }
+    let query = rest
+        .split_once('?')
+        .map(|(_, q)| q.split_once('#').map_or(q, |(q, _)| q));
+    query.into_iter().flat_map(|q| q.split('&')).any(|pair| {
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        percent_decoded(key) == b"password"
+    })
 }
 
 /// Reads a password file: its content without one trailing line end (`\n` or `\r\n`). An unreadable or empty file
@@ -61,9 +130,13 @@ fn ssl_mode(value: &str) -> Result<PgSslMode, MigrateError> {
     }
 }
 
-/// Connection options for `cfg`, with the password from its file. Statement logging is off: no statement text of
-/// these connections reaches a log, the bootstrap's password literals included.
+/// Connection options for `cfg`, with the password from its file. A URL that carries a password is refused before
+/// it is parsed. Statement logging is off: no statement text of these connections reaches a client-side log, the
+/// bootstrap's password literals included.
 pub(crate) fn connect_options(cfg: &PgConfig) -> Result<PgConnectOptions, MigrateError> {
+    if url_carries_password(&cfg.url) {
+        return Err(MigrateError::Unavailable);
+    }
     let mut opts: PgConnectOptions = cfg.url.parse().map_err(|_| MigrateError::Unavailable)?;
     opts = opts.ssl_mode(ssl_mode(&cfg.sslmode)?);
     if let Some(file) = &cfg.password_file {
@@ -280,6 +353,9 @@ mod tests {
             ("postgres://u@127.0.0.1/d", ""),
             ("not a url", "disable"),
             ("postgres://u@127.0.0.1:notaport/d", "disable"),
+            // Spec 13 §3.3: the URL never carries a password.
+            ("postgres://u:secret@127.0.0.1/d", "disable"),
+            ("postgres://u@127.0.0.1/d?password=secret", "disable"),
         ] {
             assert_eq!(
                 connect_options(&cfg(url, sslmode, None)).err(),
@@ -291,6 +367,49 @@ mod tests {
         assert_eq!(
             connect_options(&cfg("postgres://u@127.0.0.1/d", "disable", Some(missing))).err(),
             Some(MigrateError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn passwords_in_urls_are_found() {
+        for url in [
+            "postgres://u:secret@127.0.0.1:5432/d",
+            "postgres://u:@127.0.0.1/d",
+            "postgres://user@host:pw@127.0.0.1/d",
+            "postgres://u@127.0.0.1/d?password=secret",
+            "postgres://u@127.0.0.1/d?sslmode=disable&password=",
+            "postgres://u@127.0.0.1/d?pass%77ord=secret",
+            "postgres://u@127.0.0.1/d?PASS%77ORD=x&pass\nword=secret",
+            "postgres://u:se\ncret@127.0.0.1/d",
+        ] {
+            assert!(url_carries_password(url), "{url:?}");
+        }
+        for url in [
+            "postgres://u@127.0.0.1:5432/d",
+            "postgres://127.0.0.1/d",
+            "postgres://[::1]:5432/d",
+            "postgres://u@[::1]:5432/d?sslmode=disable",
+            "postgres://u@127.0.0.1/d?application_name=a:b@c",
+            "postgres://u@127.0.0.1/d?passwordx=1&xpassword=2",
+            "postgres://u@127.0.0.1/a:b@c",
+            "postgres://u@127.0.0.1/d#password=x",
+            "postgres://u@%2Ftmp%2Fpg/d",
+        ] {
+            assert!(!url_carries_password(url), "{url:?}");
+        }
+        assert_eq!(percent_decoded("a%2Fb+c%zz%4"), b"a/b c%zz%4");
+    }
+
+    #[test]
+    fn debug_never_shows_a_url_password() {
+        let with = cfg("postgres://u:secret@127.0.0.1/d", "disable", None);
+        let shown = format!("{with:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("<redacted"), "{shown}");
+        let without = cfg("postgres://u@127.0.0.1/d", "disable", None);
+        assert!(
+            format!("{without:?}").contains("url: \"postgres://u@127.0.0.1/d\""),
+            "{without:?}"
         );
     }
 

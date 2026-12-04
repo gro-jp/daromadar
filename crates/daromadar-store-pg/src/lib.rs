@@ -24,7 +24,9 @@ pub use bootstrap::{APP_ROLE, OWNER_ROLE, render_bootstrap_script, run_bootstrap
 pub use error::MigrateError;
 pub use exports::{OuterMigrationLock, PgConfig, PgPool, connect_pool};
 pub use grants::{apply_engine_grants, apply_grants};
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub use migrate::migrate_with;
 pub use migrate::{
     EXPECTED_VERSION, MIGRATIONS, Migration, MigrationReport, SchemaVersion, check_schema, migrate,
-    migrate_with,
 };

@@ -302,6 +302,41 @@ async fn raw_sql_multi_statement_in_tx() {
     let admin = crate::it_require_pg!();
     let db = TestDb::create(&admin).await;
     let owner = db.owner().await;
+    // The script joins the open transaction, as the migrator runs it (`begin`, `raw_sql` on the transaction): a
+    // rollback afterwards removes both tables. A script that ran as its own implicit transaction would have committed
+    // them, which the failing-file case below alone could not tell apart.
+    let mut tx = owner.begin().await.unwrap();
+    let before: i64 = sqlx::query_scalar("SELECT txid_current()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE daromadar.probe_x (id bigint);\nCREATE TABLE daromadar.probe_y (id integer);\n\
+         INSERT INTO daromadar.probe_x SELECT txid_current();\n",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let inside: (i64, bool) = sqlx::query_as(
+        "SELECT (SELECT id FROM daromadar.probe_x), to_regclass('daromadar.probe_y') IS NOT NULL",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        inside,
+        (before, true),
+        "the script ran in the open transaction"
+    );
+    tx.rollback().await.unwrap();
+    let after: (bool, bool) = sqlx::query_as(
+        "SELECT to_regclass('daromadar.probe_x') IS NOT NULL, to_regclass('daromadar.probe_y') IS NOT NULL",
+    )
+    .fetch_one(&owner)
+    .await
+    .unwrap();
+    assert_eq!(after, (false, false), "rolled back with the transaction");
+
     let many = Migration::embedded(
         EXPECTED_VERSION + 1,
         "probe_many",

@@ -263,16 +263,27 @@ const BINARY_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// See [`plan`]; [`MigrateError::Sql`] when a statement fails (the failing migration is rolled back and the pass
 /// stops; earlier migrations stay committed); [`MigrateError::Unavailable`] when the server cannot be reached.
 pub async fn migrate(owner: &PgPool) -> Result<MigrationReport, MigrateError> {
-    migrate_with(owner, MIGRATIONS).await
+    migrate_list(owner, MIGRATIONS).await
 }
 
-/// [`migrate`] with an explicit migration list, numbered `1..=n` (tests use it to simulate older, newer or altered
-/// binaries).
+/// [`migrate`] with an explicit migration list, numbered `1..=n`, so tests can simulate older, newer or altered
+/// binaries. Test code only: it records foreign files in `daromadar._migrations`, so it exists only under feature
+/// `test-util` (spec 00 §3.4, kept out of shipped builds by R8), which the integration tier builds with.
 ///
 /// # Errors
 ///
 /// As [`migrate`].
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
 pub async fn migrate_with(
+    owner: &PgPool,
+    migrations: &[Migration],
+) -> Result<MigrationReport, MigrateError> {
+    migrate_list(owner, migrations).await
+}
+
+/// The pass of [`migrate`] over `migrations`.
+async fn migrate_list(
     owner: &PgPool,
     migrations: &[Migration],
 ) -> Result<MigrationReport, MigrateError> {

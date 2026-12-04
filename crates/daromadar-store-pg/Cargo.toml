@@ -20,5 +20,9 @@ sqlx            = { workspace = true }
 thiserror       = { workspace = true }
 tokio           = { workspace = true, features = ["time"] }
 
+# `test-util` (spec 00 §3.4, R8): `migrate_with`, the migrator over an explicit list, for the integration tier only.
+[features]
+test-util = []
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["time", "macros", "rt", "rt-multi-thread", "sync", "test-util"] }
