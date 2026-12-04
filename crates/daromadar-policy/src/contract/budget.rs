@@ -593,7 +593,8 @@ pub async fn cached_cap_exceeded_flag(env: &dyn BudgetContractEnv) {
 
 /// Spec 07 B4, B5: `settle_orphans(Attempt)` charges only that attempt's open reservation (charged =
 /// reserved, `usage_source = unavailable`), increments the unknown counter once, leaves another open
-/// reservation of the run alone (whose later reconcile records its reported usage), and is idempotent.
+/// reservation of the run alone (whose later reconcile records its reported usage), and is idempotent;
+/// the next attempt of the turn reserves anew (fresh id and turn attempt), counted as open.
 pub async fn settle_orphans_attempt_scope(env: &dyn BudgetContractEnv) {
     let b = Bx::new(env);
     let c = cfg_no_soft();
@@ -636,12 +637,40 @@ pub async fn settle_orphans_attempt_scope(env: &dyn BudgetContractEnv) {
             .is_empty()
     );
     assert_eq!(b.facts().await.len(), n);
+    let retry_turn = env.attempt(run, 2).await;
+    let retry_req = b.turn_req(run, retry_turn, 2, 250);
+    let retry = retry_req.reservation_id;
+    let reserved = b.store.try_reserve(retry_req).await.must("retry");
+    assert_eq!(
+        reserved,
+        ReserveOutcome::Reserved {
+            view: BudgetView {
+                tokens_used: 300,
+                tokens_reserved_open: 450,
+                consecutive_unknown_usage: 1,
+                ..BudgetView::default()
+            }
+        }
+    );
+    assert_eq!(
+        since(b.facts().await, n),
+        vec![PolicyAuditFact::BudgetReserved {
+            reservation_id: retry,
+            run_id: run,
+            turn_id: Some(retry_turn),
+            attempt: Some(2),
+            aux_key: None,
+            provider: ProviderId::claude(),
+            tokens: 250,
+        }]
+    );
     let out = b
         .store
         .reconcile(compaction, usage(150, UsageSource::Reported), &c, NOW)
         .await
         .must("reconcile");
     assert_eq!(out.view.tokens_used, 450);
+    assert_eq!(out.view.tokens_reserved_open, 250);
     assert_eq!(out.view.consecutive_unknown_usage, 0);
 }
 

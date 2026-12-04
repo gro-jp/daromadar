@@ -22,7 +22,8 @@ struct GrantRow {
     /// Every column except `resource_constraint`. `grant.constraint` keeps the inserted value and is not
     /// read back: reads decode `constraint_json`, as the PostgreSQL store decodes the jsonb column.
     grant: Grant,
-    /// `resource_constraint`, the §11.6 serde form.
+    /// `resource_constraint`, the §11.6 serde form. Its key order does not matter: like `jsonb`, which
+    /// keeps no key order, the text is only decoded.
     constraint_json: String,
     /// `grant_digest`.
     grant_digest: [u8; 32],

@@ -11,7 +11,8 @@ use super::{PROGRAM_LIMIT_EXCEEDED, backend};
 use crate::error::StoreError;
 use crate::facts::PolicyAuditFact;
 use crate::versions::{
-    NewPolicyVersion, PolicyVersionInfo, PolicyVersionStore, StoredPolicyVersion, version_digest,
+    NewPolicyVersion, PolicyVersionInfo, PolicyVersionStore, StoredPolicyVersion, activated_preset,
+    version_digest,
 };
 use crate::vocab::PolicyHash;
 
@@ -58,13 +59,19 @@ impl MemPolicyVersionState {
                 return Ok(self.info(idx, status));
             }
             // Spec 07 §9.5: nothing is activated from a row whose MAC does not verify, unless it is the
-            // built-in bundle's NULL-MAC row and the request is for the built-in bundle.
-            let builtin_row = v.builtin && self.rows[idx].control_mac.is_none();
+            // built-in bundle's NULL-MAC row and the request is for the built-in bundle. A NULL-MAC row
+            // counts as built-in only when its hash and its Cedar text equal the built-in request's (the
+            // bundle compiled in this process); the hash already matched above.
+            let row = &self.rows[idx];
+            let null_mac = row.control_mac.is_none();
+            let builtin_row = v.builtin && null_mac && row.stored.cedar_text == v.cedar_text;
             if status == MacStatus::Valid || builtin_row {
                 self.activate(idx, v);
-            } else if status == MacStatus::Missing {
-                // A NULL MAC on a row asked for as a file policy: not the built-in bundle (§9.5).
-                self.report(idx, status);
+            } else if null_mac {
+                // A NULL MAC on a row that is not the built-in bundle: asked for as a file policy, or its
+                // text is not the built-in's. Knowing the MAC is NULL needs no key, so this is reported
+                // while sealed too.
+                self.report(idx, MacStatus::Missing);
             }
             return Ok(self.info(idx, status));
         }
@@ -180,7 +187,7 @@ impl MemPolicyVersionState {
     /// Verifies a row's MAC over its recomputed digest; an `Invalid` row records `ControlMacInvalid` once.
     /// A NULL MAC reads `Missing` and records nothing here: on a read it may be the built-in bundle's row
     /// (§9.5), which the caller accepts only when hash and text equal `builtin_balanced` compiled in this
-    /// process. `record_and_activate` reports it when a file policy asks for it.
+    /// process. `record_and_activate` reports it when it is asked for and is not the built-in bundle.
     fn status(&mut self, idx: usize, mac: &dyn ControlMacKey) -> Result<MacStatus, StoreError> {
         let row = &self.rows[idx];
         let digest = version_digest(&row.stored).map_err(|_| backend(PROGRAM_LIMIT_EXCEEDED))?;
@@ -226,7 +233,7 @@ impl MemPolicyVersionState {
             previous_hash: previous_info.map(|i| i.hash),
             toml_digest: canon::sha256(row.source_toml.as_bytes()),
             previous_version_id: previous_info.map(|i| i.policy_version_id),
-            preset: v.preset.clone(),
+            preset: activated_preset(&v.preset).to_owned(),
             source: v.source,
             warnings: u32::try_from(row.warnings.len()).unwrap_or(u32::MAX),
         });

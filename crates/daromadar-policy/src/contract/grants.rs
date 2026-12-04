@@ -1102,8 +1102,10 @@ pub async fn roundtrip_any_resource_soft_budget(env: &dyn GrantContractEnv) {
     roundtrip(&f, &g, &f.query(f.run, PolicyAction::HttpGet), checks).await;
 }
 
-/// Asserts that `target` is not a candidate of `q`, that `control` (when given) still is, that exactly one
-/// `ControlMacInvalid` with `status` was recorded for `target`, and that a second read records no more.
+/// Asserts the MAC case twice, as spec 07 §11.5 asks (sealed, then unsealed). With the key sealed, `q`
+/// has no candidates and nothing is recorded (`KeyUnavailable` is checked before the MAC). After unseal,
+/// `target` is not a candidate of `q`, `control` (when given) still is, exactly one `ControlMacInvalid`
+/// with `status` was recorded for `target`, and a second read records no more.
 async fn assert_mac_failure(
     f: &Fx<'_>,
     target: &Grant,
@@ -1112,6 +1114,14 @@ async fn assert_mac_failure(
     status: MacStatus,
 ) {
     let before = f.env.facts().await.len();
+    f.env.set_sealed(true);
+    assert!(f.ids(q).await.is_empty(), "sealed: no candidates");
+    assert_eq!(
+        f.env.facts().await.len(),
+        before,
+        "sealed: the tampered row is no finding yet"
+    );
+    f.env.set_sealed(false);
     let got = f.ids(q).await;
     assert!(
         !got.contains(&target.id),

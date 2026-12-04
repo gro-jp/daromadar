@@ -198,7 +198,14 @@ reaches a model (spec 12 §6, spec 14 INV-05).
 
 ### 5. Writing policies: Cedar and `policy.toml`
 
-Planned (a minimal Cedar evaluator in milestone M2; `policy.toml` presets, grants, taint and budgets in M4).
+Planned. Milestone M2 brings a Cedar evaluator for the M2 actions, the `policy.toml` compiler with the `balanced`
+preset and the guardrails, AllowOnce grants (an approval that lets exactly one call run), token budgets with
+reservations (each soft threshold acts as a hard limit until M4), and policy versions whose rows carry a control MAC
+(a keyed checksum that a database writer cannot forge). The store traits, their in-memory stores and their contract
+tests are already in the crate; see the [daromadar-policy README](../../crates/daromadar-policy/README.md).
+Milestone M4 adds the `strict` preset, `overrides`, raw `.cedar` files, the other grant kinds, taint step-up beyond
+the dev-only `dev_effect` action, the trusted host set, budget approvals at soft thresholds and `policy reload`
+(spec 07, [spec 11 §3](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)).
 
 Most owners write `policy.toml`; daromadar compiles it to Cedar. A rule has an `id`, a list of Cedar `actions`, an
 `effect` (`allow`, `ask` or `forbid`), a `reason` shown on cards, and optional conditions such as `domains`,

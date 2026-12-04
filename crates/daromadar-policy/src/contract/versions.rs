@@ -63,22 +63,27 @@ pub async fn record_new_version_activates_with_one_fact(env: &dyn PolicyVersionC
     assert_eq!(env.facts().await, vec![activated(&info, &v, None)]);
 }
 
-/// Spec 07 §9.1: a second hash becomes version 2 and the active row, naming the previous one.
+/// Spec 07 §9.1, V2: a second hash becomes version 2 and the active row, naming the previous one; its
+/// `preset = "none"` is recorded as `custom` (§9.2).
 pub async fn second_hash_moves_active_and_names_previous(env: &dyn PolicyVersionContractEnv) {
     let store = env.store();
     let by = env.actor().await;
     let first = store.record_and_activate(version(1, by)).await.must("v1");
     let before = env.facts().await.len();
     let v2 = NewPolicyVersion {
-        preset: "custom".into(),
+        preset: "none".into(),
         ..version(2, by)
     };
     let second = store.record_and_activate(v2.clone()).await.must("v2");
     assert_eq!((second.version_no, second.active), (2, true));
     assert_eq!(store.active().await.must("active"), Some(second));
+    let recorded = NewPolicyVersion {
+        preset: "custom".into(),
+        ..v2
+    };
     assert_eq!(
         since(env.facts().await, before),
-        vec![activated(&second, &v2, Some(&first))]
+        vec![activated(&second, &recorded, Some(&first))]
     );
     let rows = store.list(10).await.must("list");
     assert_eq!(
@@ -330,6 +335,58 @@ pub async fn null_mac_row_activated_only_for_builtin(env: &dyn PolicyVersionCont
     );
 }
 
+/// Spec 07 §9.5: a NULL-MAC row counts as the built-in bundle only when its `cedar_text` also equals the
+/// built-in request's. A row with the built-in hash and other text (a database writer's edit, spec 14
+/// ADV-04a) is never activated by a built-in request, sealed or not, and records one
+/// `ControlMacInvalid { status: Missing }`.
+pub async fn null_mac_row_with_other_text_never_activated(env: &dyn PolicyVersionContractEnv) {
+    let store = env.store();
+    let by = env.actor().await;
+    let builtin = NewPolicyVersion {
+        builtin: true,
+        ..version(1, by)
+    };
+    let row = store
+        .record_and_activate(builtin.clone())
+        .await
+        .must("builtin");
+    let second = store.record_and_activate(version(2, by)).await.must("v2");
+    env.tamper(
+        row.policy_version_id,
+        PolicyVersionTamper::CedarText("permit (principal, action, resource);".into()),
+    )
+    .await;
+    let before = env.facts().await.len();
+    env.set_sealed(true);
+    let sealed = store
+        .record_and_activate(builtin.clone())
+        .await
+        .must("sealed builtin");
+    assert_eq!(
+        (sealed.policy_version_id, sealed.active, sealed.mac),
+        (row.policy_version_id, false, MacStatus::KeyUnavailable)
+    );
+    env.set_sealed(false);
+    let unsealed = store
+        .record_and_activate(builtin)
+        .await
+        .must("unsealed builtin");
+    assert_eq!(
+        (unsealed.policy_version_id, unsealed.active, unsealed.mac),
+        (row.policy_version_id, false, MacStatus::Missing)
+    );
+    assert_eq!(store.active().await.must("active"), Some(second));
+    assert_eq!(
+        since(env.facts().await, before),
+        vec![PolicyAuditFact::ControlMacInvalid {
+            table: ControlTable::PolicyVersions,
+            row_id: row.policy_version_id.as_uuid(),
+            status: MacStatus::Missing,
+        }],
+        "one finding, no PolicyActivated"
+    );
+}
+
 /// Spec 07 §9.5: while sealed, a built-in request whose hash names a MAC'd row (which cannot be verified
 /// now) does not activate it.
 pub async fn sealed_builtin_request_never_activates_a_maced_row(
@@ -431,6 +488,7 @@ macro_rules! assert_policy_version_store_contract {
             tampered_row_reads_invalid_once,
             invalid_row_is_never_reactivated,
             null_mac_row_activated_only_for_builtin,
+            null_mac_row_with_other_text_never_activated,
             sealed_builtin_request_never_activates_a_maced_row,
             list_newest_first_with_limit,
         );

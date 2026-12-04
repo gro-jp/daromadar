@@ -47,9 +47,12 @@ pub enum PolicyAuditFact {
         cache_read_input_tokens: Option<u64>,
         /// `unavailable` for `released` and `charged_unknown`.
         usage_source: UsageSource,
-        /// The highest soft threshold the run's counters meet afterwards.
+        /// The highest soft threshold the run's counters meet afterwards. Always `None` in a `released`
+        /// fact for now: `release` takes no `BudgetConfig` (spec 07 §12.3), and spec 07 §15 does not yet
+        /// say what a release records here.
         soft_crossed: Option<u64>,
-        /// Whether `tokens_used >= max_run_tokens` afterwards.
+        /// Whether `tokens_used >= max_run_tokens` afterwards. Always `false` in a `released` fact for
+        /// now, for the same reason, even on a run already past the limit.
         hard_reached: bool,
     },
     /// `budget.breaker_open`: a counter first met its limit.

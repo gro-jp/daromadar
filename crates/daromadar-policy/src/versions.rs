@@ -49,15 +49,26 @@ pub struct NewPolicyVersion {
     pub loaded_by: ActorId,
     /// When.
     pub at_ms: i64,
-    /// `policy.toml` `preset` value as spec 08's `policy.activated.preset` wants it (`custom` for `none`);
-    /// not a column.
+    /// The `policy.toml` `preset` value (`balanced`, `strict` or `none`); not a column. The store records
+    /// it in `policy.activated` through [`activated_preset`] (`custom` for `none`, §9.2).
     pub preset: String,
     /// What triggered the activation; not a column.
     pub source: ActivationSource,
     /// The §9.5 built-in bundle: recorded with `control_mac` NULL, also while the vault is sealed. Set it
     /// whenever `hash` is the built-in bundle's hash: only such a request may activate an existing NULL-MAC
-    /// row.
+    /// row, and only when that row's `cedar_text` equals this request's.
     pub builtin: bool,
+}
+
+/// Spec 08's `policy.activated.preset` for a `policy.toml` `preset` value (spec 07 §9.2): `balanced` and
+/// `strict` are kept; `none`, and any other value, is `custom`, so the event carries only the three values
+/// spec 08 allows. Every [`PolicyVersionStore`] records `PolicyActivated.preset` through it.
+pub fn activated_preset(preset: &str) -> &'static str {
+    match preset {
+        "balanced" => "balanced",
+        "strict" => "strict",
+        _ => "custom",
+    }
 }
 
 /// One recorded version (spec 07 §9.1).
@@ -114,9 +125,12 @@ pub trait PolicyVersionStore: Send + Sync {
     /// transaction when the active row changes; when `hash` is already the active row, nothing is written
     /// and no event is recorded. An existing row that is not active is activated only when its MAC verifies,
     /// or when it is the built-in bundle's NULL-MAC row and `v.builtin` is set (§9.5: nothing is activated
-    /// from a row whose MAC is `Invalid` or, outside the built-in bundle, `Missing`); otherwise it is
+    /// from a row whose MAC is `Invalid` or, outside the built-in bundle, `Missing`). A NULL-MAC row is the
+    /// built-in bundle's only when its `policy_hash` and `cedar_text` equal `v`'s. Otherwise the row is
     /// returned unchanged (`active: false`, with its `mac` status), nothing is recorded as activated, and an
-    /// `Invalid` row, or a NULL-MAC row asked for without `v.builtin`, records `ControlMacInvalid` once.
+    /// `Invalid` row, or a NULL-MAC row that is not the built-in bundle's (asked for without `v.builtin`, or
+    /// with other text), records `ControlMacInvalid` once (`Missing` for a NULL MAC, also while sealed).
+    /// `PolicyActivated.preset` is [`activated_preset`]`(&v.preset)`.
     async fn record_and_activate(
         &self,
         v: NewPolicyVersion,
@@ -266,6 +280,19 @@ mod tests {
             cedar_files_json_encoding(&[]).unwrap(),
             vec![0x07, 0, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn activated_preset_maps_none_to_custom() {
+        for (preset, recorded) in [
+            ("balanced", "balanced"),
+            ("strict", "strict"),
+            ("none", "custom"),
+            ("custom", "custom"),
+            ("", "custom"),
+        ] {
+            assert_eq!(activated_preset(preset), recorded, "{preset:?}");
+        }
     }
 
     #[test]

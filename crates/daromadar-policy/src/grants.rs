@@ -158,7 +158,9 @@ impl GrantConstraint {
         }
     }
 
-    /// The JSON value of the serde form (canon `Json` field 7 of [`grant_digest`]).
+    /// The JSON value of the serde form, as canon input (`Json` field 7 of [`grant_digest`], whose encoding
+    /// sorts keys). Its key order follows serde_json's `preserve_order` feature, so text is written through
+    /// [`Serialize`], whose order is fixed.
     pub fn to_json(&self) -> serde_json::Value {
         let mut map = serde_json::Map::new();
         map.insert("kind".into(), self.kind().into());
@@ -236,9 +238,75 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
     T::deserialize(d).map(Some)
 }
 
+/// The serialised form of [`GrantConstraint`] (spec 07 §11.6): `kind` first, then the fields in the order
+/// of §11.6's examples, written in this order whatever serde_json's features are (a `serde_json::Map`
+/// would sort its keys, or keep insertion order under `preserve_order`, which cedar-policy-core enables).
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ConstraintOut<'a> {
+    CallDigest {
+        digest: String,
+    },
+    Origin {
+        origin: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        methods: Option<&'a BTreeSet<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        handle: Option<&'a str>,
+    },
+    HandleAtOrigin {
+        handle: &'a str,
+        origin: &'a str,
+    },
+    Binary {
+        name: &'a str,
+    },
+    Path {
+        path: &'a str,
+    },
+    PathPrefix {
+        dir: &'a str,
+    },
+    MemoryScope {
+        scope: &'a str,
+    },
+    ScheduleOp {
+        op: &'static str,
+    },
+    AnyResource,
+}
+
+impl<'a> From<&'a GrantConstraint> for ConstraintOut<'a> {
+    fn from(c: &'a GrantConstraint) -> Self {
+        match c {
+            GrantConstraint::CallDigest(d) => ConstraintOut::CallDigest {
+                digest: crate::hex::encode(d),
+            },
+            GrantConstraint::Origin {
+                origin,
+                methods,
+                handle,
+            } => ConstraintOut::Origin {
+                origin,
+                methods: methods.as_ref(),
+                handle: handle.as_deref(),
+            },
+            GrantConstraint::HandleAtOrigin { handle, origin } => {
+                ConstraintOut::HandleAtOrigin { handle, origin }
+            }
+            GrantConstraint::Binary { name } => ConstraintOut::Binary { name },
+            GrantConstraint::Path { path } => ConstraintOut::Path { path },
+            GrantConstraint::PathPrefix { dir } => ConstraintOut::PathPrefix { dir },
+            GrantConstraint::MemoryScope { scope } => ConstraintOut::MemoryScope { scope },
+            GrantConstraint::ScheduleOp { op } => ConstraintOut::ScheduleOp { op: op.as_str() },
+            GrantConstraint::AnyResource => ConstraintOut::AnyResource,
+        }
+    }
+}
+
 impl Serialize for GrantConstraint {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.to_json().serialize(serializer)
+        ConstraintOut::from(self).serialize(serializer)
     }
 }
 
@@ -660,7 +728,7 @@ mod tests {
         vec![
             (
                 GrantConstraint::CallDigest([0xab; 32]),
-                r#"{"digest":"abababababababababababababababababababababababababababababababab","kind":"call_digest"}"#,
+                r#"{"kind":"call_digest","digest":"abababababababababababababababababababababababababababababababab"}"#,
             ),
             (
                 GrantConstraint::Origin {
@@ -668,7 +736,7 @@ mod tests {
                     methods: Some(BTreeSet::from(["PUT".to_owned(), "POST".to_owned()])),
                     handle: None,
                 },
-                r#"{"kind":"origin","methods":["POST","PUT"],"origin":"https://api.linear.app"}"#,
+                r#"{"kind":"origin","origin":"https://api.linear.app","methods":["POST","PUT"]}"#,
             ),
             (
                 GrantConstraint::Origin {
@@ -676,14 +744,22 @@ mod tests {
                     methods: None,
                     handle: Some("vault://gh/token".into()),
                 },
-                r#"{"handle":"vault://gh/token","kind":"origin","origin":"https://api.github.com"}"#,
+                r#"{"kind":"origin","origin":"https://api.github.com","handle":"vault://gh/token"}"#,
+            ),
+            (
+                GrantConstraint::Origin {
+                    origin: "https://api.github.com".into(),
+                    methods: Some(BTreeSet::from(["GET".to_owned()])),
+                    handle: Some("vault://gh/token".into()),
+                },
+                r#"{"kind":"origin","origin":"https://api.github.com","methods":["GET"],"handle":"vault://gh/token"}"#,
             ),
             (
                 GrantConstraint::HandleAtOrigin {
                     handle: "vault://gh/login".into(),
                     origin: "https://github.com".into(),
                 },
-                r#"{"handle":"vault://gh/login","kind":"handle_at_origin","origin":"https://github.com"}"#,
+                r#"{"kind":"handle_at_origin","handle":"vault://gh/login","origin":"https://github.com"}"#,
             ),
             (
                 GrantConstraint::Binary { name: "sh".into() },
@@ -699,7 +775,7 @@ mod tests {
                 GrantConstraint::PathPrefix {
                     dir: "/workspace/src".into(),
                 },
-                r#"{"dir":"/workspace/src","kind":"path_prefix"}"#,
+                r#"{"kind":"path_prefix","dir":"/workspace/src"}"#,
             ),
             (
                 GrantConstraint::MemoryScope {
@@ -717,12 +793,15 @@ mod tests {
         ]
     }
 
+    /// The text form is fixed (kind first, §11.6's field order) whatever serde_json's features are; run
+    /// with `--features serde_json/preserve_order` too. `to_json()`, the canon input, holds the same value.
     #[test]
     fn grant_constraint_json_roundtrip() {
         let mut kinds = Vec::new();
         for (c, json) in every_constraint() {
             assert_eq!(serde_json::to_string(&c).unwrap(), json);
             assert_eq!(serde_json::from_str::<GrantConstraint>(json).unwrap(), c);
+            assert_eq!(serde_json::to_value(&c).unwrap(), c.to_json(), "{json}");
             if kinds.last() != Some(&c.kind()) {
                 kinds.push(c.kind());
             }
