@@ -627,10 +627,10 @@ Dev-only effect tool `dev_effect_append { line: string, hold_ms?: integer }` (th
 [consult: codex Q2]. Then it waits `hold_ms` (0 to 20,000, default 0; spec 16 §5.4.31), so a scenario can keep an
 `executing` Effect open after its effect: spec 12's crash rows C20, C21 and C28 use it, only with the scripted CLI
 (a real `claude` call would run into the client's per-call budget), and the scenarios that hold a call set
-`[runtime] reconcile_interval = "2s"`, so C21's hold of a few seconds outlasts a reconciler pass. It is compiled only with cargo feature `dev-tools`, and registered (and listed by `tools/list`)
-only when `daromadar.toml` has `[dev] tools = true`. Spec 16 §5.2 carries it as a feature-gated catalogue row; spec
-07 adds `dev_effect` to the Cedar schema only under `dev-tools` and neither preset mentions it, so a test policy
-permits it explicitly.
+`[runtime] reconcile_interval = "2s"`, so C21's hold of a few seconds outlasts a reconciler pass. It is compiled only
+with cargo feature `dev-tools`, and registered (and listed by `tools/list`) only when `daromadar.toml` has
+`[dev] tools = true`. Spec 16 §5.2 carries it as a feature-gated catalogue row; spec 07 adds `dev_effect` to the
+Cedar schema only under `dev-tools` and neither preset mentions it, so a test policy permits it explicitly.
 
 Crash-injection seam. Spec 12 §17.5 owns the trait and the complete `CrashPoint` list (one or more points per row
 of spec 12 §10.2's crash matrix, plus the four acceptance points below); it lives in `daromadar-runtime`:
