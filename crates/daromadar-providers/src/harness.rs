@@ -251,13 +251,13 @@ pub struct TurnSignal {
 /// What [`ProviderHarness::health`] found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HealthReport {
-    /// The vendor binary resolved (always `true` for API providers).
+    /// The vendor binary resolved (CLI providers; an API provider has no binary).
     pub binary_present: bool,
     /// The version it reports.
     pub version: Option<String>,
     /// The resolved version and binary equal the certified pair.
     pub certified: bool,
-    /// The profile directory exists with mode 0700 (always `true` for API providers).
+    /// The profile directory exists with mode 0700 (CLI providers; an API provider has none).
     pub profile_dir_ok: bool,
 }
 
