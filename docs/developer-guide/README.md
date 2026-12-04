@@ -166,6 +166,13 @@ and certification: a self-test re-runs whenever the vendor binary's version or h
 negotiable: use the unmodified official binary, never read, copy or store vendor credentials, and ship the vendor's
 terms quote set for the login screen (spec 05, spec 14 INV-06, INV-07).
 
+What exists so far (milestone M2, in progress): the trait above with every type it names, the process and filesystem
+ports a harness spawns and writes through, the quota state machine (`daromadar_providers::quota::transition`), the
+`ProviderStateStore` trait with its in-memory store and the `assert_provider_state_store_contract!` macro (feature
+`test-util`) that a PostgreSQL store runs, the audit facts a harness returns, and the Claude terms quote set with its
+pinned digest. A store records its audit facts as `ProviderAuditFact` data in the transaction of each change; the
+crate never builds an audit event itself, because it depends on `daromadar-types` only.
+
 ### 4. Adding a tool
 
 Planned (available from milestone M2, when the first tools ship).
