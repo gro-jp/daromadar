@@ -11,3 +11,13 @@ publish = false                # daromadar-* crates are not published (spec 00 R
 
 [lints]
 workspace = true
+
+[dependencies]
+# spec 00 §2 row 19; at M2 only the local log layers (spec 08 §11 "By milestone"): tracing + tracing-subscriber
+daromadar-types    = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+thiserror          = { workspace = true }
+tracing            = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid               = { workspace = true }
