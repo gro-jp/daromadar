@@ -763,7 +763,12 @@ tokens (including reasoning), reasoning tokens where the vendor reports them, la
 list-price cost estimate. A field the vendor does not report is stored as unavailable rather than guessed.
 
 `daromadar audit verify` (planned, available from milestone M2) runs in the CLI process against PostgreSQL and the
-checkpoint files, so it works while the daemon is down. If the daemon itself notices that someone else appended to its
+checkpoint files, so it works while the daemon is down. It exits 0 when it finds no tamper (warnings allowed), 9 when
+it finds tamper evidence and 12 when it could not run. Until milestone M4 (`m4-telemetry`) the daemon writes its
+checkpoints unsigned, and those checkpoints are never signed later: they detect someone who changed only the
+database, up to the newest checkpoint, but not someone who can also change `<data>/checkpoints/`. The report says
+so, with the newest checkpoint and the entries after it that only the database protects
+([spec 08 §7.5, §8.3](../specs/08-AUDIT-AND-TELEMETRY.md)). If the daemon itself notices that someone else appended to its
 audit chain, the workspace enters an **audit integrity hold**: `Effect` tools are denied until you verify and
 acknowledge, while read and idempotent tools keep working.
 

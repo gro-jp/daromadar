@@ -2,7 +2,7 @@
 
 Every important action daromadar takes is written to an audit log whose entries are chained by SHA-256 hashes, so a changed or deleted entry is detected. Checkpoints kept outside the database let you prove the log's state at a point in time; from milestone M4 they are also signed with Ed25519. This crate holds the event model, the chain, the verifier and the `AuditLog` trait with an in-memory implementation.
 
-- **Status:** in progress in milestone M2 (signed checkpoints in M4) ([spec 11 §3.4](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)). Done so far: the event model and its payload rules, the checkpoint data and its digest, the `AuditLog` trait, the hash chain, the head tracker, the in-memory log with its transaction API, the `after` queue, the `[audit]` settings and the store contract. The checkpoint writer and the verifier follow in a later M2 package.
+- **Status:** in progress in milestone M2 (signed checkpoints in M4) ([spec 11 §3.4](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)). Done so far: the event model and its payload rules, the checkpoint data and its digest, the `AuditLog` trait, the hash chain, the head tracker, the in-memory log with its transaction API, the `after` queue, the `[audit]` settings, the store contract, the checkpoint writer (unsigned checkpoints, cadence, startup reconciliation) and the offline verifier with its report. Signing, `keys.jsonl`, the mirror and the ClickHouse comparison arrive with M4 (`m4-telemetry`).
 - **Defined by:** [spec 08](../../specs/08-AUDIT-AND-TELEMETRY.md); its place in the crate graph and the crates it may depend on are in [spec 00 §2](../../specs/00-WORKSPACE-AND-CRATE-DAG.md) (row 18).
 - **Kind:** pure (a daromadar crate held to the core rule: no network, database, process or file I/O).
 - **Licence:** MIT OR Apache-2.0.
@@ -22,6 +22,10 @@ Every important action daromadar takes is written to an audit log whose entries 
 | `AfterQueue`, `AfterEntry` | the bounded queue of best-effort (`after`) appends, retried with backoff for at most 5 minutes after each was queued; the daemon drives it | 08 §3.2, §6.3 |
 | `AuditConfig`, `AuditConfigError` | the `[audit]` table of `daromadar.toml` | 08 §19 |
 | `Checkpoint`, `CheckpointSig` | one checkpoint and its stored signature fields; `Checkpoint::digest()` is the checkpoint digest (golden vectors A6 and A7) | 08 §7.1 |
+| `CheckpointWriter`, `Cadence`, `Trigger`, `WriteReport`, `ReconcileReport`, `CheckpointError` | creates the checkpoints of every chain: when one is due, the file line first, then the database row and `audit.checkpoint_written`; the checkpoint at shutdown; the startup repair of file lines a crash left without their row | 08 §7.3, §7.4 |
+| `CheckpointFileStore`, `CheckpointLine`, `MemCheckpointStore` | the port to the checkpoint files (`<data>/checkpoints/audit/<workspace_id>.jsonl`; the daemon and the CLI implement it on disk), the JSON line format, and an in-memory store for tests | 08 §7.4 |
+| `Verifier`, `verify_workspace`, `verify_all`, `VerifyOptions`, `VerifyError` | the offline verifier of `daromadar audit verify`: one pass over a chain, its checkpoint rows and its checkpoint file | 08 §8.1, §8.2 |
+| `VerifyReport`, `Finding`, `FindingCode`, `Severity`, `AnchorInfo`, `KeyTrust`, `VerifyExit` | what the verifier found, what the checkpoints anchor, the text and `--json` forms, and the exit code (0, 9, 12 or 2) | 08 §8.3 |
 | `AuditLog`, `AuditReceipt`, `StoredEntry`, `ChainInfo`, `ChainHead`, `PurgeReason` | the storage trait that the in-memory log and the PostgreSQL store implement, with `purge_payload` and the checkpoint methods | 08 §10 |
 | `AuditError` | the one error type; its messages name rules, ids and sizes, never payload content | 08 §10 |
 | `assert_audit_log_contract!`, `contract::AuditLogContractEnv` (feature `test-util`) | the store contract, cases 1 to 10 of spec 08 §10, run on `MemAuditLog` here and on PostgreSQL in `daromadar-store-pg` | 08 §10 |
@@ -81,6 +85,70 @@ and records an `audit.payload_purged` event; the chain still verifies, because e
 payload's hash, not the payload. A payload that no longer matches its hash is refused
 (`AuditError::PayloadAlreadyTampered`), so tampering is never hidden by a purge.
 
+## Checkpoints
+
+A checkpoint records a chain's head (its sequence number and entry hash) outside the database, in
+`<data>/checkpoints/audit/<workspace_id>.jsonl`, one JSON line per checkpoint. Each checkpoint also carries the
+digest of the one before, so the checkpoints form their own chain. Someone who can change only the database cannot
+rewrite history up to the newest checkpoint without the verifier noticing.
+
+Until milestone M4 (`m4-telemetry`) every checkpoint is unsigned, and checkpoints written before then are never
+signed later (spec 08 §7.5). They hold against someone who can change only the database. They do not hold against
+someone who can also change `<data>/checkpoints/`, also not after signing arrives.
+
+The daemon owns one `CheckpointWriter` (planned: `daromadar serve` drives it, available from milestone M2):
+
+```rust,ignore
+let mut writer = CheckpointWriter::new(log, files, tracker, clock, Cadence::from_config(&audit_cfg));
+writer.reconcile_startup().await?;     // after the head tracker is seeded
+writer.tick().await?;                  // every 30 s: a checkpoint where one is due
+writer.shutdown().await?;              // clean shutdown, before the database pool closes
+```
+
+A checkpoint is due after `checkpoint_every_events` new events, or after `checkpoint_every` when the chain grew by
+more than the last checkpoint's own `audit.checkpoint_written` event, so an idle chain is not checkpointed again. The
+checkpoint anchors the head the daemon last committed, never a fresh read of the database. If writing the database
+row fails after the file line was written, the same checkpoint is stored at the next call, so a checkpoint number
+never gets two different lines. At startup, file lines that a crash left without their row are inserted when they
+chain to the database's checkpoints and name an entry at or below the database head; other lines stay in the file
+for the verifier to report.
+
+## Verifying the chain
+
+`verify_workspace` checks one chain against its checkpoint rows and checkpoint file (planned: `daromadar audit
+verify`, available from milestone M2, runs it in the CLI without the daemon):
+
+```rust,ignore
+let report = verify_workspace(&*log, &*files, ws, &VerifyOptions::default()).await?;
+print!("{}", report.to_text());
+std::process::exit(i32::from(report.exit().code()));
+```
+
+It recomputes the genesis, every link, entry hash and payload hash, checks purged payloads against their purge
+records, and checks each checkpoint line: its digest, its link to the previous checkpoint, and that the entry it
+anchors still has the same hash. It reports every finding in one pass (at most 1,000 listed per chain; the exit code
+counts all of them). With unsigned checkpoints the report looks like this:
+
+```text
+workspace 019b76da-…  chain 019b76da-…
+  entries      1..28 checked
+  head         seq 28  197a6c…21
+  anchor       none signed
+  db anchor    checkpoint #2  seq 22  unsigned: holds against a database-only writer only
+  tail         seq 23..28 (6 entries) after the newest checkpoint; seq 1..28 not covered by a signed checkpoint
+  key trust    none (no signing key yet)
+  external     clickhouse: disabled; mirror: disabled
+  findings     2 warnings (NO_CHECKPOINT, UNSIGNED_CHECKPOINT: 2 checkpoints, #1..#2)
+  result       OK: no tamper found; a database-only writer is detected through seq 22; a writer of the database and <data>/checkpoints is not detected (no signed checkpoint)
+```
+
+Exit codes: 0 when there is no Error finding (warnings are fine), 9 when there is tamper evidence, 12 when
+verification could not run (the store cannot be read, a checkpoint file cannot be read, or the checkpoint directory
+is missing while the chain has checkpoints), 2 for bad arguments. Until M4, `--keys`, `--trust-key` and
+`--mirror-dir` exit 2, and a signed checkpoint line or row is the Error `CHECKPOINT_KEY_UNKNOWN`, because no genuine
+signature can exist yet. What the verifier cannot detect is written in [spec 08 §8.5](../../specs/08-AUDIT-AND-TELEMETRY.md):
+most importantly, a consistent rewrite of the entries after the newest checkpoint.
+
 ## The `[audit]` settings
 
 `AuditConfig` reads the `[audit]` table of `daromadar.toml` (planned: `daromadar serve` loads it, available from
@@ -97,7 +165,7 @@ milestone M2). Unknown keys are errors; durations and sizes are unit strings.
 
 ## Working on this crate
 
-Read [spec 08](../../specs/08-AUDIT-AND-TELEMETRY.md) completely first, then [CLAUDE.md](../../CLAUDE.md) and [CONTRIBUTING.md](../../CONTRIBUTING.md). Unit tests live next to the code in `src/` and run with `cargo nextest run -p daromadar-audit --lib`; the slow tier (`--profile slow`) adds the 64 × 10,000 append stress run and contract case 3, which takes longer than the fast tier's 100 ms per test. The catalogue tests in `src/tests.rs` read spec 08 §4 itself, so a row added to the spec without a matching `EVENT_TYPES` entry makes them fail. Golden vectors live in `testdata/golden/`.
+Read [spec 08](../../specs/08-AUDIT-AND-TELEMETRY.md) completely first, then [CLAUDE.md](../../CLAUDE.md) and [CONTRIBUTING.md](../../CONTRIBUTING.md). Unit tests live next to the code in `src/` and run with `cargo nextest run -p daromadar-audit --lib`; the slow tier (`--profile slow`) adds the 64 × 10,000 append stress run, contract case 3, the verifier proptest with spec 08's full parameters (and its 10,000-case mutation run), 2,000 unsigned checkpoints, and a 1,000,000-entry chain, all of which take longer than the fast tier's 100 ms per test. The red-team rows SEC-AUD-01 to SEC-AUD-04 are in `src/redteam.rs`. The catalogue tests in `src/tests.rs` read spec 08 §4 itself, so a row added to the spec without a matching `EVENT_TYPES` entry makes them fail. Golden vectors live in `testdata/golden/`; the verify report's text and `--json` forms are compared with the golden files in `testdata/verify/` (when a change of the form is meant, the failing test prints the new output to copy into the file).
 
 To run the store contract on another `AuditLog`, implement `contract::AuditLogContractEnv` and invoke the macro (with
 the dev dependency `daromadar-audit = { workspace = true, features = ["test-util"] }`):

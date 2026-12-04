@@ -98,8 +98,9 @@ always gives the same digest. See [spec 00 §10](../specs/00-WORKSPACE-AND-CRATE
 [spec 07 §3](../specs/07-POLICY-APPROVALS-AND-BUDGETS.md).
 
 **Checkpoint.** A signed record of the state of a chain at a point, kept outside the database in
-`<data>/checkpoints/`. Audit checkpoints anchor the audit chain; vault checkpoints detect a rolled-back vault. See
-[spec 08 §7](../specs/08-AUDIT-AND-TELEMETRY.md) and [spec 04 §9.5](../specs/04-TIJORI-VAULT.md).
+`<data>/checkpoints/`. Audit checkpoints anchor the audit chain; vault checkpoints detect a rolled-back vault. Audit
+checkpoints are unsigned until milestone M4 (`m4-telemetry`); an unsigned one detects only a writer of the database.
+See [spec 08 §7](../specs/08-AUDIT-AND-TELEMETRY.md) and [spec 04 §9.5](../specs/04-TIJORI-VAULT.md).
 
 **CLI.** Command-line interface: a program you use by typing commands in a terminal. Here it means two things:
 daromadar's own `daromadar` command, which talks to the daemon over `/api/v1` with the local API token (see
