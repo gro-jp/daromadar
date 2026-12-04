@@ -11,3 +11,23 @@ publish = false                # daromadar-* crates are not published (spec 00 R
 
 [lints]
 workspace = true
+
+[dependencies]
+# spec 00 §2 row 26: axum, tower, tokio (net), tokio-util, subtle, plus the general-purpose crates. rmcp, sha2,
+# base64 and zeroize arrive with the rmcp server package of M2, the first code that needs them.
+async-trait     = { workspace = true }
+axum            = { workspace = true }
+daromadar-types = { workspace = true }
+futures         = { workspace = true }   # the request body as a stream, read with a hard size limit
+serde           = { workspace = true }
+serde_json      = { workspace = true }
+subtle          = { workspace = true }   # constant-time token hash compare (spec 16 §4.2, SEC-NET-11)
+thiserror       = { workspace = true }
+tokio           = { workspace = true, features = ["net", "rt", "time"] }   # listener, accept task, shutdown grace
+tokio-util      = { workspace = true }   # CancellationToken: canary bearers (CanaryGuard), server shutdown
+tower           = { workspace = true }   # BoxCloneService, the SDK seam (spec 16 §2.4)
+tracing         = { workspace = true }
+
+[dev-dependencies]
+daromadar-types = { workspace = true, features = ["test-util"] }
+tokio           = { workspace = true, features = ["macros", "rt"] }
