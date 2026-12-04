@@ -67,8 +67,12 @@ impl Router {
 
     /// Loads the status rows and profiles through the [`ProviderStateStore`], then runs [`decide`] (§12.1).
     ///
-    /// A store failure routes nowhere: the decision is `NoEligibleProvider` with an empty skip list. A
-    /// caller that must tell a store failure from a routing answer uses [`Router::try_route`].
+    /// A store failure routes nowhere: the decision is `NoEligibleProvider` with an empty skip list. The
+    /// runtime must not call this method in `run_turn` step 3. Spec 12 §4.2 step 3 turns
+    /// `NoEligibleProvider` into `Abort`, so a short database outage would fail the run for good, while
+    /// spec 12 §9 retries a step on `Store(Unavailable | Backend)`. §12.1 gives `route` no way to report a
+    /// store failure; this gap is reported and still open. Until it is settled, a caller that must tell a
+    /// store failure from a routing answer uses [`Router::try_route`].
     pub async fn route(&self, req: RouteRequest) -> RouteDecision {
         self.try_route(&req)
             .await
@@ -79,7 +83,7 @@ impl Router {
 
     /// [`Router::route`] that returns a store failure instead of turning it into `NoEligibleProvider`, so
     /// the runtime can treat it like its other store errors (`Unavailable` and `Backend` retry the step,
-    /// spec 12 §9).
+    /// spec 12 §9). Spec 05 §12.1 does not list this method yet (the gap reported on [`Router::route`]).
     pub async fn try_route(&self, req: &RouteRequest) -> Result<RouteDecision, StoreError> {
         let cfg = self.config();
         let status = self.store.load_status().await?;
@@ -231,8 +235,11 @@ impl Candidate<'_> {
             return Some(SkipReason::Excluded);
         }
         let st = effective_state(self.status, self.id, now);
-        // A chain entry the configuration does not define is treated as switched off, and so is a provider
-        // whose stored state is still `disabled` (the `config on` of §10.3 has not been applied yet).
+        // A chain entry the configuration does not define is treated as switched off. So is a provider whose
+        // stored state is still `disabled` (the `config on` of §10.3 has not been applied yet). §12.2 skips
+        // `Disabled` only when `!cfg[p].enabled`. Read literally, it would route to a row that §10.3 keeps
+        // out until a self-test passes ("Uncertified until self-test"). The state clause is reported as a
+        // gap in §12.2 for the spec pull request.
         let Some(cfg) = self
             .cfg
             .filter(|c| c.enabled && st != ProviderState::Disabled)

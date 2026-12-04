@@ -49,15 +49,17 @@ providers (`ToolExposure::InProcess`), `Router::hold` and routing reload arrive 
 - **`decide` is a pure function.** It takes the configuration, the harness capabilities, the profile rows, the status
   rows, the held set and the request, with `now` from the request. It walks the role's chain and skips a provider
   for the first reason that applies, in the order of §12.2: excluded, disabled (also while its stored state is still
-  `disabled`), held, terms not acknowledged for the shipped quote set, unattended not allowed, a missing
-  capability, not certified (the status row, a certified pair that is absent or differs from the resolved binary,
-  or a baseline without an `apiKeySource` for the configured auth mode), keyring locked, logged out, vault sealed,
-  exhausted, backing off, or over the reserve. With nothing eligible it waits for the earliest reset
-  (`WaitUntil`, never at or before now), then for the vault, then for a login, and otherwise fails the run
-  (`NoEligibleProvider`).
+  `disabled`, a rule §12.2 does not state yet; reported as a spec gap), held, terms not acknowledged for the
+  shipped quote set, unattended not allowed, a missing capability, not certified (the status row, a certified pair
+  that is absent or differs from the resolved binary, or a baseline without an `apiKeySource` for the configured
+  auth mode), keyring locked, logged out, vault sealed, exhausted, backing off, or over the reserve. With nothing
+  eligible it waits for the earliest reset (`WaitUntil`, never at or before now), then for the vault, then for a
+  login, and otherwise fails the run (`NoEligibleProvider`).
 - **`Router::route` reads the store once per call.** It loads the status rows and the profiles of the configured
   providers through `ProviderStateStore`, then runs `decide`. A store failure routes nowhere (`NoEligibleProvider`
-  with an empty skip list); `Router::try_route` returns the failure instead.
+  with an empty skip list); `Router::try_route` returns the failure instead. The runtime needs the second form,
+  because spec 12 retries a step after a store failure but aborts the run on `NoEligibleProvider`. Spec 05 §12.1
+  names only `route`, so which method `run_turn` calls is an open interface question, reported to the lead.
 
 ## How the state behaves
 
