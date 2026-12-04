@@ -1073,6 +1073,12 @@ full generated `cedar_text`, the canonical encoding of `PolicyConfig` (budgets, 
 configuration), and the compiler version string. Raw files, the `netblocks` table and `extra_blocked_cidrs` are
 already inside `cedar_text`. Equal inputs give equal hashes on every machine (test V1).
 
+The compiler version string is the constant `daromadar_policy::COMPILER_VERSION = "daromadar-policy-compiler/1"`. It
+is not the crate version: the release job stamps that at build time (spec 00 §4.1), so it would change every hash at
+every release. The number is bumped by hand, in the same change, whenever the compiler would produce a different
+`cedar_text` or `PolicyConfig` encoding from the same `policy.toml`, so a changed compilation never reuses an old
+hash. The built-in `balanced` hash (§9.5) includes it.
+
 ## 9. Policy versions and hot reload
 
 ### 9.1 Version store
@@ -1083,7 +1089,8 @@ pub struct NewPolicyVersion { pub hash: PolicyHash, pub source_toml: String, pub
                               pub preset: String,            // policy.toml `preset` value
                               pub source: ActivationSource,
                               pub builtin: bool }            // the §9.5 built-in bundle (no control MAC)
-pub struct PolicyVersionInfo { pub version_no: u32, pub hash: PolicyHash, pub created_at_ms: i64, pub active: bool,
+pub struct PolicyVersionInfo { pub policy_version_id: PolicyVersionId,   // the row's key (spec 13); `evaluation` uses it
+                              pub version_no: u32, pub hash: PolicyHash, pub created_at_ms: i64, pub active: bool,
                               pub mac: MacStatus }               // §9.5; Valid only when the control MAC verified
 /// Values of spec 08's `policy.activated.source`.
 pub enum ActivationSource { Startup, Cli, Console, Api, Sighup }
@@ -1510,7 +1517,31 @@ command in its container without asking again for this obligation.
 ### 11.4 Creating grants
 
 ```rust
-pub fn grants_for_decision(approval: &ApprovalRecord, decision: &Decision, by: ActorId, now_ms: i64,
+/// The approval as this crate reads it. Spec 13's `ApprovalRecord` lives in `daromadar-runtime`, which this crate
+/// cannot depend on (spec 00 row 20, a cycle); the runtime builds this view from the record and the run. Not spec
+/// 09's wire `ApprovalView`, which is a console DTO.
+pub struct ApprovalView {
+    pub approval_id: ApprovalId,
+    pub workspace_id: WorkspaceId,
+    pub actor_id: ActorId,                     // the run's actor (Grant.actor_id)
+    pub run_id: RunId,
+    pub kind: ApprovalKind,                    // Tool | Egress | Budget (§13.1)
+    pub call_id: Option<CallId>,               // kind Tool only
+    pub call_digest: Option<[u8; 32]>,         // kind Tool only
+    pub action: PolicyAction,
+    pub binding: Option<ResourceBinding>,      // the call's binding when the card was made (kind Tool; Egress: Connection)
+    pub egress_origin: Option<String>,         // kind Egress only
+    pub budget_threshold: Option<u64>,         // kind Budget only
+    pub obligations: Vec<Obligation>,          // approvals.obligations
+    pub taint_at_request: TaintSet,            // for TaintStepUp grants' taint_snapshot
+    pub policy_hash: PolicyHash,               // of approvals.policy_version_id
+    pub state: ApprovalState,
+    pub deadline_ms: i64,
+}
+/// `approvals.state` one to one (spec 13); owned here so that the view needs no runtime type.
+pub enum ApprovalState { Pending, Approved, Rejected, Expired, Cancelled }
+
+pub fn grants_for_decision(approval: &ApprovalView, decision: &Decision, by: ActorId, now_ms: i64,
                            cfg: &GrantConfig, ids: &dyn IdGen) -> Result<Vec<Grant>, DecisionError>;
 
 pub enum DecisionError { NotOffered { decision: &'static str }, AlreadyDecided, Expired, DigestMismatch }
@@ -1905,13 +1936,16 @@ pub struct ApprovalSummary {
     pub trigger_origin: TriggerOrigin,
     pub expires_at_ms: i64,
 }
-pub fn summarize(eval: &Evaluation, req: &PolicyRequest, args: &NormalisedArgs, run: &RunPolicyState,
+/// The handler's raw card text, copied by the runtime from spec 16 §7.3's `daromadar_tools::ApprovalSummary`
+/// (`title`, `details`), because this crate cannot depend on `daromadar-tools`. None for egress and budget approvals.
+pub struct HandlerSummary { pub title: String, pub details: Vec<(String, String)> }
+pub fn summarize(eval: &Evaluation, req: &PolicyRequest, handler: Option<&HandlerSummary>, run: &RunPolicyState,
                  cfg: &ApprovalConfig, now_ms: i64, scrub: &dyn Fn(&str) -> String) -> ApprovalSummary;
 ```
 
 For `tool` approvals, `label` is the `title` and `args_summary` the `details` lines of the handler's
-`ToolHandler::summary` output (spec 16 §7.3; that type, `daromadar_tools::ApprovalSummary`, is the handler's raw
-text, not this card). All argument text passes through `scrub` before truncation and hashing; the runtime supplies a
+`ToolHandler::summary` output, passed as `HandlerSummary` (spec 16 §7.3; that type, `daromadar_tools::ApprovalSummary`,
+is the handler's raw text, not this card). All argument text passes through `scrub` before truncation and hashing; the runtime supplies a
 closure over spec 04's `tijori_core::Scrubber` (re-exported by daromadar-tools), because daromadar-policy depends on
 daromadar-types only (spec 00 row 20). HTTP bodies are shown
 as size + SHA-256 prefix + the first 500 scrubbed characters. Text that originated from untrusted content is marked
@@ -1970,7 +2004,7 @@ after a daemon restart. The check is NOT a journaled step whose result is replay
 executes the call, so a grant revoked, a policy tightened or a page navigated while the daemon was down is seen.
 
 ```rust
-pub fn reevaluate_for_execution(&self, inp: &EvalInput<'_>, approval: &ApprovalRecord) -> ReevalOutcome;
+pub fn reevaluate_for_execution(&self, inp: &EvalInput<'_>, approval: &ApprovalView) -> ReevalOutcome;   // §11.4
 pub enum ReevalOutcome {
     Proceed { consume: Vec<GrantId> },          // once-grants to consume in the claiming transaction
     Blocked { reason: DenyReason },             // e.g. a new forbid, hard budget
@@ -2037,12 +2071,14 @@ gives `BindingChanged`.
 
 Spec 16 §6.6 owns every tool result text (DENIED, PENDING_APPROVAL, PAUSED, …), its `isError` flag, its structured
 fields, the `reason_code` set and the `{reason}` sentences. This crate provides
-`deny_text(&DenyReason, &PolicySnapshot) -> (reason_code, reason)`, which renders spec 16's table for policy
-sources exactly (no argument values, no secrets, ≤ 300 chars; an id longer than the cap is cut and ends `…`):
+`deny_text(&DenyReason, Option<&PolicySnapshot>) -> (reason_code, reason)`, which renders spec 16's table for policy
+sources exactly (no argument values, no secrets, ≤ 300 chars; an id longer than the cap is cut and ends `…`). The
+snapshot is `None` when no policy is loaded (`PolicyUnavailable`, §9.3). A guardrail is recognised by its rule id's
+reserved `guard-` prefix (§6.2, §7.1), not by a snapshot lookup, so the text is the same with or without one:
 
 | `DenyReason` | `reason_code` | `{reason}` (spec 16 §6.6) |
 |---|---|---|
-| `Forbidden{rule_ids}` with a rule of origin `Guardrail` | `guardrail` | `It is blocked by the guardrail {name}.` (`{name}` = first guardrail id, sorted) |
+| `Forbidden{rule_ids}` with a rule id starting `guard-` (origin `Guardrail`) | `guardrail` | `It is blocked by the guardrail {name}.` (`{name}` = first guardrail id, sorted) |
 | `Forbidden{rule_ids}` otherwise | `policy_forbid` | `Policy rule {rule_id} forbids it.` (first id, sorted; the full list is in the audit record) |
 | `NoPermit` | `no_permit` | `No policy rule permits it.` |
 | `EvaluationError`, `InvalidRequest` | `policy_error` | `The policy could not be evaluated for this call.` |
@@ -2186,9 +2222,12 @@ redirect following exists only for `ModelDownload`, whose every hop must stay in
                          soft_crossed: Option<u64>, hard_reached: bool },                         // budget.reconciled
       BreakerOpen { run_id: RunId, kind: BudgetKind, value: u64, limit: u64 },                    // budget.breaker_open
       BreakerReset { run_id: RunId, kind: BudgetKind },                                           // budget.breaker_reset
-      PolicyActivated { version_no: u32, hash: PolicyHash, previous_hash: Option<PolicyHash>,
+      PolicyActivated { policy_version_id: PolicyVersionId, version_no: u32, hash: PolicyHash,
+                        previous_hash: Option<PolicyHash>, toml_digest: [u8; 32],   // SHA-256 of source_toml
+                        previous_version_id: Option<PolicyVersionId>,
                         preset: String, source: ActivationSource, warnings: u32 },                // policy.activated
-      ControlMacInvalid { table: ControlTable, row_id: uuid::Uuid },                             // control.mac_invalid
+      ControlMacInvalid { table: ControlTable, row_id: uuid::Uuid,
+                          status: MacStatus /* Invalid | Missing only */ },                       // control.mac_invalid
   }
   ```
 
@@ -2595,6 +2634,18 @@ executed) are spec 12's.
   to `m4-policy`, V3's unseal cases to `m4-vault-wiring`, B2 to `m4-policy`;
   `soft_threshold_acts_as_hard_until_m4_policy` is new. Each interim rule is at least as strict as the final one: a stop
   admits nothing, a refusal to start admits nothing, and a denial asks nothing (INV-20, INV-21).
+- Interface fixes found while planning M2 (2026-12-04; spec 11 decision 65; no owner choice). (1) §11.4, §13.4:
+  `grants_for_decision` and `reevaluate_for_execution` took spec 13's `ApprovalRecord`, a `daromadar-runtime` type
+  this crate cannot name without a crate cycle (spec 00 row 20); they take a policy-owned `ApprovalView` (with
+  `ApprovalState`) that the runtime builds from the record. (2) §13.2: `summarize` takes the handler's card text as a
+  policy-owned `HandlerSummary` (the runtime copies it from `daromadar_tools::ApprovalSummary`) instead of the
+  undefined `NormalisedArgs`. (3) §9.1, §15: `PolicyVersionInfo` carries `policy_version_id`, which the `evaluation`
+  object needs; `PolicyAuditFact::PolicyActivated` gains `policy_version_id`, `toml_digest` and `previous_version_id`,
+  and `ControlMacInvalid` gains `status`, so the facts carry every field of spec 08's `policy.activated` and
+  `control.mac_invalid` payloads. (4) §13.6: `deny_text` takes `Option<&PolicySnapshot>`, because a denial for
+  `PolicyUnavailable` has no snapshot, and recognises guardrails by the reserved `guard-` prefix. (5) §8.4: the
+  compiler version in the policy hash is the constant `daromadar-policy-compiler/1`, bumped by hand, not the crate
+  version that the release job stamps. None changes a verdict, a grant shape or a text; spec 14 is untouched.
 
 ## Changes from the Gemini draft
 
