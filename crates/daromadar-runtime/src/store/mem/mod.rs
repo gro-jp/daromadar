@@ -1,4 +1,4 @@
-//! The state layout of `MemControlStore` (spec 13 §12, spec 12 §18).
+//! [`MemControlStore`] and its state layout (spec 13 §12, spec 12 §18).
 //!
 //! `MemControlStore` keeps one [`MemState`] behind one `std::sync::Mutex`, never held across an `.await`, uses its
 //! injected `Clock` as the store clock (spec 13 §2) and appends `Emit.audit` through `daromadar_audit::MemAuditLog`
@@ -11,10 +11,14 @@
 //! state structs, kept here under the same lock, so a grant consumed by an `executing` marker and the marker commit
 //! together. A record that a lookup returns with the actor's joined `role` stores the role current at insert; the
 //! v1 tables never change a role.
+//!
+//! Module [`control`] holds the store itself, which trait impl each M2 package adds, and the one transaction every
+//! write method runs in.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
+use daromadar_otel::outbox::OutboxRecord;
 use daromadar_policy::mem::{MemBudgetState, MemGrantState, MemPolicyVersionState};
 use daromadar_types::{
     ActorId, ApiTokenId, ApprovalId, ArtifactId, CallId, CredentialId, NotificationId, RunId,
@@ -27,7 +31,11 @@ use crate::store::records::{
     WorkspaceRecord,
 };
 
-/// Every M2 table of the `daromadar` schema, in memory (spec 13 §6.1 to §6.6), plus the state of spec 07's mem
+pub mod control;
+
+pub use control::MemControlStore;
+
+/// Every M2 table of the `daromadar` schema, in memory (spec 13 §6.1 to §6.7), plus the state of spec 07's mem
 /// stores. The audit tables are `MemAuditLog`'s and the provider tables `MemProviderStateStore`'s.
 #[derive(Debug, Default)]
 pub struct MemState {
@@ -57,6 +65,9 @@ pub struct MemState {
     pub artifacts: BTreeMap<ArtifactId, ArtifactRecord>,
     /// `_migrations`, by version.
     pub migrations: BTreeMap<i32, SchemaStatusRow>,
+    /// `telemetry_outbox`, in insertion order (the identity `id` is the position + 1). M2 has no producer and no
+    /// consumer (spec 12 §17.2); the store inserts what an `Emit` carries.
+    pub outbox: Vec<OutboxRecord>,
     /// `grants` (spec 07's `MemGrantState`).
     pub grants: MemGrantState,
     /// `budget_reservations` and the run budget counters (spec 07's `MemBudgetState`).

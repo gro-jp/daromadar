@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use crate::ledger::CallState;
 use crate::store::{
-    AttemptState, CallRecord, LedgerOrigin, MessageKind, MessageRecord, RunRecord, RunStatus,
-    SessionMode, TurnRecord,
+    ActorKind, ActorRecord, ActorRole, AttemptState, CallRecord, LedgerOrigin, MessageKind,
+    MessageRecord, RunRecord, RunStatus, SessionMode, TurnRecord, WorkspaceRecord,
 };
 
 pub(crate) fn uuid(n: u128) -> Uuid {
@@ -28,6 +28,32 @@ pub(crate) fn run_id(n: u128) -> RunId {
 
 pub(crate) fn turn_id(n: u128) -> TurnId {
     TurnId::from_uuid(uuid(n))
+}
+
+/// The workspace row of `ws`.
+pub(crate) fn workspace_row(ws: WorkspaceId) -> WorkspaceRecord {
+    WorkspaceRecord {
+        workspace_id: ws,
+        slug: format!("ws-{ws}"),
+        display_name: "Workspace".into(),
+        time_zone: "UTC".into(),
+        created_at_ms: 1,
+        archived_at_ms: None,
+    }
+}
+
+/// The enabled human owner `id` of `ws` (the runs of [`run`] act for `uuid(3)`).
+pub(crate) fn owner(ws: WorkspaceId, id: ActorId) -> ActorRecord {
+    ActorRecord {
+        actor_id: id,
+        workspace_id: ws,
+        kind: ActorKind::Human,
+        role: ActorRole::Owner,
+        handle: "owner".into(),
+        display_name: "Owner".into(),
+        created_at_ms: 1,
+        disabled_at_ms: None,
+    }
 }
 
 /// A scheduled run waiting on `resume:3`, tainted `WEB`, with two trusted origins.

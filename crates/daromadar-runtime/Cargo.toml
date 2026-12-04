@@ -16,18 +16,21 @@ workspace = true
 test-util = ["daromadar-types/test-util"]   # contract macro, crash-point fake (spec 00 §3.4, spec 13 §12); only dev edges enable it (R8)
 
 [dependencies]
-async-trait      = { workspace = true }
-daromadar-audit  = { workspace = true }
-daromadar-otel   = { workspace = true }
-daromadar-policy = { workspace = true }
-daromadar-types  = { workspace = true }
-serde            = { workspace = true }
-serde_json       = { workspace = true }
-thiserror        = { workspace = true }
-tokio            = { workspace = true, features = ["sync"] }   # DecisionBus (spec 12 §7.2); never net/process/fs (spec 12 §1)
-uuid             = { workspace = true }
+async-trait         = { workspace = true }
+daromadar-audit     = { workspace = true }
+daromadar-otel      = { workspace = true }
+daromadar-policy    = { workspace = true }
+daromadar-providers = { workspace = true }   # stop facts, VendorSessionRef, the route, context and turn seams (spec 12 §4.1)
+daromadar-types     = { workspace = true }
+serde               = { workspace = true }
+serde_json          = { workspace = true }
+thiserror           = { workspace = true }
+tokio               = { workspace = true, features = ["sync"] }   # DecisionBus (spec 12 §7.2); never net/process/fs (spec 12 §1)
+uuid                = { workspace = true }
 
 [dev-dependencies]
-daromadar-types = { workspace = true, features = ["test-util"] }   # FakeControlMacKey, SimulatedClock
-tokio           = { workspace = true, features = ["macros", "rt", "sync", "time"] }
-toml            = { workspace = true }
+daromadar-audit     = { workspace = true, features = ["test-util"] }   # MemAuditLog's failure hook
+daromadar-providers = { workspace = true, features = ["test-util"] }   # the contract's claude profile row
+daromadar-types     = { workspace = true, features = ["test-util"] }   # FakeControlMacKey, SimulatedClock
+tokio               = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+toml                = { workspace = true }

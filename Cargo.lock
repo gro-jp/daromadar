@@ -593,6 +593,7 @@ dependencies = [
  "daromadar-audit",
  "daromadar-otel",
  "daromadar-policy",
+ "daromadar-providers",
  "daromadar-types",
  "serde",
  "serde_json",

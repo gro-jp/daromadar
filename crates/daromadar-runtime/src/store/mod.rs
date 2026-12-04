@@ -13,6 +13,7 @@
 //! transaction as its state change; a replay that writes nothing applies no `Emit`.
 
 use async_trait::async_trait;
+use daromadar_providers::StopFacts;
 use daromadar_types::{
     ActorId, ApiTokenId, ApprovalId, ArtifactId, CallId, CredentialId, EpochMs, NotificationId,
     ProviderId, RunId, SessionId, TaintSet, TurnId, WorkspaceId,
@@ -34,6 +35,7 @@ pub(crate) mod fixtures;
 pub use enums::*;
 pub use error::{SchemaMismatch, Sha256, StoreError, StoreResult};
 pub use inputs::*;
+pub use mem::MemControlStore;
 pub use records::*;
 
 /// Side effects committed atomically with the state change of the method they are passed to (spec 13 §12).
@@ -302,10 +304,6 @@ pub trait RunStore: Send + Sync {
 }
 
 /// Turn attempts (spec 13 §6.3, §7.2; spec 12 §4).
-///
-/// `revoke_turn_token` (with spec 05's `StopFacts`) and `end_turn` (whose `AttemptEnd` carries spec 05's
-/// `VendorSessionRef`) are spec 13 §12 methods of this trait; they are added with the `daromadar-providers` types
-/// they take.
 #[async_trait]
 pub trait TurnStore: Send + Sync {
     /// `attempt = max + 1` under the run lock, the token hash and `expires = db_now + ttl`, state `starting`,
@@ -333,6 +331,25 @@ pub trait TurnStore: Send + Sync {
         now: EpochMs,
         emit: Emit,
     ) -> StoreResult<PauseReason>;
+    /// Every stop of every provider (`api:*` too), after its first signal and retried until it commits (spec 12
+    /// §4.3): `mcp_token_revoked_at_ms = now` (also without a token hash), and `facts` ORed into `stop_violation` and
+    /// `stop_refusal`, which are never cleared, so a second call may add a flag. Under the run lock; idempotent; a
+    /// `finished` or `abandoned` attempt is unchanged.
+    async fn revoke_turn_token(
+        &self,
+        turn: TurnId,
+        facts: StopFacts,
+        now: EpochMs,
+    ) -> StoreResult<()>;
+    /// Ends the attempt in one transaction under the run lock (spec 13 §12, §13; spec 12 §4.2 steps 7 and 10): state
+    /// `finished`, outcome, usage, timings, `vendor_session_id`, `end_kind` and `step_result` (absent for an outcome
+    /// other than `NotStarted` → `Constraint`, nothing written); the token revoked; `runs.vendor_session` from
+    /// `end.run_vendor_session` for every outcome but `NotStarted`; `turns_used + 1` unless the outcome is
+    /// `NotStarted`, or `Interrupted` without a sent prompt, or another attempt of the same `turn_no` already counted;
+    /// the receipts of spec 12 §11.5 (d) and (f); `receipt_turn_no` cleared after a failed outcome. An attempt already
+    /// `finished` returns the stored record unchanged and writes nothing. `NotStarted` only from `starting` (else
+    /// `StaleState { entity: "turn" }`), with no vendor session and no `llm_turns` outbox record (else `Constraint`).
+    async fn end_turn(&self, turn: TurnId, end: AttemptEnd, emit: Emit) -> StoreResult<TurnRecord>;
     /// Recovery (spec 12 §10.1 steps 1 and 3): `abandoned`, token revoked and the ledger repair in one transaction;
     /// with `stop_violation` also the provider's `uncertified`, its audit events and the owner notification. An
     /// attempt already ended: nothing written (an empty report).

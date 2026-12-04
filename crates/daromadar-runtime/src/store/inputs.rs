@@ -9,8 +9,10 @@
 use std::fmt;
 
 use daromadar_policy::Decision;
+use daromadar_providers::VendorSessionRef;
 use daromadar_types::dispatch::TokenHash;
 use daromadar_types::trace::{SpanId, TraceId};
+use daromadar_types::usage::Usage;
 use daromadar_types::{
     ActorId, ApiTokenId, ApprovalId, ArtifactId, CallId, CredentialId, EpochMs, GrantId, MessageId,
     NotificationId, PolicyVersionId, ProviderId, RunId, ScheduleId, SessionId, SkillId, TaintSet,
@@ -20,9 +22,9 @@ use serde_json::Value;
 
 use crate::ledger::{CallFailKind, DenySource};
 use crate::store::enums::{
-    AnnotationVerdict, ApiTokenKind, ArtifactSensitivity, BlockedReason, DecidedVia, FailKind,
-    LedgerOrigin, MessageKind, NotificationKind, NotificationTrust, RunStatus, SessionMode,
-    Severity, VerdictKind,
+    AnnotationVerdict, ApiTokenKind, ArtifactSensitivity, AttemptOutcome, BlockedReason,
+    DecidedVia, FailKind, LedgerOrigin, MessageKind, NotificationKind, NotificationTrust,
+    RunStatus, SessionMode, Severity, VerdictKind,
 };
 use crate::store::error::Sha256;
 
@@ -263,6 +265,67 @@ pub struct NewAttempt {
     pub trace_id: Option<TraceId>,
     pub span_id: Option<SpanId>,
     pub now: EpochMs,
+}
+
+/// Store input of `TurnStore::end_turn` (spec 13 §12; spec 12 §4.1, §4.2 steps 7 and 10), field for field. Spec
+/// 05's `TurnEnd` stays the harness's enum; the runtime builds this from the `TurnReceipt` and the outcome it derives
+/// (spec 12 §4.4).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttemptEnd {
+    /// `turns.outcome`.
+    pub outcome: AttemptOutcome,
+    /// A JSON object: the provider error class, `resets_at_ms`, `cached_cap_exceeded`.
+    pub outcome_detail: Value,
+    /// Spec 00 §15.3, spec 05 §9; stored as unavailable for `NotStarted`.
+    pub usage: Usage,
+    /// The attempt's own vendor session; `turns.vendor_session_id` is its `vendor_session_id`.
+    pub vendor_session: Option<VendorSessionRef>,
+    /// `runs.vendor_session` (spec 12 §13), written by `end_turn` under the run lock for every outcome except
+    /// `NotStarted`, which must pass `None` and leaves the column unchanged.
+    pub run_vendor_session: Option<VendorSessionRef>,
+    /// Proven deliveries (spec 12 §11.5 (f)); empty for `NotStarted`.
+    pub delivered: Vec<CallId>,
+    /// A JSON object, the canonical serde of the `TurnStep` that `turn:{n}` returns; required unless the outcome is
+    /// `NotStarted` (else `Constraint`).
+    pub step_result: Option<Value>,
+    /// The harness's end class (spec 05 `TurnEnd` variant name in snake_case); `None` for `NotStarted`.
+    pub end_kind: Option<String>,
+    /// Spec 05 `TurnReceipt.prompt_sent`; not stored (an `interrupted` attempt without a prompt is not counted).
+    pub prompt_sent: bool,
+    pub model: Option<String>,
+    pub exit_code: Option<i32>,
+    pub ttft_ms: Option<u64>,
+    pub latency_ms: Option<u64>,
+    pub compacted: bool,
+    pub cost_estimate_usd_micros: Option<u64>,
+    /// `turns.ended_at_ms`.
+    pub now: EpochMs,
+}
+
+impl AttemptEnd {
+    /// The end of an attempt whose budget reservation was rejected before the spawn (spec 12 §4.2 step 7): outcome
+    /// `NotStarted`, every usage field unavailable, no vendor session (so `runs.vendor_session` stays), no end kind,
+    /// no step result, nothing delivered and no prompt sent.
+    pub fn not_started(now: EpochMs) -> Self {
+        AttemptEnd {
+            outcome: AttemptOutcome::NotStarted,
+            outcome_detail: Value::Object(serde_json::Map::new()),
+            usage: Usage::default(),
+            vendor_session: None,
+            run_vendor_session: None,
+            delivered: Vec::new(),
+            step_result: None,
+            end_kind: None,
+            prompt_sent: false,
+            model: None,
+            exit_code: None,
+            ttft_ms: None,
+            latency_ms: None,
+            compacted: false,
+            cost_estimate_usd_micros: None,
+            now,
+        }
+    }
 }
 
 /// Input of `insert_call` (spec 12 §6.2 step 3). `turn_no` and `attempt` are copied from the attempt row,
@@ -560,6 +623,22 @@ mod tests {
                 && f.provider.is_none()
                 && f.since_ms.is_none()
         );
+    }
+
+    #[test]
+    fn not_started_end_carries_nothing() {
+        let end = AttemptEnd::not_started(7);
+        assert_eq!(end.outcome, AttemptOutcome::NotStarted);
+        assert_eq!(end.outcome_detail, serde_json::json!({}));
+        assert_eq!(
+            end.usage.source(),
+            daromadar_types::usage::UsageSource::Unavailable
+        );
+        assert!(end.usage.is_consistent());
+        assert!(end.vendor_session.is_none() && end.run_vendor_session.is_none());
+        assert!(end.step_result.is_none() && end.end_kind.is_none());
+        assert!(end.delivered.is_empty() && !end.prompt_sent && !end.compacted);
+        assert_eq!(end.now, 7);
     }
 
     #[test]
