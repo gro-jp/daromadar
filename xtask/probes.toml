@@ -2927,7 +2927,7 @@ recipe = ""
 fixture = ""
 turns = 0
 status = "pending"
-consumers = ["m4-vault-wiring"]
+consumers = ["m4-memory"]
 result = ""
 
 [[probe]]
