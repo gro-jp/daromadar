@@ -223,7 +223,9 @@ every attempt left open by a previous process (§4.3).
 
 A request is **Modern** if its `MCP-Protocol-Version` header is `2026-07-28`, or its body has
 `params._meta["io.modelcontextprotocol/protocolVersion"]` [research: mcp Q6b]. Otherwise it is **Legacy**.
-The era is recorded in `RequestMeta.era` and decides cancellation semantics (§8). **Probe (PR-16-01..03):** the exact
+The era is recorded in `RequestMeta.era` and decides cancellation semantics (§8). Until M2b
+(`m2b-mcp`, spec 11 §3.4b) only the modern era is served: a request classified Legacy gets HTTP 400
+with JSON-RPC −32600 and is never dispatched (§3.2; decision 69). **Probe (PR-16-01..03):** the exact
 `_meta` key names (protocol version and client capabilities) that each client sends; Claude's are known (PR-16-01,
 below), Codex's and agy's are not (PR-16-02, PR-16-03).
 
@@ -254,6 +256,13 @@ to F7 and how often each was seen). What they mean for this server:
   measured, so daromadar never sets that variable (spec 05 §5.2).
 
 ### 3.2 Legacy era (initialize-based; 2025-06-18 and 2025-11-25)
+
+Built at M2b (`m2b-mcp`, spec 11 §3.4b), before the first client that needs it (`m6-codex`, `m6-agy`). Until then every
+request classified Legacy (§3.1: an `initialize`, a request whose `MCP-Protocol-Version` header is a legacy version, and
+one with no protocol version at all) gets `400` with JSON-RPC `-32600` `"unsupported MCP-Protocol-Version"`, answered by
+`RmcpServer` before rmcp, and nothing is dispatched. Claude 2.1.332 uses the modern era (PR-16-01, 13 of 13 calls)
+unless `MCP_SDK_GENERATION=v1` is set, which daromadar never sets and the environment allowlist never passes (spec 05
+§5.2). This fails closed and leaves the perimeter of INV-15 as it is.
 
 | request | behaviour |
 |---|---|
@@ -311,6 +320,11 @@ port and ends every open attempt, and with it every token (§4.3), so clients re
 | internal error in the server before dispatch | 200 / 500 | `-32603` `"internal error"` (no detail) |
 
 ### 3.5 Response mode, keep-alives and progress
+
+Built at M2b (`m2b-mcp`, spec 11 §3.4b), before `m5-egress` brings the first `Slow` tool. Until then every result is
+one `application/json` body, and `mcp.sse_keep_alive` and `mcp.progress_interval` set in `daromadar.toml` are
+refused at load (exit 78 naming M2b, spec 10 §9.2). M2 has no `Slow` tool, and a `Fast` call answers within the 60 s
+first-byte default even with the inline wait and the init-gate hold (below).
 
 - Every tool has a `Latency` (§5.2). `Fast` tools answer with one `application/json` body. A fast call that waits on
   an inline approval (≤ `approval.inline_wait`, default 20 s, brief §1) still answers in JSON. 20 s is below every
@@ -694,6 +708,11 @@ so it takes the `executing` marker (spec 12 §8.1). Taint is what the result add
 | 30 | `artifact_read` | Read | `artifact_read` | `Artifact{id, run_id}` | T F T F | Fast | the taint recorded on the artifact | `content` if the artifact is untrusted | — |
 | 31 (dev only) | `dev_effect_append` | Effect | `dev_effect` | `DevLog` | F T F F | Fast | — | — | — |
 
+By milestone (spec 11 §3.4): the M2 catalogue is rows 28 to 31 (`ask_user`, `notify_user`, `artifact_read` and the
+dev-only `dev_effect_append`); every other row is added by the milestone that builds its handler (memory `m4-memory`,
+`vault_list_handles` and schedules `m4-vault-wiring`, `http_request` `m5-egress`, `workspace_*` `m5-sandbox`,
+`browser_*` `m5-browser`), each with a changelog line in §5.3 and regenerated goldens.
+
 Row 31 exists only when `daromadar-tools` is compiled with cargo feature `dev-tools` (spec 00 R8 keeps that feature
 out of release builds) and is listed only when `daromadar.toml` has `[dev] tools = true`; otherwise it is absent
 from the catalog, from `tools/list` and from every golden list. It is the M2 acceptance tool of spec 11, and
@@ -730,6 +749,10 @@ changelog:
   entity-id form; `schedule_create.end_at` gains its description (cron only).
 - 2026-12-01 (step P): `browser_navigate` `idempotentHint` becomes `false`. `tools_list.json` and the `catalog_digest`
   golden change with it.
+- 2026-12-04 (first cut of M2, decision 69): the catalogue that M2 publishes holds `ask_user`, `notify_user` and
+  `artifact_read` (and `dev_effect_append` in a dev build with `[dev] tools = true`). The goldens (`tools_list.json`,
+  the `catalog_digest` golden, `catalog_has_30_tools_in_table_order`'s count) are regenerated for each milestone's
+  catalogue, and each tool a later milestone adds gets a line here.
 
 ### 5.4 Tool definitions
 
@@ -2358,6 +2381,10 @@ max_timeout = "480s"              # boot fails if >= mcp.client_timeout - 60s
 tools = false                     # true lists dev_effect_append (§5.2 row 31)
 ```
 
+Every `[tools]` key above parses and validates from M2, also those whose tools arrive later (their values are unused
+until then), so the boot validation below and spec 10 §9.2's copy hold from the start. `mcp.sse_keep_alive` and
+`mcp.progress_interval` are the exception until M2b (§3.5).
+
 The MCP path is fixed at `/mcp` (brief §3) and is not a key: `[mcp]` has no `path` entry, here or in spec 10 §9.2's
 copy, and because the table is `deny_unknown_fields` a `path` key fails boot (exit 78). There is no `port` key: the
 port is part of `bind`. `tools.screenshot.max_size` is `"800KiB"` (819 200 bytes, a binary cap, not 800 000 bytes);
@@ -2373,6 +2400,9 @@ Boot validation (exit 78 CONFIG, spec 09 §9.2, on failure): `bind` host is `127
 rejects a larger value.
 
 ## 11. Observability
+
+Span S13 and the counters below arrive with `m4-telemetry` (spec 11 §3.6), with the other spans; until then the
+server emits neither.
 
 - Span S13 `daromadar.mcp.request` per HTTP request (spec 08 §12 owns the name and attribute keys; constants in
   `daromadar_otel::semconv::daromadar`): `daromadar.mcp.method`, `daromadar.mcp.era`,
@@ -2429,6 +2459,10 @@ accepted.
 
 ## Tests
 
+Placement (spec 11 §3.4, decision 69): every test here runs from M2 unless it is marked. Marked M2b (`m2b-mcp`): the
+legacy-era tests, the §3.5 response-mode tests and the legacy and SSE halves named below. Tests of a tool's handler run
+with the milestone that adds the tool (§5.2), and the catalogue goldens follow each milestone's catalogue (§5.3).
+
 ### Fast tier (`cargo nextest run --workspace --lib`; no sockets, no containers; `FakeClock`, `SeqEntropy`, fakes for every service)
 
 daromadar-mcp perimeter (Router driven with `oneshot`; `FakeCredentials` implements `TurnCredentials`):
@@ -2441,15 +2475,19 @@ daromadar-mcp perimeter (Router driven with `oneshot`; `FakeCredentials` impleme
   `auth_store_error_503`
 - `content_type_not_json_415`, `body_over_limit_413`, `batch_array_400`, `invalid_json_400`,
   `notification_202_empty`, `client_response_message_202`, `no_mcp_session_id_header_ever` (asserted over every test
-  response through a shared helper), `inbound_session_id_ignored`, `sse_has_x_accel_buffering_no`
+  response through a shared helper), `inbound_session_id_ignored`, `sse_has_x_accel_buffering_no` (M2b)
 - `rejections_never_log_body` (log capture)
 
 Eras:
-- `legacy_initialize_echoes_2025_11_25`, `legacy_initialize_echoes_2025_06_18`, `legacy_initialize_other_version_gets_2025_11_25`,
+- M2b: `legacy_initialize_echoes_2025_11_25`, `legacy_initialize_echoes_2025_06_18`,
+  `legacy_initialize_other_version_gets_2025_11_25`,
   `legacy_capabilities_tools_only`, `legacy_instructions_text_golden`, `legacy_ping_empty_result`,
   `legacy_tools_list_without_initialize_works` (stateless), `legacy_missing_protocol_header_served`,
   `legacy_unsupported_protocol_header_400` (values 2024-01-01, 2024-11-05 and 2025-03-26: each 400 with JSON-RPC
   −32600, never rmcp's plain text), `legacy_unknown_method_32601`
+- M2 until M2b: `legacy_request_refused_400_32600` (an `initialize`, a request with the header `2025-11-25` and one
+  with no protocol version at all each get HTTP 400 with JSON-RPC −32600, never rmcp's plain text, and the dispatcher
+  fake records no call); `m2b-mcp` replaces it with the legacy tests above
 - `modern_server_discover_fields`, `modern_tools_list_result_type_ttl_cache_scope`, `modern_header_mismatch_32020`,
   `modern_mcp_name_mismatch_32020`, `modern_mcp_name_base64_decoded`, `modern_unsupported_version_32022`,
   `modern_unknown_method_404_32601`, `modern_ping_is_unknown`, `modern_call_result_has_result_type`
@@ -2457,12 +2495,12 @@ Eras:
 
 Calls and modes:
 - `claude_result_has_no_structured_content` (both eras, an `ok`, a PENDING_APPROVAL and an ERROR result, and a canary
-  call), `codex_and_agy_result_has_both_views`, `result_view_follows_binding_not_client_info`
+  call; the legacy half at M2b), `codex_and_agy_result_has_both_views`, `result_view_follows_binding_not_client_info`
 - `unknown_tool_32602_no_dispatch`, `invalid_arguments_is_tool_error_not_protocol_error`,
-  `fast_tool_answers_json`, `slow_tool_answers_sse` (a modern call with a progressToken, and a legacy call),
+  `fast_tool_answers_json`; M2b: `slow_tool_answers_sse` (a modern call with a progressToken, and a legacy call),
   `sse_keepalive_comments_sent` (tokio paused time),
   `progress_sent_only_with_token`, `progress_interval_respected`,
-  `modern_slow_call_without_token_answers_json`, `legacy_slow_call_without_token_streams`,
+  `modern_slow_call_without_token_answers_json`, `legacy_slow_call_without_token_streams`; from M2:
   `reused_request_id_on_new_connection_is_dispatched` (two live requests share `(token, id)`; both reach the
   dispatcher, a repeat joins its original by §6.8), `cancelled_notification_cancels_every_entry_with_that_id`,
   `server_deadline_read_returns_timed_out`,
@@ -2476,10 +2514,11 @@ Calls and modes:
   dispatcher behaviour; daromadar-runtime tests them under the names of spec 12 (Tests: gate, duplicates)
 
 Cancellation:
-- `legacy_notifications_cancelled_fires_token_and_202`, `legacy_disconnect_does_not_cancel_and_result_stored`,
-  `modern_disconnect_cancels` (an SSE call, and a JSON call whose response does not exist yet),
+- M2b: `legacy_notifications_cancelled_fires_token_and_202`, `legacy_disconnect_does_not_cancel_and_result_stored`,
   `rmcp_handler_cancel_never_reaches_cancel_signal` (a legacy disconnect before the first message: the dispatch runs
-  on), `expired_cache_entry_is_looked_up_again`, `modern_notifications_cancelled_also_cancels`,
+  on), and the SSE half of `modern_disconnect_cancels`
+- `modern_disconnect_cancels` (an SSE call, and a JSON call whose response does not exist yet; the JSON
+  half from M2), `expired_cache_entry_is_looked_up_again`, `modern_notifications_cancelled_also_cancels`,
   `cancel_during_inline_approval_keeps_pending_approval` (fake dispatcher records promise untouched and turn paused),
   `cancel_after_executing_marker_does_not_abort_effect`,
   `cancel_between_allowed_and_executing_mints_no_permit` (fake store: `request_cancel` commits after the `allowed`
@@ -2518,9 +2557,11 @@ Dispatch vocabulary and registry (daromadar-tools):
   `execute_with_permit_for_other_digest_is_permit_mismatch` (SEC-DSP-02; handler fake records
   no call), `execute_with_permit_for_other_call_id_is_permit_mismatch`, `permit_is_single_use` (moved by value)
 - `call_digest_vector_cd1`, `call_digest_vector_cd2` (byte-exact and SHA-256), `call_digest_defaults_applied`,
-  `call_digest_url_normalised_host_and_port`, `call_digest_changes_with_every_binding_field` (one case per field of
+  `call_digest_url_normalised_host_and_port` (at `m5-egress`, with `http_request`'s
+  URL binding), `call_digest_changes_with_every_binding_field` (one case per field of
   §7.5), `call_digest_rfc3339_offset_normalised`, `browser_secret_binding_ancestors_top_first`
-- `reparse_of_stored_normalized_args_gives_same_digest`, `rebind_with_changed_document_id_gives_binding_changed`,
+- `reparse_of_stored_normalized_args_gives_same_digest`,
+  `rebind_with_changed_document_id_gives_binding_changed` (at `m5-browser`, with the browser binding),
   `call_digest_has_no_call_id` (two calls with equal arguments and binding have equal digests),
   `identical_sibling_call_not_covered_by_once_grant` (fake dispatcher over the registry: an `AllowOnce` grant for
   call A does not discharge an equal-digest call B, which goes to its own approval)
@@ -2558,7 +2599,8 @@ Result shaping (daromadar-tools):
 - `fits_exactly_at_limit`, `one_char_over_spills`, `multibyte_counting_by_scalar_values`, `spill_cuts_at_newline`,
   `spill_artifact_continuation_matches_offset`, `lists_truncated_not_spilled`, `too_large_fallback_artifact`,
   `error_text_capped_10000`, `max_result_chars_over_50000_rejected_at_boot`
-- scrubbing: `outnode_strings_scrubbed_before_spill` (SEC-LEAK-02 shape: canary encodings in handler output),
+- scrubbing: `outnode_strings_scrubbed_before_spill` (SEC-LEAK-02 shape: canary encodings in handler output;
+  from M2 with a test scrub pattern, the vault's scrubber variant is SEC-LEAK-02 at `m4-vault-wiring`),
   `planted_secret_in_tool_error_message_scrubbed`, `planted_secret_in_owner_feedback_scrubbed`,
   `planted_secret_in_invalid_arguments_problem_scrubbed`, `planted_secret_in_pending_reason_scrubbed`,
   `final_scrub_applies_to_every_status`, `mcp_token_ephemeral_pattern_redacted`,
@@ -2568,13 +2610,15 @@ Result shaping (daromadar-tools):
   `image_part_after_text`
 
 Catalog:
-- `catalog_has_30_tools_in_table_order` (31 with feature `dev-tools` and `[dev] tools = true`),
-  `names_match_pattern_and_length`, `every_tool_has_four_explicit_annotations`,
+- `catalog_has_30_tools_in_table_order` (31 with feature `dev-tools` and `[dev] tools
+  = true`; the count follows each milestone's catalogue, §5.2: 3 at M2, 4 with the dev
+  tool), `names_match_pattern_and_length`, `every_tool_has_four_explicit_annotations`,
   `annotations_match_table`, `classes_and_actions_match_table`, `http_class_and_action_by_method`,
   `every_schema_parses_and_uses_allowed_keywords`, `every_schema_additional_properties_false`,
   `schema_required_subset_of_properties`, `schema_fields_equal_serde_fields` (each args struct exports `FIELDS`),
   `per_tool_valid_and_invalid_fixture_args` (`testdata/args/<tool>/{valid,invalid}/*.json` with expected pointers),
-  `disabled_groups_removed_order_kept`, `forbidden_playwright_tools_never_listed`, `no_tool_resolves_approvals`
+  `disabled_groups_removed_order_kept` (at `m5-sandbox`, the first group that can be
+  disabled), `forbidden_playwright_tools_never_listed`, `no_tool_resolves_approvals`
   (SEC-APR-07)
 
 Handlers (fakes: `daromadar_memory::MemoryService::in_memory_for_tests` (dev edge to daromadar-memory with feature
@@ -2645,7 +2689,12 @@ Handlers (fakes: `daromadar_memory::MemoryService::in_memory_for_tests` (dev edg
 - dev (feature `dev-tools`): `dev_effect_append_appends_call_id_tab_line_and_fsyncs`, `dev_effect_append_rejects_newline`
 
 Conformance replay (fast tier, fixtures from step P): `replay_claude_<version>_*`, `replay_codex_<version>_*`,
-`replay_agy_<version>_*`, one test per fixture scenario, plus `replay_placeholder_token_authenticates` (the §13
+`replay_agy_<version>_*`, one test per fixture scenario. At M2 the modern sequences of `claude-2.1.332`
+(`destructive-dropped`, `destructive-sigterm`, `echo`, `forbidden-403`, `sigint`, `sigterm-repeat`,
+`unauthorized-401`) and the modern exchanges of `rmcp-3.12.0`'s `selftest.jsonl` and `server.jsonl`
+(`server/discover`, −32020, −32022, `resultType`, `ttlMs` and `cacheScope`); at M2b `v1-initialize.jsonl`,
+`sse-90s.jsonl` and the `rmcp-3.12.0` exchanges that are legacy `initialize` calls (2025-06-18, 2025-11-25),
+legacy headers, `notifications/progress` or SSE. Also `replay_placeholder_token_authenticates` (the §13
 placeholder bearer hashes to SHA-256 of 32 zero bytes and passes `FakeCredentials`). Until step P has run, the suite uses hand-written fixtures
 derived from §3 and marked `synthetic`.
 
@@ -2665,13 +2714,15 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
 
 ### Integration tier (`tests/`, gated)
 - `it_loopback_server_conformance` (always runnable, no external services): binds a real `127.0.0.1:0` listener and
-  replays every probe fixture over TCP, including SSE streaming, keep-alives, disconnect and cancel timing.
+  replays every probe fixture over TCP, including SSE streaming, keep-alives, disconnect and cancel
+  timing (the modern JSON fixtures from M2; the SSE, keep-alive and legacy fixtures at M2b).
 - `it_token_lookup_pg` (gated `DAROMADAR_IT_PG_URL`): `TurnCredentials` over the PostgreSQL `TurnStore`: a minted
   token authenticates while the attempt is still `starting` and after `mark_turn_running`, `end_turn` makes it 401
   within one request, `abandon_turn` of every open attempt before
   listener start makes a pre-restart token 401 (crash matrix C17), and the expiry equals store-clock now +
   `defaults.turn_timeout` + `mcp.token_grace`.
-- `live::it_live_clients` (gated `DAROMADAR_IT_LIVE_PROVIDERS`, a comma list of `claude`, `codex`, `agy`; uses
+- `live::it_live_clients` (at `m4-memory`, because it calls `memory_recall`; gated
+  `DAROMADAR_IT_LIVE_PROVIDERS`, a comma list of `claude`, `codex`, `agy`; uses
   subscription quota; never set in CI): runs each listed CLI with the spec 05 recipe against a stub backend for one
   `memory_recall` call, and asserts negotiated era, headers, a successful result and token revocation (401 after the
   attempt ends).
@@ -2954,6 +3005,25 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
     PR-16-08 looks for. `propertyNames` takes §5.4.18's fallback. §5.4 keeps the full schemas, because PR-16-08
     offers exactly those (spec 11 §3.2; its copy is checked against §5.4). A `refuted` or `changed` result updates
     this spec first.
+69. First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)") and 10
+    ("Accept the bundle (Recommended)": D4 (a) `ask_user` at M2, D5 (a) the moves of exit tests). (1) §3.1, §3.2: until
+    M2b (`m2b-mcp`) only the modern era is served; a request classified Legacy gets HTTP 400 with JSON-RPC −32600 and
+    is never dispatched. Claude 2.1.332 uses the modern era (PR-16-01) and daromadar never sets
+    `MCP_SDK_GENERATION`, so this fails closed without losing a call, and the INV-15 perimeter is unchanged. (2) §3.5:
+    the SSE response mode, keep-alives and progress arrive at M2b, before `m5-egress` brings the first `Slow` tool;
+    until then every result is JSON and `mcp.sse_keep_alive` and `mcp.progress_interval` are refused at load. (3) §5.2,
+    §5.3: the M2 catalogue is rows 28 to 31, with a changelog line, and the goldens are regenerated for each
+    milestone's catalogue (PLAN-v2 S33). (4) §10: every `[tools]` key parses and validates from M2, so the boot rules
+    and spec 10 §9.2's copy hold from the start. (5) §11: span S13 and its counters arrive with `m4-telemetry`. (6)
+    Tests: the legacy-era tests, the §3.5 tests, `rmcp_handler_cancel_never_reaches_cancel_signal`, the legacy half of
+    `claude_result_has_no_structured_content`, the SSE half of `modern_disconnect_cancels`, the legacy, header and
+    progress exchanges of the `rmcp-3.12.0` replay, `v1-initialize.jsonl`, `sse-90s.jsonl` and the SSE, keep-alive and
+    legacy parts of `it_loopback_server_conformance` move to M2b; `live::it_live_clients` to `m4-memory`;
+    `call_digest_url_normalised_host_and_port` to `m5-egress`; `rebind_with_changed_document_id_gives_binding_changed`
+    to `m5-browser`; `disabled_groups_removed_order_kept` to `m5-sandbox`. The new
+    `legacy_request_refused_400_32600` runs from M2 until `m2b-mcp` replaces it, and the seven modern `claude-2.1.332`
+    sequences and the modern `rmcp-3.12.0` exchanges are replayed at M2. Each moved test checks code that lands with
+    the milestone it moves to.
 
 ## Changes from the Gemini draft
 
