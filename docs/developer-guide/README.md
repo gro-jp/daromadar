@@ -176,6 +176,13 @@ ports a harness spawns and writes through, the quota state machine (`daromadar_p
 pinned digest. A store records its audit facts as `ProviderAuditFact` data in the transaction of each change; the
 crate never builds an audit event itself, because it depends on `daromadar-types` only.
 
+The MCP server a CLI talks to (`daromadar-mcp`, spec 16) has its front door so far: the perimeter checks path,
+method, `Host`, `Origin`, the per-turn bearer, content type, size and JSON shape in that order, and refuses a
+request of the legacy MCP era with 400 until milestone M2b. Bearers are verified through the runtime's
+`TurnCredentials` behind a small cache that `McpAttemptWatch` clears when an attempt or run ends; canary bearers for
+the self-test live in memory only and can never be dispatched. The rmcp server behind the perimeter and the tool
+backend follow in the next M2 package. The crate README lists the checks and their answers.
+
 ### 4. Adding a tool
 
 Planned (available from milestone M2, when the first tools ship).
