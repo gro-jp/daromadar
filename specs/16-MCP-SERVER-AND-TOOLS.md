@@ -394,7 +394,12 @@ impl McpToken {
 /// Format check + base64url decode + SHA-256. None for anything that is not a well-formed dmcp_ token.
 pub fn hash_presented(presented: &str) -> Option<TokenHash>;
 
-pub struct AuthenticatedTurn { pub binding: TurnBinding, pub token_hash: TokenHash, pub expires_at_ms: i64 }
+pub struct AuthenticatedTurn {
+    pub binding: TurnBinding, pub token_hash: TokenHash, pub expires_at_ms: i64,
+    /// The attempt's S2 span context from the runtime's AttemptRegistry (spec 08 §12.2), the parent of this request's
+    /// S13 span (§11). None after a fall-through to the store, and always None before `m4-telemetry`.
+    pub trace: Option<TraceContext>,
+}
 pub struct CredentialLookupError;                    // store unreachable; carries no detail
 
 #[async_trait::async_trait]
@@ -478,7 +483,10 @@ Rules:
   registry.
 - `initialize`, `server/discover`, `ping` and `tools/list` are served as for a turn. Every `tools/call` is answered by
   `DaromadarBackend` with the fixed ERROR of §6.6 for a self-test, whatever the tool or arguments, also without a call
-  id. No `DispatchRequest` exists for it: nothing is parsed, dispatched, recorded or counted.
+  id. No `DispatchRequest` exists for it: nothing is parsed, dispatched, recorded or counted. `daromadar-mcp` cannot
+  render §6.6 texts itself (it depends on `daromadar-types` only, and the renderer is `daromadar-tools`'), so the
+  daemon renders that one `ToolResult` at boot with `daromadar-tools` and hands it to `daromadar-mcp` as data, beside
+  the tool descriptors; the server sends it unchanged.
 - The daemon hands `McpHandle.canary` to the provider harnesses inside a thin wrapper that first registers the bearer as
   an ephemeral scrub pattern until it expires (§4.1), because `daromadar-mcp` does not depend on the scrubber.
 
@@ -522,7 +530,9 @@ the client get PAUSED (§6.6), not 401, so the model gets a clear instruction to
 
 The provider adapters (spec 05) write these files and environment variables. The content below is normative, and
 spec 05's golden tests compare against it. Files are created with mode `0600` inside the per-turn directory
-`<data>/run/<run>/<turn_no>-<attempt>-<turn_id>/` (mode `0700`, spec 05 §4.1), which is deleted when the attempt ends (spec 05/12). `<port>` is
+`<data>/run/<run>/<turn_no>-<attempt>-<turn_id>/` (mode `0700`, spec 05 §4.1). When the attempt ends, everything in
+it except `stream.jsonl` and `stderr.log` is deleted; those two stay until `retention.run_scratch` removes the
+directory (spec 05 §4.1, spec 12 §10.3). `<port>` is
 `McpEndpoint.port`. `<tool>` lists come from the catalog.
 
 **Claude** (`--mcp-config <turn-dir>/mcp.json --strict-mcp-config`, brief §7) [research: claude Q6a, mcp Q2b]:
@@ -1192,10 +1202,15 @@ Output: `artifact_id`, `media_type`, `total_chars`, `offset`, `returned_chars`, 
 Description: "Development only. Append one line to daromadar's dev effects log."
 ```json
 {"type":"object","additionalProperties":false,"required":["line"],"properties":{
- "line":{"type":"string","minLength":1,"maxLength":1000,"pattern":"^[^\\n\\r\\t]*$"}}}
+ "line":{"type":"string","minLength":1,"maxLength":1000,"pattern":"^[^\\n\\r\\t]*$"},
+ "hold_ms":{"type":"integer","minimum":0,"maximum":20000,"default":0}}}
 ```
-Handler: appends `call_id<TAB>line\n` to `<data>/dev/effects.log` and fsyncs (spec 11's durable fake recipient).
-Binding `DevLog` (no fields). Output: `appended: true`, `bytes`.
+Handler: appends `call_id<TAB>line\n` to `ToolsConfig.dev_log_path` and fsyncs (spec 11's durable fake recipient),
+then waits `hold_ms` milliseconds before it returns. The daemon sets `dev_log_path` from its `Dirs` to
+`<data>/dev/effects.log`; it is not a `daromadar.toml` key. The hold comes after the append, so a held call has had
+its effect, as spec 12's crash rows C20, C21 and C28 assume; like any started Effect handler it is not cut short by a
+cancel (§8.2). It is for the scripted CLI of spec 11 §3.4 only: a real `claude` call would run into the client's
+per-call budget. Binding `DevLog` (no fields). Output: `appended: true`, `bytes`.
 
 ## 6. Result format
 
@@ -1486,7 +1501,7 @@ duplicate mismatch) has no `call_id`: the field and the text ` (call_id {call_id
 | concurrency cap (§7.4 dispatcher step 2c), for a call without a row and without an earlier delivery, and for every later delivery of that id | `rate_limited` | `too many calls are running; this call was not run` | true |
 | the same with 256 remembered rejections; from then on every delivery of the attempt without a row or an active owner | `unavailable` | `too many calls are running; this call was not run` | false |
 | more than 8 duplicate deliveries at once (§6.8) | `unavailable` | `this call was already received; do not repeat it` | false |
-| any `tools/call` with a canary bearer (§4.2a) | `unavailable` | `this is a self-test; no tool runs. Do not call any tool` | false |
+| any `tools/call` with a canary bearer (§4.2a; rendered by the daemon and passed to `daromadar-mcp` as data) | `unavailable` | `this is a self-test; no tool runs. Do not call any tool` | false |
 | known vendor call id with another tool or other arguments (§6.8) | `conflict` | `this call id was already used for a different call` | false |
 
 ### 6.7 `isError` and the consecutive-error budget
@@ -1809,7 +1824,12 @@ pub enum OutNode { Null, Bool(bool), Int(i64), Float(f64), Str(String), Untruste
    never used as vendor call ids, because they are not stable across redeliveries (F3: the repeat had a new one). API
    providers (spec 05 §8.1) always pass the vendor's tool-use id, scoped to the model request, so the dedupe by `(turn_attempt, vendor_call_id)` applies
    to them too.
-6. `dispatcher.dispatch(DispatchRequest{…})` under `tokio::time::timeout(max_call)` (§4.5).
+6. `dispatcher.dispatch(DispatchRequest{…})`, bounded by `max_call` (§4.5) without ever dropping it: the dispatch
+   runs in its own task. At `max_call` the server cancels the request's `CancelSignal` with `ServerDeadline` and keeps
+   waiting for the dispatcher's answer for up to 60 s more (§8.2 says what each phase answers then). If none arrives
+   in that time the server answers INDETERMINATE ("still running", §6.6) and returns; the task runs on, and its
+   outcome is recorded by the dispatcher and reported in the next turn's receipts. A `tokio::time::timeout` around
+   the dispatch future is not used, because dropping it would drop a started Effect handler halfway (§8.2).
 7. Deregister the in-flight entry, encode per era and principal (§6.1), and return.
 
 The dispatcher (spec 12 implements; this order is required here):
@@ -2000,7 +2020,9 @@ out).
 
 ### 8.3 Deadlines
 
-`max_call` (`mcp.client_timeout − 60 s`, default 540 s) bounds each `tools/call` in the server. Every handler except
+`max_call` (`mcp.client_timeout − 60 s`, default 540 s) bounds each `tools/call` in the server: at `max_call` the
+call's `CancelSignal` fires with `ServerDeadline`, and the answer follows within 60 s more, so by `client_timeout`
+(§7.4 step 6); the dispatch task is never dropped. Every handler except
 `ask_user` has an internal timeout below it (§4.5). `TIMED_OUT` from the server deadline is therefore a defect signal,
 counted by `daromadar.mcp.deadline_hits`; `ask_user` can reach the deadline while the database is down, is then
 answered INDETERMINATE (§8.2), and is not counted.
@@ -2024,6 +2046,15 @@ pub struct ToolServices {
     pub cfg: ToolsConfig,
 }
 ```
+
+By milestone (spec 11 §3.4). The structs above are the final form. At M2 `ToolServices` holds only `scrubber`,
+`interaction`, `artifacts` and `cfg`, and `ToolCtx` (§7.3) has no `sandbox` field and no `holder()` or
+`browser_scope()`, because those name `daromadar-sandbox`, `daromadar-egress`, `daromadar-memory` or vault types that
+M2 does not build. Each other field, with its method and the matching re-export, arrives with the milestone that
+builds its service: `vault` and `schedules` with `m4-vault-wiring`, `memory` with `m4-memory`, `http` with
+`m5-egress`, `browser` with `m5-browser`, `sandbox` (in both structs) with `m5-sandbox`. `daromadar-tools` declares a
+dependency (spec 00 row 25) only when the first field that needs it arrives. Tests build both structs through the
+`test_util` builder, so an added field does not touch them.
 
 ### 9.1 Memory (`memory_*`)
 - Maps 1:1 to `MemoryService::remember`/`recall`/`forget`/`timeline` (spec 15). `memory_recall` uses
@@ -2379,7 +2410,13 @@ max_timeout = "480s"              # boot fails if >= mcp.client_timeout - 60s
 
 [dev]                             # honoured only in builds with feature dev-tools (spec 00 R8, spec 11)
 tools = false                     # true lists dev_effect_append (§5.2 row 31)
+crashpoint = ""                   # spec 00 §3.4, spec 12 §17.5: arms AbortingCrashPoints; "" = none
 ```
+
+`[dev]` is `deny_unknown_fields` like every table, so it lists every key a dev build reads: `tools` and `crashpoint`
+(the `DAROMADAR_CRASHPOINT` variable wins over the key, spec 00 §3.4). A build without `dev-tools` refuses the whole
+table (spec 00 §3.4 start-up guard). The dev effects log path is not a key: the daemon sets
+`ToolsConfig.dev_log_path` from its `Dirs` (`<data>/dev/effects.log`, §5.4.31).
 
 Every `[tools]` key above parses and validates from M2, also those whose tools arrive later (their values are unused
 until then), so the boot validation below and spec 10 §9.2's copy hold from the start. `mcp.sse_keep_alive` and
@@ -2394,7 +2431,8 @@ Boot validation (exit 78 CONFIG, spec 09 §9.2, on failure): `bind` host is `127
 `tools.workspace_exec.max_timeout < client_timeout − 60s`; `tools.http.max_timeout < client_timeout − 60s`;
 `default_timeout ≤ max_timeout` in both tool tables; `max_result_chars ≤ 50000`; `auth_cache_ttl ≤ 60s`;
 `1s ≤ init_gate_wait ≤ 10s` (the hold plus an inline approval wait, below 50 s, stays below the 60 s first-byte default;
-§3.5). The daemon passes `init_gate_wait` and
+§3.5); `mcp.shutdown_grace < daemon.shutdown_grace` (spec 10 §9.2 states this bound in its template; the boot checks
+it, as it checks `zaamin.shutdown_grace`). The daemon passes `init_gate_wait` and
 `max_concurrent_calls_per_turn` to the runtime's dispatcher.
 `approval.inline_wait` (default 20 s) belongs to spec 07/12 and must stay below 50 s [research: mcp Q3f]. Boot
 rejects a larger value.
@@ -2404,8 +2442,11 @@ rejects a larger value.
 Span S13 and the counters below arrive with `m4-telemetry` (spec 11 §3.6), with the other spans; until then the
 server emits neither.
 
-- Span S13 `daromadar.mcp.request` per HTTP request (spec 08 §12 owns the name and attribute keys; constants in
-  `daromadar_otel::semconv::daromadar`): `daromadar.mcp.method`, `daromadar.mcp.era`,
+- Span S13 `daromadar.mcp.request` per HTTP request (spec 08 §12 owns the name and attribute keys). This crate may
+  depend on `daromadar-types` only (spec 00 R12), so it keeps the S13 name and keys as constants of its own,
+  `daromadar_mcp::semconv`; a fast test in `daromadar-daemon` asserts that each equals its
+  `daromadar_otel::semconv::daromadar` counterpart (spec 08 §12.3 rule 5). Its parent is `AuthenticatedTurn.trace`
+  (§4.2), none when that is `None`. Attributes: `daromadar.mcp.method`, `daromadar.mcp.era`,
   `daromadar.mcp.protocol_version`, `http.response.status_code`, `daromadar.mcp.response_mode` (`json`|`sse`),
   `gen_ai.tool.name` (calls only), `daromadar.run.id`, `daromadar.turn.no`, `daromadar.turn.attempt`,
   `daromadar.mcp.cancel_reason`, `daromadar.mcp.reject_reason`. Never arguments, results, headers or tokens.
@@ -2430,7 +2471,22 @@ lines to stdout, log only to stderr, map `notifications/cancelled` to aborting t
 
 Probe fixtures live in `crates/daromadar-mcp/testdata/probes/<client>-<version>/<scenario>.jsonl`. Each line is
 `{"dir":"c2s"|"s2c","t_ms":…,"method":"POST","path":"/mcp","headers":{…},"body":…}` with every `Authorization`
-bearer value replaced by the fixed placeholder `dmcp_` followed by 43 `A` (spec 11 §9 scrub rule). This is a
+bearer value replaced by the fixed placeholder `dmcp_` followed by 43 `A` (spec 11 §9 scrub rule). The probe server
+(spec 11 §3.2) writes these further fields, and the replay reads them:
+- `seq`: a number per capture, increasing from 0 in log order; a response has its own number.
+- `request_seq` (`s2c` only): the `seq` of the request this response answers. Responses are matched to requests by
+  it, never by line order, because concurrent requests interleave.
+- `status` (`s2c` only): the HTTP status. An `s2c` line with `dropped: true` has no `status` and no body: the server
+  closed the connection while the call ran.
+- `auth` (`c2s` only): what the perimeter saw in `Authorization`, `missing`, `malformed`, `wrong` or `valid`, never the
+  value.
+- `stream` (`s2c` only, when true): the response was `text/event-stream`, and `body` is the array of its `data:`
+  payloads; `sse` and `head_ms` may accompany it. `oversize` (`c2s` only, when true): the body exceeded the size
+  limit and was not kept (`body` is `null`).
+
+Header names are lowercase. The recorded `Host` header names the probe server's ephemeral port; the replay rewrites
+that port to the one the router under test was given, because the perimeter compares `Host` with its own bound port
+(§2.3). Nothing else in a request is rewritten. This is a
 well-formed token under §4.1, and `hash_presented` maps it to SHA-256 of 32 zero bytes. The replay test's
 `FakeCredentials` registers that `TokenHash` with an unexpired binding, so recorded requests authenticate. Each
 `<client>-<version>/` directory also holds spec 11 §9's `meta.toml`. They are captured in build step P (brief §12) from
@@ -3041,6 +3097,20 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
     names assert ledger rows, grants or permits, so they run in `daromadar-runtime` against the real dispatcher and
     the mem store under their names here; `daromadar-mcp` depends on `daromadar-types` only. Tests of features that
     later milestones build run with them (spec 11 §3.4 "Placed later").
+70. Interface fixes found while planning M2 (2026-12-04; spec 11 decision 65; no owner choice). (1) §9: `ToolServices`
+    and `ToolCtx` hold at M2 only what M2 builds; the memory, egress, sandbox and vault fields and re-exports arrive
+    with their milestones. (2) §5.4.31, §10: `dev_effect_append` writes to `ToolsConfig.dev_log_path`, set by the
+    daemon from `Dirs`, and gains `hold_ms` (0 to 20,000 ms, default 0, after the append), which spec 12's crash
+    rows C20, C21 and C28 need; `[dev]` lists `crashpoint`, which spec 00 §3.4 already used but this
+    `deny_unknown_fields` table rejected. (3) §4.2, §11: `AuthenticatedTurn.trace` carries the S13 parent, and this
+    crate keeps its own S13 constants, checked against `daromadar-otel`'s by a daemon test, because it may not depend
+    on `daromadar-otel`. (4) §4.2a, §6.6: the daemon renders the canary ERROR and passes it as data, because this
+    crate cannot render §6.6 texts. (5) §7.4 step 6, §8.3: `max_call` cancels with `ServerDeadline` and waits up to
+    60 s more instead of dropping the dispatch future, which would have dropped a started Effect handler halfway
+    (INV-09). (6) §13: the fixture fields `seq`, `request_seq`, `status`, `auth`, `stream`, `oversize` and `dropped`
+    and the `Host` port rewrite are documented. (7) §10: the boot checks `mcp.shutdown_grace < daemon.shutdown_grace`.
+    (8) §4.4: `stream.jsonl` and `stderr.log` stay until retention, as spec 05 §4.1 says. Item (5) tightens INV-09;
+    the others restate what the code must do.
 
 ## Changes from the Gemini draft
 
