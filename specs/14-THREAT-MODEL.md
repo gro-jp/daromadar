@@ -318,7 +318,8 @@ A change that weakens an invariant needs an edit to this spec first.
   `apiKeySource` `none` is `AuthRequired`, read to its terminal result or that limit with no output accepted (spec 05
   §5.5 rule 2); lists that only lack entries, with nothing extra, keep the gate closed until the next `assistant` or
   `result` line, and the CLI's own `authentication_failed` line makes them `AuthRequired` while model output makes
-  them a violation (decision
+  them a violation; together with `apiKeySource` `none` against another baseline value, the `AuthRequired` of
+  `apiKeySource` alone applies (spec 05 §5.5 rule 2, row 3; decision
   63). There is exactly one init per process start; a second one that differs in a checked field while the gate
   is open is a violation, unless it only lost `daromadar`. These rules hold for agy too, with its own event names (spec
   05 §7.5). A gate that daromadar closed itself is no evidence against the vendor (it also closes before the MCP server

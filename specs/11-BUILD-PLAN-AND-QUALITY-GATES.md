@@ -409,7 +409,9 @@ whose consumers include a probe cannot start while that probe is `pending`. A co
 owner decision that also removes the consumer). `probes list` prints `blocked: M2 cannot close while pending: …` (or
 `… while not run: …`) for it, and `cargo xtask invariants --milestone <Mn>` exits 1 while any probe that names `<Mn>`
 or one of its branches is `pending`, or one named with `:close` is `not-run` (the close checklist, §7.3 item 5;
-decision 62). `refuted`/`changed` results update the
+decision 62). A `<branch>:close` consumer is enforced by that check at its milestone's close; before the branch's own
+pull request merges, `cargo xtask probes list` must print no `blocked: <branch> cannot close` line (§4).
+`refuted`/`changed` results update the
 owning spec before code depends on it (with an entry in that spec's "Decisions taken"); one that changes an exit test
 goes back to the owner first (G3).
 
@@ -1817,7 +1819,8 @@ milestone being closed. Checks (text only, no build), each a failure:
 `-- --list` (`cargo test --workspace --doc --exclude tijori-cli --locked -- --list`, then `cargo test -p tijori-cli
 --doc --locked -- --list`), so a test hidden by a `cfg` fails. Before M2 the subcommand is a stub, except for the probe
 part of a close: with `--milestone <Mn>` it already exits 1 while a probe keeps `<Mn>` from closing (§3.2, §7.3 item 5).
-M3a, if it closes before M2, enters `closed` at M2's close, when the check first runs.
+M3a and M3b close as part of M3 (`--milestone M3`); a branch label is not a close label, and a branch's
+`<branch>:close` probes are checked before its pull request merges (§3.2).
 
 ## 11. Using these specs as a coding agent
 
@@ -2477,6 +2480,50 @@ Integration tier:
     PR-16-11 (5 turns), the owner answered "Yes, Sonnet 5.5 (Recommended)". These probes ask about the CLI and the MCP
     connection. The argv of the recording and `system/init` name the model, and a name that could be read as another
     option is refused.
+
+59. Probe tool round 3 (2026-12-03), so that the owner's five approved Claude turns can answer their questions. The
+    owner was asked on 2026-12-02: "May I run 5 more short Claude 2.1.332 turns with Sonnet 5.5 (step P from 30 to 35
+    of 40) to settle PC-4, PC-8, PC-9, PR-16-08 and a new question (P-CL-20), and move PC-13 (--effort) from M2 to M6?"
+    Owner's choice: "Yes, 5 turns; PC-13 to M6 (Recommended)". The selection `--only PC-4 --only PC-8 --only PC-9
+    --only PR-16-08 --only P-CL-20` reserves exactly 5 turns, one each (step P from 30 to 35 of 40). PC-4 and PC-9
+    run as before, with `--model claude-sonnet-5-5` (decision 58). PC-13's move to M6 is not part of this change; the
+    change that records the step P results makes it. What changes in the tool:
+    - PC-8: a 25 s call completes with or without the per-server `timeout`, because the default first-byte timer is
+      60 s (decision 53). The call is now 75 s, answered in one JSON body (PC-8 has no SSE tool), so only an honoured
+      `timeout` lets it complete. The evaluator already passed only on such a call: a JSON call longer than 60 s that
+      completed, and a successful turn. Every wait allows it (the generated `timeout` is 600 s, the probe server
+      sleeps up to 600 s, the runner waits 15 min for the result). The question of the row stays; decision 53's
+      sentence about PC-8 no longer describes its method.
+    - PR-16-08 asked about every published schema, but no run offered one: the probe tools use only `type`,
+      `properties`, `required`, `description`, `additionalProperties: false`, `pattern`, `maxLength`, `minimum` and
+      `maximum`. It gets one turn of its own in which the server also offers the schema tools (§3.2 Tooling): a copy of
+      every schema of spec 16 §5.4, which a fast test compares with the spec (so a change of §5.4 fails it until the
+      copy follows), under names that start with `probe_schema_`. The prompt asks for a call that uses
+      `propertyNames` (`env` of `workspace_exec`) and one that uses `format` (`artifact_id` of `artifact_read`). It
+      passes when init lists every tool the server listed, the turn succeeds with exit status 0, and both calls reach
+      the server with those arguments. It fails when init leaves out a tool that the server listed, or when the error
+      result, `system/init`, stderr or a stdout line that is not JSON names a schema or a tool and no login, limit,
+      overload or network problem explains the failure. An API error that refuses a schema is the probed fact, so here
+      it is a `fail`, unlike the rule of decision 53. The switch is off in every other variant, so the other probes
+      and the goldens keep the four normal tools. PC-1's reading of the four probe tools stays as evidence; the verdict
+      comes from the new turn. Registry `turns` 0 → 1, with `cli` and `recipe` of a Claude turn.
+    - P-CL-20 is new (spec 05 §17, decision 79 there): spec 05 §17 P-CL-02 also asked whether the `initialize` control
+      request makes the CLI report its tools before the prompt, and no run tried it (PC-2 sends the request only when
+      a start without it fails). Its own entry asks it with one turn and records the answer, always `needs-human`.
+      Spec 05 §5.5 and spec 14 INV-06 point to P-CL-20; their meaning is unchanged. The runner's wait for
+      `system/init` after an `initialize` request also ends at its `control_response`, init then gets 2 s more, and
+      the capture records whether each came before the prompt. PC-2's rerun waits the same way. Consumer M2, as the
+      owner chose that M2 starts after the five turns.
+    - P-SYS-01's Linux half has no recording, and the development machine is an Intel Mac. Its recipe now also runs
+      `ps -o lstart=` and `ps -o comm=` on Linux, with `TZ=UTC` and `LC_ALL=C`, besides `/proc/<pid>/stat`,
+      `/proc/sys/kernel/random/boot_id` and `/proc/<pid>/exe`. A slow-tier test runs the recipe through the real
+      runner on Linux (the nightly slow job on `ubuntu-24.04`, which can also be started by hand) and fails, with every
+      record in its message, unless field 22 of the stat line is a number, the boot id is a UUID, the exe link is the
+      wrapper's resolved interpreter, `ps` prints the start as `Www Mmm dd hh:mm:ss yyyy` in UTC and the wrapper's
+      file name as its command. A green run is the Linux record of those formats; no vendor CLI runs and no turn is
+      counted. On macOS the test returns at once.
+    - No probe status changes here. Spec 05 decision 79 records the split of P-CL-02.
+
 60. Results of step P groups C and M (written 2026-12-03). Recordings: 2026-11-30 (Fable 5.1, the default model),
     2026-12-01 13-14Z (Fable 5.1; six turns met the weekly limit) and 2026-12-01 15Z (Sonnet 5.5, decision 58). Dates
     are UTC, as in the capture stamps. A judge read each recording and an independent skeptic reviewed each judgement;
@@ -2533,48 +2580,6 @@ Integration tier:
       variant (PC-7's `main/`, PC-10's `sigterm/`, P-CL-19's `logged-out/`) to the rebase epoch and broke their deltas;
       xtask's fast tier runs that command on the repository.
 
-59. Probe tool round 3 (2026-12-03), so that the owner's five approved Claude turns can answer their questions. The
-    owner was asked on 2026-12-02: "May I run 5 more short Claude 2.1.332 turns with Sonnet 5.5 (step P from 30 to 35
-    of 40) to settle PC-4, PC-8, PC-9, PR-16-08 and a new question (P-CL-20), and move PC-13 (--effort) from M2 to M6?"
-    Owner's choice: "Yes, 5 turns; PC-13 to M6 (Recommended)". The selection `--only PC-4 --only PC-8 --only PC-9
-    --only PR-16-08 --only P-CL-20` reserves exactly 5 turns, one each (step P from 30 to 35 of 40). PC-4 and PC-9
-    run as before, with `--model claude-sonnet-5-5` (decision 58). PC-13's move to M6 is not part of this change; the
-    change that records the step P results makes it. What changes in the tool:
-    - PC-8: a 25 s call completes with or without the per-server `timeout`, because the default first-byte timer is
-      60 s (decision 53). The call is now 75 s, answered in one JSON body (PC-8 has no SSE tool), so only an honoured
-      `timeout` lets it complete. The evaluator already passed only on such a call: a JSON call longer than 60 s that
-      completed, and a successful turn. Every wait allows it (the generated `timeout` is 600 s, the probe server
-      sleeps up to 600 s, the runner waits 15 min for the result). The question of the row stays; decision 53's
-      sentence about PC-8 no longer describes its method.
-    - PR-16-08 asked about every published schema, but no run offered one: the probe tools use only `type`,
-      `properties`, `required`, `description`, `additionalProperties: false`, `pattern`, `maxLength`, `minimum` and
-      `maximum`. It gets one turn of its own in which the server also offers the schema tools (§3.2 Tooling): a copy of
-      every schema of spec 16 §5.4, which a fast test compares with the spec (so a change of §5.4 fails it until the
-      copy follows), under names that start with `probe_schema_`. The prompt asks for a call that uses
-      `propertyNames` (`env` of `workspace_exec`) and one that uses `format` (`artifact_id` of `artifact_read`). It
-      passes when init lists every tool the server listed, the turn succeeds with exit status 0, and both calls reach
-      the server with those arguments. It fails when init leaves out a tool that the server listed, or when the error
-      result, `system/init`, stderr or a stdout line that is not JSON names a schema or a tool and no login, limit,
-      overload or network problem explains the failure. An API error that refuses a schema is the probed fact, so here
-      it is a `fail`, unlike the rule of decision 53. The switch is off in every other variant, so the other probes
-      and the goldens keep the four normal tools. PC-1's reading of the four probe tools stays as evidence; the verdict
-      comes from the new turn. Registry `turns` 0 → 1, with `cli` and `recipe` of a Claude turn.
-    - P-CL-20 is new (spec 05 §17, decision 79 there): spec 05 §17 P-CL-02 also asked whether the `initialize` control
-      request makes the CLI report its tools before the prompt, and no run tried it (PC-2 sends the request only when
-      a start without it fails). Its own entry asks it with one turn and records the answer, always `needs-human`.
-      Spec 05 §5.5 and spec 14 INV-06 point to P-CL-20; their meaning is unchanged. The runner's wait for
-      `system/init` after an `initialize` request also ends at its `control_response`, init then gets 2 s more, and
-      the capture records whether each came before the prompt. PC-2's rerun waits the same way. Consumer M2, as the
-      owner chose that M2 starts after the five turns.
-    - P-SYS-01's Linux half has no recording, and the development machine is an Intel Mac. Its recipe now also runs
-      `ps -o lstart=` and `ps -o comm=` on Linux, with `TZ=UTC` and `LC_ALL=C`, besides `/proc/<pid>/stat`,
-      `/proc/sys/kernel/random/boot_id` and `/proc/<pid>/exe`. A slow-tier test runs the recipe through the real
-      runner on Linux (the nightly slow job on `ubuntu-24.04`, which can also be started by hand) and fails, with every
-      record in its message, unless field 22 of the stat line is a number, the boot id is a UUID, the exe link is the
-      wrapper's resolved interpreter, `ps` prints the start as `Www Mmm dd hh:mm:ss yyyy` in UTC and the wrapper's
-      file name as its command. A green run is the Linux record of those formats; no vendor CLI runs and no turn is
-      counted. On macOS the test returns at once.
-    - No probe status changes here. Spec 05 decision 79 records the split of P-CL-02.
 62. Owner decision (2026-12-04): M2 starts before four Claude probes are settled. The five turns of decision 59 ran on
     2026-12-03 (14:50Z, `claude` 2.1.332, `--model claude-sonnet-5-5`; the turn ledger is now 35 of 40), and all five
     ended with the plan's weekly limit (429, no cost) after init. Answer (4) of decision 60 had M2 start after these
