@@ -6,9 +6,9 @@
 //! gets 401 like any unknown token. Nothing is written to a store, and nothing survives a restart. The perimeter
 //! asks this registry first, with the same constant-time compare; a canary hash never reaches the
 //! [`AuthCache`](crate::AuthCache) or [`TurnCredentials`], and the [`Principal::Canary`](crate::Principal) it
-//! makes has no binding, so nothing under it is ever dispatched. An ended bearer's hash is kept as retired (the
-//! last [`RETIRED_KEPT`] of them), so its 401 comes from this registry and its hash is not asked of the store
-//! either.
+//! makes has no binding, so nothing under it is ever dispatched. An ended bearer's hash is kept as retired for
+//! the life of the process, so its 401 comes from this registry and its hash is never asked of the store either.
+//! That is one 32-byte hash per `open`, and a canary turn runs only on the triggers of spec 05 §4.10.
 //!
 //! [`TurnCredentials`]: daromadar_types::dispatch::TurnCredentials
 
@@ -17,13 +17,9 @@ use daromadar_types::dispatch::{
     CanaryEndpoint, CanaryGuard, CanaryTokens, CanaryUnavailable, McpToken, TokenHash,
 };
 use daromadar_types::{Clock, Entropy, ProviderId};
-use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio_util::sync::CancellationToken;
-
-/// How many ended canary hashes the registry keeps, so that their 401 comes from it.
-pub const RETIRED_KEPT: usize = 64;
 
 /// What the registry knows about a bearer hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,17 +46,14 @@ struct CanaryState {
     /// `Some(url)` while the listener serves.
     url: Option<String>,
     entries: Vec<CanaryEntry>,
-    /// Hashes of ended bearers, oldest first, at most [`RETIRED_KEPT`].
-    retired: VecDeque<TokenHash>,
+    /// Hashes of every bearer that ended in this process (spec 16 §4.2a: never asked of the turn lookup).
+    retired: Vec<TokenHash>,
 }
 
 impl CanaryState {
     fn retire(&mut self, entry: CanaryEntry) {
         entry.alive.cancel();
-        if self.retired.len() == RETIRED_KEPT {
-            self.retired.pop_front();
-        }
-        self.retired.push_back(entry.hash);
+        self.retired.push(entry.hash);
     }
 }
 
@@ -295,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_hashes_are_bounded() {
+    fn retired_hashes_are_kept_for_the_process() {
         let s = Setup::new();
         let canary = s.serving_canary();
         let first = hash_of(
@@ -303,15 +296,15 @@ mod tests {
                 .open(&ProviderId::claude(), s.now() + 60_000)
                 .unwrap(),
         );
-        for _ in 0..=RETIRED_KEPT {
+        for _ in 0..200 {
             drop(
                 canary
                     .open(&ProviderId::claude(), s.now() + 60_000)
                     .unwrap(),
             );
         }
-        // More than RETIRED_KEPT bearers ended after the first one, so it is forgotten: Unknown, and the turn
-        // lookup answers it (with 401, as it has no row).
-        assert_eq!(canary.verify(&first), CanaryCheck::Unknown);
+        // However many bearers ended after it, the first is still answered by the registry and never reaches
+        // the turn lookup (spec 16 §4.2a).
+        assert_eq!(canary.verify(&first), CanaryCheck::Retired);
     }
 }

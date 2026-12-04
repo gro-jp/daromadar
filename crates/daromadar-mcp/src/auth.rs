@@ -251,7 +251,8 @@ fn accept(hash: &TokenHash, turn: AuthenticatedTurn, now: i64) -> Result<AuthCon
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{RowState, Setup};
+    use crate::test_support::{RowState, Setup, send, tools_list};
+    use axum::http::{StatusCode, header};
     use daromadar_types::dispatch::{AttemptRevocations as _, McpToken};
 
     #[test]
@@ -311,7 +312,7 @@ mod tests {
                 "{state:?}"
             );
         }
-        // C17: a token that authenticated before a restart is refused once recovery abandoned its attempt.
+        // In a running process: a token that authenticated is refused once its attempt was abandoned.
         let (token, hash) = s.mint_row(RowState::Running);
         assert!(s.cache.verify(token.expose(), &*s.creds).await.is_ok());
         let binding = s.creds.binding(&hash);
@@ -321,6 +322,21 @@ mod tests {
             s.cache.verify(token.expose(), &*s.creds).await,
             Err(AuthError::Invalid)
         );
+
+        // C17 (RESOLUTIONS R24): after a restart. The startup reconciler abandoned the attempt the previous
+        // process left open before the listener started, and the new process's cache is empty. The orphaned
+        // child's request gets the same 401 as any unknown token.
+        let restarted = Setup::new();
+        let (token, _) = restarted.mint_row(RowState::Abandoned);
+        let reply = send(&restarted.router(), tools_list(Some(token.expose()))).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            reply.header(header::WWW_AUTHENTICATE.as_str()),
+            Some(r#"Bearer error="invalid_token""#)
+        );
+        assert!(reply.body.is_empty());
+        assert_eq!(restarted.cache.len(), 0);
+        assert!(restarted.inner.seen().is_empty(), "nothing is forwarded");
     }
 
     #[tokio::test]

@@ -42,6 +42,9 @@ pub trait InflightHooks: Send + Sync + 'static {
     fn revoke_run(&self, run_id: RunId);
     /// `mcp.shutdown_grace` has passed during shutdown: cancel every in-flight call with `Shutdown`.
     fn shutdown(&self);
+    /// No call is in flight: every entry has left the registry. Asked once at shutdown, after every connection
+    /// closed, so that the rest of `mcp.shutdown_grace` is not waited out for nothing.
+    fn is_idle(&self) -> bool;
 }
 
 /// Fires [`InflightHooks::on_disconnect`] when dropped while armed.

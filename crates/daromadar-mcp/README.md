@@ -18,7 +18,7 @@ The Model Context Protocol (MCP) server that the vendor CLIs (`claude`, `codex`,
 | `watch` | `McpAttemptWatch`, the runtime's revocation callbacks (`AttemptRevocations`) | 16 §4.3 |
 | `guard` | the response guard, `InflightHooks` (what the perimeter tells the in-flight registry), `RequestInstance` | 16 §8.1 |
 | `sdk` | the SDK seam: `McpServer`, `McpBackend`, `McpToolCall`, `McpCallOutcome`, `RequestMeta`, `Era`, `JsonRpcId` | 16 §2.4 |
-| `server`, `system` | `McpHttpServer::start`, `McpHandle` (with `shutdown`), `McpEndpoint`, `McpServerParts`, `McpError` | 16 §2.1, §2.4 |
+| `server`, `system` | `McpHttpServer::start`, `McpHandle` (with `shutdown`), `McpEndpoint`, `McpServerParts`, `McpError` | 16 §2.1, §2.4, §8.1 |
 
 ### The perimeter
 
@@ -41,7 +41,11 @@ Every response carries `Cache-Control: no-store`, and none carries `Mcp-Session-
 
 ### Bearers and revocation
 
-`AuthCache` keeps positive lookups only, for at most `mcp.auth_cache_ttl` (5 s), up to `mcp.auth_cache_entries` (256, least recently used evicted). It compares the stored hash in constant time and checks the expiry against the injected clock. `McpAttemptWatch` drops the entries of an attempt or a run as soon as the runtime reports it ended, and cancels its in-flight calls through `InflightHooks`; a lookup that ran across such a report is answered but not cached. Canary bearers live in memory only, one per provider, until their guard is dropped or they expire; they never reach the cache or the store, and nothing under them is ever dispatched.
+`AuthCache` keeps positive lookups only, for at most `mcp.auth_cache_ttl` (5 s), up to `mcp.auth_cache_entries` (256, least recently used evicted). It compares the stored hash in constant time and checks the expiry against the injected clock. `McpAttemptWatch` drops the entries of an attempt or a run as soon as the runtime reports it ended, and cancels its in-flight calls through `InflightHooks`; a lookup that ran across such a report is answered but not cached. Canary bearers live in memory only, one per provider, until their guard is dropped or they expire; they never reach the cache or the store, and nothing under them is ever dispatched. The hash of an ended canary bearer is kept until the process exits, so it gets 401 from the registry and is never looked up either.
+
+### Shutdown
+
+`McpHandle::shutdown` ends every canary bearer and stops accepting connections. Open connections and calls in flight get `mcp.shutdown_grace` to finish. After that every call still in flight is cancelled with `Shutdown`, also one whose connection already closed, and a connection still open is dropped. When every connection closed and no call is in flight, it returns without waiting out the grace.
 
 ### Configuration
 

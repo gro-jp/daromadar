@@ -73,18 +73,104 @@ impl McpHttpServer {
 }
 
 impl McpHandle {
-    /// Stops the listener: canary bearers end and no new connection is accepted; open connections get
-    /// `grace_ms` (`mcp.shutdown_grace`) to finish. After that every in-flight call is cancelled with `Shutdown`
-    /// (spec 16 §8.1) and the accept task is stopped.
+    /// Stops the listener: canary bearers end and no new connection is accepted; open connections and in-flight
+    /// calls get `grace_ms` (`mcp.shutdown_grace`) to finish. When the grace has passed, every call still in
+    /// flight is cancelled with `Shutdown` (spec 16 §8.1), whether its connection is still open or not: a call
+    /// runs in a task of its own and can outlive its connection (a Legacy disconnect is no cancel). Then an
+    /// accept task that is still serving a connection is stopped. It returns before the grace ends only when every
+    /// connection closed and no call is in flight.
     pub async fn shutdown(mut self, grace_ms: u64) {
         self.canary.stop_serving();
         self.stop.cancel();
-        let grace = Duration::from_millis(grace_ms);
-        if tokio::time::timeout(grace, &mut self.task).await.is_err() {
-            self.inflight.shutdown();
+        // SYSTEM: the grace runs on the runtime's timer.
+        let grace = tokio::time::sleep(Duration::from_millis(grace_ms));
+        let drained = tokio::time::timeout_at(grace.deadline(), &mut self.task)
+            .await
+            .is_ok();
+        if drained && self.inflight.is_idle() {
+            return;
+        }
+        grace.await;
+        self.inflight.shutdown();
+        if !drained {
             self.task.abort();
             // The task ends at once after abort; its JoinError (cancelled) carries nothing to report.
             let _ = (&mut self.task).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::McpEndpoint;
+    use crate::test_support::{Hook, PORT, Setup};
+    use daromadar_types::ProviderId;
+    use daromadar_types::dispatch::CanaryTokens as _;
+    use tokio::task::JoinHandle;
+
+    fn handle(s: &Setup, task: JoinHandle<std::io::Result<()>>) -> McpHandle {
+        s.canary.set_serving(format!("http://127.0.0.1:{PORT}/mcp"));
+        McpHandle {
+            endpoint: McpEndpoint::new(PORT),
+            watch: s.watch.clone(),
+            canary: s.canary.clone(),
+            inflight: s.hooks.clone(),
+            stop: CancellationToken::new(),
+            task,
+        }
+    }
+
+    /// An accept task that has ended, as axum's does once every connection closed.
+    async fn drained_task() -> JoinHandle<std::io::Result<()>> {
+        let task = tokio::spawn(async { Ok(()) });
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        task
+    }
+
+    fn shutdowns(s: &Setup) -> usize {
+        s.hooks
+            .calls()
+            .iter()
+            .filter(|c| **c == Hook::Shutdown)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn shutdown_returns_at_once_when_drained_and_idle() {
+        let s = Setup::new();
+        let h = handle(&s, drained_task().await);
+        let stop = h.stop.clone();
+        tokio::time::timeout(Duration::from_secs(5), h.shutdown(600_000))
+            .await
+            .expect("nothing left to wait for");
+        assert!(stop.is_cancelled());
+        assert!(
+            s.canary
+                .open(&ProviderId::claude(), s.now() + 60_000)
+                .is_err()
+        );
+        assert_eq!(shutdowns(&s), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_a_call_that_outlived_its_connection() {
+        let s = Setup::new();
+        let h = handle(&s, drained_task().await);
+        s.hooks.set_busy(true);
+        h.shutdown(0).await;
+        assert_eq!(shutdowns(&s), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_calls_and_stops_a_task_still_serving() {
+        let s = Setup::new();
+        let task = tokio::spawn(std::future::pending::<std::io::Result<()>>());
+        let accept = task.abort_handle();
+        handle(&s, task).shutdown(0).await;
+        assert_eq!(shutdowns(&s), 1);
+        assert!(accept.is_finished());
     }
 }

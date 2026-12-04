@@ -196,11 +196,17 @@ pub(crate) enum Hook {
 #[derive(Debug, Default)]
 pub(crate) struct RecordingHooks {
     calls: Mutex<Vec<Hook>>,
+    busy: AtomicBool,
 }
 
 impl RecordingHooks {
     pub(crate) fn calls(&self) -> Vec<Hook> {
         self.calls.lock().unwrap().clone()
+    }
+
+    /// A call is (`true`) or is no longer (`false`) in flight; idle by default.
+    pub(crate) fn set_busy(&self, busy: bool) {
+        self.busy.store(busy, Ordering::SeqCst);
     }
 
     pub(crate) fn revoked_turns(&self) -> Vec<TurnId> {
@@ -245,6 +251,9 @@ impl InflightHooks for RecordingHooks {
     }
     fn shutdown(&self) {
         self.calls.lock().unwrap().push(Hook::Shutdown);
+    }
+    fn is_idle(&self) -> bool {
+        !self.busy.load(Ordering::SeqCst)
     }
 }
 
