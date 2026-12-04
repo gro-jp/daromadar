@@ -53,8 +53,8 @@ run"), stricter rules once a run has read untrusted content (taint), and token b
   `tokens_used` first meets it (spec 07 §12.2).
 - **Policy versions are recorded per hash.** `record_and_activate` is idempotent on the policy hash, records
   `policy.activated` only when the active row changes, MACs the row (the built-in bundle's row has none) and refuses
-  with `KeyUnavailable` while sealed. A stored row whose MAC no longer verifies reads `Invalid` and is never made active
-  again.
+  with `KeyUnavailable` while sealed. A stored row is made active again only when its MAC verifies, or when it is the
+  built-in bundle's row and the request is for the built-in bundle; a row whose MAC no longer verifies reads `Invalid`.
 
 The mem stores keep their state behind one mutex. Their state structs are public so that the runtime's
 `MemControlStore` can keep them under its own lock and apply the same rules in the same critical section.

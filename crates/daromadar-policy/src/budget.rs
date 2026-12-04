@@ -59,6 +59,38 @@ impl BudgetConfig {
             .max()
     }
 
+    /// The rules of spec 07 §12.1 and §8.3 (`PolicyLoadError::Budgets`): the four hard limits are not zero,
+    /// and `soft_run_tokens` is strictly ascending with every threshold above zero and below
+    /// `max_run_tokens`. The stores rely on a validated config (a zero limit would never be "first met").
+    ///
+    /// # Errors
+    ///
+    /// A message naming the broken rule (key names only, no values).
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.max_run_tokens == 0
+            || self.max_turns_per_run == 0
+            || self.max_consecutive_tool_errors == 0
+            || self.max_unknown_usage_turns == 0
+        {
+            return Err(
+                "max_run_tokens, max_turns_per_run, max_consecutive_tool_errors and max_unknown_usage_turns must not be zero",
+            );
+        }
+        if self.soft_run_tokens.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("soft_run_tokens must be strictly ascending");
+        }
+        if self
+            .soft_run_tokens
+            .iter()
+            .any(|t| *t == 0 || *t >= self.max_run_tokens)
+        {
+            return Err(
+                "each soft_run_tokens threshold must be above zero and below max_run_tokens",
+            );
+        }
+        Ok(())
+    }
+
     /// The lowest soft threshold: the `limit` of the interim `budget.breaker_open {kind: run_tokens}`
     /// that a store records when `tokens_used` first meets it (spec 07 §12.2, until `m4-policy`).
     pub fn lowest_soft_threshold(&self) -> Option<u64> {
@@ -379,6 +411,54 @@ mod tests {
         assert_eq!(partial.max_run_tokens, 1000);
         assert_eq!(partial.max_turns_per_run, 30);
         assert!(serde_json::from_str::<BudgetConfig>(r#"{"max_tokens":1}"#).is_err());
+    }
+
+    #[test]
+    fn validate_rules() {
+        assert_eq!(BudgetConfig::default().validate(), Ok(()));
+        let ok_empty = BudgetConfig {
+            soft_run_tokens: vec![],
+            ..BudgetConfig::default()
+        };
+        assert_eq!(ok_empty.validate(), Ok(()));
+        let bad = [
+            BudgetConfig {
+                max_run_tokens: 0,
+                soft_run_tokens: vec![],
+                ..BudgetConfig::default()
+            },
+            BudgetConfig {
+                max_turns_per_run: 0,
+                ..BudgetConfig::default()
+            },
+            BudgetConfig {
+                max_consecutive_tool_errors: 0,
+                ..BudgetConfig::default()
+            },
+            BudgetConfig {
+                max_unknown_usage_turns: 0,
+                ..BudgetConfig::default()
+            },
+            BudgetConfig {
+                soft_run_tokens: vec![300_000, 200_000],
+                ..BudgetConfig::default()
+            },
+            BudgetConfig {
+                soft_run_tokens: vec![200_000, 200_000],
+                ..BudgetConfig::default()
+            },
+            BudgetConfig {
+                soft_run_tokens: vec![0],
+                ..BudgetConfig::default()
+            },
+            BudgetConfig {
+                soft_run_tokens: vec![500_000],
+                ..BudgetConfig::default()
+            },
+        ];
+        for (i, cfg) in bad.iter().enumerate() {
+            assert!(cfg.validate().is_err(), "case {i}");
+        }
     }
 
     #[test]

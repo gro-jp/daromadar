@@ -54,7 +54,9 @@ pub struct NewPolicyVersion {
     pub preset: String,
     /// What triggered the activation; not a column.
     pub source: ActivationSource,
-    /// The §9.5 built-in bundle: recorded with `control_mac` NULL, also while the vault is sealed.
+    /// The §9.5 built-in bundle: recorded with `control_mac` NULL, also while the vault is sealed. Set it
+    /// whenever `hash` is the built-in bundle's hash: only such a request may activate an existing NULL-MAC
+    /// row.
     pub builtin: bool,
 }
 
@@ -110,9 +112,11 @@ pub trait PolicyVersionStore: Send + Sync {
     /// sealed, except for the built-in bundle (§9.5), whose row is written with `control_mac` NULL.
     /// Records `PolicyAuditFact::PolicyActivated` (spec 08 `policy.activated`, §15) in the same
     /// transaction when the active row changes; when `hash` is already the active row, nothing is written
-    /// and no event is recorded. An existing row whose stored MAC verifies `Invalid` is never activated
-    /// again: when it is not the active row it is returned unchanged (`active: false`, `mac: Invalid`),
-    /// nothing is activated, and `ControlMacInvalid` is recorded once per row.
+    /// and no event is recorded. An existing row that is not active is activated only when its MAC verifies,
+    /// or when it is the built-in bundle's NULL-MAC row and `v.builtin` is set (§9.5: nothing is activated
+    /// from a row whose MAC is `Invalid` or, outside the built-in bundle, `Missing`); otherwise it is
+    /// returned unchanged (`active: false`, with its `mac` status), nothing is recorded as activated, and an
+    /// `Invalid` row, or a NULL-MAC row asked for without `v.builtin`, records `ControlMacInvalid` once.
     async fn record_and_activate(
         &self,
         v: NewPolicyVersion,

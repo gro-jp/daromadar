@@ -30,6 +30,7 @@ struct RunCounters {
 struct Reservation {
     run_id: RunId,
     turn_id: Option<TurnId>,
+    attempt: Option<u32>,
     aux_key: Option<AuxKey>,
     reserved: u64,
     state: ReservationState,
@@ -98,7 +99,9 @@ impl MemBudgetState {
 
     /// [`BudgetStore::try_reserve`]. A request whose turn fields and `aux_key` disagree (spec 07 §12.3)
     /// is the `budget_reservations` `CHECK` (`Backend { sqlstate: "23514" }`); a second reservation for the
-    /// same attempt is `budget_one_per_attempt` (`Backend { sqlstate: "23505" }`).
+    /// same attempt is `budget_one_per_attempt` (`Backend { sqlstate: "23505" }`). A known
+    /// `reservation_id` with the same run, attempt and key is a repeat (`Reserved`, whatever the row's
+    /// state, nothing written); with another run, attempt or key it is `Backend { sqlstate: "23505" }`.
     ///
     /// # Errors
     ///
@@ -112,9 +115,17 @@ impl MemBudgetState {
         }
         let view = self.view(r.run_id)?;
         if let Some(existing) = self.reservations.get(&r.reservation_id) {
-            return Ok(ReserveOutcome::Reserved {
-                view: self.view(existing.run_id)?,
-            });
+            // A repeat of the same request is answered from the stored row; the same id with another run,
+            // attempt or key is a different reservation that reuses the key.
+            let same = existing.run_id == r.run_id
+                && existing.turn_id == r.turn_id
+                && existing.attempt == r.attempt
+                && existing.aux_key == r.aux_key;
+            return if same {
+                Ok(ReserveOutcome::Reserved { view })
+            } else {
+                Err(backend(UNIQUE_VIOLATION))
+            };
         }
         if let Some(turn) = r.turn_id
             && self.reservations.values().any(|x| x.turn_id == Some(turn))
@@ -135,6 +146,7 @@ impl MemBudgetState {
             Reservation {
                 run_id: r.run_id,
                 turn_id: r.turn_id,
+                attempt: r.attempt,
                 aux_key: r.aux_key.clone(),
                 reserved: r.tokens,
                 state: ReservationState::Open,

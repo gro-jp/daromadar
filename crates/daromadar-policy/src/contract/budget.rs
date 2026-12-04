@@ -222,16 +222,31 @@ pub async fn reserve_boundary_rejected_and_aux_fact(env: &dyn BudgetContractEnv)
     );
 }
 
-/// Spec 07 §12.3: `try_reserve` is idempotent on `reservation_id`.
+/// Spec 07 §12.3: `try_reserve` is idempotent on `reservation_id`; the same id reused for another run is
+/// refused and reserves nothing.
 pub async fn reserve_idempotent_on_id(env: &dyn BudgetContractEnv) {
     let b = Bx::new(env);
     let run = env.run().await;
     let turn = env.attempt(run, 1).await;
     let req = b.turn_req(run, turn, 1, 300);
     b.reserve(req.clone()).await;
-    b.reserve(req).await;
+    b.reserve(req.clone()).await;
     assert_eq!(b.view(run).await.tokens_reserved_open, 300);
     assert_eq!(b.facts().await.len(), 1, "a repeat records nothing");
+    let other_run = env.run().await;
+    let other_turn = env.attempt(other_run, 1).await;
+    let reused = ReserveRequest {
+        run_id: other_run,
+        turn_id: Some(other_turn),
+        ..req
+    };
+    let r = b.store.try_reserve(reused).await;
+    assert!(
+        matches!(r, Err(StoreError::Backend { .. })),
+        "the id reused for another run: {r:?}"
+    );
+    assert_eq!(b.view(other_run).await, BudgetView::default());
+    assert_eq!(b.facts().await.len(), 1);
 }
 
 /// Spec 07 B5: 32 concurrent `try_reserve` calls where exactly 5 fit → exactly 5 succeed and exactly 5

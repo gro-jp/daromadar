@@ -284,6 +284,85 @@ pub async fn invalid_row_is_never_reactivated(env: &dyn PolicyVersionContractEnv
     );
 }
 
+/// Spec 07 §9.5: a NULL-MAC row is activated only for a built-in request; asked for as a file policy it
+/// stays inactive, reads `Missing` and records one `ControlMacInvalid { status: Missing }`.
+pub async fn null_mac_row_activated_only_for_builtin(env: &dyn PolicyVersionContractEnv) {
+    let store = env.store();
+    let by = env.actor().await;
+    let builtin = NewPolicyVersion {
+        builtin: true,
+        ..version(1, by)
+    };
+    let row = store
+        .record_and_activate(builtin.clone())
+        .await
+        .must("builtin");
+    let second = store.record_and_activate(version(2, by)).await.must("v2");
+    let before = env.facts().await.len();
+    let as_file = store
+        .record_and_activate(version(1, by))
+        .await
+        .must("as file");
+    assert_eq!(
+        (as_file.policy_version_id, as_file.active, as_file.mac),
+        (row.policy_version_id, false, MacStatus::Missing)
+    );
+    assert_eq!(store.active().await.must("active"), Some(second));
+    assert_eq!(
+        since(env.facts().await, before),
+        vec![PolicyAuditFact::ControlMacInvalid {
+            table: ControlTable::PolicyVersions,
+            row_id: row.policy_version_id.as_uuid(),
+            status: MacStatus::Missing,
+        }]
+    );
+    let back = store
+        .record_and_activate(builtin.clone())
+        .await
+        .must("builtin again");
+    assert!(
+        back.active,
+        "the built-in request activates the built-in row"
+    );
+    assert_eq!(
+        env.facts().await.last(),
+        Some(&activated(&back, &builtin, Some(&second)))
+    );
+}
+
+/// Spec 07 §9.5: while sealed, a built-in request whose hash names a MAC'd row (which cannot be verified
+/// now) does not activate it.
+pub async fn sealed_builtin_request_never_activates_a_maced_row(
+    env: &dyn PolicyVersionContractEnv,
+) {
+    let store = env.store();
+    let by = env.actor().await;
+    let first = store.record_and_activate(version(1, by)).await.must("v1");
+    let second = store.record_and_activate(version(2, by)).await.must("v2");
+    let before = env.facts().await.len();
+    env.set_sealed(true);
+    let builtin = NewPolicyVersion {
+        builtin: true,
+        ..version(1, by)
+    };
+    let info = store
+        .record_and_activate(builtin)
+        .await
+        .must("sealed builtin");
+    assert_eq!(
+        (info.policy_version_id, info.active, info.mac),
+        (first.policy_version_id, false, MacStatus::KeyUnavailable)
+    );
+    let active = store.active().await.must("active").must("one active");
+    assert_eq!(active.policy_version_id, second.policy_version_id);
+    env.set_sealed(false);
+    assert_eq!(
+        env.facts().await.len(),
+        before,
+        "nothing activated, nothing found"
+    );
+}
+
 /// Spec 07 §9.1: `list` is newest first and honours its limit.
 pub async fn list_newest_first_with_limit(env: &dyn PolicyVersionContractEnv) {
     let store = env.store();
@@ -351,6 +430,8 @@ macro_rules! assert_policy_version_store_contract {
             get_returns_stored_row,
             tampered_row_reads_invalid_once,
             invalid_row_is_never_reactivated,
+            null_mac_row_activated_only_for_builtin,
+            sealed_builtin_request_never_activates_a_maced_row,
             list_newest_first_with_limit,
         );
     };

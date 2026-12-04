@@ -54,9 +54,17 @@ impl MemPolicyVersionState {
         }
         if let Some(idx) = self.rows.iter().position(|r| r.stored.info.hash == v.hash) {
             let status = self.status(idx, mac)?;
-            let already_active = self.rows[idx].stored.info.active;
-            if !already_active && status != MacStatus::Invalid {
+            if self.rows[idx].stored.info.active {
+                return Ok(self.info(idx, status));
+            }
+            // Spec 07 §9.5: nothing is activated from a row whose MAC does not verify, unless it is the
+            // built-in bundle's NULL-MAC row and the request is for the built-in bundle.
+            let builtin_row = v.builtin && self.rows[idx].control_mac.is_none();
+            if status == MacStatus::Valid || builtin_row {
                 self.activate(idx, v);
+            } else if status == MacStatus::Missing {
+                // A NULL MAC on a row asked for as a file policy: not the built-in bundle (§9.5).
+                self.report(idx, status);
             }
             return Ok(self.info(idx, status));
         }
@@ -170,8 +178,9 @@ impl MemPolicyVersionState {
     }
 
     /// Verifies a row's MAC over its recomputed digest; an `Invalid` row records `ControlMacInvalid` once.
-    /// A NULL MAC reads `Missing` and records nothing: it is the built-in bundle's row (§9.5), which the
-    /// caller accepts only when hash and text equal `builtin_balanced` compiled in this process.
+    /// A NULL MAC reads `Missing` and records nothing here: on a read it may be the built-in bundle's row
+    /// (§9.5), which the caller accepts only when hash and text equal `builtin_balanced` compiled in this
+    /// process. `record_and_activate` reports it when a file policy asks for it.
     fn status(&mut self, idx: usize, mac: &dyn ControlMacKey) -> Result<MacStatus, StoreError> {
         let row = &self.rows[idx];
         let digest = version_digest(&row.stored).map_err(|_| backend(PROGRAM_LIMIT_EXCEEDED))?;
@@ -180,15 +189,22 @@ impl MemPolicyVersionState {
             &digest,
             row.control_mac.as_ref(),
         );
-        let id = row.stored.info.policy_version_id;
-        if status == MacStatus::Invalid && self.reported.insert(id) {
+        if status == MacStatus::Invalid {
+            self.report(idx, status);
+        }
+        Ok(status)
+    }
+
+    /// Records `ControlMacInvalid` for row `idx`, once per row.
+    fn report(&mut self, idx: usize, status: MacStatus) {
+        let id = self.rows[idx].stored.info.policy_version_id;
+        if self.reported.insert(id) {
             self.facts.push(PolicyAuditFact::ControlMacInvalid {
                 table: ControlTable::PolicyVersions,
                 row_id: id.as_uuid(),
                 status,
             });
         }
-        Ok(status)
     }
 
     /// Makes row `idx` the active one and records `PolicyActivated`.
