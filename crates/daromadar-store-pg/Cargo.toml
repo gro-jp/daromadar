@@ -11,3 +11,14 @@ publish = false                # daromadar-* crates are not published (spec 00 R
 
 [lints]
 workspace = true
+
+# Spec 00 §2 row 29: sqlx, tokio (time: the outer migration lock's poll, spec 13 §3.3), plus the general-purpose
+# crates; daromadar-types for `canon::sha256` (migration checksums, spec 13 §3.2).
+[dependencies]
+daromadar-types = { workspace = true }
+sqlx            = { workspace = true }
+thiserror       = { workspace = true }
+tokio           = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["time", "macros", "rt", "rt-multi-thread", "sync", "test-util"] }

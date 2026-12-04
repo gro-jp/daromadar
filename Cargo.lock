@@ -576,6 +576,12 @@ version = "0.0.0"
 [[package]]
 name = "daromadar-store-pg"
 version = "0.0.0"
+dependencies = [
+ "daromadar-types",
+ "sqlx",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "daromadar-tools"
