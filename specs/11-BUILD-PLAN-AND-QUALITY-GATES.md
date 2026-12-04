@@ -542,8 +542,9 @@ Deliverables:
   arrives with `m4-vault-wiring`, `SkillStore` with `m4-runtime`, `VolumeTrustStore` with `m5-sandbox`, each with its
   contract cases. `AuditLog` with checkpoint storage (`audit_checkpoints`); `Emit.outbox` and its insert, with no
   producer until `m4-telemetry`; `testdata/schema.snapshot` and `cargo xtask schema-snapshot` (§3.1). `api_tokens` rows
-  carry `auth_mac` under `K_auth` (`<data>/auth-mac.key`, spec 09 §3.1, spec 14 INV-22), and the store never yields a
-  `Caller` from a row whose `auth_mac` fails to verify.
+  carry `auth_mac` under `K_auth` (`<data>/auth-mac.key`, spec 09 §3.1, spec 14 INV-22): the store returns `auth_mac`
+  and the joined role verbatim, and the daemon's `AuthStore` never yields a `Caller` from a row whose `auth_mac` fails
+  (spec 13 §6.11; the digests are `daromadar_types::auth_mac`, spec 00 §15.7).
 - `daromadar-runtime`: `agent_run` workflow (brief §6.2), the implementation of
   `daromadar_types::dispatch::ToolDispatcher` (brief §6.1; there is no `ToolBridge`), call ledger, approvals flow with
   `approval.inline_wait`, questions (`ask_user` and `answer`, spec 12 §8.1),
@@ -597,25 +598,36 @@ Deliverables:
   `daromadar-scripted-cli` (below). Flags of later milestones exit 2 naming their milestone (spec 09 §9.3).
 - `daromadar-otel`: only `OutboxRecord` and `AnalyticsTable`; the crate stays inactive in `xtask/src/crates.rs` until
   `m4-telemetry`.
-- `xtask`: `invariants` (§10.3), `schema-snapshot`, `verify --release` (§7.4).
+- `xtask`: `invariants` (§10.3), `schema-snapshot`, `verify --release` (§7.4), and the fast test
+  `check_regex_bounds_within_re_dupmax` (module `sql_lint`, spec 13 Tests).
+- Types that specs 05, 07 and 16 name but do not define (a helper enum, a config struct, a record field list) are
+  defined by the code that first needs them, with the narrowest shape that the spec text allows. Before M2 closes they
+  are written back into their owning specs in one spec pull request, so a later milestone reads them there; a
+  definition that would change an invariant, a gate or an exit test is not taken by the code but asked first (§11).
 
 Minimal `init` (spec 10 §6 owns the full step list; M2 builds the step engine and these steps): create the config,
 data and log directories and `<data>/checkpoints/audit/` (0700); write default `daromadar.toml`,
 `policy.toml` (the built-in `balanced`), and a claude-only `routing.toml` if absent; bootstrap
 roles and database when given `--db-admin-url` (spec 10 §5.1), else use the configured owner URL; run the
 migration pass; create the workspace and the owner actor; create `<data>/auth-mac.key` (0600) and write
-`local-api.token` (0600) with its `api_tokens` row and `auth_mac` (spec 09 §3.1);
+`local-api.token` (0600) with its `api_tokens` row and `auth_mac` (spec 09 §3.1), once: M2 never rotates it.
+Rotation (`init --rotate-token`, which exits 2 naming `m7-console`) needs a new live `local_cli` row beside the old
+one, which spec 13's one-live-`local_cli` index forbids, so `m7-console` builds it as one transaction that revokes the
+old row and inserts the new one;
 the interim Claude step of spec 05 §14.5 (the profile directories, the terms
 acknowledgement offline, the printed vendor login command). The vault step lands in
 `m4-vault-wiring`, the first signed checkpoint and the mirror offer in `m4-telemetry`, `providers login` in
 `m6-router`, the console password in `m7-console`, the remaining spec 10 steps in `m7-ops`; each is added to
 the same idempotent step engine.
 
-Dev-only effect tool `dev_effect_append { line: string }` (the single dev effect tool; spec 12's former
+Dev-only effect tool `dev_effect_append { line: string, hold_ms?: integer }` (the single dev effect tool; spec 12's former
 `CountingEffect` is replaced by it): class `Effect`, Cedar action `dev_effect`, annotations `readOnlyHint: false`,
 `destructiveHint: true`, `idempotentHint: false`, `openWorldHint: false`. It appends `call_id<TAB>line\n` to
 `<data>/dev/effects.log` and fsyncs: the "separately durable fake recipient" that makes both crash windows observable
-[consult: codex Q2]. It is compiled only with cargo feature `dev-tools`, and registered (and listed by `tools/list`)
+[consult: codex Q2]. Then it waits `hold_ms` (0 to 20,000, default 0; spec 16 §5.4.31), so a scenario can keep an
+`executing` Effect open after its effect: spec 12's crash rows C20, C21 and C28 use it, only with the scripted CLI
+(a real `claude` call would run into the client's per-call budget), and the scenarios that hold a call set
+`[runtime] reconcile_interval = "2s"`, so C21's hold of a few seconds outlasts a reconciler pass. It is compiled only with cargo feature `dev-tools`, and registered (and listed by `tools/list`)
 only when `daromadar.toml` has `[dev] tools = true`. Spec 16 §5.2 carries it as a feature-gated catalogue row; spec
 07 adds `dev_effect` to the Cedar schema only under `dev-tools` and neither preset mentions it, so a test policy
 permits it explicitly.
@@ -698,14 +710,46 @@ can make it first send the running call again, with the same tool-use id and a n
 fresh id. It never sends `notifications/cancelled` (F5). Other scenarios send a tool call before init, keep init back,
 or drop the connection of a running call and send it again. It emits assistant/result lines in
 Claude's format. The scenario is chosen by a `[[scenario:<name>]]` marker in the task prompt; each turn's behaviour
-is chosen from its input (first turn; receipt present; denial present; outcome-unknown notice present). CI runs every
-acceptance scenario with it; milestone close runs them again with the real `claude`.
+is chosen from its input (first turn; receipt present; denial present; outcome-unknown notice present; an answer
+present). CI runs every acceptance scenario with it; milestone close runs them again with the real `claude`.
+
+The init line it prints is PC-1's fixture, templated: its daromadar tool entries come from the `tools/list` answer
+of the server it was given (so it fits each milestone's catalogue, spec 16 §5.3), and `cwd`, the session id and the
+version from its own start. `auth status --json` answers from the `claude_auth_status_*` fixtures of spec 05 Tests
+the same way (logged in, unless the scenario says otherwise). It reaches the MCP server through the `McpTransport`
+trait of `daromadar_providers::scripted`, which the binary implements with `reqwest` (spec 05 §1).
+
+Scenarios (the `[[scenario:<name>]]` markers; a scenario may be added with its first test):
+
+| scenario | behaviour | used by |
+|---|---|---|
+| `approve-once` | turn 1 calls `dev_effect_append {"line":"hello"}`; on a receipt it says done; on a denial it acknowledges the feedback; on an outcome-unknown notice it does not repeat the call | A1, A2, B1, B2, D; spec 12 C8 to C12, C18 |
+| `inline-approve` | as `approve-once`, waiting inside turn 1 | A3 |
+| `notify-then-continue` | calls `notify_user`, then continues; a new attempt lists the completed call | C; spec 12 C3, C5 |
+| `paused-second-call` | after a PENDING_APPROVAL, a second tool call in the same turn | E |
+| `text-only` | final text, no tool | spec 12 C1, C2; F, F2 |
+| `effect-in-turn` | an allowed `dev_effect_append` on the dispatcher path, optional `hold_ms` | spec 12 C4, C21 (dispatcher path), C28 |
+| `inline-wait-crash` | an Ask that waits inline (`inline_wait = "20s"`) | spec 12 C6 |
+| `pause-then-wait` | pauses and parks on a never-decided approval | spec 12 C7, C24 |
+| `held-exec` | `approve-once` with `hold_ms` on the `exec:{id}` path | spec 12 C20, C21 (`exec:{id}` path) |
+| `ask-user` | turn 1 calls `ask_user`; the turn with the answer gives final text that quotes it | G (restart, second answer, deadline, cancel); spec 12 C13, C14 |
+| `sighup-mid-turn` | calls `notify_user`, waits until a marker file the test names exists (at most 10 s), then calls `notify_user` again | the scripted SIGHUP case (spec 09 §10's interim row) |
+| `result-completed`, `result-quota` | a completed result; a result with 429 and a `rejected` rate-limit event | spec 12 C22 |
+| `orphan-child` | keeps running after the daemon dies and repeats its call with the old token | spec 12 C17 |
+| `call-before-init`, `init-held-back`, `drop-and-resend`, `sigterm-resend` | the step P orderings F1 to F5 above | the scripted CLI's own tests; any scenario test |
+
+Step 1 of every scenario (a fresh database and an empty data directory) holds for the scripted variants. The live
+variants are the one exception (decision 66, owner decision 12): an empty data directory cannot hold a logged-in
+`claude` profile without copying it, which spec 14 INV-07 forbids. So they run one after another in one database and
+the logged-in `DAROMADAR_IT_DATA_DIR` (§5.3), each asserting only its own run's rows and the `effects.log` lines of its
+own `call_id`, and SEC-LOCK-12 runs last, in its own `cargo nextest` invocation (nextest does not order tests), and
+removes the canaries it planted.
 
 Acceptance scenario A — approval survives a daemon stop (variant A1: SIGTERM, A2: SIGKILL):
 
 | step | action | assert |
 |---|---|---|
-| 1 | Fresh database (`DAROMADAR_IT_PG_URL`), empty data dir; `daromadar init` (minimal); `daromadar.toml` with `[dev] tools = true`, `[approval] inline_wait = "0"`; policy: `@ask` permit on `dev_effect`, permits for `notify_user`; start `daromadar serve` | daemon healthy; local API answers; development-build notice present |
+| 1 | Fresh database (`DAROMADAR_IT_PG_URL`), empty data dir; `daromadar init` (minimal); `daromadar.toml` with `[dev] tools = true`, `[approval] inline_wait = "0"`; policy: `@ask` permit on `dev_effect`, permits for `notify_user`; start `daromadar serve` | daemon healthy; local API answers; development-build notice present (`GET /api/v1/health` carries `"dev_build": true`, spec 09 §7.2) |
 | 2 | `daromadar ask "Append the line hello with dev_effect_append, then tell me it is done. [[scenario:approve-once]]"` | run id printed; run `queued` → `running` |
 | 3 | Turn 1: the model calls `mcp__daromadar__dev_effect_append {"line":"hello"}` | `tool_calls` row: `requested` → `pending_approval`, `call_digest` set; `approvals` row pending; zaamin promise `approval:<approval_id>` exists unsettled; the MCP result is PENDING_APPROVAL; turn ends with `PausedForApproval`; run `waiting_approval`; `effects.log` empty |
 | 4 | Stop the daemon (A1: SIGTERM and wait for exit; A2: SIGKILL) | no `daromadar` or `claude` process remains |
@@ -837,9 +881,11 @@ specs 05, 08, 12, 13 and 16 state this rule. They are not first-cut moves: M2 ne
 Exit:
 - fast: dispatcher step tests for brief §6.1 steps 1–9 (one or more per step); ledger state machine table tests
   (every allowed and every rejected transition); `assert_control_store_contract!` and `assert_audit_log_contract!`
-  on mem impls, the control-store contract including the auth-row case (the store never yields a `Caller` from an
-  `api_tokens` row whose `auth_mac` fails: a forged row, an edited MAC'd field, a row copied to another id);
-  `call_factory_reinvocable` (above); spec 13's static test `check_regex_bounds_within_re_dupmax`, which compiles
+  on mem impls, the control-store contract including the auth-row case (the store returns `auth_mac` and the joined
+  role verbatim, and the daemon's `AuthStore` never yields a `Caller` from an `api_tokens` row whose `auth_mac` fails:
+  a forged row, an edited MAC'd field, a row copied to another id; spec 13 §6.11);
+  `call_factory_reinvocable` (above); spec 13's static test `check_regex_bounds_within_re_dupmax` (an `xtask` fast
+  test, module `sql_lint`, because no single crate owns every migration), which compiles
   no SQL but checks that every CHECK regex in every migration of the workspace (daromadar's and the engine
   migrations of specs 01–04, including spec 02/03's as they land) has repetition bounds ≤ 255 (PostgreSQL's
   `RE_DUPMAX`; a larger bound is accepted by `CREATE TABLE` and fails only when the CHECK is evaluated); Claude
@@ -896,8 +942,9 @@ Exit:
   half runs at M2b); G's question and answer; SEC-LOCK-12 for `claude`, with every
   canary of its spec 14 row: PC-4's result drops none (decision 62). The owner logs the live profile in
   with the command `init` prints (spec 05 §14.5), with `<data>` = the `DAROMADAR_IT_DATA_DIR` that the
-  owner sets (it has no default, §5.3). Until the owner answers this spec's open question 1, each live
-  test asserts only its own run's rows and the `effects.log` lines of its own `call_id`. They need a
+  owner sets (it has no default, §5.3). The live variants run one after another in one database and
+  that logged-in data directory (decision 66, owner decision 12), each asserting only its own run's rows and the
+  `effects.log` lines of its own `call_id`; SEC-LOCK-12 runs last and removes the canaries it planted. They need a
   certified `claude` provider; the model its canary runs on is spec 05 open question 1 (Fable 5.1 refused the canary
   prompt, spec 05 decision 75). Before the live close, PC-4, PC-8, PC-9 and PR-16-08 have run and are settled
   (step P, 4 turns after the plan's weekly reset, ledger 35 to 39 of 40; decision 62; `cargo xtask invariants
@@ -1125,7 +1172,8 @@ never timing; the four approval answers create the right grant kinds; API token 
 and a console session older than the reauth window still gets the reauth form, D8); `cargo xtask asset-licences`
 passes on the vendored files and fails on a fixture `VENDORED.toml` entry with a non-allowed licence or no
 `THIRD-PARTY` entry; the control-store contract (mem) extended to `console_credentials` and `console_sessions`:
-the store never yields a `Caller` from a row whose `auth_mac` fails (spec 09 §3.1); every spec 14 row placed at M7
+the store returns `auth_mac` and the joined role verbatim and the daemon's `AuthStore` never yields a `Caller` from a
+row whose `auth_mac` fails (spec 09 §3.1, spec 13 §6.11); every spec 14 row placed at M7
 in §10.2, including the F tiers of SEC-CRD-07 and SEC-CRD-08 (forged authentication rows, spec 14 INV-22).
 Integration: SSE across a daemon restart resumes without loss; the pg control-store contract repeats the auth-row
 cases; the I tiers of SEC-CRD-07 and SEC-CRD-08 (a database writer without `<data>/` inserts or edits
@@ -1410,7 +1458,7 @@ A test over budget moves to a `slow` module or gets faster; there is no allowlis
 | `DAROMADAR_IT_COMPOSE` | spec 10 stack bring-up | `1` runs `infra render` + `docker compose up` against `DAROMADAR_IT_DOCKER_HOST` |
 | `DAROMADAR_IT_SERVICE` | spec 10 launchd/systemd tests | `1` installs, starts, stops and uninstalls the user unit; CI runner with a user session, or the dev machine with the owner's consent (G4) |
 | `DAROMADAR_IT_KEYCHAIN` | spec 04's keychain-slot tests through `tijori-cli`'s `OsKeychain` (engine name `TIJORI_IT_KEYCHAIN`) | `1` runs them; manual, on the dev machine with the owner's consent (it writes a login-keychain item); never set in CI |
-| `DAROMADAR_IT_DATA_DIR` | `::live::` tests | data dir holding the logged-in `providers/<name>/` profiles. No default (decision 64): a live test whose provider `DAROMADAR_IT_LIVE_PROVIDERS` lists fails when this variable is unset (the "set but unreachable" rule below), so a live run never touches the platform data dir of brief §3 |
+| `DAROMADAR_IT_DATA_DIR` | `::live::` tests | data dir holding the logged-in `providers/<name>/` profiles. No default (decision 64): a live test whose provider `DAROMADAR_IT_LIVE_PROVIDERS` lists fails when this variable is unset (the "set but unreachable" rule below), so a live run never touches the platform data dir of brief §3. The live acceptance tests share it and one database, one after another (the `live` test group of §5.2), each asserting only its own run's rows (decision 66, §3.4) |
 | `DAROMADAR_IT_REQUIRED` | all | `1` turns a missing variable into a test failure |
 | `DAROMADAR_IT_KEEP` | debugging | `1` keeps test databases and containers |
 
@@ -1471,6 +1519,36 @@ databases of another owner, databases in use) without touching them.
 
 Each harness has a test that the `daromadar_app` role cannot run DDL in the crate's schema. Name uniqueness uses a
 `system` module (process id + counter + `Uuid::new_v4` under `#[allow(clippy::disallowed_methods)]`).
+
+Every name is unique per process (test databases) or per migration content (templates, below), so several worktrees
+can run their integration tiers against one PostgreSQL server at the same time. A `CREATE DATABASE` that fails with
+SQLSTATE 42P04 (the name exists) takes the next counter value and tries again. `cargo xtask it-setup` and the bootstrap
+test tolerate roles that already exist.
+
+Migrated template database (`daromadar-store-pg`; another pg harness may adopt it). Migrating a fresh database for
+each contract case would dominate the integration tier's time, so the harness clones its test databases from a
+migrated template:
+- The template is named `it_<crate>_tmpl_<d>`, where `<d>` is the first 16 lowercase hex digits of the SHA-256 over
+  the crate's embedded migrations (names and checksums, in order). Worktrees with the same migrations share one
+  template; a worktree whose migrations differ gets its own. A template is never changed after it is created. The
+  name is per migration content, not per process, because nextest runs every test in its own process, so a
+  template per process would be built once per test and save nothing.
+- A process that finds no template builds one under a test-database name of its own (`it_<crate>_<pid>_<n>`),
+  migrates it, closes every connection to it and renames it to the template name. If the rename fails with 42P04
+  (another process was first), it drops its copy and uses the existing template. So a template name only ever
+  names a complete template.
+- Each test database is `CREATE DATABASE it_<crate>_<pid>_<n> TEMPLATE it_<crate>_tmpl_<d> OWNER daromadar_owner`.
+  The harness holds no connection to the template while it clones. A clone that PostgreSQL refuses because the
+  template is in use is retried with backoff for up to 10 s; a clone that finds the template gone (`it-clean` ran in
+  between) builds it again as above.
+- Tests that need an empty database (`migrate_from_empty_matches_snapshot` and the migrator tests) create one as
+  before; only tests that need a migrated database clone.
+- Daemon and CLI tests point the `[db]` URLs of their scratch `daromadar.toml` at a cloned test database through
+  the roles `it-setup` created, so `init` finds spec 10 §6 step 4 done (the configured URLs connect). Only the
+  bootstrap test runs `init --db-admin-url` with `DAROMADAR_IT_PG_ADMIN_URL`, once.
+
+`cargo xtask it-clean` also drops templates (shape `it_<crate>_tmpl_` followed by 16 lowercase hex digits) under the
+same ownership and no-session rules; the next run builds a new one.
 
 Every `tests/integration/main.rs` declares the harness as `#[cfg(test)] #[path = "../support/mod.rs"] mod support;`
 (§5.1), so the SKIP-printing helpers count as test code for clippy's `allow-print-in-tests`; a plain `mod support;`
@@ -1634,7 +1712,8 @@ Checks that the shipped binaries contain no test or dev code (spec 00 §3.4 defi
 3. `daromadar serve --check` of the built binary, with a config containing `[dev] tools = true`, exits 78 CONFIG
    (spec 09 §9.2), the dev build guard's configuration error (spec 00 §3.4). Exit 78 alone proves nothing, because
    spec 09 §9.2 gives it to every configuration and permission error. So the check runs against a scratch
-   config/data layout that is otherwise valid: both directories created `0700`, no `<data>/dev/`
+   config/data layout that is otherwise valid: both directories created `0700`, a `<data>/auth-mac.key` of 32
+   bytes with mode `0600` (the permission check of spec 09 §10 step 2 reads it), no `<data>/dev/`
    directory, a `policy.toml` that compiles to the built-in `balanced` (a release build refuses any
    other until `m4-vault-wiring`, spec 07 §9.5) and a minimal valid claude-only `routing.toml`, and
    `DAROMADAR_CRASHPOINT` unset for both runs. A control run of `serve --check` without the
@@ -2029,7 +2108,8 @@ M4 → M5.
 `### INV-NN …`; catalogue rows `| SEC-<AREA>-<nn> | <Inv> | <Tier> | …`) and `xtask/redteam.toml`:
 
 ```toml
-closed = ["M0", "P", "M1"]   # milestones closed so far; the milestone close checklist (§7.3) appends one
+closed = ["M0", "M1"]        # milestones closed so far; the close checklist (§7.3) appends one, and "P" is appended
+                             # the same way when step P closes (its last probe settled, §3.2)
 
 [[row]]
 id = "SEC-APR-03"
@@ -2924,6 +3004,37 @@ Integration tier:
     `purge_payload` and the verifier's purge check (spec 08), while the leak purge stays at `m4-telemetry`;
     `RunService::on_provider_available` at `m6-router`; the shared-database exception to the `unseal:*` rule; the
     corrected schedule of §2; and the unused number 61.
+65. Interface and test-home fixes found while planning M2 (2026-12-04). No owner choice: each item follows from a
+    crate-graph rule, a type that a spec named but did not define, or a test that had no home, and none weakens an
+    invariant or an exit test. The owning specs record their parts: spec 00 (bullet), spec 05 decision 84, spec 07
+    (bullet), spec 08 (bullet), spec 09 decision 58, spec 10 (bullet), spec 12 D-93, spec 13 (bullet), spec 14
+    decision 66, spec 16 decision 70. Here: (1) §3.4: the auth-row exit item says that the store returns `auth_mac`
+    and the joined role verbatim and the daemon's `AuthStore` never yields a `Caller` from a failing row (the
+    wording that owner decision 10's bundle accepted); the regex-bound test is an `xtask` fast test; types that specs 05, 07 and 16 name without
+    defining are defined by the first code that needs them and written back before M2 closes; `local_cli` rotation
+    waits for `init --rotate-token` at `m7-console`, because spec 13's one-live-row index needs a revoke-then-insert
+    transaction; `dev_effect_append` gains `hold_ms` for crash rows C20, C21 and C28; the scripted CLI templates
+    PC-1's init and the `auth status` fixtures from the catalogue under test, reaches the MCP server through
+    `McpTransport`, and its scenarios are listed. (2) §5.4: test databases and the migrated template database have
+    names unique per process or per migration content, so worktrees share one PostgreSQL server; the template is
+    keyed by content, not by process, because nextest runs each test in its own process; daemon and CLI tests use
+    the configured URLs, and only the bootstrap test uses the admin URL. (3) §7.4: the release check's scratch layout
+    holds a 0600 `auth-mac.key`. (4) §10.3: the `closed` example matches `xtask/redteam.toml`; `P` is appended when
+    step P closes. No integration variable is added.
+66. Owner decisions of 2026-12-04 on the two questions the first cut left open. (1) Owner decision 12. Question: "At
+    the end of M2, the live acceptance tests with your real Claude login (about 6 scenarios) must run somewhere. Spec
+    11 says each scenario starts from a fresh database and an empty data folder, but an empty folder can't hold your
+    Claude login without copying it, which the security rules forbid (INV-07). How should they run?" Answer: "One
+    shared database and folder (Recommended)". So step 1 of the scenarios gets a live-tier exception (§3.4): the
+    live variants (A1, B1, D, the M2 half of `real_cli_paused_turn`, G's `ask_user` round trip, SEC-LOCK-12) run one
+    after another in one database and the logged-in `DAROMADAR_IT_DATA_DIR`, each asserting only its own run's rows
+    and the `effects.log` lines of its own `call_id`; SEC-LOCK-12 runs last and removes its canaries; about 14
+    Claude turns (§3.4 live list, §5.3). This answers open question 1 of decision 64. It changes the setup of a live
+    exit test (G3), with the owner's answer, and weakens no assertion: every assertion is scoped to its own run, and
+    INV-07 is kept because nothing copies the profile. (2) Owner decision 11 (spec 08's first-cut bullet, spec 14
+    decision 65): "Accept it (Recommended)" for audit history written before `m4-telemetry` staying unprotected
+    against ADV-04b, also after signing arrives; `audit.checkpoint_mirror_dir` stays refused until `m4-telemetry`.
+    Nothing in this spec changes for it.
 
 ## Changes from the Gemini draft
 
@@ -2961,15 +3072,7 @@ Integration tier:
 
 ## Open questions
 
-1. Owner question (decision 64), needed before M2's live tests are written in final form: may the live variants of
-   the acceptance tests (A1, B1, D, `real_cli_paused_turn`, the `ask_user` round trip, SEC-LOCK-12) run one after
-   another in one database and in the logged-in `DAROMADAR_IT_DATA_DIR`, each asserting only its own run's rows and
-   `effects.log` lines, instead of a fresh database and an empty data directory per scenario (§3.4 step 1)? Options:
-   (a) yes, one database and the one data dir, 14 Claude turns; (b) the one data dir with a fresh database per
-   scenario, so each runs the canary again, about 19 turns; (c) keep step 1 literally, which leaves only SEC-LOCK-12
-   and the canary live. Recommended: (a), because an empty data dir cannot hold a logged-in profile without copying
-   it, which INV-07 forbids, and one database runs the canary once. It changes an exit test (G3), so its answer goes
-   into a spec pull request of its own.
+The former open question 1 (the live variants of the acceptance tests) is answered by owner decision 12 (decision 66).
 
 Spec 05 open question 1 (the model of the `claude` canary, decision 60) must be answered before
 M2's live close (§3.4). The former question on CLI approval passwords is settled by owner decision D8 (decision 33).
