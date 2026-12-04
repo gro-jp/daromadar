@@ -1382,7 +1382,7 @@ recorded here in the M0 review.
 | subtle (direct: daromadar-mcp, spec 16) | **Probe** | BSD-3-Clause | — | licence from [research: deps Q2-license-sweep]; line and features at scaffold |
 | ring (rustls provider) | 0.17 (≥ 0.17.12) | Apache-2.0 AND ISC | — | 0.17.14 licence [research: deps Q2-license-sweep]; RUSTSEC-2025-0009 floor reported, not skeptic-checked [research: deps Q6-advisories]; no workspace crate calls ring's signature API |
 | rustls | **Probe** | Apache-2.0 OR ISC OR MIT | — | licence from research; line and feature names at scaffold |
-| cedar-policy | 4.15 | Apache-2.0 | 1.89 | 4.15.0; partial-eval/tpe experimental, not used; `protobufs` needs protoc [research: deps Q4-cedar] |
+| cedar-policy | 4.15 | Apache-2.0 | 1.89 | 4.15.0; partial-eval/tpe experimental, not used; `protobufs` needs protoc; pulls chrono 0.4 through cedar-policy-core `datetime` (§6 wrapper) [research: deps Q4-cedar] |
 | bollard | 0.21 | Apache-2.0 | — | 0.21.1; defaults http + pipe, no TLS; supports Podman [research: sandbox Q2b] |
 | axum | 0.8 | MIT | — | 0.8.9; needs tower ^0.5.2, tower-http ^0.6.8 [research: deps Q1-http] |
 | tower | 0.5 | MIT | — | 0.5.3 |
@@ -1424,8 +1424,8 @@ recorded here in the M0 review.
 | cargo-llvm-cov (tool) | 0.9 | Apache-2.0 OR MIT | 1.87 | 0.9.2; `cargo llvm-cov nextest` |
 | cargo-nextest (tool) | 0.9 | Apache-2.0 OR MIT | 1.91 | 0.9.152 |
 
-Not used, with reason: `chrono` (except inside `cedar-policy-core`, see §6), `chrono-tz`, `cron` (hard chrono dependency), `saffron`, `fred`, `fastembed`, `ort`,
-`hf-hub`, `hnsw_rs`, `totp-rs`, `dirs`/`directories`, `tokio-test` (tokio `test-util` covers it), `sqlx` macros
+Not used, with reason: `chrono` (except inside `cedar-policy-core`, see §6), `chrono-tz`, `cron` (hard chrono
+dependency), `saffron`, `fred`, `fastembed`, `ort`, `hf-hub`, `hnsw_rs`, `totp-rs`, `dirs`/`directories`, `tokio-test` (tokio `test-util` covers it), `sqlx` macros
 [research: deps Q1-other-majors, Q7-support-crates; vector Q1a, Q3a, Q4g]; `model2vec-rs`, `petgraph`, `slotmap`,
 `safetensors` (spec 02 has its own reader), `bitflags` (`TaintSet` is a hand-rolled newtype, §15.1) and `globset`
 (`workspace_glob` runs `rg --files --glob` inside the workspace container, spec 16; spec 06 decision 17).
@@ -2235,10 +2235,16 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   has it (private fields, methods); `AuthenticatedTurn` gains `trace: Option<TraceContext>`, the parent of spec 08's
   S13 span. Every added dependency is a crate already in §12, and none is added to a core, core-ish or pure crate, so
   R2 and R3 hold; no rule R1 to R12 changes.
-- Recorded, not decided (2026-12-04; spec 11 decision 68): cedar-policy 4.15.0 always enables `cedar-policy-core`'s
-  `datetime` feature, which brings in `chrono`, so §6's ban and §12's `cedar-policy` line contradict each other. The
-  choice of exception is the owner's (CLAUDE.md §7); it is the open question on cedar-policy and `chrono` below, with
-  the evidence and the options. §6, §12, `deny.toml` and the root `Cargo.toml` stay as they are until it is answered.
+- cedar-policy and `chrono` (2026-12-04; spec 11 decisions 68 and 71): cedar-policy 4.15.0 enables cedar-policy-core's
+  default `datetime` feature, which pulls in `chrono` 0.4 (RUSTSEC-2026-0543, unmaintained), and no 4.x release avoids
+  it (found 2026-12-04 while settling PZ-07-1: `cedar-policy-core` has `default = ["ipaddr", "decimal", "datetime"]`,
+  and `cedar-policy` and `cedar-policy-formatter` depend on it without `default-features = false`). `chrono` is allowed
+  only as a dependency of `cedar-policy-core` (a `wrappers` entry on its §6 ban) and the advisory is ignored with a
+  reason and a review date of 2027-06-01; every other path to `chrono` stays banned, and daromadar code never names it.
+  Owner decision 14 of 2026-12-04, question: "The Cedar policy engine that daromadar's policy layer is built on
+  (cedar-policy 4.15.0, the newest release) always pulls in the `chrono` date crate, which daromadar's dependency rules
+  ban and flag as unmaintained (RUSTSEC-2026-0543). The policy package in M2's third round cannot build until this is
+  settled. How should it be handled?"; answer: "Allow it only inside Cedar (Recommended)".
 
 ## Changes from the Gemini draft
 
@@ -2278,16 +2284,6 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   and every test/dev feature is kept out of shipped builds (R8, release check).
 - `expect_used` raised from warn to deny (brief §3); members must opt into workspace lints (R10)
   [consult: codex P1 specs/00].
-- cedar-policy 4.15.0 enables cedar-policy-core's default `datetime` feature, which pulls in `chrono` 0.4
-  (RUSTSEC-2026-0543, unmaintained), and no 4.x release avoids it (found 2026-12-04 while settling PZ-07-1:
-  `cedar-policy-core` has `default = ["ipaddr", "decimal", "datetime"]`, and `cedar-policy` and
-  `cedar-policy-formatter` depend on it without `default-features = false`). `chrono` is allowed only as a dependency
-  of `cedar-policy-core` (a `wrappers` entry on its §6 ban) and the advisory is ignored with a reason and a review
-  date of 2027-06-01; every other path to `chrono` stays banned, and daromadar code never names it. Owner decision of
-  2026-12-04, question: "The Cedar policy engine that daromadar's policy layer is built on (cedar-policy 4.15.0, the
-  newest release) always pulls in the `chrono` date crate, which daromadar's dependency rules ban and flag as
-  unmaintained (RUSTSEC-2026-0543). The policy package in M2's third round cannot build until this is settled. How
-  should it be handled?"; answer: "Allow it only inside Cedar (Recommended)".
 
 ## Open questions
 

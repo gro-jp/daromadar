@@ -2532,7 +2532,9 @@ real dispatcher and `MemControlStore` (its failure hook stands in for the fake s
 `approved_post_turn_binding_changed_is_failed`, `recheck_basis_stale_retries_then_inline_allowed_failed_reeval_blocked`,
 `recheck_basis_stale_retries_then_post_turn_failed_reeval_blocked` and
 `inline_once_grant_consumption_failure_is_allowed_failed_grant_unavailable` (Dispatch vocabulary). Where their text
-below says "fake dispatcher" or "fake store", read the real dispatcher and the mem store.
+below says "fake dispatcher" or "fake store", read the real dispatcher and the mem store. Spec 12's Tests already
+have a test named `recheck_basis_stale_retries_then_post_turn_failed_reeval_blocked` in `daromadar-runtime`; it is one
+test that covers both texts.
 
 ### Fast tier (`cargo nextest run --workspace --lib`; no sockets, no containers; `FakeClock`, `SeqEntropy`, fakes for every service)
 
