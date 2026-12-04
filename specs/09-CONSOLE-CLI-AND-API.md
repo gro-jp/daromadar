@@ -1472,7 +1472,7 @@ are in spec 10; the exit codes below are the ones spec 10 §7.3 relies on (§9.2
 | 1 | load and validate `daromadar.toml` (unit-string durations and sizes, `deny_unknown_fields`, `config_version`, loopback-only `console.listen`), `policy.toml`, `routing.toml`. Until `m4-vault-wiring` a release build also compiles `policy.toml` and refuses to start when it compiles to another hash than the built-in `balanced`; the message names the file and `m4-vault-wiring` (spec 07 §9.5). A release build also refuses the dev build guard's inputs: a `[dev]` table, `DAROMADAR_CRASHPOINT`, or an existing `<data>/dev/` (spec 11 §3.4) | exit 78 |
 | 2 | lower `RLIMIT_CORE` (soft and hard) to 0 through `rustix::process::setrlimit` (spec 10 §7: no core dumps of a process that may hold the unsealed vault key). Create missing dirs with 0700. Then check `<data>`, `<data>/checkpoints/` (and its subdirectories), `<config>/secrets/`, `<config>/infra/secrets/`, `local-api.token`, `<data>/auth-mac.key` and every file in those secret directories, and in a dev build (feature `dev-tools`) also `<data>/dev/` and `<data>/dev/control-mac.key`, the key of `DevControlMacKey` that confers Allow decisions there (spec 07 §9.5): each must be owned by the daemon's uid and have `mode & 0o077 == 0`; the dev key must also exist and be exactly 32 bytes, else the message names `daromadar init` (spec 10 §6 step 6). Any group- or other-accessible entry refuses startup, naming the path and the fix (`chmod` and, for ownership, `chown`, and `daromadar doctor --fix` offline, labelled "planned (available from milestone M7)" until `m7-ops` builds it) (spec 14 decision 14; spec 10 `dirs.perms` reports this as `fail`) | exit 78 (unsafe permissions, or lowering `RLIMIT_CORE` failed); exit 1 if a dir cannot be created |
 | 3 | exclusive lock `<data>/daemon.lock` (`std::fs::File::try_lock`; **Probe:** available at the workspace MSRV 1.94) | exit 6 "already running" |
-| 4 | tracing + OTel (spec 08): JSON log file in the log dir + human stderr | continue without OTLP if the collector is down |
+| 4 | tracing + OTel (spec 08): JSON log file in the log dir + human stderr. Until `m4-telemetry` only these local layers (spec 08 §11 "By milestone"): no OTLP export, and the `[telemetry]` keys have no effect | continue without OTLP if the collector is down |
 | 5 | connect PostgreSQL as the app role; retry with backoff for up to `db.startup_wait` (default `"60s"`) | exit 75 |
 | 6 | PostgreSQL advisory lock for the daromadar database (one `serve` per database, brief §1) | exit 6 |
 | 7 | compare each schema's applied migration version with the binary's. Ahead (`SchemaTooNew`) → exit 78. Behind with `db.migrate_on_start = "check"` (default, spec 10 §9.2 and §7.3): log "run `daromadar db migrate`" and exit 78, so `serve` never runs owner-role DDL unless the owner opts in. Behind with `"auto"` (opt-in): pre-migration dump if `backup.pre_migration`, then the `db migrate` orchestrator as `daromadar_owner` (spec 10 §7.3 and §11.1, spec 13 §3.4) | exit 78 (too new; behind under `check`; under `auto`: owner credentials missing or the migration pass failed); exit 75 when the migration lock times out under `auto` (`LockTimeout`, restarted) |
@@ -2070,7 +2070,7 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
     spec 08: unsigned (Recommended)") and 10 ("Accept the bundle (Recommended)"; the bundle's items that touch this
     spec: `ask_user`, `answer` and the answer endpoint at M2; the interim behaviours; Claude enrollment through
     `init`; the CLI and API scope, with `ask --watch`, SSE and `init --rotate-token` at `m7-console` and `approve
-    --run` and `--always` refused until M4). What this spec records, each until the milestone it names:
+    --run` and `--always` refused until `m4-policy`). What this spec records, each until the milestone it names:
     - §7.2, §9.3: `POST /api/v1/runs/{id}/answer`, `…/resume` and `…/cancel`, and the commands `answer`, `runs
       cancel` and `runs resume`, exist from M2. `runs resume` is how the owner resets a tripped error breaker (spec 07
       §12.6), so no run is stranded on `resume:{n}`; it is the owner's decision through the authenticated local API
@@ -2085,7 +2085,8 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
       `--checkpoint-mirror-dir` and the other `init` flags of later steps that §9.3 lists; `runs cancel
       --with-schedules`; `audit verify --keys`, `--trust-key`,
       `--mirror-dir`); the API answers an `allow_for_run` or `always_allow_scoped` decision with 422
-      `decision_not_offered` (`details.milestone`), the code that owner decision 10's bundle names (decision 60).
+      `decision_not_offered` (`details.milestone`), the code that the bundle of owner decision 10 of 2026-12-04
+      names (decision 60).
     - §9.6: inside `init`, steps 1 and 2 run in their offline form for `claude`; steps 3 to 7 arrive with
       `m6-router` (spec 05 §14.5).
     - §10: step 1 refuses a non-built-in `policy.toml` in a release build and the dev build guard's inputs; step 2's
@@ -2119,6 +2120,14 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
     runs cancel`), so every wait key a run can enter at M2 has a line (spec 12 D-92); test 54 covers both. (3) §9.3
     `init`: the row names the two exits that spec 05 §14.5's interim Claude step adds: 2 off a TTY without
     `--accept-terms claude`, and 6 while `serve` holds `daemon.lock`. No authentication rule changes.
+61. Fixes from a fourth check of the M2 spec changes (2026-12-04; spec 11 decision 70; no owner choice). (1) §10 step
+    4: until `m4-telemetry` `serve` sets up only the local log layers (the JSON file and stderr), with no OTLP export,
+    as spec 08 §11's new "By milestone" paragraph says; before, no M2 crate was given the job. (2) Decision 57 said
+    that `approve --run` and `--always` are refused "until M4", while §7.2 and §9.3 name `m4-policy`, the M4
+    worktree that builds those decisions; decision 57 now names `m4-policy` too, as does spec 11 decision 64, so test
+    54's message check has one milestone to look for. The planning item quoted in decision 60 keeps its words. (3)
+    Decision 57's citation of owner decision 10's bundle carries its date. No route, exit code or authentication rule
+    changes.
 
 ## Changes from the Gemini draft
 

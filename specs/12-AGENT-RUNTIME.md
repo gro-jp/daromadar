@@ -1860,9 +1860,9 @@ Startup and periodic:
 - `waiting_unseal` runs while the vault is unsealed → resolve exactly their `runs.wait_key`; `waiting_user` runs
   whose `runs.wait_key` starts with `provider:` while a route would now succeed → resolve that key. No key is
   derived from the status or the turn number.
-- Stale egress cards: `ApprovalStore::expire_stale_egress_cards(now, limit)` settles pending kind-`egress` approvals
-  whose `deadline_ms <= db_now_ms()` as `expired` with `approval.expired` (7.1; spec 13 §13), in batches of
-  `limit` = 500.
+- Stale egress cards (from `m5-egress`, which adds the method and egress cards; spec 13 §12 "By milestone"):
+  `ApprovalStore::expire_stale_egress_cards(now, limit)` settles pending kind-`egress` approvals whose `deadline_ms <=
+  db_now_ms()` as `expired` with `approval.expired` (7.1; spec 13 §13), in batches of `limit` = 500.
 - Orphaned `executing` rows: `LedgerStore::orphan_executing_calls(limit)` lists `executing` rows of terminal runs and,
   in runs that are not terminal, those whose attempt is `finished` or `abandoned` and that were admitted in the turn
   (`executing_from = 'allowed'`). A row that `exec:{id}` admitted (`executing_from = 'approved'`) in a run that is not
@@ -3580,6 +3580,10 @@ and the `live` submodule `real_cli_paused_turn`.
   that a database writer created with a skill pin or a `schedule_id` start without the INV-21 check that the final
   rule applies. (2) Tests: the one-shot variant of `derived_run_inherits_taint` runs at `m4-runtime`, which builds
   one-shot `at_ms` schedules after `m4-vault-wiring` (spec 11 §3.6); the cron variant stays at `m4-vault-wiring`.
+- D-96 Fixes from a fourth check of the M2 spec changes (2026-12-04; spec 11 decision 70; no owner choice). 10.3:
+  the periodic reconciler's egress-card expiry runs from `m5-egress`, which adds `expire_stale_egress_cards` and
+  egress cards to the store (spec 13 §12 "By milestone"); at M2 no egress card can exist, so nothing is left pending.
+  Its test `reconciler_expires_stale_egress_cards` was already placed at `m5-egress` (spec 11 §3.4).
 
 ## Changes from the Gemini draft
 

@@ -35,7 +35,7 @@ M0 ──┬── P (CLI + MCP probes) ─────────────�
 | M0 | scaffold + gates | step B (spec rewrite) done | — | install toolchain/tools | none |
 | P | live probes | M0 | M1, M3a | quota consent; vendor logins | small (§3.2) |
 | M1 | zaamin-core → zaamin-pg | M0 | P, M3a | local PostgreSQL ≥ 16 | none |
-| M2 | end-to-end slice, first cut (§3.4) | M1, P (groups C and M) | M3a, M3b | — | ~14 Claude turns (live close) |
+| M2 | end-to-end slice, first cut (§3.4) | M1, P (groups C and M); `m3-tijori-core` before the first M2 package that uses the scrubber (§3.4 Entry) | M3a, M3b | — | ~14 Claude turns (live close) |
 | M2b | rest of M2: Claude vendor-session resume, MCP legacy era and SSE responses (§3.4b) | M2 | M3b, M4 | — | ~2 Claude turns |
 | M3a | tijori/silsila/nuqta cores | M0 | M1, M2, P | — | none |
 | M3b | pg + redb adapters, tijori-cli | M3a (same engine), M1 | M2 | — | none |
@@ -498,7 +498,10 @@ with the first cut, on the same day (decision 67). Until the four Claude probes 
 side of each: tool results stay at the default `max_result_chars` (45 000), below the 49 000 characters of PC-9, and
 nothing uses the 50 000 cap (spec 16 §6.4); nothing relies on Claude honouring the per-server `timeout` (PC-8, spec 05
 §4.8); the schemas that M2 publishes use neither `propertyNames` nor `format` (PR-16-08, spec 16 §5.3); SEC-LOCK-12
-keeps every canary (PC-4, exit below).
+keeps every canary (PC-4, exit below). `m3-tijori-core` (§3.5) is merged before the first M2 package that uses the
+scrubber: `daromadar-tools` re-exports tijori's scrubber types (spec 00 row 25), M2's `ToolServices` holds the
+scrubber (spec 16 §9), and the runtime registers each MCP token as an ephemeral scrub pattern (spec 16 §4.1). The
+other M3a cores are not needed by M2.
 
 First cut (decision 64; owner decisions 8, 9 and 10 of 2026-12-04). M2 is the first cut that the owner chose: a
 governed, audited, crash-safe `claude` assistant that works from its own knowledge and from what the owner pastes in,
@@ -525,7 +528,7 @@ as strict as the final one:
 | `policy.toml` and `routing.toml` are read at boot only; a SIGHUP that finds a changed valid file stops `serve` (exit 78) | `m4-policy` (policy), `m6-router` (routing) | spec 07 §9.2, spec 09 §10 |
 | checkpoints are created unsigned; `audit verify` trusts no key and reports what the unsigned checkpoints cover | `m4-telemetry` | spec 08 §7.5, §8.3 |
 | `audit.checkpoint_mirror_dir` and `init --checkpoint-mirror-dir` are refused | `m4-telemetry` | spec 08 §19 |
-| a head-mismatch hold cannot be acknowledged, so `Effect` calls stay denied | `m4-telemetry` | spec 08 §6.4 |
+| a head-mismatch hold cannot be acknowledged, so `Effect` calls stay denied | until `audit acknowledge` can be used: `m4-telemetry`, with the console password from `m7-console` (its route is re-authenticated, spec 09 §3.6) | spec 08 §6.4 |
 
 Every wait a run can enter at M2 has something that wakes it (spec 12 D-92); `unseal:*` cannot be reached, except by a
 release daemon on a database that a dev build also used (below): an approved intent from the dev build parks on
@@ -540,12 +543,12 @@ Deliverables:
   and closes and that the dispatcher checks (spec 05 §4.6, §4.7, spec 12 §6.2).
 - `daromadar-store-pg`: all nine migrations of spec 13 verbatim (the grant pass names every table and the foreign keys
   reach `policy_versions`, `skills` and `artifacts`), `apply_grants`, and `ControlStore` with the sub-traits that M2
-  uses (owner decision 10: the sub-traits grow by milestone; decision 64): tenancy, runs, turns, transcript, call
-  ledger, approvals, artifact records, notifications (questions included) and the maintenance reads (`db_now_ms`,
-  `schema_status`), plus `GrantStore`, `BudgetStore`, `PolicyVersionStore` and `ProviderStateStore`; `ScheduleStore`
-  arrives with `m4-vault-wiring`, `SkillStore` with `m4-runtime`, `VolumeTrustStore` with `m5-sandbox`, each with its
-  contract cases, and the other maintenance methods form `HousekeepingStore`, which arrives at M4 (spec 13 §12 "By
-  milestone"). `AuditLog` with checkpoint storage (`audit_checkpoints`); `Emit.outbox` and its insert, with no
+  uses (owner decision 10 of 2026-12-04: the sub-traits grow by milestone; decision 64): tenancy, runs, turns,
+  transcript, call ledger, approvals, artifact records, notifications (questions included) and the maintenance reads
+  (`db_now_ms`, `schema_status`), plus `GrantStore`, `BudgetStore`, `PolicyVersionStore` and `ProviderStateStore`;
+  `ScheduleStore` arrives with `m4-vault-wiring`, `SkillStore` with `m4-runtime`, `VolumeTrustStore` with `m5-sandbox`,
+  each with its contract cases, and the other maintenance methods form `HousekeepingStore`, which arrives at M4 (spec 13
+  §12 "By milestone"). `AuditLog` with checkpoint storage (`audit_checkpoints`); `Emit.outbox` and its insert, with no
   producer until `m4-telemetry`; `testdata/schema.snapshot` and `cargo xtask schema-snapshot` (§3.1). `api_tokens` rows
   carry `auth_mac` under `K_auth` (`<data>/auth-mac.key`, spec 09 §3.1, spec 14 INV-22): the store returns `auth_mac`
   and the joined role verbatim, and the daemon's `AuthStore` never yields a `Caller` from a row whose `auth_mac` fails
@@ -567,10 +570,10 @@ Deliverables:
   runtime, using a non-Copy argument (`String`) and a reused `Arc<Runtime>`. The first step returns `Retryable`
   once, so the engine invokes that factory twice. The test asserts both attempts saw identical arguments, and a
   `fn assert_send<T: Send>(_: &T)` check passes on `AgentRun::body`'s future.
-- `daromadar-policy` (owner decision 10: "yes, without `reload`"; decision 64): Cedar schema and evaluator for the M2
-  actions, fail-closed diagnostics, the guardrails, the `balanced` preset and the `policy.toml` compiler of spec 07 §6.1
-  to §6.4 (no `strict`, overrides, raw `.cedar` files or lint: the first three are a load error naming `m4-policy`
-  and `[lint]` loads without effect, spec 07 §6.1), `@ask` obligation collection, `grants_for_decision` for
+- `daromadar-policy` (owner decision 10 of 2026-12-04: "yes, without `reload`"; decision 64): Cedar schema and evaluator
+  for the M2 actions, fail-closed diagnostics, the guardrails, the `balanced` preset and the `policy.toml` compiler of
+  spec 07 §6.1 to §6.4 (no `strict`, overrides, raw `.cedar` files or lint: the first three are a load error naming
+  `m4-policy` and `[lint]` loads without effect, spec 07 §6.1), `@ask` obligation collection, `grants_for_decision` for
   `AllowOnce` and `Deny`, `summarize`, `deny_text`, the sealed hold, `PolicyVersionStore`, budgets with reservations,
   the hard-budget step and the consecutive-error breaker. Each soft threshold acts as a hard limit (spec 07 §12.2).
   Taint step-up holds for `dev_effect`, the one M2 action in the step-up set (spec 07 §10.3, test S3). No `reload`
@@ -606,8 +609,10 @@ Deliverables:
 - `daromadar-cli` (command names and flags: spec 09 §9.3): `init` (minimal, below), `db migrate`, `serve`, `ask`,
   `answer`, `approve` (`--once`, `--deny`), `runs list|show|cancel|resume`, `audit verify`; binary target
   `daromadar-scripted-cli` (below). Flags of later milestones exit 2 naming their milestone (spec 09 §9.3).
-- `daromadar-otel`: only `OutboxRecord` and `AnalyticsTable`; the crate stays inactive in `xtask/src/crates.rs` until
-  `m4-telemetry`.
+- `daromadar-otel`: `OutboxRecord`, `AnalyticsTable` and `setup` with the local log layers only (spec 08 §11 "By
+  milestone": the JSON log file through the daemon's writer and human stderr at `log.level`; no exporter, no
+  `tracing_opentelemetry` layer, no log bridge; `TelemetryGuard::shutdown` returns at once); the crate stays inactive
+  in `xtask/src/crates.rs` until `m4-telemetry`.
 - `xtask`: `invariants` (§10.3), `schema-snapshot`, `verify --release` (§7.4), and the fast test
   `check_regex_bounds_within_re_dupmax` (module `sql_lint`, spec 13 Tests).
 - Types that specs 05, 07 and 16 name but do not define (a helper enum, a config struct, a record field list) are
@@ -748,9 +753,15 @@ Scenarios (the `[[scenario:<name>]]` markers; a scenario may be added with its f
 | `result-completed`, `result-quota` | a completed result; a result with 429 and a `rejected` rate-limit event | spec 12 C22 |
 | `orphan-child` | keeps running after the daemon dies and repeats its call with the old token | spec 12 C17 |
 | `call-before-init`, `init-held-back`, `drop-and-resend`, `sigterm-resend` | the step P orderings F1 to F5 above | the scripted CLI's own tests; any scenario test |
+| `canary` (no marker) | chosen when the prompt is spec 05 §4.10's canary prompt or carries no marker: prints the templated PC-1 init, answers `OK`, calls no tool and ends with a success result that carries usage, so the canary passes | the due canary at the first `serve` of every scripted scenario; the scripted CLI's own tests |
 
-Step 1 of every scenario (a fresh database and an empty data directory) holds for the scripted variants. The live
-variants are the one exception (decision 66, owner decision 12): an empty data directory cannot hold a logged-in
+Step 1 of every scenario (a fresh database and an empty data directory) holds for the scripted variants. There
+`daromadar init` runs as `daromadar init --accept-terms claude` in the scenario's own scratch installation, because
+off a TTY the interim Claude step exits 2 without that flag (spec 05 §14.5); the ban on `--accept-terms` below applies
+only to the shared live installation. The first `serve` of a scripted scenario runs the due canary (spec 05 §4.10,
+spec 09 §10 step 10) against the scripted CLI's `canary` row, so `claude` is certified before the scenario's own
+prompt. The live variants are the one exception (decision 66, owner decision 12 of 2026-12-04): an empty data
+directory cannot hold a logged-in
 `claude` profile without copying it, which spec 14 INV-07 forbids. So they run one after another in one database and
 the logged-in `DAROMADAR_IT_DATA_DIR` (§5.3), each asserting only its own run's rows and the `effects.log` lines of its
 own `call_id`, and SEC-LOCK-12 runs last, in its own `cargo nextest` invocation (nextest does not order tests), and
@@ -784,7 +795,7 @@ Acceptance scenario A — approval survives a daemon stop (variant A1: SIGTERM, 
 
 | step | action | assert |
 |---|---|---|
-| 1 | Fresh database (`DAROMADAR_IT_PG_URL`), empty data dir; `daromadar init` (minimal); `daromadar.toml` with `[dev] tools = true`, `[approval] inline_wait = "0"`; policy: `@ask` permit on `dev_effect`, permits for `notify_user`; start `daromadar serve` | daemon healthy; local API answers; development-build notice present (`GET /api/v1/health` carries `"dev_build": true`, spec 09 §7.2) |
+| 1 | Fresh database (`DAROMADAR_IT_PG_URL`), empty data dir; `daromadar init --accept-terms claude` (minimal; the live variant uses the shared installation instead, above); `daromadar.toml` with `[dev] tools = true`, `[approval] inline_wait = "0"`; policy: `@ask` permit on `dev_effect`, permits for `notify_user`; start `daromadar serve` | daemon healthy; local API answers; development-build notice present (`GET /api/v1/health` carries `"dev_build": true`, spec 09 §7.2) |
 | 2 | `daromadar ask "Append the line hello with dev_effect_append, then tell me it is done. [[scenario:approve-once]]"` | run id printed; run `queued` → `running` |
 | 3 | Turn 1: the model calls `mcp__daromadar__dev_effect_append {"line":"hello"}` | `tool_calls` row: `requested` → `pending_approval`, `call_digest` set; `approvals` row pending; zaamin promise `approval:<approval_id>` exists unsettled; the MCP result is PENDING_APPROVAL; turn ends with `PausedForApproval`; run `waiting_approval`; `effects.log` empty |
 | 4 | Stop the daemon (A1: SIGTERM and wait for exit; A2: SIGKILL) | no `daromadar` or `claude` process remains |
@@ -988,8 +999,8 @@ Exit:
   owner decision 12 of 2026-12-04), each asserting only its own run's rows and the `effects.log` lines of its
   own `call_id`; SEC-LOCK-12 runs last and removes the canaries it planted. They need a
   certified `claude` provider; its canary runs on `claude-sonnet-5-5`, which M2's `routing.toml` template sets
-  (owner decision 10, spec 05 decision 85; Fable 5.1 refused the canary prompt, spec 05 decision 75). Before the live
-  close, PC-4, PC-8, PC-9 and PR-16-08 have run and are settled
+  (owner decision 10 of 2026-12-04, spec 05 decision 85; Fable 5.1 refused the canary prompt, spec 05 decision 75).
+  Before the live close, PC-4, PC-8, PC-9 and PR-16-08 have run and are settled
   (step P, 4 turns after the plan's weekly reset, ledger 35 to 39 of 40; decision 62; `cargo xtask invariants
   --milestone M2` fails while one is `pending` or `not-run`), and a `refuted` or `changed` result has updated its
   owning spec first and, if it changes an M2 exit test, has gone back to the owner (G3).
@@ -2125,7 +2136,7 @@ closed before the stop signal: a repeat with the same id and a call with a fresh
 keeps its receipt or is repaired after a crash, a stalled database changes nothing) and INJ-11 (a success after a vendor
 refusal marker, also with a pending approval, and injected user lines).
 EFF-03 is widened by the Claude duplicate matrix and keeps its place.
-First cut of M2 (decision 64; owner decisions 8 and 10): DSP-04 (the API-provider tool loop,
+First cut of M2 (decision 64; owner decisions 8 and 10 of 2026-12-04): DSP-04 (the API-provider tool loop,
 `ToolExposure::InProcess`) moves M2 → M6, to `m6-router`, which builds that loop. Four rows keep their place and are
 split like a row split by provider, their later part extending the same tests: EFF-03's case (a), the API tool loop
 (a duplicate `vendor_call_id` in one attempt; `r1:call_0` and `r2:call_0`), at `m6-router`, with cases (b) to (i) and
@@ -3025,7 +3036,7 @@ Integration tier:
       compiler and the router at M2); Claude enrollment through `init`, with the canary on `claude-sonnet-5-5` (spec 05
       decision 85); the crash-row and red-team placements (C16 to `m4-vault-wiring`, C19 to `m4-policy`, SEC-CRD-02's
       doctor half to `m7-ops`, SEC-CRD-05's proxy half to `m5-egress`); the CLI and API scope (`ask --watch`, SSE and
-      `init --rotate-token` to `m7-console`; `approve --run` and `--always` exit 2 naming M4); and the process
+      `init --rotate-token` to `m7-console`; `approve --run` and `--always` exit 2 naming `m4-policy`); and the process
       (packages land on one `m2-slice` branch after a normal code review each, a draft pull request from it is open
       from the first wave, spec decisions reach `main` before the code that depends on them, and M2 merges as one pull
       request). Anything found to weaken a spec 14 invariant still goes back
@@ -3055,17 +3066,17 @@ Integration tier:
     (bullet), spec 08 (bullet), spec 09 decision 58, spec 10 (bullet), spec 12 D-93, spec 13 (bullet), spec 14
     decision 66, spec 16 decision 70. Here: (1) §3.4: the auth-row exit item says that the store returns `auth_mac`
     and the joined role verbatim and the daemon's `AuthStore` never yields a `Caller` from a failing row (the
-    wording that owner decision 10's bundle accepted); the regex-bound test is an `xtask` fast test; types that specs 05, 07 and 16 name without
-    defining are defined by the first code that needs them and written back before M2 closes; `local_cli` rotation
-    waits for `init --rotate-token` at `m7-console`, because spec 13's one-live-row index needs a revoke-then-insert
-    transaction; `dev_effect_append` gains `hold_ms` for crash rows C20, C21 and C28; the scripted CLI templates
-    PC-1's init and the `auth status` fixtures from the catalogue under test, reaches the MCP server through
-    `McpTransport`, and its scenarios are listed. (2) §5.4: test databases and the migrated template database have
-    names unique per process or per migration content, so worktrees share one PostgreSQL server; the template is
-    keyed by content, not by process, because nextest runs each test in its own process; daemon and CLI tests use
-    the configured URLs, and only the bootstrap test uses the admin URL. (3) §7.4: the release check's scratch layout
-    holds a 0600 `auth-mac.key`. (4) §10.3: the `closed` example matches `xtask/redteam.toml`; `P` is appended when
-    step P closes. No integration variable is added.
+    wording that the bundle of owner decision 10 of 2026-12-04 accepted); the regex-bound test is an `xtask` fast test;
+    types that specs 05, 07 and 16 name without defining are defined by the first code that needs them and written back
+    before M2 closes; `local_cli` rotation waits for `init --rotate-token` at `m7-console`, because spec 13's
+    one-live-row index needs a revoke-then-insert transaction; `dev_effect_append` gains `hold_ms` for crash rows C20,
+    C21 and C28; the scripted CLI templates PC-1's init and the `auth status` fixtures from the catalogue under test,
+    reaches the MCP server through `McpTransport`, and its scenarios are listed. (2) §5.4: test databases and the
+    migrated template database have names unique per process or per migration content, so worktrees share one PostgreSQL
+    server; the template is keyed by content, not by process, because nextest runs each test in its own process; daemon
+    and CLI tests use the configured URLs, and only the bootstrap test uses the admin URL. (3) §7.4: the release check's
+    scratch layout holds a 0600 `auth-mac.key`. (4) §10.3: the `closed` example matches `xtask/redteam.toml`; `P` is
+    appended when step P closes. No integration variable is added.
 66. Owner decisions of 2026-12-04 on the two questions the first cut left open. (1) Owner decision 12. Question: "At
     the end of M2, the live acceptance tests with your real Claude login (about 6 scenarios) must run somewhere. Spec
     11 says each scenario starts from a fresh database and an empty data folder, but an empty folder can't hold your
@@ -3081,25 +3092,25 @@ Integration tier:
     against ADV-04b, also after signing arrives; `audit.checkpoint_mirror_dir` stays refused until `m4-telemetry`.
     Nothing in this spec changes for it.
 67. Three more group Z entries settled before M2 code uses them (2026-12-04), from primary sources and with no vendor
-    quota. The first cut puts the `balanced` policy compiler and all nine migrations in M2 (owner decision 10, "Accept
-    the bundle (Recommended)", decision 64). So PZ-07-1 (spec 07 §3's schema text: the `ipaddr` spelling and the
-    `entity X = { … }` attribute records), PZ-07-4 (on a Deny caused by a forbid, `Diagnostics::reason()` lists the
-    satisfied forbids) and PZ-13-6 (spec 13 §6.8's generated `tsv` column) gain the consumer `M2` beside their later
-    ones (`m4-policy`, `m4-memory`). PZ-07-1 and PZ-07-4 were answered from the cedar-policy 4.15.0 source and a
-    scratch crate outside the workspace that parses spec 07 §3's schema text byte for byte, with and without the
-    `dev_effect` line. PZ-13-6 was answered on the PostgreSQL 18.7 integration server (a throwaway database, dropped
-    afterwards) plus the PostgreSQL 16 manual and source. All three are `confirmed`, and each result line in
-    `xtask/probes.toml` names its source. Spec 07 does not change. PZ-13-6 now asks only about the generated column
-    (spec 13's decision bullet). Whether the `simple` parser keeps non-ASCII terms whole stays with spec 15 §12.4's
-    probe PZ-15-2, which M2 does not need, because M2 builds no lexical search. A test on PostgreSQL 18.7 found that
-    this answer depends on the database's LC_CTYPE: under `C` every tested term stayed whole, while under
-    `en_US.UTF-8` (macOS libc) Arabic-Indic digits were dropped.
+    quota. The first cut puts the `balanced` policy compiler and all nine migrations in M2 (owner decision 10 of
+    2026-12-04, "Accept the bundle (Recommended)", decision 64). So PZ-07-1 (spec 07 §3's schema text: the `ipaddr`
+    spelling and the `entity X = { … }` attribute records), PZ-07-4 (on a Deny caused by a forbid,
+    `Diagnostics::reason()` lists the satisfied forbids) and PZ-13-6 (spec 13 §6.8's generated `tsv` column) gain the
+    consumer `M2` beside their later ones (`m4-policy`, `m4-memory`). PZ-07-1 and PZ-07-4 were answered from the
+    cedar-policy 4.15.0 source and a scratch crate outside the workspace that parses spec 07 §3's schema text byte for
+    byte, with and without the `dev_effect` line. PZ-13-6 was answered on the PostgreSQL 18.7 integration server (a
+    throwaway database, dropped afterwards) plus the PostgreSQL 16 manual and source. All three are `confirmed`, and
+    each result line in `xtask/probes.toml` names its source. Spec 07 does not change. PZ-13-6 now asks only about the
+    generated column (spec 13's decision bullet). Whether the `simple` parser keeps non-ASCII terms whole stays with
+    spec 15 §12.4's probe PZ-15-2, which M2 does not need, because M2 builds no lexical search. A test on PostgreSQL
+    18.7 found that this answer depends on the database's LC_CTYPE: under `C` every tested term stayed whole, while
+    under `en_US.UTF-8` (macOS libc) Arabic-Indic digits were dropped.
 68. Fixes from a second check of this spec pull request (2026-12-04). Each item follows from an owner decision
     already taken or from a contradiction between two spec texts; none weakens an invariant or an exit test.
     (1) The decision records of the first cut (decision 64 here, spec 05 decision 83, the first-cut bullets of specs
-    07, 10 and 13, spec 09 decision 57, spec 12 D-92, spec 16 decision 69) name the items of owner decision 10's
-    bundle by what they say, not by the labels of the planning notes, which this repository does not hold; those
-    labels also clashed with the owner decisions D1 to D11. The sentence that explained the labels is gone.
+    07, 10 and 13, spec 09 decision 57, spec 12 D-92, spec 16 decision 69) name the items of the bundle of owner
+    decision 10 of 2026-12-04 by what they say, not by the labels of the planning notes, which this repository does not
+    hold; those labels also clashed with the owner decisions D1 to D11. The sentence that explained the labels is gone.
     (2) Owner decision 10's item on Claude enrollment through `init` includes the canary model: M2's `routing.toml`
     template sets `[providers.claude] models.default = "claude-sonnet-5-5"` (spec 05 decision 85, which closes spec
     05's open question 1). §3.4's live paragraph and the open questions below follow it.
@@ -3130,11 +3141,11 @@ Integration tier:
     (10) The terms step of `init` reads the provider profile before it writes the whole row back, so a re-run after a
     changed quote set keeps the certification (spec 05 decision 86, spec 09 decision 59, spec 13's bullet).
     (11) Spec 07: in an M2 build `preset = "strict"`, `overrides` and a non-empty `cedar_files` are a load error
-    naming `m4-policy`, and `[lint]` loads without effect, as owner decision 10's M2 policy scope leaves those
-    features out; their tests run with `m4-policy`. Taint step-up holds at M2 for `dev_effect`, because spec 07's test
-    S3 asserts it and a deferral would have been looser than spec 07 §10.3 in dev builds; §3.4's policy deliverable
-    deferred all of step-up to `m4-policy` and now names that exception (spec 07's bullet). §3.4's interim table lists
-    the load errors.
+    naming `m4-policy`, and `[lint]` loads without effect, as the M2 policy scope of owner decision 10 of 2026-12-04
+    leaves those features out; their tests run with `m4-policy`. Taint step-up holds at M2 for `dev_effect`, because
+    spec 07's test S3 asserts it and a deferral would have been looser than spec 07 §10.3 in dev builds; §3.4's policy
+    deliverable deferred all of step-up to `m4-policy` and now names that exception (spec 07's bullet). §3.4's interim
+    table lists the load errors.
     (12) Not decided here: cedar-policy 4.15.0 brings in `chrono`, which spec 00 §6 bans and whose advisory
     `cargo deny check` reports, so the policy engine cannot pass the verification loop until the owner chooses an
     exception or another route. Spec 00 records it as an open question with the evidence and the options; it must be
@@ -3168,6 +3179,41 @@ Integration tier:
     checkpoints that can never gain a basis, and `HeadTracker::acknowledge` at `m4-telemetry`), spec 14 decision 68
     (INV-14 control (2) worded as spec 08 §7.5), spec 09 decision 60 (`decision_not_offered`, the `backoff:` and
     `unseal:` lines of `runs show`, and `init`'s two M2 exits).
+70. Fixes from a fourth check of this spec pull request (2026-12-04). Each item follows from an owner decision already
+    taken or from a contradiction between two spec texts; none weakens an invariant or an exit test.
+    (1) No crate set up logging at M2: `serve` step 4 needs a JSON log file and stderr (spec 09 §10), spec 08 §11 puts
+    the local layer in `daromadar-otel::setup::init`, but §3.4 gave that crate only `OutboxRecord` and
+    `AnalyticsTable`. §3.4's deliverable now adds `setup` with the local layers only (spec 08 §11 "By milestone"): no
+    exporter and no log bridge, the `[telemetry]` keys without effect, and a `TelemetryGuard` whose shutdown returns
+    at once. The crate stays inactive in `xtask/src/crates.rs`, and spec 00 needs no change, because row 19 already
+    gives it `tracing-subscriber`.
+    (2) On a fresh database the first `serve` runs a due canary (spec 05 §4.10), and an uncertified `claude` cannot
+    be routed, but the scripted CLI chose its behaviour only by a scenario marker, which the canary prompt lacks. The
+    scenario table gains a `canary` row (the templated PC-1 init, `OK`, a success result with usage), and the step 1
+    paragraph says that every scripted scenario's first `serve` runs the due canary against it.
+    (3) Off a TTY, `init`'s interim Claude step exits 2 without `--accept-terms claude` (spec 05 §14.5), while the
+    live text forbids the flag. The scripted variants run `daromadar init --accept-terms claude` in their own scratch
+    installation (scenario A step 1 and the step 1 paragraph); the ban applies only to the shared live installation.
+    (4) M2 uses `tijori-core`'s scrubber: `daromadar-tools` re-exports its types (spec 00 row 25), M2's
+    `ToolServices` holds it (spec 16 §9) and the runtime registers MCP tokens as scrub patterns (spec 16 §4.1). §2's
+    M2 row and §3.4's Entry now say that `m3-tijori-core` merges before the first M2 package that uses it.
+    (5) The interim row "a head-mismatch hold cannot be acknowledged" ended with `m4-telemetry`, but `audit
+    acknowledge` is a re-authenticated route (spec 09 §3.6), and the console password that reauth needs arrives with
+    `m7-console`. The row now ends when the command can be used, naming both; reauth is not dropped (spec 08 and spec
+    14 record the same).
+    (6) Citations of the owner decisions of 2026-12-04 in §3.4, §10.2, decisions 65, 67 and 68 and the open
+    questions carry their date, as decision 64 requires; spec 05's open questions and spec 09 decision 57 likewise (spec
+    05 decision 87, spec 09 decision 61).
+    (7) Decision 64 said that `approve --run` and `--always` exit 2 "naming M4"; spec 09 §7.2 and §9.3 name
+    `m4-policy`, the M4 worktree that builds those decisions. Decision 64 and spec 09 decision 57 now say `m4-policy`.
+    The owning specs record their other parts: spec 08's bullet (a dead outbox record is no basis to wait for, §7.5;
+    the "Documented non-detection" test at `m4-telemetry`, because it needs a signed anchor), spec 13's bullet and
+    spec 12 D-96 (store methods and approval kinds whose feature arrives later join their traits with that worktree,
+    so M2 builds no untested store path), spec 14 decision 69 (INV-14 control (2), R-08's pre-`m4-telemetry` residual,
+    SEC-AUD-04's tail fields), spec 10's bullet (the SIGTERM row's `TelemetryGuard::shutdown` at M2).
+    Not decided here: the change of SEC-CRD-08's pass criterion in spec 14 decision 65 changes an M7 exit test (G3)
+    and still needs the owner's answer before this pull request merges; and the open question below on the console
+    password before `m7-console`.
 
 ## Changes from the Gemini draft
 
@@ -3205,8 +3251,19 @@ Integration tier:
 
 ## Open questions
 
-The former open question 1 (the live variants of the acceptance tests) is answered by owner decision 12 (decision 66).
+The former open question 1 (the live variants of the acceptance tests) is answered by owner decision 12 of
+2026-12-04 (decision 66).
 
-Spec 05's former open question 1 (the model of the `claude` canary, decision 60) is answered by owner decision 10:
-the templates set `claude-sonnet-5-5` (spec 05 decision 85, decision 68). The former question on CLI approval
-passwords is settled by owner decision D8 (decision 33).
+Spec 05's former open question 1 (the model of the `claude` canary, decision 60) is answered by owner decision 10 of
+2026-12-04: the templates set `claude-sonnet-5-5` (spec 05 decision 85, decision 68). The former question on CLI
+approval passwords is settled by owner decision D8 (decision 33).
+
+Open question 2 (found by the fourth check of the M2 spec changes, decision 70): several routes that M4 builds are
+re-authenticated with the console password (spec 09 §3.6): `audit acknowledge`, `audit purge-scan` and `audit purge`
+(`m4-telemetry`), `policy reload` (`m4-policy`), the vault writes (`m4-vault-wiring`) and, at `m6-router`, the
+terms-ack route. The password step of `init` and the reauth endpoint arrive with `m7-console` (§3.4, §3.9), so these
+commands and their M4 exit tests cannot run before it. Options: (a) build the console password step and `POST
+/api/v1/auth/reauth` with the first M4 worktree that needs them, keeping reauth as spec 09 says; (b) keep them at
+`m7-console` and move the exit tests of those routes there, so the commands wait; (c) let the local API token skip
+reauth for these routes, as owner decision D8 does for approval decisions, which is looser than spec 09 §3.6 and
+needs a spec 14 change. Until the owner decides, every interim text names both milestones, and reauth stays.

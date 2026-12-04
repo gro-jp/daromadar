@@ -3789,6 +3789,12 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     data and the self-test reports, and a missing row is created with only what `init` knows. Two daemon tests check
     both cases, and the Tests note says which interim case is SEC-VND-02's part in `daromadar-daemon` (spec 14
     decision 67). Nothing here changes what reaches the vendor binary or the profile; INV-07 holds as before.
+87. Fixes from a fourth check of the M2 spec changes (2026-12-04; spec 11 decision 70; no owner choice). The open
+    questions section cites owner decision 10 with its date and its quoted answer, so it is not read as this spec's
+    decision 10 or as the review record's D10. Spec 11 §3.4 adds the scripted CLI's `canary` row: §4.10's canary
+    prompt carries no scenario marker, so the scripted CLI answers it with the templated PC-1 init, `OK` and a success
+    result with usage, and the due canary of each scripted scenario's first `serve` passes. The canary itself does
+    not change.
 
 ## Changes from the Gemini draft
 
@@ -3831,8 +3837,8 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
 
 ## Open questions
 
-The former open question 1 (which model the `claude` canary runs on) is answered by owner decision 10: the templates
-set `models.default = "claude-sonnet-5-5"` (decision 85).
+The former open question 1 (which model the `claude` canary runs on) is answered by owner decision 10 of 2026-12-04
+("Accept the bundle (Recommended)"): the templates set `models.default = "claude-sonnet-5-5"` (decision 85).
 
 The three earlier questions are settled by sheet B5 (decisions 15, 31, 40); the agy isolation fallback is put
 to the owner only if probe P-AG-01 fails. In the same way, codex with only code-mode models goes to the owner only if

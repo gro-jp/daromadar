@@ -805,7 +805,7 @@ WantedBy=default.target
 | schema up to date | run the grant pass only if `"auto"`; otherwise nothing (the app role cannot run it) | — |
 | optional service down | start degraded, report in `/api/v1` health (spec 09) | — |
 | vault sealed (default after start) | start; secret-needing runs park `waiting_unseal` [brief §1]; if `policy.toml` compiles to a different hash than built-in balanced, every run parks `waiting_unseal` until unseal (spec 07 §9.5 sealed hold; from `m4-vault-wiring`, before which a release build refuses to start, row above) | — |
-| SIGTERM / SIGINT | spec 09 §10 owns the sequence; in order: stop accepting runs and starting attempts, approved executions and auxiliary model calls; wait for in-flight turns up to `daemon.shutdown_grace`; close the gate of every turn left and terminate its vendor subprocess (SIGTERM, SIGKILL after 5 s; those turns re-run as new attempts after restart); stop the MCP server and the zaamin worker (which stops claiming and releases its leases); write final audit checkpoints (spec 08 §7.3); flush the outbox consumer's in-flight batch; `TelemetryGuard::shutdown(5 s)` (`force_flush` then `shutdown_with_timeout` inside `spawn_blocking` [research: clickstack Q4d], spec 08 §11); the unit stop timeout covers the whole sequence (§7) | 0 |
+| SIGTERM / SIGINT | spec 09 §10 owns the sequence; in order: stop accepting runs and starting attempts, approved executions and auxiliary model calls; wait for in-flight turns up to `daemon.shutdown_grace`; close the gate of every turn left and terminate its vendor subprocess (SIGTERM, SIGKILL after 5 s; those turns re-run as new attempts after restart); stop the MCP server and the zaamin worker (which stops claiming and releases its leases); write final audit checkpoints (spec 08 §7.3); flush the outbox consumer's in-flight batch; `TelemetryGuard::shutdown(5 s)` (`force_flush` then `shutdown_with_timeout` inside `spawn_blocking` [research: clickstack Q4d], spec 08 §11; until `m4-telemetry` the guard holds no provider and returns at once, spec 08 §11 "By milestone"); the unit stop timeout covers the whole sequence (§7) | 0 |
 | SIGHUP, or `daromadar config reload` (spec 09) | reload `policy.toml` and `routing.toml` (new `policy_versions` row, spec 07; routing per spec 05); `daromadar.toml` changes need a restart. Policy reload from `m4-policy`, routing reload and `config reload` from `m6-router` | — |
 | SIGHUP until then (spec 09 §10's interim row) | reopen logs and read both files again: unchanged → go on; broken → log, keep the boot version; changed and valid → stop at once (no admission, gates closed, shutdown checkpoint) | 78 for a changed valid file, so the unit does not restart it with the old policy; `daromadar serve` loads the new file when started again |
 
@@ -1851,6 +1851,11 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
   `Required` start check at M2. Step 4 now prints the bootstrap script itself, which needs no new command, and the
   `auth.rows` text labels the two flags as planned and gives the remedy that works at M2. The checks themselves do
   not change.
+- Fixes from a fourth check of the M2 spec changes (2026-12-04; spec 11 decision 70; no owner choice). §7.3's
+  SIGTERM row calls `TelemetryGuard::shutdown`, but until `m4-telemetry` `daromadar-otel::setup` builds only the local
+  log layers (spec 08 §11 "By milestone"), so the guard holds no provider and returns at once. The row says so; the
+  order of the sequence and its exit code do not change. The log file and its size-based writer (§12) are in use from
+  M2.
 
 ## Changes from the Gemini draft
 

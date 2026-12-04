@@ -3321,6 +3321,14 @@ implementations and the macro change, in one branch (spec 11 §4 W5):
 - `consistency_report` has no caller in any spec yet, and `ConsistencyReport` has no fields. It joins
   `HousekeepingStore` with the retention GC; that worktree gives it a caller, its fields and a contract case, or
   removes it from this section if nothing needs it.
+- Methods and approval kinds of a trait that M2 already has join it the same way when a later worktree builds their
+  feature, so M2 builds no store path that no M2 case tests: `ApprovalStore::expire_stale_egress_cards`, the egress
+  kind of `create_approval` (with its run fence, §7.1), the close of pending egress cards in `set_run_status` and
+  `RunStore::record_workspace_connection` (§10.5) with `m5-egress`; the budget kind of `create_approval` with
+  `m4-policy` (budget approvals, spec 07 §12.2). Until then `NewApproval` has only the tool form, and the periodic
+  reconciler does not run the egress expiry (spec 12 §10.3). The migrations hold all three approval kinds from M2,
+  so no DDL changes later; the contract cases of these methods and kinds run with the same worktrees (Tests,
+  placement; spec 11 §3.4 "Placed later").
 
 Until `gc` exists, retention deletes nothing, so every row of §11 is kept.
 
@@ -4143,6 +4151,15 @@ from a migrated template database as spec 11 §5.4 says):
 - Fixes from a third check of the M2 spec changes (2026-12-04; spec 11 decision 69). Tests, placement: the one-shot
   variant of `derived_run_inherits_taint` runs at `m4-runtime`, which builds one-shot `at_ms` schedules (spec 11
   §3.6), not at `m4-vault-wiring`; the cron variant stays there. No DDL changes.
+- Fixes from a fourth check of the M2 spec changes (2026-12-04; spec 11 decision 70; no owner choice). §12: the M2
+  traits held methods and approval kinds whose features arrive later (`expire_stale_egress_cards`, the egress and
+  budget kinds of `create_approval` and its run fence, the egress-card close in `set_run_status`,
+  `record_workspace_connection`), while their contract cases already ran with those features. M2 would have had to
+  build them with no test or change a frozen trait. Of the two routes, implementing them at M2 untested or letting
+  them join with their worktrees, this spec takes the second, as it already does for whole sub-traits: each joins
+  its trait in `m5-egress` or `m4-policy`, with both stores and the contract macro in one branch (spec 11 §4 W5).
+  M2 builds fewer paths and none of them is looser; the migrations and the v1 trait are unchanged. Spec 12 §10.3's
+  reconciler names the milestone of the egress expiry.
 
 ## Changes from the Gemini draft
 
