@@ -922,7 +922,9 @@ specs 05, 07, 08, 12, 13 and 16 state this rule. They are not first-cut moves: M
   `finish_cancels_pending_egress_cards`, the egress kind of `run_fence` and
   `workspace_connection_records_origin_only_when_clean`.
 - `m5-sandbox`: spec 12 `cancel_with_executing_workspace_handler_drains_before_lock_handover` and its run-sandbox
-  suite; spec 13 `executing_records_volume_taint`, `mark_volume_trusted_owner_only`.
+  suite; spec 13 `executing_records_volume_taint`, `mark_volume_trusted_owner_only`; spec 16
+  `holder_is_turn_for_dispatcher_calls`, `holder_is_exec_for_post_turn_calls` (they need `ToolCtx::holder()`, which
+  arrives with the sandbox field, spec 16 §9).
 - `m5-browser`: spec 12 `inline_approve_then_page_navigates_binding_changed`,
   `next_run_cannot_reuse_previous_run_browser_tunnel`; spec 16 `browser_secret_binding_ancestors_top_first`,
   `workspace_and_browser_handlers_pass_ctx_holder`.
@@ -3220,6 +3222,13 @@ Integration tier:
     and the ignore of RUSTSEC-2026-0543 with a review date of 2027-06-01; spec 00's decision bullet quotes the question
     and the answer, and `deny.toml` and the root `Cargo.toml` carry the change. This settles decision 68 (12) and the
     SEC-CRD-08 sentence of decision 70.
+72. Fixes found while building M2's wave 0 (2026-12-04; no owner choice, none weakens an invariant or an exit test).
+    (1) Spec 16's two `ToolCtx::holder()` tests join the `m5-sandbox` entry of §3.4's "Placed later" list: spec 16 §9
+    already gives `holder()` to that milestone, so no M2 code path exists for them. (2) `budget.breaker_open`'s field
+    is `observed` (spec 07 and spec 08 bullets), so spec 08 §3.3 rule 6 holds for every payload. (3) The probe
+    server's copy of the published schemas, `xtask/testdata/probes-schemas/spec-16-tool-schemas.json`, gains
+    `dev_effect_append`'s `hold_ms` (spec 16 §5.4.31), so PR-16-08 offers the schemas spec 16 publishes.
+
 
 ## Changes from the Gemini draft
 
