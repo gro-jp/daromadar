@@ -3087,6 +3087,8 @@ Integration tier:
     (9) Spec 14: INV-07 names `--console` for `auth = "api_key"`, INV-14 says that `init` offers the mirror from
     `m4-telemetry` and that nothing clears an integrity hold before then, and SEC-VND-02's location names
     `daromadar-daemon` for `init`'s part until `m6-router`; §10.2 says the same (spec 14 decision 67).
+    (10) The terms step of `init` reads the provider profile before it writes the whole row back, so a re-run after a
+    changed quote set keeps the certification (spec 05 decision 86, spec 09 decision 59, spec 13's bullet).
 
 ## Changes from the Gemini draft
 

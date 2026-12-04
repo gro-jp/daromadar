@@ -1425,7 +1425,8 @@ Sequence:
    for the rest of the command, so no daemon can start, and (through `daromadar_daemon::offline`, §1) writes
    `terms_ack_at_ms`, `terms_digest` and `terms_quote_set_version` to `provider_profiles` (the same three columns
    spec 05 §14.4 stores online; spec 13's CHECK requires them together) with one
-   `ProviderStateStore::save_profile` call (spec 05 §3.3, spec 13 §6.2), which writes the
+   `ProviderStateStore::save_profile` call after a `load_profile`, so the other columns keep their values (spec 05
+   §3.3, §14.5; spec 13 §6.2), which writes the
    `provider.terms_acknowledged` audit event (spec 08, payload `provider_id`, `terms_digest`, `quote_set_version`) in
    the same transaction. The daemon seeds its audit head
    from the database at its next start (spec 08 §6.4), so this append is not a foreign append.
@@ -2103,7 +2104,8 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
     2: in a dev build the start-up permission check also covers `<data>/dev/` and `<data>/dev/control-mac.key`, which
     must exist and be exactly 32 bytes. The key confers Allow decisions in a dev build (spec 07 §9.5), so it gets the
     same check as `auth-mac.key`; spec 10 §6 step 6 now creates it. A dev build only gains a refusal (exit 78); a
-    release build is unchanged.
+    release build is unchanged. (2) §9.6 step 2: the offline acknowledgement reads the profile row before its one
+    `save_profile` call, so certification and login data survive a re-acknowledgement (spec 05 §14.5).
 
 ## Changes from the Gemini draft
 
