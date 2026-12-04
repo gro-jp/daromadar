@@ -3077,7 +3077,8 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
     offers exactly those (spec 11 §3.2; its copy is checked against §5.4). A `refuted` or `changed` result updates
     this spec first.
 69. First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)") and 10
-    ("Accept the bundle (Recommended)": D4 (a) `ask_user` at M2, D5 (a) the moves of exit tests). (1) §3.1, §3.2: until
+    ("Accept the bundle (Recommended)"; the bundle's items that touch this spec: `ask_user` at M2, and the moves of exit
+    tests). (1) §3.1, §3.2: until
     M2b (`m2b-mcp`) only the modern era is served; a request classified Legacy gets HTTP 400 with JSON-RPC −32600 and is
     never dispatched. Claude 2.1.332 uses the modern era (PR-16-01) and daromadar never sets `MCP_SDK_GENERATION`, so
     this fails closed without losing a call, and the INV-15 perimeter is unchanged. (2) §3.5: the SSE response mode,

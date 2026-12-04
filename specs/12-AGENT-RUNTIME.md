@@ -3513,8 +3513,9 @@ and the `live` submodule `real_cli_paused_turn`.
 - D-91 The dedupe key stays `(turn_id, vendor_call_id)`; for API providers the id that reaches the dispatcher names the
   model request (6.2, spec 05 §8.1), because a backend's own id is unique only within one response.
 - D-92 First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)") and 10
-  ("Accept the bundle (Recommended)": D4 (a) `ask_user` and `answer` at M2 with crash rows C13 and C14 in both tiers,
-  D5 (a) the moves of exit tests, D6 (a) the interim behaviours, O7 as changed by D4). (1) 3.3: at M2 `RunService` has
+  ("Accept the bundle (Recommended)"; the bundle's items that touch this spec: `ask_user` and `answer` at M2 with crash
+  rows C13 and C14 in both tiers, the moves of exit tests, the interim behaviours, and the crash-row placements, with
+  C16 at `m4-vault-wiring` and C19 at `m4-policy`). (1) 3.3: at M2 `RunService` has
   `start`, `cancel` and `resume`; `continue_conversation` arrives with `m4-runtime`, `on_unsealed` with
   `m4-vault-wiring`, `on_provider_available` with `m6-router` (with the refresh endpoint that calls it; until then the
   reconciler of 10.3 resolves `provider:{n}`), `post_owner_note` with `m7-console` (8.2); until `m4-runtime` `create_run`

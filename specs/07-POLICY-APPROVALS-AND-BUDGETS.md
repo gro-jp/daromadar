@@ -2619,7 +2619,9 @@ executed) are spec 12's.
 - The spec runs past the brief's 1,100-line target because the full generated Cedar for the guardrails and both
   presets is included verbatim and is also the snapshot fixture for test S2.
 - First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)") and 10 ("Accept
-  the bundle (Recommended)", which takes D6 (a), the four interim behaviours, and O5, "yes, without `reload`"). Until
+  the bundle (Recommended)", which takes the four interim behaviours and the M2 policy scope "yes, without `reload`":
+  the `balanced` compiler, budgets and `policy_versions` at M2, without reload, `strict`, overrides, raw Cedar files or
+  lint). Until
   their milestones: (1) `reload` and its triggers (CLI, API, console, SIGHUP) arrive with `m4-policy`; the daemon reads
   `policy.toml` at boot only and a SIGHUP that finds a changed valid file stops `serve` (spec 09 §10), so no run
   continues on a policy that differs from the file (§9.2, §9.4). (2) A release build has no vault until

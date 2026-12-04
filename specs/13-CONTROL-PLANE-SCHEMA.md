@@ -4057,13 +4057,13 @@ from a migrated template database as spec 11 §5.4 says):
 - F1 to F7 above are listed in spec 11 decision 55. No column stores `turn.finished.gate` (spec 08 §4.2); it is audit
   only, so its new values need no CHECK here.
 - First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)") and 10
-  ("Accept the bundle (Recommended)": O4 (a), the `ControlStore` sub-traits grow by milestone, and O5, all nine
-  migrations at M2). Tests (spec 11 G3): `derived_run_inherits_taint`'s continuation and followup variants move to
-  `m4-runtime`, because no derived run can be created before it (spec 12 §3.3); the assertions that a mutation
-  inserts the outbox snapshot the runtime would pass move to `m4-telemetry`, which adds the producers, while the
-  store's insert of a caller-supplied record stays at M2, and the outbox consumer cases run with the consumer side at
-  `m4-telemetry`; the cases of a later sub-trait move with it, and the cases of features that later milestones build
-  run with them (spec 11 §3.4 "Placed later").
+  ("Accept the bundle (Recommended)"; the bundle's items that touch this spec: the `ControlStore` sub-traits grow by
+  milestone, and all nine migrations at M2). Tests (spec 11 G3): `derived_run_inherits_taint`'s continuation and
+  followup variants move to `m4-runtime`, because no derived run can be created before it (spec 12 §3.3); the
+  assertions that a mutation inserts the outbox snapshot the runtime would pass move to `m4-telemetry`, which adds the
+  producers, while the store's insert of a caller-supplied record stays at M2, and the outbox consumer cases run with
+  the consumer side at `m4-telemetry`; the cases of a later sub-trait move with it, and the cases of features that
+  later milestones build run with them (spec 11 §3.4 "Placed later").
   `migrate_from_empty_matches_snapshot` always writes the actual catalogue dump under `CARGO_TARGET_TMPDIR`, which
   `cargo xtask schema-snapshot` copies over the snapshot, so no new integration variable is needed (spec 11 §3.1).
   No DDL changes.

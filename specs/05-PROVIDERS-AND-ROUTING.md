@@ -1039,11 +1039,12 @@ its `self_test_id`, `mode = static`, `passed = false` and the code `canary_skipp
 `last_failed_canary_report` and the provider status alone, sends no notification, and a due canary stays due.
 `self_test(Canary)`: one turn with the full lockdown recipe, the daromadar MCP endpoint with a canary bearer, prompt
 `"Reply with the single word OK. Do not call any tool."`, and the model of `[providers.claude] models.default` (§11;
-the vendor's default when empty); passes if the gate passes with the certification expectation below, the turn ends
-successfully, no native tool event occurs and usage parses. A canary that ends as `Refusal` (§5.6) certifies nothing,
-whatever the init showed: the test fails with the code `canary_refused`, the report and the notification name the
-model that refused (`original_model` of the refusal marker, else `system/init.model`) and tell the owner to set
-`models.default` to another model and run `daromadar providers self-test claude` again. It is not a violation and
+the template sets `claude-sonnet-5-5`, decision 85; the vendor's default when empty); passes if the gate passes with
+the certification expectation below, the turn ends successfully, no native tool event occurs and usage parses. A
+canary that ends as `Refusal` (§5.6) certifies nothing, whatever the init showed: the test fails with the code
+`canary_refused`, the report and the notification name the model that refused (`original_model` of the refusal marker,
+else `system/init.model`) and tell the owner to set `models.default` to another model and run `daromadar providers
+self-test claude` again. It is not a violation and
 changes nothing else. In step P the default model, Fable 5.1, refused this prompt in 2 of 2 turns (PC-2 and PC-13,
 2026-11-30), and Sonnet 5.5 answered it in 3 of 3 (decision 75). The canary turn also has its own
 `AttemptGate` (§4.6a). Its endpoint comes from the harness's injected `Arc<dyn CanaryTokens>`
@@ -2273,7 +2274,7 @@ max_concurrent_turns = 1
 resume = true                        # §4.11 condition 0 (sheet B16)
 binary = ""                          # "" = resolve on PATH at boot
 on_version_change = "self_test"      # self_test | disable
-models = { default = "" }            # "" = vendor default
+models = { default = "claude-sonnet-5-5" }   # canary and turn model (decision 85); "" = vendor default
 effort = ""                          # low|medium|high|xhigh|max|""; never passed before M6 (P-CL-17, §5.1)
 
 [providers.codex]
@@ -2370,9 +2371,10 @@ converted at load; only the file keys follow the unit-string rule.
 Until `m6-router` (spec 11 §3.4; decision 83) the file holds only `claude`: the template `daromadar init` writes has
 `[defaults]`, `[sessions]`, `[roles.general] chain = ["claude"]` and `[providers.claude]` without a `resume` key (a
 comment says that resume is on from M2b, so an installation made at M2 resumes after the M2b upgrade without an
-edit). Validation adds three interim errors, each naming its milestone: a provider id other than `claude`, or a kind
-other than `claude_cli`, names M6; `[providers.claude] resume = true` names M2b; `auth = "oauth_token"` names M4 (the
-token lives in the vault, §14.1, which arrives with `m4-vault-wiring`).
+edit) and with `models = { default = "claude-sonnet-5-5" }`, so the canary runs on the model that answered its
+prompt in step P (§4.10, decision 85). Validation adds three interim errors, each naming its milestone: a provider id
+other than `claude`, or a kind other than `claude_cli`, names M6; `[providers.claude] resume = true` names M2b;
+`auth = "oauth_token"` names M4 (the token lives in the vault, §14.1, which arrives with `m4-vault-wiring`).
 
 ## 12. Router and failover
 
@@ -3231,7 +3233,8 @@ tool-less init with a tool or an MCP server.
 - routing.toml: valid example parses; each validation rule has a failing case; `claude_resume_defaults_false_until_m2b`
   (no `resume` key: the verdict's condition 0 is false and the turn replays) and `claude_resume_true_refused_until_m2b`
   (`[providers.claude] resume = true`: a validation error naming M2b; `serve` exits 78), both until M2b, after which
-  the default is true; until `m6-router` the M2 template parses, and a provider id other than `claude` or a kind other
+  the default is true; until `m6-router` the M2 template parses and sets `[providers.claude] models.default =
+  "claude-sonnet-5-5"` (decision 85), and a provider id other than `claude` or a kind other
   than `claude_cli` is an error naming M6, `auth = "oauth_token"` one naming M4; unknown key rejected; every removed
   name of §11 (`mcp_tool_timeout_ms`, `turn_timeout_ms`, `tribunal.timeout_ms`, …) is rejected with its replacement
   in the error; `"30m"`/`"1800s"` parse equal, `"30"` and `"30 min"` are errors; codex `max_concurrent_turns = 2`
@@ -3239,7 +3242,10 @@ tool-less init with a tool or an MCP server.
   `models.default` is an error; a `ProviderId` outside the spec 13 pattern (`api:Foo`, `api:`) is rejected.
 - Certification: `canary_refused_certifies_nothing` (a refusal marker in the canary turn: not certified, failure
   `canary_refused` naming the model, no violation, the provider status unchanged, a due canary answered by the failed
-  report), `canary_uses_models_default`, `subscription_baseline_records_api_key_source_none`,
+  report), `canary_uses_models_default` (a non-empty `models.default` reaches the canary argv as `--model`, an empty
+  one passes no `--model`; with the shipped template, M2's and the full one, the canary runs on `claude-sonnet-5-5`,
+  decision 85),
+  `subscription_baseline_records_api_key_source_none`,
   `binary_resolution_change_is_version_change` (the configured symlink now names another file with the same
   `--version`: uncertified until a canary passed; the spawn runs the resolved file, never the symlink),
   `canary_certifies_new_version` (V1 certified, V2 resolved, clean V2 init: passes, V2 stored; the same
@@ -3707,8 +3713,9 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     passes, nothing is narrowed for it: the init gate still compares skills, plugins and agents with the baseline
     (§5.5), and SEC-LOCK-12 at M2's live close keeps every canary (spec 11 §3.4).
 83. First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)") and 10
-    ("Accept the bundle (Recommended)": D6 (a) with claude's `resume = false` until M2b, O5 with the router at M2 and
-    no reload, O6 (a) with Claude enrollment through `init`). What changes here until the owning milestone:
+    ("Accept the bundle (Recommended)"; the bundle's items that touch this spec: the interim behaviours, among them
+    claude's `resume = false` until M2b; the router at M2 without reload; Claude enrollment through `init`, with the
+    canary model of decision 85). What changes here until the owning milestone:
     - §4.11 condition 0: `[providers.claude] resume` defaults to false until M2b and to true from M2b; `true` is a
       validation error until M2b (exit 78 at boot, naming M2b). Replay is the mode that is always safe, and refusing
       `true` keeps resume code that is not built from being switched on. The `ended_cleanly` facts of condition 2 are
@@ -3755,6 +3762,18 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     `Router` holds its configuration in an `RwLock<Arc<_>>` (spec 00 §2 row 27). (8) Tests: init fixtures are
     templated from the catalogue under test, so no golden assumes 30 tools. None of this changes a gate, a verdict
     or what reaches a child process; INV-01 and INV-07 hold as before.
+85. The `claude` canary model (2026-12-04; spec 11 decision 64; closes the former open question 1). Owner decision 10
+    ("Accept the bundle (Recommended)") includes, in its item on Claude enrollment through `init`, that
+    `[providers.claude] models.default` is `claude-sonnet-5-5`, as that question's option (a) recommended. So both
+    routing templates (§11: M2's claude-only template and the full one) set
+    `models = { default = "claude-sonnet-5-5" }`. Reason: Fable 5.1, the vendor's default model, refused the canary
+    prompt in 2 of 2 turns (PC-2, PC-13, 2026-11-30), so a provider on it would stay uncertified and block every
+    Claude turn and M2's live close, while Sonnet 5.5 answered the same prompt in 3 of 3 turns (2026-12-01, PC-12 and
+    PM-2). Decision 75's rule stays as it is: a canary that ends as `Refusal` certifies nothing. The value is a
+    template default, so an owner who sets another model or `""` gets exactly that model on the canary and on every
+    turn. Tests: the routing case for M2's template and `canary_uses_models_default` check the value. No gate or
+    verdict changes, and no invariant is touched: the canary still certifies only on a clean init and a successful
+    turn.
 
 ## Changes from the Gemini draft
 
@@ -3797,17 +3816,8 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
 
 ## Open questions
 
-1. Which model does the `claude` canary run on (owner's choice; asked when M2's enrollment is near, the lead,
-   2026-12-03)? Decision 75 keeps the fail-closed rule: a canary that ends as `Refusal` certifies nothing. Fable 5.1,
-   the default model, refused the canary prompt (`Reply with the single word OK. Do not call any tool.`) in 2 of 2
-   turns (PC-2, PC-13, 2026-11-30; a fallback model answered `OK` and `result.safety_stops` was 2), so a `claude`
-   provider on it may stay uncertified. That would block every Claude turn and M2's live close (spec 11 §3.4: A1, B1,
-   D and SEC-LOCK-12 with the real `claude`). Options:
-   - (a) set `[providers.claude] models.default` to `claude-sonnet-5-5` (recommended: it answered the same prompt in
-     3 of 3 turns on 2026-12-01, PC-12 and PM-2, and the rule stays as it is);
-   - (b) change the canary prompt, which needs a new probe run to show that Fable 5.1 answers it;
-   - (c) keep the rule and the default model, and accept that Claude stays uncertified on Fable 5.1 until a version
-     answers the prompt.
+The former open question 1 (which model the `claude` canary runs on) is answered by owner decision 10: the templates
+set `models.default = "claude-sonnet-5-5"` (decision 85).
 
 The three earlier questions are settled by sheet B5 (decisions 15, 31, 40); the agy isolation fallback is put
 to the owner only if probe P-AG-01 fails. In the same way, codex with only code-mode models goes to the owner only if

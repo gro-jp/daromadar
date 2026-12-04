@@ -946,8 +946,9 @@ Exit:
   owner sets (it has no default, §5.3). The live variants run one after another in one database and
   that logged-in data directory (decision 66, owner decision 12), each asserting only its own run's rows and the
   `effects.log` lines of its own `call_id`; SEC-LOCK-12 runs last and removes the canaries it planted. They need a
-  certified `claude` provider; the model its canary runs on is spec 05 open question 1 (Fable 5.1 refused the canary
-  prompt, spec 05 decision 75). Before the live close, PC-4, PC-8, PC-9 and PR-16-08 have run and are settled
+  certified `claude` provider; its canary runs on `claude-sonnet-5-5`, which M2's `routing.toml` template sets
+  (owner decision 10, spec 05 decision 85; Fable 5.1 refused the canary prompt, spec 05 decision 75). Before the live
+  close, PC-4, PC-8, PC-9 and PR-16-08 have run and are settled
   (step P, 4 turns after the plan's weekly reset, ledger 35 to 39 of 40; decision 62; `cargo xtask invariants
   --milestone M2` fails while one is `pending` or `not-run`), and a `refuted` or `changed` result has updated its
   owning spec first and, if it changes an M2 exit test, has gone back to the owner (G3).
@@ -2970,21 +2971,21 @@ Integration tier:
       created, so those created before `m4-telemetry` are never signed (spec 14 INV-14), and `audit verify` does not
       exit 12 for want of keys.
     - Decision 10: "May I take the M2 plan's recommended answer on all its remaining technical points as one bundle, so
-      the build can start?" Owner's choice: "Accept the bundle (Recommended)". It takes D2 (a) (`DevControlMacKey` in
-      dev builds only, no file key for release builds), D4 (a) (`ask_user`, `answer` and the answer endpoint at M2, with
-      crash rows C13 and C14 in both tiers), D5 (a) (the moves of exit tests below, the ones found by the review of the
-      cut included, and SEC-DSP-04 to M6), D6 (a) (the four interim behaviours: claude `resume = false` until M2b, the
-      release boot refusal of a non-built-in `policy.toml` until `m4-vault-wiring`, soft thresholds that deny until
-      `m4-policy`, `policy.toml` read at boot only), O3 (a) (the control-MAC key at M2: `DevControlMacKey` over
-      `<data>/dev/control-mac.key` in dev builds, a key that stays sealed in release builds), O4 (a) (the `ControlStore`
-      sub-traits grow by milestone), O5 ("yes, without `reload`": all nine migrations, budgets, the `balanced` compiler
-      and the router at M2), O6 (a) (Claude enrollment through `init`), O7 as changed by D4 (C16 to `m4-vault-wiring`,
-      C19 to `m4-policy`, SEC-CRD-02's doctor half to `m7-ops`, SEC-CRD-05's proxy half to `m5-egress`), O8 (`ask
-      --watch`, SSE and `init --rotate-token` to `m7-console`; `approve --run` and `--always` exit 2 naming M4) and O11
-      (process: packages land on one `m2-slice` branch after a normal code review each, a draft pull request from it
-      is open from the first wave, spec decisions reach `main` before the code that depends on them, and M2 merges as
-      one pull request). The labels D2 to D6 and O3 to O11 name
-      the items of that question; each is described here. Anything found to weaken a spec 14 invariant still goes back
+      the build can start?" Owner's choice: "Accept the bundle (Recommended)". The bundle holds these items:
+      `DevControlMacKey` in dev builds only, with no file key for release builds; `ask_user`, `answer` and the answer
+      endpoint at M2, with crash rows C13 and C14 in both tiers; the moves of exit tests below, the ones found by the
+      review of the cut included, and SEC-DSP-04 to M6; the four interim behaviours (claude `resume = false` until M2b,
+      the release boot refusal of a non-built-in `policy.toml` until `m4-vault-wiring`, soft thresholds that deny until
+      `m4-policy`, `policy.toml` read at boot only); the control-MAC key at M2 (`DevControlMacKey` over
+      `<data>/dev/control-mac.key` in dev builds, a key that stays sealed in release builds); the `ControlStore`
+      sub-traits grow by milestone; the M2 scope "yes, without `reload`" (all nine migrations, budgets, the `balanced`
+      compiler and the router at M2); Claude enrollment through `init`, with the canary on `claude-sonnet-5-5` (spec 05
+      decision 85); the crash-row and red-team placements (C16 to `m4-vault-wiring`, C19 to `m4-policy`, SEC-CRD-02's
+      doctor half to `m7-ops`, SEC-CRD-05's proxy half to `m5-egress`); the CLI and API scope (`ask --watch`, SSE and
+      `init --rotate-token` to `m7-console`; `approve --run` and `--always` exit 2 naming M4); and the process
+      (packages land on one `m2-slice` branch after a normal code review each, a draft pull request from it is open
+      from the first wave, spec decisions reach `main` before the code that depends on them, and M2 merges as one pull
+      request). Anything found to weaken a spec 14 invariant still goes back
       to the owner.
     What this spec records: §2 (M2 as the first cut with about 14 live Claude turns, the new row M2b, M5 and M6 also
     after `m2b-mcp`); §3.4 (the first-cut paragraph and its table of interim rules, the deliverables, `init` with
@@ -3050,6 +3051,15 @@ Integration tier:
     probe PZ-15-2, which M2 does not need, because M2 builds no lexical search. A test on PostgreSQL 18.7 found that
     this answer depends on the database's LC_CTYPE: under `C` every tested term stayed whole, while under
     `en_US.UTF-8` (macOS libc) Arabic-Indic digits were dropped.
+68. Fixes from a second check of this spec pull request (2026-12-04). Each item follows from an owner decision
+    already taken or from a contradiction between two spec texts; none weakens an invariant or an exit test.
+    (1) The decision records of the first cut (decision 64 here, spec 05 decision 83, the first-cut bullets of specs
+    07, 10 and 13, spec 09 decision 57, spec 12 D-92, spec 16 decision 69) name the items of owner decision 10's
+    bundle by what they say, not by the labels of the planning notes, which this repository does not hold; those
+    labels also clashed with the owner decisions D1 to D11. The sentence that explained the labels is gone.
+    (2) Owner decision 10's item on Claude enrollment through `init` includes the canary model: M2's `routing.toml`
+    template sets `[providers.claude] models.default = "claude-sonnet-5-5"` (spec 05 decision 85, which closes spec
+    05's open question 1). §3.4's live paragraph and the open questions below follow it.
 
 ## Changes from the Gemini draft
 
@@ -3089,5 +3099,6 @@ Integration tier:
 
 The former open question 1 (the live variants of the acceptance tests) is answered by owner decision 12 (decision 66).
 
-Spec 05 open question 1 (the model of the `claude` canary, decision 60) must be answered before
-M2's live close (§3.4). The former question on CLI approval passwords is settled by owner decision D8 (decision 33).
+Spec 05's former open question 1 (the model of the `claude` canary, decision 60) is answered by owner decision 10:
+the templates set `claude-sonnet-5-5` (spec 05 decision 85, decision 68). The former question on CLI approval
+passwords is settled by owner decision D8 (decision 33).
