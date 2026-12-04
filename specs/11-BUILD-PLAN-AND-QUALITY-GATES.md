@@ -3068,6 +3068,9 @@ Integration tier:
     (4) Spec 10 §5.2: until `m4-memory` and `m4-vault-wiring` the migration pass, `status` and `plan` use only the
     `zaamin` and `daromadar` schemas, whatever `memory.point_log`, `memory.graph_store` and `vault.store` say,
     because those keys default to `pg` and M2 links none of their adapters (spec 10's bullet, with a test).
+    (5) Spec 12: `RuntimeError` gains `NotResumable`, which `RunService::resume` already returned; the context blocks
+    that need skills, memory, derived runs or compaction are empty at M2, and the fast tests use no `MemoryService`
+    until `m4-memory` (D-94).
 
 ## Changes from the Gemini draft
 
