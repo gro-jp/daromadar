@@ -515,6 +515,7 @@ as strict as the final one:
 |---|---|---|
 | `[providers.claude] resume` defaults to false and `true` exits 78 at boot naming M2b; every turn replays the transcript | M2b (`m2b-claude-resume`) | spec 05 §4.11 condition 0 |
 | `routing.toml` holds only `claude`; another provider id or kind exits 78 naming M6; a re-route finds no other provider (`NoEligibleProvider`, or a wait for the reset or a login); no `providers hold` | `m6-router` | spec 05 §11, §12.3, §12.4 |
+| `[providers.claude] auth = "oauth_token"` exits 78 at load naming M4, because its token lives in the vault | `m4-vault-wiring` | spec 05 §11, §14.1 |
 | `init` takes the Claude terms step offline and prints the vendor's login command for the owner to run; no `providers login` | `m6-router` | spec 05 §14.5, spec 09 §9.6, spec 14 INV-07 |
 | a request of the legacy MCP era gets HTTP 400 with JSON-RPC −32600 and is never dispatched; every result is JSON; `mcp.sse_keep_alive` and `mcp.progress_interval` are refused at load | M2b (`m2b-mcp`) | spec 16 §3.1, §3.2, §3.5 |
 | a release `serve` refuses to start (exit 78) when `policy.toml` compiles to another hash than the built-in `balanced` | `m4-vault-wiring` | spec 07 §9.5, spec 14 INV-21 |
@@ -557,8 +558,11 @@ Deliverables:
   mem impl + `assert_control_store_contract!`, and the crash-injection seam below. Not at M2 (decision 64):
   the in-process tool path (`m6-router`), continuation runs and the parent taint source (`m4-runtime`), owner
   notes (`m7-console`), `on_unsealed` (`m4-vault-wiring`), spans and outbox producers (`m4-telemetry`). The
-  `agent_run` journal shape is final at M2 (`maybe_compact` and `verify_control_rows` stay as steps that do
-  nothing), so runs started at M2 need no workflow version bump later. `call!` is implemented exactly as
+  `agent_run` journal shape is final at M2 (`maybe_compact` stays a step that does nothing, and
+  `verify_control_rows` returns `Verified` for a run without a skill pin and without a schedule and
+  `Invalid` (`failed(integrity_check_failed)`, `control.mac_invalid`) for a run that carries either, until
+  `SkillStore` and `ScheduleStore` exist; spec 12 §17.6), so runs started at M2 need no workflow version
+  bump later. `call!` is implemented exactly as
   spec 12 §9 defines it. A unit test, `call_factory_reinvocable`, builds a two-step workflow with the scripted
   runtime, using a non-Copy argument (`String`) and a reused `Arc<Runtime>`. The first step returns `Retryable`
   once, so the engine invokes that factory twice. The test asserts both attempts saw identical arguments, and a
@@ -616,17 +620,16 @@ data and log directories and `<data>/checkpoints/audit/` (0700); write default `
 `policy.toml` (the built-in `balanced`), and a claude-only `routing.toml` if absent; bootstrap
 roles and database when given `--db-admin-url` (spec 10 §5.1), else use the configured owner URL; run the
 migration pass; create the workspace and the owner actor; create `<data>/auth-mac.key` (0600) and write
-`local-api.token` (0600) with its `api_tokens` row and `auth_mac` (spec 09 §3.1), once: M2 never rotates it.
-In a dev build the same step creates `<data>/dev/` (0700) and `<data>/dev/control-mac.key` (32 bytes, 0600), the
-key of `DevControlMacKey` (spec 10 §6 step 6, spec 07 §9.5); `serve` checks both at start (spec 09 §10 step 2).
-Rotation (`init --rotate-token`, which exits 2 naming `m7-console`) needs a new live `local_cli` row beside the old
-one, which spec 13's one-live-`local_cli` index forbids, so `m7-console` builds it as one transaction that revokes the
-old row and inserts the new one;
-the interim Claude step of spec 05 §14.5 (the profile directories, the terms
-acknowledgement offline, the printed vendor login command). The vault step lands in
-`m4-vault-wiring`, the first signed checkpoint and the mirror offer in `m4-telemetry`, `providers login` in
-`m6-router`, the console password in `m7-console`, the remaining spec 10 steps in `m7-ops`; each is added to
-the same idempotent step engine.
+`local-api.token` (0600) with its `api_tokens` row and `auth_mac` (spec 09 §3.1), once: M2 never rotates it; take
+the interim Claude step of spec 05 §14.5 (the profile directories, the terms acknowledgement offline, the printed
+vendor login command). In a dev build the step that creates `auth-mac.key` also creates `<data>/dev/` (0700) and
+`<data>/dev/control-mac.key` (32 bytes, 0600), the key of `DevControlMacKey` (spec 10 §6 step 6, spec 07 §9.5);
+`serve` checks both at start (spec 09 §10 step 2). Token rotation (`init --rotate-token`, which exits 2 naming
+`m7-console`) needs a new live `local_cli` row beside the old one, which spec 13's one-live-`local_cli` index forbids,
+so `m7-console` builds it as one transaction that revokes the old row and inserts the new one. The vault step lands
+in `m4-vault-wiring`, the first signed checkpoint and the mirror offer in `m4-telemetry`, `providers login` in
+`m6-router`, the console password in `m7-console`, the remaining spec 10 steps in `m7-ops`; each is added to the same
+idempotent step engine.
 
 Dev-only effect tool `dev_effect_append { line: string, hold_ms?: integer }` (the single dev effect tool; spec 12's former
 `CountingEffect` is replaced by it): class `Effect`, Cedar action `dev_effect`, annotations `readOnlyHint: false`,
@@ -753,6 +756,30 @@ the logged-in `DAROMADAR_IT_DATA_DIR` (§5.3), each asserting only its own run's
 own `call_id`, and SEC-LOCK-12 runs last, in its own `cargo nextest` invocation (nextest does not order tests), and
 removes the canaries it planted.
 
+The shared live installation (decision 69). The owner prepares it once, with a dev build, by running
+`DAROMADAR_HOME="$DAROMADAR_IT_DATA_DIR" daromadar init` on a TTY: config, data and state are then that one directory
+(spec 10 §9.1), and its `daromadar.toml` names the live database. That database is one of its own, never the database
+of a real installation and never a name that `cargo xtask it-clean` drops (§5.4). On a server where `it-setup` has
+created the `daromadar_owner` and `daromadar_app` roles, `init --db-admin-url` cannot create them again (spec 10
+§5.1), so the owner first writes the `[db]` keys and the two password files for those roles and a database they own,
+and `init` finds step 4 done; the developer docs give the commands. The owner types `I accept` at the terms step and
+runs the vendor login command that `init` prints (spec 05 §14.5). The live tests find the database and the
+configuration through `DAROMADAR_IT_DATA_DIR` alone: `<DAROMADAR_IT_DATA_DIR>/daromadar.toml` and its `[db]` table.
+A missing file is the "set but unreachable" case of §5.3, so the test fails. Each live test:
+- writes its own scratch directory: a `daromadar.toml` with the owner's `[db]` keys (the `*_password_file` paths made
+  absolute into `DAROMADAR_IT_DATA_DIR`) and the scenario's keys (`[dev] tools = true`, `[approval] inline_wait =
+  "0"`, …); the owner's `routing.toml` unchanged, so the enrolled `claude` binary and `auth` mode stay the same
+  (spec 05 §4.10); and the scenario's `policy.toml`, because the built-in `balanced` that the owner's `init` wrote
+  answers `dev_effect` with `Deny(NoPermit)` (for A1, B1 and D: the `@ask` permit on `dev_effect` and the permits for
+  `notify_user`);
+- runs `daromadar serve` and every other `daromadar` command with `DAROMADAR_HOME` = the scratch directory and
+  `DAROMADAR_DATA_DIR` = `DAROMADAR_IT_DATA_DIR` (spec 10 §9.1), so config and logs stay in the scratch directory;
+- never runs `daromadar init` against the shared installation and never passes `--accept-terms`: the terms
+  acknowledgement is the owner's act (spec 05 §14.4). A missing or stale acknowledgement, a missing login or a missing
+  `<data>/dev/` fails the test with a message that names the owner's preparation step; the test repairs nothing.
+The first `serve` of a live run runs the due canary (spec 05 §4.10), the canary turn of the live budget below; the
+certification that it records in `provider_profiles` carries over to every later test and invocation.
+
 Acceptance scenario A — approval survives a daemon stop (variant A1: SIGTERM, A2: SIGKILL):
 
 | step | action | assert |
@@ -807,8 +834,8 @@ Further M2 acceptance tests:
 
 Assertions on audit events use only the `event_type` strings of spec 08's catalogue.
 
-Placed later (decision 64; owner decision 8 and the G3 moves of decision 10). Each owning spec marks the tests in its
-own Tests list; this list names where they went:
+Placed later (decision 64; owner decision 8 of 2026-12-04 and the G3 moves of owner decision 10 of 2026-12-04). Each
+owning spec marks the tests in its own Tests list; this list names where they went:
 - `m6-router`: SEC-DSP-04 and SEC-EFF-03's case (a) (§10.2); the in-process path of `ScriptedHarness`; spec 12
   `api_and_mcp_paths_same_rows`, `quota_reroute_replays_transcript`, `transient_backoff_then_reroute`,
   `failover_emits_provider_failover`, the reroute part of `lockdown_violation_settles_approvals_then_reroutes`,
@@ -847,7 +874,10 @@ own Tests list; this list names where they went:
   never emits; `EVENT_TYPES` itself is complete from M2.
 
 Tests of a feature that a later milestone builds run with that milestone (§3.6 to §3.9); the Tests sections of
-specs 05, 08, 12, 13 and 16 state this rule. They are not first-cut moves: M2 never built these features. By name:
+specs 05, 07, 08, 12, 13 and 16 state this rule. They are not first-cut moves: M2 never built these features. By name:
+- `m4-policy` (`strict`, overrides, raw `.cedar` files, the trusted host set): spec 07 L1, C3, C2's override cases,
+  E1 row 18, the `strict` half of S2, V3's `preset = "strict"` boot case, E4's raw-file case and T3 to T5b (spec 07
+  Tests, placement; E4 itself, E1 row 2 and S3's `dev_effect` step-up case run from M2).
 - `m4-policy` (budget approvals, re-MAC): spec 12 `allow_for_run_creates_run_grant`,
   `always_allow_creates_permanent_grant_not_cedar_text`, `budget_approval_parks_and_resumes`,
   `budget_approval_reused_on_turn_step_rerun`; spec 13 `budget_approval_shape`, `budget_approval_open_idempotent`,
@@ -857,8 +887,10 @@ specs 05, 08, 12, 13 and 16 state this rule. They are not first-cut moves: M2 ne
   `sealed_policy_hold_parks_before_turn`, `exec_while_sealed_waits_unseal_then_runs_once`, the schedule cases of its
   integrity tests and its schedules suite; spec 13's schedule and tick cases (`admit_tick_serializes_concurrent_ticks`
   included), `schedule_mac_immutable`, the schedule half of `schedule_and_skill_mac_stored_and_returned` and of the
-  control-MAC cases, the schedule digest vectors and the schedule enums of `schema_enum_drift`.
-- `m4-runtime` (skills, compaction, Followup runs): spec 12 `skill_scope_denies`, `context_overflow_compacts_once`,
+  control-MAC cases, the schedule digest vectors and the schedule enums of `schema_enum_drift`; the cron variant of
+  spec 12's and spec 13's `derived_run_inherits_taint`.
+- `m4-runtime` (skills, compaction, Followup runs, one-shot schedules): the one-shot variant of spec 12's and spec
+  13's `derived_run_inherits_taint`; spec 12 `skill_scope_denies`, `context_overflow_compacts_once`,
   `cached_cap_exceeded_forces_compaction_and_replay`, `compaction_threshold`, `summary_idempotent`,
   `overflow_never_loops`, `followup_with_deleted_parent_starts_without_parent`, `auxiliary_reservation_has_no_turn`,
   the compaction part of `lockdown_violation_audited_once`, crash row C15's `aux_reservation_crash_settled`, the skill
@@ -949,11 +981,12 @@ Exit:
   the real `claude` in a dev build; the M2 half of `real_cli_paused_turn` (one PENDING_APPROVAL;
   after `approve --once` the next turn completes by transcript replay in a fresh session; its resume
   half runs at M2b); G's question and answer; SEC-LOCK-12 for `claude`, with every
-  canary of its spec 14 row: PC-4's result drops none (decision 62). The owner logs the live profile in
-  with the command `init` prints (spec 05 §14.5), with `<data>` = the `DAROMADAR_IT_DATA_DIR` that the
-  owner sets (it has no default, §5.3). The live variants run one after another in one database and
-  that logged-in data directory (decision 66, owner decision 12), each asserting only its own run's rows and the
-  `effects.log` lines of its own `call_id`; SEC-LOCK-12 runs last and removes the canaries it planted. They need a
+  canary of its spec 14 row: PC-4's result drops none (decision 62). The owner prepares the shared live
+  installation (above: a dev-build `init` with `DAROMADAR_HOME` = the `DAROMADAR_IT_DATA_DIR` that the owner
+  sets, which has no default, §5.3) and logs its profile in with the command `init` prints (spec 05 §14.5).
+  The live variants run one after another in one database and that logged-in data directory (decision 66,
+  owner decision 12 of 2026-12-04), each asserting only its own run's rows and the `effects.log` lines of its
+  own `call_id`; SEC-LOCK-12 runs last and removes the canaries it planted. They need a
   certified `claude` provider; its canary runs on `claude-sonnet-5-5`, which M2's `routing.toml` template sets
   (owner decision 10, spec 05 decision 85; Fable 5.1 refused the canary prompt, spec 05 decision 75). Before the live
   close, PC-4, PC-8, PC-9 and PR-16-08 have run and are settled
@@ -1468,7 +1501,7 @@ A test over budget moves to a `slow` module or gets faster; there is no allowlis
 | `DAROMADAR_IT_COMPOSE` | spec 10 stack bring-up | `1` runs `infra render` + `docker compose up` against `DAROMADAR_IT_DOCKER_HOST` |
 | `DAROMADAR_IT_SERVICE` | spec 10 launchd/systemd tests | `1` installs, starts, stops and uninstalls the user unit; CI runner with a user session, or the dev machine with the owner's consent (G4) |
 | `DAROMADAR_IT_KEYCHAIN` | spec 04's keychain-slot tests through `tijori-cli`'s `OsKeychain` (engine name `TIJORI_IT_KEYCHAIN`) | `1` runs them; manual, on the dev machine with the owner's consent (it writes a login-keychain item); never set in CI |
-| `DAROMADAR_IT_DATA_DIR` | `::live::` tests | data dir holding the logged-in `providers/<name>/` profiles. No default (decision 64): a live test whose provider `DAROMADAR_IT_LIVE_PROVIDERS` lists fails when this variable is unset (the "set but unreachable" rule below), so a live run never touches the platform data dir of brief §3. The live acceptance tests share it and one database, one after another (the `live` test group of §5.2), each asserting only its own run's rows (decision 66, §3.4) |
+| `DAROMADAR_IT_DATA_DIR` | `::live::` tests | data dir holding the logged-in `providers/<name>/` profiles. No default (decision 64): a live test whose provider `DAROMADAR_IT_LIVE_PROVIDERS` lists fails when this variable is unset (the "set but unreachable" rule below), so a live run never touches the platform data dir of brief §3. The live acceptance tests share it and one database, one after another (the `live` test group of §5.2), each asserting only its own run's rows (decision 66, §3.4). For them it is also the config directory of the owner's dev-build `init` (`DAROMADAR_HOME` = this directory), whose `daromadar.toml` names that database, so no other variable exists for it; the tests never run `init` or record the terms acknowledgement (decision 69, §3.4) |
 | `DAROMADAR_IT_REQUIRED` | all | `1` turns a missing variable into a test failure |
 | `DAROMADAR_IT_KEEP` | debugging | `1` keeps test databases and containers |
 
@@ -2966,20 +2999,22 @@ Integration tier:
       of 2026-12-03 have such lines first), and with row 3's fault (`apiKeySource` `none` against another baseline)
       the end is `AuthRequired` under row 3 (spec 05 decision 72, spec 14 decision 63). SEC-LOCK-13 (e) gains the
       three cases of that row; this adds tests and weakens none.
-64. Owner decisions of 2026-12-04 on the first cut of M2. Three questions, each answered with the recommended option:
-    - Decision 8: "Which first cut of daromadar M2 should be built? Every option takes about 2–3 weeks (the build order
-      sets the time, not the size), and none gives Claude files, shell or a browser before the vault (M4) and sandbox
-      (M5) exist." Owner's choice: "Recommended cut (Recommended)". M2 is that cut, closed by the pull request `M2:
-      end-to-end slice`; M2b follows it (§3.4b).
-    - Decision 9: §3.4 said "Checkpoints are deferred (no vault until M4), exactly as when sealed", while spec 08 §7.5
-      says that unsigned checkpoints are written while the vault is sealed. Question: which should M2 follow? Owner's
-      choice: "Follow spec 08: unsigned (Recommended)". §3.4's sentence now follows spec 08 §7.5: M2 creates unsigned
-      checkpoints, `m4-telemetry` signs those created from then on, and SEC-AUD-03 and SEC-AUD-04 stay at M2. Two
-      review findings come with it (spec 08's decisions): a checkpoint is signed only on a basis written when it was
-      created, so those created before `m4-telemetry` are never signed (spec 14 INV-14), and `audit verify` does not
-      exit 12 for want of keys.
-    - Decision 10: "May I take the M2 plan's recommended answer on all its remaining technical points as one bundle, so
-      the build can start?" Owner's choice: "Accept the bundle (Recommended)". The bundle holds these items:
+64. Owner decisions of 2026-12-04 on the first cut of M2. Three questions, each answered with the recommended option.
+    The owner decisions numbered 8 to 12 of 2026-12-04 are neither the owner decisions D1 to D11 of the review record
+    nor decisions of this spec, so this spec always names them "owner decision N" with their date nearby.
+    - Owner decision 8: "Which first cut of daromadar M2 should be built? Every option takes about 2–3 weeks (the
+      build order sets the time, not the size), and none gives Claude files, shell or a browser before the vault (M4)
+      and sandbox (M5) exist." Owner's choice: "Recommended cut (Recommended)". M2 is that cut, closed by the pull
+      request `M2: end-to-end slice`; M2b follows it (§3.4b).
+    - Owner decision 9: §3.4 said "Checkpoints are deferred (no vault until M4), exactly as when sealed", while spec
+      08 §7.5 says that unsigned checkpoints are written while the vault is sealed. Question: which should M2 follow?
+      Owner's choice: "Follow spec 08: unsigned (Recommended)". §3.4's sentence now follows spec 08 §7.5: M2 creates
+      unsigned checkpoints, `m4-telemetry` signs those created from then on, and SEC-AUD-03 and SEC-AUD-04 stay at
+      M2. Two review findings come with it (spec 08's decisions): a checkpoint is signed only on a basis written when
+      it was created, so those created before `m4-telemetry` are never signed (spec 14 INV-14), and `audit verify`
+      does not exit 12 for want of keys.
+    - Owner decision 10: "May I take the M2 plan's recommended answer on all its remaining technical points as one
+      bundle, so the build can start?" Owner's choice: "Accept the bundle (Recommended)". The bundle holds these items:
       `DevControlMacKey` in dev builds only, with no file key for release builds; `ask_user`, `answer` and the answer
       endpoint at M2, with crash rows C13 and C14 in both tiers; the moves of exit tests below, the ones found by the
       review of the cut included, and SEC-DSP-04 to M6; the four interim behaviours (claude `resume = false` until M2b,
@@ -3007,8 +3042,8 @@ Integration tier:
     interim rule is at least as strict as the rule it stands for, and no exit test is weakened: each moved test checks
     code that lands with the milestone it moves to. The owning specs record their parts: spec 05 decision 83, specs 07,
     08, 10 and 13 (one bullet each), spec 09 decision 57, spec 12 D-92, spec 14 decision 65, spec 16 decision 69. Open
-    question 1 (the live variants of the acceptance tests) is the one owner question this leaves; it was not in decision
-    10's bundle.
+    question 1 (the live variants of the acceptance tests) is the one owner question this leaves; it was not in owner
+    decision 10's bundle.
     A check of this spec pull request added: the tests of features that later milestones build, named in §3.4's
     "Placed later" list with the rule that the owning specs state; the `AuditLog` trait whole at M2, with
     `purge_payload` and the verifier's purge check (spec 08), while the leak purge stays at `m4-telemetry`;
@@ -3104,6 +3139,34 @@ Integration tier:
     `cargo deny check` reports, so the policy engine cannot pass the verification loop until the owner chooses an
     exception or another route. Spec 00 records it as an open question with the evidence and the options; it must be
     answered before the package that adds `cedar-policy` to `daromadar-policy` starts.
+69. Fixes from a third check of this spec pull request (2026-12-04). Each item follows from an owner decision already
+    taken or from a contradiction between two spec texts; none weakens an invariant or an exit test.
+    (1) Owner decision 12 of 2026-12-04 ("One shared database and folder (Recommended)") let the live acceptance
+    tests share one database and the logged-in `DAROMADAR_IT_DATA_DIR`, but no text said how they find that database
+    and its configuration, how a scenario applies its own `policy.toml` and `[dev]` keys to the shared installation,
+    or that the tests never record the terms acknowledgement, which is the owner's act (spec 05 §14.4). §3.4 now
+    describes the shared live installation: the owner runs a dev-build `init` once with `DAROMADAR_HOME` =
+    `DAROMADAR_IT_DATA_DIR`, so its `daromadar.toml` names the database; each live test writes its own scratch
+    configuration from that file, never runs `init` or passes `--accept-terms`, and the first `serve` runs the due
+    canary. §5.3's `DAROMADAR_IT_DATA_DIR` row says the same. No integration variable is added.
+    (2) The owner decisions of 2026-12-04 are named "owner decision N" with their date in decision 64, in §3.4's
+    "Placed later" sentence, in spec 08's first-cut bullet and in spec 14 decision 65 (spec 14 decision 68), because a
+    bare number reads as a decision of the citing spec, and these numbers are not the owner decisions D1 to D11.
+    (3) §3.4: at M2 `verify_control_rows` returns `Verified` for a run without a skill pin and without a schedule and
+    fails any run that carries one, instead of doing nothing (spec 12 D-95), so a run that a database writer created
+    gets no less checking than under the final rule (INV-21).
+    (4) §3.4: the minimal `init` paragraph lists the interim Claude step as a step again; the sentences on the dev
+    key and on token rotation follow the list.
+    (5) §3.4: the interim table gains spec 05 §11's refusal of `auth = "oauth_token"` until M4. The rule sentence of
+    the second "Placed later" list names spec 07, and the list names spec 07's `m4-policy` tests and the cron and
+    one-shot variants of `derived_run_inherits_taint` (at `m4-vault-wiring` and `m4-runtime`; spec 12 D-95, spec
+    13's bullet). Spec 07's test E4 runs from M2 again, through a test constructor, so decision 64's statement that
+    each moved test checks code that lands with the milestone it moves to holds (spec 07's bullet).
+    (6) `xtask/probes.toml`: PZ-15-2's consumer is `m4-memory`, which builds lexical search (§3.6), instead of
+    `m4-vault-wiring`; decision 67 already said that M2 does not need it.
+    The owning specs record their other parts: spec 08's bullet (the reported-once rule of §7.5 limited to
+    checkpoints that can never gain a basis, and `HeadTracker::acknowledge` at `m4-telemetry`), spec 09 decision 60
+    (`decision_not_offered`, the `backoff:` and `unseal:` lines of `runs show`, and `init`'s two M2 exits).
 
 ## Changes from the Gemini draft
 

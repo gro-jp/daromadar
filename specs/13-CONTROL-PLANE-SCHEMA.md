@@ -3497,16 +3497,16 @@ lists the same section). `telemetry_outbox` has no `[retention]` key.
 ## Tests
 
 Placement (spec 11 §3.4, decision of 2026-12-04 below): every case runs from M2 except `derived_run_inherits_taint`'s
-continuation and followup variants (`m4-runtime`, which builds continuation runs; the cron and one-shot variants at
-`m4-vault-wiring` with the schedules), the cases of `ControlStore` sub-traits that arrive later (`ScheduleStore`
-at `m4-vault-wiring`, `SkillStore` at `m4-runtime`, `VolumeTrustStore` at `m5-sandbox`, each with its trait), and
-the assertions that a mutation inserts the outbox snapshot the runtime would pass (for example the outbox row of
-`abandon_after_stop_violation_decertifies`), which run at `m4-telemetry` with the producers. The store's insert of a
-caller-supplied record runs from M2; the outbox consumer cases (`outbox_two_consumers_no_double_claim`,
-`outbox_late_commit_not_lost`, `outbox_version_monotonic_per_entity`) run at `m4-telemetry` with the store's consumer
-side (spec 11 §3.6). Cases of any other feature that a later milestone builds (budget approvals, egress cards,
-re-MAC, retention GC, memory, skills, schedules, volumes) run with that milestone; spec 11 §3.4 "Placed later" names
-them.
+continuation, followup and one-shot variants (`m4-runtime`, which builds continuation runs and one-shot `at_ms`
+schedules; the cron variant at `m4-vault-wiring` with cron schedules, spec 11 §3.6), the cases of `ControlStore`
+sub-traits that arrive later (`ScheduleStore` at `m4-vault-wiring`, `SkillStore` at `m4-runtime`, `VolumeTrustStore`
+at `m5-sandbox`, each with its trait), and the assertions that a mutation inserts the outbox snapshot the runtime
+would pass (for example the outbox row of `abandon_after_stop_violation_decertifies`), which run at `m4-telemetry`
+with the producers. The store's insert of a caller-supplied record runs from M2; the outbox consumer cases
+(`outbox_two_consumers_no_double_claim`, `outbox_late_commit_not_lost`, `outbox_version_monotonic_per_entity`) run at
+`m4-telemetry` with the store's consumer side (spec 11 §3.6). Cases of any other feature that a later milestone builds
+(budget approvals, egress cards, re-MAC, retention GC, memory, skills, schedules, volumes) run with that milestone;
+spec 11 §3.4 "Placed later" names them.
 
 Fast tier (`cargo nextest run --workspace --lib`, no database):
 - `daromadar_runtime::assert_control_store_contract!(MemControlStore::new_for_tests)` — the macro takes an
@@ -4140,6 +4140,9 @@ from a migrated template database as spec 11 §5.4 says):
   (2) §13: the `ProviderStateStore` row says that `save_profile` writes the whole row after a `load_profile` and
   appends `provider.terms_acknowledged` when it changes the terms columns, as §6.2 and spec 05 §14.5 say; it named
   only `provider.status_changed`.
+- Fixes from a third check of the M2 spec changes (2026-12-04; spec 11 decision 69). Tests, placement: the one-shot
+  variant of `derived_run_inherits_taint` runs at `m4-runtime`, which builds one-shot `at_ms` schedules (spec 11
+  §3.6), not at `m4-vault-wiring`; the cron variant stays there. No DDL changes.
 
 ## Changes from the Gemini draft
 

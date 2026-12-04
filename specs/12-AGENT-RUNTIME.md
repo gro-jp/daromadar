@@ -2558,8 +2558,17 @@ digests it signs are unchanged by a rotation, so the rows it wrote verify under 
 `Scheduled`/`Followup` runs, the schedule row (its MAC covers `overlap` and `end_at_ms`) and that the run's
 `owner_input` content equals the schedule's task text; for a cron tick run it also requires `end_at_ms IS NULL OR
 tick_ms < end_at_ms` on the MAC-verified row, else `Integrity::Invalid` (a tampered row cannot extend the schedule,
-9.2). Runs without a skill or schedule return `Verified` without touching the vault. The skill check is, in order
-(the first failure decides):
+9.2). Runs without a skill or schedule return `Verified` without touching the vault.
+
+By milestone (spec 11 §3.4): `SkillStore` arrives with `m4-runtime` and `ScheduleStore` with `m4-vault-wiring`
+(spec 13 §12), so until then `verify_control_rows` cannot load either row. It returns `Verified` for a run without a
+skill pin and without a `schedule_id`, and `Integrity::Invalid` for any run that carries either, with the effects
+given below: `control.mac_invalid { table: skills | schedules, row_id, status: invalid }`, an `audit_alert`
+notification and `failed(integrity_check_failed)`. At M2 no code creates such a run, so only a database writer can,
+and the final rule fails such a run as well unless its row MAC verifies; the interim rule is stricter, because it
+never admits one.
+
+The skill check is, in order (the first failure decides):
 
 1. Load the row with `SkillStore::skill_by_digest(ws, pin.digest)`; require `skill_id = pin.skill_id`.
 2. Content check (needs no key, so it runs before the MAC check and also while sealed): parse `skills.manifest`
@@ -2821,8 +2830,9 @@ first-cut moves are:
   `ended_cleanly_false_after_recovery_or_interrupt` and `ended_cleanly_never_raised_by_runtime` run from M2 (§13).
 - `m4-telemetry`: `spans_match_spec08_catalog`, `llm_turns_purpose_values`, `acknowledged_mismatch_reenables_effects`
   (it needs `audit acknowledge`; detection, the hold and its restart seed run from M2).
-- `m4-runtime` (continuation runs): `derived_run_inherits_taint` for continuation and followup (with spec 13's
-  contract case; the cron and one-shot variants at `m4-vault-wiring`),
+- `m4-runtime` (continuation runs, one-shot schedules): `derived_run_inherits_taint` for continuation, followup and
+  one-shot `at_ms` schedules (with spec 13's contract case; the cron variant at `m4-vault-wiring`, which builds cron
+  schedules, spec 11 §3.6),
   `late_parent_result_taints_child_before_prompt`, `cancelled_parent_owed_calls_in_child_prompt`, the child-run part
   of `failed_turn_not_in_history` (the run's own B4 part runs from M2), and the child-run and compaction parts of
   `turn_input_holds_no_result_text`.
@@ -3563,6 +3573,13 @@ and the `live` submodule `real_cli_paused_turn`.
   409 `not_resumable` (exit 6), was missing from the enum. (3) 11.1 and Tests: B1 and B3 are empty at M2, and B4 has
   no summaries, as spec 11 §3.4 places skills, memory, derived runs and compaction later; until `m4-memory` the fast
   tests use no `MemoryService`.
+- D-95 Fixes from a third check of the M2 spec changes (2026-12-04; spec 11 decision 69; no owner choice). (1) 17.6:
+  until `SkillStore` (`m4-runtime`) and `ScheduleStore` (`m4-vault-wiring`) exist, `verify_control_rows` returns
+  `Verified` only for a run without a skill pin and without a schedule, and fails any other run with
+  `integrity_check_failed`. Spec 11 §3.4 had called it a step that does nothing at M2, which would have let a run
+  that a database writer created with a skill pin or a `schedule_id` start without the INV-21 check that the final
+  rule applies. (2) Tests: the one-shot variant of `derived_run_inherits_taint` runs at `m4-runtime`, which builds
+  one-shot `at_ms` schedules after `m4-vault-wiring` (spec 11 §3.6); the cron variant stays at `m4-vault-wiring`.
 
 ## Changes from the Gemini draft
 

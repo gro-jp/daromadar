@@ -794,6 +794,12 @@ impl PendingHead {
 impl Drop for PendingHead { /* uncommitted: expected head unchanged; a detection is kept for drain_detections() */ }
 ```
 
+By milestone (spec 11 §3.4): `HeadTracker::acknowledge` and `AckError` arrive with `m4-telemetry`, together with
+`daromadar audit acknowledge`, its API route and the §8.4 quick check that the acknowledgement runs first. From M2
+the tracker has the rest of the interface above: detection, rules 1 to 3, the hold, `seed` and `drain_detections`.
+Until `m4-telemetry` nothing clears a hold once it is set, so `Effect` calls stay denied on that chain (fail
+closed); the hold still survives a restart, because `seed` reads it from the chain.
+
 On startup the tracker is seeded from the DB head. It is then verified against the latest signed checkpoint (§8.4
 quick check). Checkpoints are always built from the tracker's committed expected head (§7.4), never from a fresh read
 of the DB head or from an in-flight head, so a checkpoint created by this process anchors exactly what this process
@@ -963,17 +969,22 @@ mirror) and `MemCheckpointStore` (tests).
   3. `mirror`: `audit.checkpoint_mirror_dir` is set, lies outside `<data>`, and its line for that `checkpoint_no`
      has the same digest. Only lines that the daemon appended to the mirror when it created the checkpoint count;
      the daemon never back-fills a mirror with older lines.
-  Without a basis the checkpoint is left unsigned with `audit.checkpoint_sign_skipped { code: UNSIGNED_UNVERIFIABLE }`
-  and the signer moves on to the next one. Each checkpoint is reported once: at a later unseal the signer passes over
-  a checkpoint for which the chain already holds `audit.checkpoint_sign_skipped`. A database-and-file writer (ADV-04b)
-  can rewrite unsigned checkpoints together with the DB tail, so a checkpoint whose digest nothing outside `<data>`
-  and the DB confirms is never signed.
+  Without a basis the checkpoint is left unsigned and the signer moves on to the next one. If a basis can still
+  appear, because the checkpoint's outbox record still waits for delivery (undelivered or dead), or because
+  ClickHouse or the mirror could not be read, nothing is appended and the signer tries the checkpoint again at the
+  next unseal: a lagging ClickHouse copy is normal (§8.2 step 7). Otherwise no basis can ever appear (§7.4 step 4,
+  §15.3: nothing writes a creation-time copy later), and the signer appends `audit.checkpoint_sign_skipped { code:
+  UNSIGNED_UNVERIFIABLE }`. Each checkpoint is reported once: at a later unseal the signer passes over a checkpoint
+  for which the chain already holds `audit.checkpoint_sign_skipped`. A database-and-file writer (ADV-04b) can rewrite
+  unsigned checkpoints together with the DB tail, so a checkpoint whose digest nothing outside `<data>` and the DB
+  confirms is never signed.
 - Checkpoints created before `m4-telemetry` (spec 11 §3.4) have no basis: no process that could sign them held their
   digest, they have no outbox record and no mirror line, and no key existed. They are never signed; the first unseal
-  of a signing daemon reports each as `UNSIGNED_UNVERIFIABLE` once. A consistent rewrite of the database and
-  `<data>/checkpoints/` made before the first signed checkpoint is therefore never detected: that checkpoint anchors
-  the chain as it is then (the residual below; §8.5). Only such a writer could make one of these checkpoints look as
-  if it had a basis (for example with an outbox row it inserted), and the result is that same residual.
+  of a signing daemon reports each as `UNSIGNED_UNVERIFIABLE` once (a later unseal, if ClickHouse or the mirror cannot
+  be read at the first). A consistent rewrite of the database and `<data>/checkpoints/` made before the first signed
+  checkpoint is therefore never detected: that checkpoint anchors the chain as it is then (the residual below; §8.5).
+  Only such a writer could make one of these checkpoints look as if it had a basis (for example with an outbox row it
+  inserted), and the result is that same residual.
 - With a basis, the signer also verifies the chain segment from the last signed checkpoint to the checkpoint's
   `seq` and checks that the DB row, the file line and the recomputed entry hash agree. Then it signs: a new file
   line (same `checkpoint_no`, signature fields filled; readers take the signed line), `set_checkpoint_signature` (PG
@@ -2507,7 +2518,10 @@ spec 11 §3.4 "Placed later" names them.
   exist gets lines only for checkpoints created from then on, and an older checkpoint without a
   creation-time mirror line is skipped as `UNSIGNED_UNVERIFIABLE`), `skipped_checkpoint_reported_once`
   (checkpoints created by a process without signing, such as an M2 daemon, are skipped at the first
-  unseal with one `audit.checkpoint_sign_skipped` each and not processed again at the next unseal).
+  unseal with one `audit.checkpoint_sign_skipped` each and not processed again at the next unseal; a
+  checkpoint of a previous signing-capable process whose outbox record is still undelivered at the first
+  unseal gets no event and is not signed, and at the next unseal, with its ClickHouse copy delivered, it
+  is signed with `basis = clickhouse`; with ClickHouse unreachable at the first unseal, likewise).
 - External comparison (§8.2 step 7; at `m4-telemetry`) with a fake
   ClickHouse source and a mirror store: deleting the newest local
   checkpoint lines and DB rows → `CHECKPOINT_EXTERNAL_AHEAD` (exit 9); a changed digest → `CHECKPOINT_EXTERNAL_MISMATCH`;
@@ -3054,15 +3068,15 @@ holds only `OutboxRecord` and `AnalyticsTable` and is inactive in `xtask/src/cra
   `mirror_never_backfilled` and `skipped_checkpoint_reported_once` at `m4-telemetry`. Items (1), (2), (4), (5) and (7)
   restate a mechanism or tighten it. Items (3) and (6) leave a residual: history written before `m4-telemetry` is never
   protected against ADV-04b, also after signing arrives, and the mirror that could have given its checkpoints a
-  creation-time basis is refused until then. Decisions 8 (the cut, which defers the mirror) and 9 (unsigned
-  checkpoints, with rebuilt rows never a signing basis) implied that residual, and owner decision 11 (2026-12-04)
-  accepted it explicitly. Question: "Audit history daromadar writes before milestone M4 (when checkpoint signing
-  arrives) will stay unprotected forever against someone who can change both the database and daromadar's checkpoint
-  folder in <data>/checkpoints/. Someone who can change only the database is still caught. Do you accept that for the
-  M2 period?" Answer: "Accept it (Recommended)". So audit history written before `m4-telemetry` stays unprotected
-  against ADV-04b (a writer of the database and `<data>/checkpoints/`), also after signing arrives; ADV-04a (a writer
-  of the database only) is still detected up to the newest checkpoint; and `audit.checkpoint_mirror_dir` stays refused
-  until `m4-telemetry`. Spec 14 INV-14 and decision 65 state the same.
+  creation-time basis is refused until then. Owner decisions 8 (the cut, which defers the mirror) and 9 (unsigned
+  checkpoints, with rebuilt rows never a signing basis) of 2026-12-04 implied that residual, and owner decision 11 of
+  2026-12-04 accepted it explicitly. Question: "Audit history daromadar writes before milestone M4 (when checkpoint
+  signing arrives) will stay unprotected forever against someone who can change both the database and daromadar's
+  checkpoint folder in <data>/checkpoints/. Someone who can change only the database is still caught. Do you accept
+  that for the M2 period?" Answer: "Accept it (Recommended)". So audit history written before `m4-telemetry` stays
+  unprotected against ADV-04b (a writer of the database and `<data>/checkpoints/`), also after signing arrives;
+  ADV-04a (a writer of the database only) is still detected up to the newest checkpoint; and
+  `audit.checkpoint_mirror_dir` stays refused until `m4-telemetry`. Spec 14 INV-14 and decision 65 state the same.
 - Interface fixes found while planning M2 (2026-12-04; spec 11 decision 65; no owner choice). (1) §6.3: a failed
   `tx` append returns spec 13 §12's mapping of `AuditError` to `StoreError`; the `ControlStoreError::Audit` named here
   never existed. (2) §6.4: `HeadTracker::seed` takes the chain's latest `audit.head_mismatch`, so the hold is seeded
@@ -3079,6 +3093,20 @@ holds only `OutboxRecord` and `AnalyticsTable` and is inactive in `xtask/src/cra
   `data.redacted` row names `HousekeepingStore::redact_matches`: spec 13 §12 split its maintenance trait, and the leak
   purge's store method is now in the second one, which `m4-telemetry` adds with the leak purge. The event and its
   payload do not change.
+- Fixes from a third check of the M2 spec changes (2026-12-04; spec 11 decision 69; no owner choice). (1) §7.5: the
+  rule that each checkpoint is reported once and passed over afterwards covered every checkpoint. A checkpoint
+  created after `m4-telemetry` whose ClickHouse copy still lagged at an unseal (normal, §8.2 step 7) would then never
+  have been signed, which narrowed signing, and with it the protection against ADV-04b, beyond the residual that
+  owner decision 11 of 2026-12-04 accepted. Now the signer appends `audit.checkpoint_sign_skipped` only when no basis
+  can still appear, and passes over only those checkpoints at later unseals. A checkpoint whose outbox record still
+  waits for delivery, or whose ClickHouse copy or mirror line could not be read, gets no event and is tried again at
+  the next unseal. Checkpoints created before `m4-telemetry` are still reported once and never signed. Signing still
+  needs a creation-time basis, so INV-14 is unchanged; `skipped_checkpoint_reported_once` gains the lagging case.
+  (2) §6.4: the interface listing named `HeadTracker::acknowledge` and `AckError` without saying that they arrive
+  with `m4-telemetry`, together with `audit acknowledge`, while their tests already moved there. A "By milestone"
+  paragraph now says so; until then a hold, once set, stays set and `Effect` calls stay denied (fail closed; spec 11
+  §3.4's interim table). (3) The first-cut bullet names the decisions of 2026-12-04 "owner decisions" with their
+  date, so they are not read as decisions of this spec.
 
 ## Changes from the Gemini draft
 
