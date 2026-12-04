@@ -19,7 +19,7 @@ Every important action daromadar takes is written to an audit log whose entries 
 | `chain::{payload_hash, genesis_hash, entry_hash, seal, advance}`, `SealedEntry`, `EntryHeader` | the hash chain: each entry's hash covers its header, its payload's hash and the previous entry's hash. The one implementation the in-memory log, the PostgreSQL store and the verifier use (golden vectors A1 to A5b and A10) | 08 §5.2, §5.3 |
 | `head::{HeadTracker, PendingHead, Mismatch, HeadCheck, AppendOptions, PreparedAppend}` | detects an append made behind the daemon's back and then holds the workspace's `Effect` tools (the audit integrity hold). Also reachable as `heads::*` | 08 §6.4 |
 | `MemAuditLog`, `MemAuditTx` | the in-memory log and its transaction API, which the in-memory control store uses to append inside its own lock | 08 §6.2, §10 |
-| `AfterQueue`, `AfterEntry` | the bounded queue of best-effort (`after`) appends, retried with backoff; the daemon drives it | 08 §3.2, §6.3 |
+| `AfterQueue`, `AfterEntry` | the bounded queue of best-effort (`after`) appends, retried with backoff for at most 5 minutes after each was queued; the daemon drives it | 08 §3.2, §6.3 |
 | `AuditConfig`, `AuditConfigError` | the `[audit]` table of `daromadar.toml` | 08 §19 |
 | `Checkpoint`, `CheckpointSig` | one checkpoint and its stored signature fields; `Checkpoint::digest()` is the checkpoint digest (golden vectors A6 and A7) | 08 §7.1 |
 | `AuditLog`, `AuditReceipt`, `StoredEntry`, `ChainInfo`, `ChainHead`, `PurgeReason` | the storage trait that the in-memory log and the PostgreSQL store implement, with `purge_payload` and the checkpoint methods | 08 §10 |
@@ -72,7 +72,9 @@ tool's `tool_call.executing` marker is refused with `AuditError::IntegrityHold`,
 `IdempotentWrite` tools keep working. Until `daromadar audit acknowledge` can be used (it arrives with milestone M4
 and needs the console password that milestone M7 creates), nothing clears the hold.
 A detection whose transaction rolls back is kept, and `HeadTracker::drain_detections` hands it to the daemon, which
-writes it on its own. The PostgreSQL store runs the same steps through `HeadTracker::prepare_append`.
+writes it on its own. The PostgreSQL store runs the same steps through `HeadTracker::prepare_append`. Like
+PostgreSQL's primary key on `(chain_id, seq)`, the in-memory log refuses an append whose sequence number is already
+stored (`AuditError::Storage`); that happens only when someone moved the chain head back behind stored entries.
 
 `purge_payload` replaces a payload that holds a leaked secret with a redacted copy (it must carry `"_purged": true`)
 and records an `audit.payload_purged` event; the chain still verifies, because each entry's hash covers the
@@ -103,3 +105,7 @@ the dev dependency `daromadar-audit = { workspace = true, features = ["test-util
 ```rust,ignore
 daromadar_audit::assert_audit_log_contract!(MyEnv::create(), runner = tokio_runner);
 ```
+
+Each case must get a log that sees only the chains that case creates (its own database or schema, or the cases run
+one at a time). Case 4 writes to every chain the log sees and other cases check exact sequence numbers, so cases
+that share a database fail at random when they run in parallel.

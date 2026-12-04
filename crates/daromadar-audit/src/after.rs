@@ -4,8 +4,9 @@
 //! drives it with its injected `Clock`: it [`push`](AfterQueue::push)es each `after`-class event, takes the entries
 //! that are due with [`take_due`](AfterQueue::take_due), appends each through `AuditLog::append`, publishes
 //! `AuditChanged` after each commit, and hands a failed entry back with [`retry`](AfterQueue::retry). Retries back
-//! off from 1 s to 30 s; an entry still failing 5 minutes after it was queued is dropped and counted, and so is an
-//! entry pushed while the queue is full. `daromadar doctor` shows the count ([`AfterQueue::dropped`]).
+//! off from 1 s to 30 s, and none falls due later than 5 minutes after the entry was queued; an entry still failing
+//! then is dropped and counted, and so is an entry pushed while the queue is full. `daromadar doctor` shows the
+//! count ([`AfterQueue::dropped`]).
 
 use std::collections::VecDeque;
 
@@ -79,15 +80,18 @@ impl AfterQueue {
     }
 
     /// Hands back an entry whose append failed at `now_ms`: it is due again after 1 s, 2 s, 4 s, … up to 30 s per
-    /// failed attempt. Returns `false` and counts it as dropped when it was queued 5 minutes ago or more, or when
-    /// the queue is full.
+    /// failed attempt, but never later than 5 minutes after it was queued, so the last attempt falls inside the
+    /// retry window (spec 08 §6.3). Returns `false` and counts it as dropped when it was queued 5 minutes ago or
+    /// more, or when the queue is full.
     pub fn retry(&mut self, mut entry: AfterEntry, now_ms: i64) -> bool {
         entry.attempts = entry.attempts.saturating_add(1);
         if now_ms.saturating_sub(entry.queued_at_ms) >= MAX_AGE_MS {
             self.dropped = self.dropped.saturating_add(1);
             return false;
         }
-        let due = now_ms.saturating_add(backoff_ms(entry.attempts));
+        let due = now_ms
+            .saturating_add(backoff_ms(entry.attempts))
+            .min(entry.queued_at_ms.saturating_add(MAX_AGE_MS));
         self.enqueue(due, entry)
     }
 
@@ -180,6 +184,26 @@ mod tests {
         assert!(!q.retry(entry, MAX_AGE_MS));
         assert!(q.is_empty());
         assert_eq!(q.dropped(), 1);
+    }
+
+    #[test]
+    fn no_retry_falls_due_after_the_5_minutes() {
+        let mut q = AfterQueue::new(10);
+        q.push(AuditTarget::AllWorkspaces, event(), 0);
+        let mut attempts_at = Vec::new();
+        let mut now = 0;
+        loop {
+            attempts_at.push(now);
+            let entry = q.take_due(now).pop().unwrap();
+            if !q.retry(entry, now) {
+                break;
+            }
+            now = q.next_due_ms().unwrap();
+            assert!(now <= MAX_AGE_MS, "due at {now} ms, after the 5 minutes");
+        }
+        // The attempt after 271 s would be due at 301 s; it is cut to the 5-minute mark, and its failure drops it.
+        assert_eq!(attempts_at[attempts_at.len() - 2..], [271_000, MAX_AGE_MS]);
+        assert_eq!((q.len(), q.dropped()), (0, 1));
     }
 
     #[test]

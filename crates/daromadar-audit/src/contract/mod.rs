@@ -49,7 +49,10 @@ pub type Runner = fn(CaseFuture<'_>);
 /// What an audit log under contract test provides (spec 08 §10: the log and its clock controller).
 #[async_trait::async_trait]
 pub trait AuditLogContractEnv: Send + Sync {
-    /// The log under test, fresh for every case.
+    /// The log under test, fresh for every case. It sees only the chains its own case creates: give each case its
+    /// own database or schema, or run the cases one at a time. Case 4 appends to every chain the log sees, and
+    /// cases 2, 3 and 10 assert exact seqs, so two cases sharing one database (nextest runs them in parallel)
+    /// would write into each other's chains and fail at random.
     fn log(&self) -> Arc<dyn AuditLog>;
     /// A fresh workspace the log may create a chain for (a PostgreSQL environment inserts its `workspaces` row).
     async fn workspace(&self) -> WorkspaceId;

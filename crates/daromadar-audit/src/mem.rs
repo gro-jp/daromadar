@@ -102,6 +102,21 @@ fn receipt_of(e: &StoredEntry) -> AuditReceipt {
     }
 }
 
+/// Refuses to store a seq the committed chain already holds, as PostgreSQL's primary key `(chain_id, seq)` does
+/// (spec 08 §5.4, §6.1 rule 3). Only a chain head moved back behind stored entries (the tamper handle) gets here;
+/// the failed append then rolls back like a unique violation, and a detection it made is queued (spec 08 §6.4).
+fn refuse_stored_seqs(
+    chain: Option<&MemChain>,
+    mut seqs: impl Iterator<Item = u64>,
+) -> Result<(), AuditError> {
+    match chain {
+        Some(c) if seqs.any(|seq| c.entry(seq).is_some()) => Err(AuditError::Storage(
+            "audit_events: (chain_id, seq) already exists".into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The receipt of a one-event append to one workspace, which always has exactly one.
 fn single(receipts: Vec<AuditReceipt>) -> Result<AuditReceipt, AuditError> {
     receipts
@@ -459,8 +474,10 @@ impl MemAuditTx<'_> {
     /// Like `append_in_tx` (spec 08 §6.1 rule 4): seals the events in order onto each target chain (every chain in
     /// ascending `chain_id` for [`AuditTarget::AllWorkspaces`]), keeps each chain's [`PendingHead`], and returns one
     /// receipt per requested event and chain. A detection's `audit.head_mismatch` is sealed first and has no
-    /// receipt. Fails with `ChainNotFound` for a workspace without a chain and with [`AuditError::IntegrityHold`]
-    /// for an `Effect` `tool_call.executing` under a detection or the hold (spec 08 §6.4 rule 3).
+    /// receipt. Fails with `ChainNotFound` for a workspace without a chain, with [`AuditError::IntegrityHold`]
+    /// for an `Effect` `tool_call.executing` under a detection or the hold (spec 08 §6.4 rule 3), and with
+    /// `Storage` when a seq it would write is already stored (a head moved back; PostgreSQL's primary key
+    /// `(chain_id, seq)` refuses the same insert).
     ///
     /// `AllWorkspaces` with no chain at all appends nothing and returns no receipt: the caller keeps such a `sys`
     /// event queued until the first chain exists (spec 08 §3.2).
@@ -542,6 +559,7 @@ impl MemAuditTx<'_> {
                 h = chain::advance(&h, &e);
                 sealed.push(e);
             }
+            refuse_stored_seqs(self.state.chains.get(&ws), sealed.iter().map(|e| e.seq))?;
             let receipts = sealed.iter().map(|e| e.receipt(chain_id)).collect();
             st.entries
                 .extend(sealed.into_iter().map(|e| e.into_stored(chain_id)));
@@ -563,6 +581,11 @@ impl MemAuditTx<'_> {
             max_payload_size,
         };
         let prepared = tracker.prepare_append(&db_head, events, now_ms, &opts)?;
+        // On a clash `prepared` is dropped here, and with it its PendingHead.
+        refuse_stored_seqs(
+            self.state.chains.get(&ws),
+            prepared.entries.iter().map(|e| e.seq),
+        )?;
         let chain_id = db_head.chain_id;
         let receipts = prepared.entries[prepared.requested_from..]
             .iter()

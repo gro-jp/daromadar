@@ -709,32 +709,77 @@ fn the_tamper_handle_edits_rows_behind_the_log() {
     assert!(!t.truncate_after(other, 1));
 }
 
+fn is_duplicate_key(r: &Result<Vec<AuditReceipt>, AuditError>) -> bool {
+    matches!(r, Err(AuditError::Storage(m)) if m == "audit_events: (chain_id, seq) already exists")
+}
+
 #[test]
-fn appends_stay_sorted_after_the_head_was_moved_back() {
+fn an_append_onto_a_head_moved_back_is_refused_like_a_duplicate_key() {
     let f = fixture();
     f.append((0..4).map(status).collect()).unwrap();
+    let seqs = |f: &Fixture| -> Vec<u64> { f.entries().iter().map(|e| e.header.seq).collect() };
     // A writer moves the head back to seq 2 but leaves entries 3 to 5 in place.
-    let second = f.entry(2).header;
+    let (second, fifth) = (f.entry(2).header, f.entry(5).header);
     assert!(f.log.tamper().edit_chain(f.ws, |c| {
         c.head.seq = 2;
         c.head.hash = second.entry_hash;
     }));
-    // The moved head is a foreign change: the detection lands at seq 3, the event at seq 4.
-    let r = f.append(vec![status(9)]).unwrap();
+    // The detection would be seq 3, which is stored: PostgreSQL's primary key (chain_id, seq) refuses that insert,
+    // and so does the in-memory log. Nothing is written and the head stays.
+    assert!(is_duplicate_key(&f.append(vec![status(9)])));
+    assert_eq!(seqs(&f), [1, 2, 3, 4, 5]);
+    assert_eq!(f.head().seq, 2);
+    // The rolled-back detection holds the workspace and waits for the daemon (spec 08 §6.4 rule 2).
+    let tracker = f.log.head_tracker();
+    assert!(tracker.hold(f.ws));
+    let queued = tracker.drain_detections();
+    assert_eq!(queued.len(), 1);
+    let det = queued[0].1;
     assert_eq!(
-        r[0].seq, 4,
-        "sealed on the stored head, after the detection"
+        (
+            det.expected_seq,
+            det.expected_hash,
+            det.found_seq,
+            det.found_hash
+        ),
+        (5, fifth.entry_hash, 2, second.entry_hash)
     );
-    let seqs: Vec<u64> = f.entries().iter().map(|e| e.header.seq).collect();
-    assert_eq!(seqs, [1, 2, 3, 3, 4, 4, 5]);
-    // The foreign append of the tamper handle keeps the order too.
+    // The foreign append of the tamper handle checks no key and keeps the order.
     f.log.tamper().append_foreign(f.ws, status(10)).unwrap();
-    let seqs: Vec<u64> = f.entries().iter().map(|e| e.header.seq).collect();
-    assert_eq!(seqs, [1, 2, 3, 3, 4, 4, 5, 5]);
+    assert_eq!(seqs(&f), [1, 2, 3, 3, 4, 5]);
     // Formatting the log while the tamper handle holds its lock does not deadlock.
     assert!(f.log.tamper().edit_entry(f.ws, 1, |_| {
         assert!(format!("{:?}", f.log).contains("None"));
     }));
+}
+
+#[test]
+fn a_later_append_onto_a_stored_seq_fails_the_transaction() {
+    let f = fixture();
+    f.append((0..4).map(status).collect()).unwrap();
+    // Entries 3 and 4 are deleted and the head moved back to seq 2; entry 5 stays.
+    let t = f.log.tamper();
+    let second = f.entry(2).header;
+    assert!(t.delete_entry(f.ws, 3) && t.delete_entry(f.ws, 4));
+    assert!(t.edit_chain(f.ws, |c| {
+        c.head.seq = 2;
+        c.head.hash = second.entry_hash;
+    }));
+    let mut tx = f.log.begin_tx();
+    // The detection takes seq 3 and the event seq 4, both free; the next append reaches the stored seq 5.
+    let r = tx
+        .append(AuditTarget::Workspace(f.ws), vec![status(9)])
+        .unwrap();
+    assert_eq!(r[0].seq, 4);
+    assert!(is_duplicate_key(
+        &tx.append(AuditTarget::Workspace(f.ws), vec![status(10)])
+    ));
+    tx.commit();
+    // The failed transaction applies nothing; its detection is queued.
+    let seqs: Vec<u64> = f.entries().iter().map(|e| e.header.seq).collect();
+    assert_eq!(seqs, [1, 2, 5]);
+    assert_eq!(f.head().seq, 2);
+    assert_eq!(f.log.head_tracker().drain_detections().len(), 1);
 }
 
 #[test]
