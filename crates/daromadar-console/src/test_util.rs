@@ -772,6 +772,7 @@ pub struct FakeConsole {
     /// The state the router was built from.
     pub state: ConsoleState,
     token: LocalApiToken,
+    router: axum::Router,
 }
 
 impl fmt::Debug for FakeConsole {
@@ -822,14 +823,15 @@ impl FakeConsole {
             workspace_id,
             actor_id,
             token_row,
+            router: crate::router(state.clone()),
             state,
             token,
         }
     }
 
-    /// The router over the fakes.
+    /// The router over the fakes (built once; clones share it).
     pub fn router(&self) -> axum::Router {
-        crate::router(self.state.clone())
+        self.router.clone()
     }
 
     /// The issued token's text.
