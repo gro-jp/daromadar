@@ -465,3 +465,14 @@ fn a_stored_head_mismatch_seeds_the_tracker() {
         .into_stored(g.chain_id);
     assert_eq!(Mismatch::from_entry(&other), None);
 }
+
+#[test]
+fn the_same_rolled_back_detection_is_queued_once() {
+    let t = HeadTracker::new();
+    let g = genesis();
+    t.seed(&g, None);
+    let h = foreign(&g, 1);
+    drop(t.prepare_append(&h, &[status()], 3_000, &opts()).unwrap());
+    drop(t.prepare_append(&h, &[status()], 3_000, &opts()).unwrap());
+    assert_eq!(t.drain_detections().len(), 1);
+}

@@ -78,6 +78,15 @@ impl MemChain {
             .filter(|e| e.header.seq == seq)
     }
 
+    /// Stores `entry` after every entry whose seq is not higher, so the entries stay sorted even after the tamper
+    /// handle moved the head behind stored entries (a normal append lands at the end).
+    fn insert_sorted(&mut self, entry: StoredEntry) {
+        let i = self
+            .entries
+            .partition_point(|e| e.header.seq <= entry.header.seq);
+        self.entries.insert(i, entry);
+    }
+
     fn entry_mut(&mut self, seq: u64) -> Option<&mut StoredEntry> {
         let i = self.index_from(seq);
         self.entries.get_mut(i).filter(|e| e.header.seq == seq)
@@ -133,7 +142,8 @@ impl MemAuditLog {
     }
 
     /// Takes the mutex and starts a transaction; the guard lives in the [`MemAuditTx`]. Never hold it across an
-    /// `.await`.
+    /// `.await`, and call no other method of this log on the same thread while it is open: the mutex is not
+    /// reentrant.
     pub fn begin_tx(&self) -> MemAuditTx<'_> {
         MemAuditTx {
             staged: BTreeMap::new(),
@@ -408,7 +418,11 @@ fn recorded_redaction(chain: &MemChain, purge_seq: u64, target_seq: u64) -> Opti
 impl fmt::Debug for MemAuditLog {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemAuditLog")
-            .field("chains", &self.lock().chains.len())
+            // `try_lock`, so formatting the log inside a tamper closure cannot deadlock.
+            .field(
+                "chains",
+                &self.state.try_lock().map(|s| s.chains.len()).ok(),
+            )
             .field("max_payload_size", &self.max_payload_size)
             .finish_non_exhaustive()
     }
@@ -689,7 +703,9 @@ impl MemAuditTx<'_> {
                 );
             }
             if let Some(chain) = self.state.chains.get_mut(&ws) {
-                chain.entries.extend(st.entries);
+                for entry in st.entries {
+                    chain.insert_sorted(entry);
+                }
                 chain.info.head = st.head;
             }
             pendings.extend(st.pending);

@@ -22,7 +22,7 @@ impl MemAuditLog {
 
     /// A daemon restart, as far as the audit log sees it: a fresh tracker seeded from every chain's head and latest
     /// `audit.head_mismatch` (spec 08 §6.4 `seed`) replaces the current one, and is returned. Pending detections of
-    /// the old tracker are lost, as they would be in a crash.
+    /// the old tracker are lost, as they would be in a crash, and clones of it no longer see this log's appends.
     pub fn restart_tracker(&self) -> HeadTracker {
         let mut s = self.lock();
         let tracker = HeadTracker::new();
@@ -69,13 +69,7 @@ impl MemTamper<'_> {
 
     /// Inserts `entry` as is, after every entry whose seq is not higher (a duplicate seq goes after the original).
     pub fn insert_entry(&self, ws: WorkspaceId, entry: StoredEntry) -> bool {
-        self.with_chain(ws, |c| {
-            let i = c
-                .entries
-                .partition_point(|e| e.header.seq <= entry.header.seq);
-            c.entries.insert(i, entry);
-        })
-        .is_some()
+        self.with_chain(ws, |c| c.insert_sorted(entry)).is_some()
     }
 
     /// Deletes every entry after `seq`; the chain head stays (edit it with [`Self::edit_chain`]).
@@ -105,7 +99,7 @@ impl MemTamper<'_> {
         let sealed = chain::seal(&c.info.head, &event, now_ms)?;
         c.info.head = chain::advance(&c.info.head, &sealed);
         let receipt = sealed.receipt(c.info.chain_id);
-        c.entries.push(sealed.into_stored(c.info.chain_id));
+        c.insert_sorted(sealed.into_stored(c.info.chain_id));
         Ok(receipt)
     }
 

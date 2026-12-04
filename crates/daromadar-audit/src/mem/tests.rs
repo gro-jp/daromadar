@@ -710,6 +710,34 @@ fn the_tamper_handle_edits_rows_behind_the_log() {
 }
 
 #[test]
+fn appends_stay_sorted_after_the_head_was_moved_back() {
+    let f = fixture();
+    f.append((0..4).map(status).collect()).unwrap();
+    // A writer moves the head back to seq 2 but leaves entries 3 to 5 in place.
+    let second = f.entry(2).header;
+    assert!(f.log.tamper().edit_chain(f.ws, |c| {
+        c.head.seq = 2;
+        c.head.hash = second.entry_hash;
+    }));
+    // The moved head is a foreign change: the detection lands at seq 3, the event at seq 4.
+    let r = f.append(vec![status(9)]).unwrap();
+    assert_eq!(
+        r[0].seq, 4,
+        "sealed on the stored head, after the detection"
+    );
+    let seqs: Vec<u64> = f.entries().iter().map(|e| e.header.seq).collect();
+    assert_eq!(seqs, [1, 2, 3, 3, 4, 4, 5]);
+    // The foreign append of the tamper handle keeps the order too.
+    f.log.tamper().append_foreign(f.ws, status(10)).unwrap();
+    let seqs: Vec<u64> = f.entries().iter().map(|e| e.header.seq).collect();
+    assert_eq!(seqs, [1, 2, 3, 3, 4, 4, 5, 5]);
+    // Formatting the log while the tamper handle holds its lock does not deadlock.
+    assert!(f.log.tamper().edit_entry(f.ws, 1, |_| {
+        assert!(format!("{:?}", f.log).contains("None"));
+    }));
+}
+
+#[test]
 fn the_tamper_handle_edits_checkpoints() {
     let f = fixture();
     f.append(vec![status(1)]).unwrap();

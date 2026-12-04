@@ -417,7 +417,10 @@ impl Drop for PendingHead {
             .filter(|t| t.in_flight.is_some_and(|(t, _)| t == self.ticket));
         if let Some(track) = current {
             track.in_flight = None;
-            if let Some(d) = self.detection {
+            // The same detection queued twice (two rolled-back transactions before a drain) is appended once.
+            if let Some(d) = self.detection
+                && !s.detections.contains(&(self.ws, d))
+            {
                 s.detections.push((self.ws, d));
             }
         }

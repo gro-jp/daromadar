@@ -55,10 +55,11 @@ pub trait AuditLogContractEnv: Send + Sync {
     async fn workspace(&self) -> WorkspaceId;
     /// Makes the next appends to `ws` read a clock `by_ms` earlier than the chain head's `recorded_at_ms` (case 5,
     /// a clock that goes backwards): by moving the clock back, or, where the log reads the database clock, by moving
-    /// the stored head time forward.
+    /// the stored `head_recorded_at_ms` forward (spec 13's `audit_chains` guard allows that column to change).
     async fn clock_behind_head(&self, ws: WorkspaceId, by_ms: u64);
     /// Replaces the stored payload of entry `seq` of `ws` directly, keeping every hash and purge column, as a
-    /// database writer would (case 9; spec 14 ADV-04a).
+    /// database writer would (case 9; spec 14 ADV-04a). A PostgreSQL environment makes the edit as
+    /// `daromadar_owner` with the `audit_payloads` guard trigger disabled for the edit.
     async fn tamper_payload(&self, ws: WorkspaceId, seq: u64, payload: serde_json::Value);
 }
 
