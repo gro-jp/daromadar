@@ -305,7 +305,7 @@ rule 3) is `tool_call.failed { error_class: reeval_blocked, blocked_by: audit_in
 | `grant.consumed` | ws/tx | `grants` consumed (`consume_once`, same tx as `tool_call.executing`) | `grant_id`, `call_id` |
 | `budget.reserved` | ws/tx | `budget_reservations` insert | `reservation_id`, `turn_id?`, `turn_no?:u32`, `attempt?:u16`, `aux_key?:string`, `provider_id`, `tokens:u64`. The three turn fields are all present for a turn attempt's reservation and all absent for an auxiliary reservation (compaction, tribunal review; spec 12 D-10, spec 13 `budget_reservations.turn_id` NULL). `aux_key` is present iff the three turn fields are absent: the auxiliary reservation's key, `compact:<n>`, `tribunal:approval:<id>` or `tribunal:plan:<message_id>` (spec 07 §12.3) |
 | `budget.reconciled` | ws/tx | `budget_reservations` → terminal | `reservation_id`, `state` (`reconciled\|released\|charged_unknown`), `charged_tokens:u64`, `cache_read_input_tokens?`, `usage_source`, `soft_crossed?:u64`, `hard_reached:bool` |
-| `budget.breaker_open` | ws/tx | `runs` budget counters | `kind` (`run_tokens\|turns\|consecutive_tool_errors\|unknown_usage`), `value:u64`, `limit:u64` |
+| `budget.breaker_open` | ws/tx | `runs` budget counters | `kind` (`run_tokens\|turns\|consecutive_tool_errors\|unknown_usage`), `observed:u64`, `limit:u64` |
 | `budget.breaker_reset` | ws/tx | `runs` budget counters (`reset_error_breaker`) | `kind` |
 | `control.mac_invalid` | ws/after | — (emitted by the read that detects it: `GrantStore`, `PolicyVersionStore` and `ControlStore` reads; spec 07 §9.5, spec 13 §6.10, spec 14 INV-21) | `table` (`grants\|policy_versions\|approvals\|schedules\|skills`, spec 07 `ControlTable`), `row_id` (uuid), `status` (`invalid\|missing`, spec 07 `MacStatus`). Recorded once per row per daemon process; never while the MAC key is unavailable (sealed vault: `KeyUnavailable` is not a finding) |
 | `control.mac_rekeyed` | sys/tx | the `remac_rows` transaction of one table (spec 13 `ControlStore::remac_rows`, §6.10 host-root rotation step 3; spec 07 §9.5 step 3; spec 12 §17.6; spec 14 INV-21, SEC-POL-06) | `table` (`grants\|policy_versions\|approvals\|schedules\|skills`, spec 07 `ControlTable`), `rows:u32` (MACs rewritten in that transaction; 0 when no row of the table verified `Valid` under the previous key). One event per table per rotation, written by `daromadar-daemon`. Scope `sys`: one `remac_rows` transaction covers the rows of every workspace, and `policy_versions` is installation-wide; each chain's copy carries that workspace's daemon actor in the header |
@@ -3145,6 +3145,9 @@ holds only `OutboxRecord` and `AnalyticsTable` and is inactive in `xtask/src/cra
   `m4-telemetry`, but `audit acknowledge` is a re-authenticated route (spec 09 §3.6) and the console password exists
   only from `m7-console`. It now says "until `audit acknowledge` can be used", naming both; reauth is not dropped, so
   the interim rule stays fail closed.
+- §4.4's `budget.breaker_open` row names its counter field `observed`, not `value`, so that every payload keeps §3.3
+  rule 6 (no field named `value`); spec 07 §15 follows (2026-12-04, found while building the M2 catalogue).
+
 
 ## Changes from the Gemini draft
 

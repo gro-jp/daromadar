@@ -1748,7 +1748,7 @@ places this section checks budgets, which is stricter than the rule above:
   (spec 12 `unstarted_end`).
 
 No budget approval is ever opened, so nothing asks in a release build and spec 12's crash row C19 cannot occur.
-`budget.breaker_open {kind: run_tokens, value, limit}` is recorded once per run, by the `BudgetStore` call whose
+`budget.breaker_open {kind: run_tokens, observed, limit}` is recorded once per run, by the `BudgetStore` call whose
 update first makes `tokens_used ≥ t` for the lowest threshold `t` of `cfg.soft_run_tokens`: `reconcile`, or
 `settle_orphans` when it charges a reservation as `charged_unknown` (both receive `cfg`, §12.3). It is written in
 that call's transaction, with `value` = the new `tokens_used` and `limit` = `t`, by the same transition rule as
@@ -1908,7 +1908,7 @@ for answers to matching duplicates and gate refusals (spec 12 §6.2, spec 16 §6
 When the counter reaches the limit, every further tool call in the run is `Deny(HardBudget{ConsecutiveToolErrors})`
 with the `budget` reason string of §13.6; spec 12 moves the run to `waiting_user` at the end of the turn. The
 `record_tool_outcome` call that moves the counter from below the limit to the limit records `budget.breaker_open
-{kind: consecutive_tool_errors, value, limit}` (§15); further increments record nothing. The owner resets it with
+{kind: consecutive_tool_errors, observed, limit}` (§15); further increments record nothing. The owner resets it with
 `reset_error_breaker` (run resume), which records `budget.breaker_reset {kind: consecutive_tool_errors}`. Parallel tool calls evaluated before the counter update can overshoot the limit by
 the number of calls in flight; this is accepted and tested (B6).
 
@@ -2218,8 +2218,8 @@ redirect following exists only for `ModelDownload`, whose every hop must stay in
   | once-grant consumed (§13.4 step 5) | `grant.consumed` | `grant_id`, `call_id`; same transaction as `tool_call.executing` |
   | policy version activated (§9.2) | `policy.activated` | recorded by `PolicyVersionStore::record_and_activate` in its transaction; payload in §9.2 step 2 |
   | reservation created (`BudgetStore::try_reserve`, §12.3) | `budget.reserved` | `reservation_id`, `turn_id`, `turn_no` (read by the store from the turn row), `attempt`, `provider_id`, `tokens`, `aux_key?` (present iff the turn fields are absent); only when a row is inserted. For an auxiliary reservation (`turn_id = None`) the three turn fields are absent and `aux_key` is present |
-  | reservation closed (`reconcile`, `release`, `settle_orphans`) | `budget.reconciled` | one per reservation moved out of `open`: `reservation_id`, `state` (`reconciled`\|`released`\|`charged_unknown`), `charged_tokens`, `cache_read_input_tokens?`, `usage_source` (`unavailable` for `released` and `charged_unknown`), `soft_crossed?`, `hard_reached` |
-  | hard limit reached | `budget.breaker_open` | `kind` (`run_tokens`\|`turns`\|`consecutive_tool_errors`\|`unknown_usage`, the `BudgetKind` names), `value`, `limit`; run in the header. Recorded once, in the transaction whose counter update first meets the limit: `record_tool_outcome` (`consecutive_tool_errors`), `reconcile` / `settle_orphans` (`run_tokens` when `hard_reached` becomes true, and until `m4-policy` when `tokens_used` first meets the lowest soft threshold with `limit` = that threshold, §12.2; `unknown_usage`). `turn_count` is advanced by spec 13's `end_turn`, not by `BudgetStore`, so spec 12 supplies the `turns` event in that call's `Emit` |
+  | reservation closed (`reconcile`, `release`, `settle_orphans`) | `budget.reconciled` | one per reservation moved out of `open`: `reservation_id`, `state` (`reconciled`\|`released`\|`charged_unknown`), `charged_tokens`, `cache_read_input_tokens?`, `usage_source` (`unavailable` for `released` and `charged_unknown`), `soft_crossed?`, `hard_reached` (a `released` reservation charges nothing and moves no counter, so it always has no `soft_crossed` and `hard_reached = false`; `release` takes no `BudgetConfig`) |
+  | hard limit reached | `budget.breaker_open` | `kind` (`run_tokens`\|`turns`\|`consecutive_tool_errors`\|`unknown_usage`, the `BudgetKind` names), `observed` (the counter when the limit was met), `limit`; run in the header. Recorded once, in the transaction whose counter update first meets the limit: `record_tool_outcome` (`consecutive_tool_errors`), `reconcile` / `settle_orphans` (`run_tokens` when `hard_reached` becomes true, and until `m4-policy` when `tokens_used` first meets the lowest soft threshold with `limit` = that threshold, §12.2; `unknown_usage`). `turn_count` is advanced by spec 13's `end_turn`, not by `BudgetStore`, so spec 12 supplies the `turns` event in that call's `Emit` |
   | breaker reset (§12.6) | `budget.breaker_reset` | `kind`; recorded by `reset_error_breaker` |
 
   Store implementations record these facts as data, because this crate does not depend on `daromadar-audit`:
@@ -2236,7 +2236,7 @@ redirect following exists only for `ModelDownload`, whose every hop must stay in
       BudgetReconciled { reservation_id: ReservationId, run_id: RunId, state: ReservationState, charged_tokens: u64,
                          cache_read_input_tokens: Option<u64>, usage_source: UsageSource,
                          soft_crossed: Option<u64>, hard_reached: bool },                         // budget.reconciled
-      BreakerOpen { run_id: RunId, kind: BudgetKind, value: u64, limit: u64 },                    // budget.breaker_open
+      BreakerOpen { run_id: RunId, kind: BudgetKind, observed: u64, limit: u64 },                    // budget.breaker_open
       BreakerReset { run_id: RunId, kind: BudgetKind },                                           // budget.breaker_reset
       PolicyActivated { policy_version_id: PolicyVersionId, version_no: u32, hash: PolicyHash,
                         previous_hash: Option<PolicyHash>, toml_digest: [u8; 32],   // SHA-256 of source_toml
@@ -2425,7 +2425,7 @@ Fast tier (`cargo nextest run -p daromadar-policy --lib`; no I/O; fixtures inlin
   t (t − 1 allowed, t and t + 1 denied) give `Deny(HardBudget{RunTokens})` at tool-call time and `Deny` at turn start,
   never `SoftBudget` or `NeedsApproval`; a call denied this way counts as `PolicyDenied`. Its store half is a case of
   `assert_budget_store_contract!`, `soft_threshold_breaker_open_once`: the `reconcile` that first makes
-  `tokens_used ≥ t` records `budget.breaker_open {kind: run_tokens, value: tokens_used, limit: t}` once; the same
+  `tokens_used ≥ t` records `budget.breaker_open {kind: run_tokens, observed: tokens_used, limit: t}` once; the same
   through `settle_orphans` (a `charged_unknown` reservation); a `reconcile` that jumps past two thresholds records one
   event with the lower one; later reconciles, a higher threshold and idempotent repeats record none.
 - B3 charging over `daromadar_types::usage::Usage`: reported, derived, unavailable fields; `uncached = input −
@@ -2449,7 +2449,7 @@ Fast tier (`cargo nextest run -p daromadar-policy --lib`; no I/O; fixtures inlin
 - B6 error breaker: the §12.6 status table row by row (spec 16 statuses → class, including `policy_unavailable`,
   `skill_scope`, `binding_changed` and `audit_integrity`, and `guardrail` for the handler guardrails); Success resets,
   ToolError/PolicyDenied increment, OwnerDenied/Pending do not; parallel overshoot bounded by calls in flight; reset
-  by owner. `BreakerOpen{consecutive_tool_errors, value, limit}` is recorded once on reaching the limit and not on
+  by owner. `BreakerOpen{consecutive_tool_errors, observed, limit}` is recorded once on reaching the limit and not on
   later increments; `reset_error_breaker` records `BreakerReset{consecutive_tool_errors}`; after a reset the breaker
   can open (and record) again.
 - B7 cache-read cap flag.
@@ -2626,7 +2626,7 @@ executed) are spec 12's.
   `policy.evaluated`, no `tool_call.verdict`): its `evaluation` object rides on `tool_call.allowed`, `denied`,
   `pending_approval`, `executing` and `failed`. Approval closing is `approval.expired` / `approval.cancelled`;
   activation is `policy.activated` with an `ActivationSource` passed to `reload`; reservations emit
-  `budget.reserved` and `budget.reconciled`; hard limits emit `budget.breaker_open {kind, value, limit}` once per
+  `budget.reserved` and `budget.reconciled`; hard limits emit `budget.breaker_open {kind, observed, limit}` once per
   crossing and resets emit `budget.breaker_reset`. Because this crate does not depend on `daromadar-audit`, its stores
   record these as `PolicyAuditFact` values that `daromadar-store-pg` converts in the same transaction;
   `record_tool_outcome` takes `&BudgetConfig` so the store can detect the breaker crossing. Reloading the hash that is
@@ -2694,6 +2694,12 @@ executed) are spec 12's.
   crate-internal `#[cfg(test)]` constructor that builds a policy set from Cedar text, because `policy.toml` cannot
   express it. Only E4's case that loads the forbid from a `cedar_files` entry waits for `m4-policy` (Tests,
   placement). This adds a test at M2 and moves none.
+- `budget.breaker_open`'s counter field is named `observed`, not `value` (2026-12-04, found while building the audit
+  catalogue for M2): spec 08 §3.3 rule 6 forbids the field name `value` in any audit payload, and §15's row, the
+  `BreakerOpen` fact and the soft-threshold texts used it. The rename keeps rule 6 whole. A `released` reservation's
+  `budget.reconciled` always has no `soft_crossed` and `hard_reached = false`: a release charges nothing and moves no
+  counter, and `release` takes no `BudgetConfig` (§12.3).
+
 
 ## Changes from the Gemini draft
 
