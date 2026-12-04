@@ -553,10 +553,11 @@ pub enum MigrateError {
 }
 ```
 
-The daemon never names `sqlx` (spec 00 §3.3): the pool type, the connection settings (`PgConfig`, built from
-`[db]`), the outer lock of §5.2 step 1 (`OuterMigrationLock`), the §5.1 bootstrap (`run_bootstrap`) and the generic
-engine grants of row 6 (`apply_engine_grants`) are `daromadar-store-pg` exports (spec 13 §3.3); `OwnerConnector` wraps
-the owner's `PgConfig`. The `SchemaStatus` above is this module's per-schema row; spec 13's single-schema type is
+The daemon never names `sqlx` (spec 00 §3.3): the pool type `PgPool` and `connect_pool` (one pool for the app role,
+shared by every pg adapter), the connection settings (`PgConfig`, built from `[db]`), the outer lock of §5.2 step 1
+(`OuterMigrationLock`), the §5.1 bootstrap (`run_bootstrap`) and the generic engine grants of row 6
+(`apply_engine_grants`) are `daromadar-store-pg` exports (spec 13 §3.3); `OwnerConnector` wraps the owner's
+`PgConfig`. The `SchemaStatus` above is this module's per-schema row; spec 13's single-schema type is
 `SchemaVersion`.
 
 `status` reads each used schema's `<schema>._migrations` as the app role (every grant routine leaves `SELECT` on it)
