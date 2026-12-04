@@ -418,7 +418,7 @@ reauth success (`before`) and `auth.mac_invalid` (`after`). Payloads hold ids an
 | `daemon.stopped` | sys/after | — | `reason` (`sigterm\|sigint\|fatal`) |
 | `audit.chain_created` | ws/tx (seq 1) | `audit_chains` insert | `chain_id`, `workspace_id`, `format_version:u16` (= 1) |
 | `audit.checkpoint_written` | ws/tx | `audit_checkpoints` insert | `checkpoint_no:u64`, `seq`, `entry_hash`, `digest`, `signed:bool`, `key_id?` |
-| `audit.checkpoint_signed` | ws/tx | `audit_checkpoints` signature columns set | `checkpoint_no`, `key_id`, `deferred_ms:u64`, `basis` (`process_memory\|clickhouse\|mirror`, §7.5) |
+| `audit.checkpoint_signed` | ws/tx | `audit_checkpoints` signature columns set | `checkpoint_no`, `key_id`, `deferred_ms:u64`, `basis` (`process_memory\|clickhouse\|mirror`, §7.5; until `m4-telemetry` always `process_memory`, §10 "By milestone") |
 | `audit.checkpoint_sign_skipped` | ws/tx | — | `checkpoint_no`, `code` (`UNSIGNED_UNVERIFIABLE`) |
 | `audit.signing_key_pinned` | sys/after | — | `key_id`, `public_key`, `endorsed_by?`, `repinned:bool`, `dropped_entries:u32` |
 | `audit.payload_purged` | ws/tx | `audit_payloads` redaction | `target_seq`, `target_payload_hash` (the original `audit_events.payload_hash`), `prior_purge_seq?` (seq of the previous `audit.payload_purged` of the same `target_seq`; absent on the first purge), `redacted_payload_hash` (`payload_hash(event_type, payload_version, redacted)` of the target entry, §9.1), `reason` (`leaked_secret\|personal_data\|operator`), `scan_id?` |
@@ -1432,12 +1432,43 @@ pub enum AuditError {
 `pub fn tamper(&self) -> MemTamper<'_>`, compiled only under `#[cfg(any(test, feature = "test-util"))]`. The handle
 can edit, delete or truncate rows, which the verifier tests need.
 
-`daromadar_audit::assert_audit_log_contract!($make:expr)` expands to a test module. `$make` is an async factory that
-returns `(Arc<dyn AuditLog>, Arc<dyn Clock-controller>)`. Cases:
+`daromadar_audit::assert_audit_log_contract!($make_env)` (or `($make_env, runner = <path>)`) expands to a test module
+`audit_log_contract` with one `#[test]` per case. `$make_env` is evaluated and awaited once per case, so each case gets
+its own environment and its own log; its output is an `Option<E>` with `E: AuditLogContractEnv`, and `None` skips the
+case (for example when the integration database is not configured). A PostgreSQL store needs more than a log and a
+clock (a `workspaces` row for its foreign keys, a direct row edit), so the environment is a trait. The optional
+`runner` names a `daromadar_audit::contract::Runner`, a `fn(CaseFuture<'_>)` that drives one case to completion. The
+default, `daromadar_audit::contract::default_runner`, is a minimal executor without an I/O reactor, enough for
+`MemAuditLog`; a PostgreSQL environment passes one that builds a tokio runtime. The macro, the trait and the cases
+are compiled under `cfg(test)` and feature `test-util` (spec 00 §3.4).
+
+```rust
+// daromadar_audit::contract
+pub type CaseFuture<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
+pub type Runner = fn(CaseFuture<'_>);
+
+#[async_trait::async_trait]
+pub trait AuditLogContractEnv: Send + Sync {
+    /// The log under test, fresh for every case; it sees only the chains its own case creates.
+    fn log(&self) -> Arc<dyn AuditLog>;
+    /// A fresh workspace the log may create a chain for (PostgreSQL inserts the `workspaces` row).
+    async fn workspace(&self) -> WorkspaceId;
+    /// The next appends to `ws` read a clock `by_ms` earlier than the chain head's `recorded_at_ms` (case 5): the
+    /// clock moves back, or, where the log reads the database clock, the stored `head_recorded_at_ms` moves forward.
+    async fn clock_behind_head(&self, ws: WorkspaceId, by_ms: u64);
+    /// Replaces the stored payload of entry `seq` of `ws` directly, keeping every hash and purge column, as a
+    /// database writer would (case 9; spec 14 ADV-04a).
+    async fn tamper_payload(&self, ws: WorkspaceId, seq: u64, payload: serde_json::Value);
+}
+```
+
+Cases:
 
 1. `ensure_chain` is idempotent; seq 1 is `audit.chain_created`; genesis recomputes.
 2. A batch append gets consecutive seqs, and receipts match `read_range`.
-3. 32 concurrent appenders × 50 events give a gapless sequence with a valid chain.
+3. 32 concurrent appenders × 50 events give a gapless sequence with a valid chain. This case is generated in the
+   submodule `slow` of the test module (spec 11 §5.1): it took about 140 ms on `MemAuditLog` in a debug build on the
+   dev machine, over the fast tier's 100 ms per test.
 4. `AllWorkspaces` appends one copy per chain, and each copy verifies.
 5. `recorded_at_ms` stays monotonic when the clock goes backwards.
 6. A float in a payload is rejected; key order in a payload does not change the hash.
@@ -1454,8 +1485,14 @@ returns `(Arc<dyn AuditLog>, Arc<dyn Clock-controller>)`. Cases:
 10. `read_range` paginates at boundaries.
 11. JSONB round-trip: every catalog variant (fixture per type) re-hashes identically after `read_range`.
 
-The macro runs against `MemAuditLog` in the fast tier and against `PgAuditLog` in `daromadar-store-pg`'s
-integration tests.
+The macro runs against `MemAuditLog` in the fast tier (case 3 in the slow tier) and against `PgAuditLog` in
+`daromadar-store-pg`'s integration tier, which runs every case, case 3 included.
+
+By milestone (spec 11 §3.6): no code signs a checkpoint before `m4-telemetry` (§7), so at M2
+`set_checkpoint_signature` takes no signing basis, while `audit.checkpoint_signed` (§4.11) requires `basis`.
+`m4-telemetry` adds the basis (§7.5) as an argument of the method, as a spec 11 §4 W5 change: the trait, every
+implementation and case 8 in one branch. Until then `MemAuditLog` records `basis = process_memory`, and so does
+`PgAuditLog`; only tests call the method, and no daemon path does.
 
 ## 11. OTel tracing setup (`daromadar-otel::setup`)
 
@@ -2653,7 +2690,7 @@ spec 11 §3.4 "Placed later" names them.
   `vault.use_denied { reason: audit_unavailable }` is queued as `after`. With the store working, the committed
   `vault.secret_used.version` equals the `UseRecord.version` even when a rotation commits between verification and
   delivery. `leak_scan` with a failing store builds no matcher.
-- `assert_audit_log_contract!(MemAuditLog)`.
+- `assert_audit_log_contract!` with a `MemAuditLog` environment (§10; case 3 runs in the slow tier).
 - Verify output: text and `--json` insta snapshots; exit codes 0 / 9 / 12 / 2 (spec 09 §9.2).
 
 ControlStore contract cases this spec requires (`HeadTracker` commit rules through `transition_call`, §6.4 rules
@@ -2722,11 +2759,14 @@ holds only `OutboxRecord` and `AnalyticsTable` and is inactive in `xtask/src/cra
 - Proptest with 10,000 cases on verifier mutation detection; a 1,000,000-event mem chain verifies (also benchmarks
   the §8.2 target).
 - Concurrent `MemAuditLog` stress: 64 tasks × 10,000 events, gapless.
+- Contract case 3 on `MemAuditLog` (32 appenders × 50 events), from the `slow` submodule of
+  `assert_audit_log_contract!` (§10).
 
 ### Integration tier (`tests/`, gated by env vars; `DAROMADAR_IT_REQUIRED=1` turns a missing service into a failure)
 
 - `DAROMADAR_IT_PG_URL`:
-  - `assert_audit_log_contract!(PgAuditLog)`;
+  - `assert_audit_log_contract!` with a `PgAuditLog` environment and a tokio `runner` (§10), every case, case 3
+    included;
   - 16 connections appending concurrently → gapless, verified;
   - a `ControlStore` transaction that locks a run row and appends audit events while another transaction appends to
     the same chain → no deadlock (lock-order test; in `daromadar-store-pg`'s integration target);
@@ -3152,6 +3192,18 @@ holds only `OutboxRecord` and `AnalyticsTable` and is inactive in `xtask/src/cra
   gives `baseline_digest` its canon domain `daromadar.provider.baseline.v1` (spec 05 §4.4). Found while building M2
   (2026-12-04; no owner choice): no store method could write all three, and the domain was unnamed. It makes an
   existing atomicity rule implementable and weakens nothing.
+- Fixes found while building M2 (2026-12-04; no owner choice). (1) §10: the contract macro took a factory returning
+  a log and a clock controller, which cannot give a PostgreSQL store the `workspaces` row its foreign keys need or the
+  direct row edit of case 9. The macro now takes `$make_env`, an awaited `Option<E: AuditLogContractEnv>` (`None`
+  skips a case), and an optional `runner`, with one environment and one log per case, as the built code does. Case 3
+  (32 appenders × 50 events and a full chain check) runs in the generated `slow` submodule, because it took about
+  140 ms on `MemAuditLog` in a debug build on the dev machine, over the fast tier's 100 ms per test; it runs
+  unchanged, on `MemAuditLog` in the slow tier and on PostgreSQL in the integration tier. (2) §10, §4.11:
+  `set_checkpoint_signature` has no signing basis, while `audit.checkpoint_signed` requires `basis`. A "By milestone"
+  paragraph says that no code signs before `m4-telemetry`, which adds the basis to the method as one spec 11 §4 W5
+  change (the trait, every implementation and case 8); until then an implementation records `process_memory`.
+  Neither weakens a rule or an invariant: every contract case still runs on both stores, and no checkpoint is signed
+  before a real basis exists (INV-14 as before).
 
 
 ## Changes from the Gemini draft

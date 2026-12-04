@@ -583,7 +583,8 @@ Deliverables:
   `assert_audit_log_contract!`. Checkpoints are created unsigned, exactly as when sealed (spec 08 §7.5; owner decision
   9, decision 64): the writer and its cadence, the file line first, then `audit_checkpoints` and
   `audit.checkpoint_written`, a checkpoint at clean shutdown, and the startup reconciliation of file lines (spec 08
-  §7.3, §7.4); the verifier checks them with an empty key set (spec 08 §8.3). The `AuditLog` trait is whole at M2:
+  §7.3, §7.4); the verifier checks them with an empty key set (spec 08 §8.3). The `AuditLog` trait is whole at M2
+  but for the signing basis of `set_checkpoint_signature`, which `m4-telemetry` adds (spec 08 §10 "By milestone"):
   `purge_payload` (spec 08 §9.1) has its mem and PostgreSQL bodies, and the verifier checks purge records (spec 08
   §8.2 step 4). Signing, `keys.jsonl`, `--trust-key`, the mirror, the ClickHouse copy, the leak purge (spec 08 §9.2)
   and `audit acknowledge` arrive with `m4-telemetry`.
@@ -934,8 +935,9 @@ specs 05, 07, 08, 12, 13 and 16 state this rule. They are not first-cut moves: M
 Exit:
 - fast: dispatcher step tests for brief §6.1 steps 1–9 (one or more per step); ledger state machine table tests
   (every allowed and every rejected transition); `assert_control_store_contract!` and `assert_audit_log_contract!`
-  on mem impls, the control-store contract including the auth-row case (the store returns `auth_mac` and the joined
-  role verbatim, and the daemon's `AuthStore` never yields a `Caller` from an `api_tokens` row whose `auth_mac` fails:
+  on mem impls (the audit contract's case 3 in its `slow` submodule, spec 08 §10), the control-store contract
+  including the auth-row case (the store returns `auth_mac` and the joined role verbatim, and the daemon's
+  `AuthStore` never yields a `Caller` from an `api_tokens` row whose `auth_mac` fails:
   a forged row, an edited MAC'd field, a row copied to another id; spec 13 §6.11);
   `call_factory_reinvocable` (above); spec 13's static test `check_regex_bounds_within_re_dupmax` (an `xtask` fast
   test, module `sql_lint`, because no single crate owns every migration), which compiles
@@ -1075,7 +1077,7 @@ CLI command names and flags come from spec 09 §9.3; the owning spec of each com
 | worktree | deliverables |
 |---|---|
 | `m4-policy` | `daromadar-policy` complete: `policy.toml` presets `balanced` and `strict` → Cedar, overrides, raw `.cedar` files and lint, obligation precedence, all four decisions and grant kinds, taint step-up and the run's trusted host set, soft-threshold budget approvals (ends M2's soft-threshold interim rule, §3.4), friction suggestions; `reload` with all its triggers, SIGHUP included (ends the policy part of M2's SIGHUP rule); CLI `policy check\|list\|show [--compiled]\|explain\|suggest\|reload`, `grants list\|revoke`, `approve --run\|--always`, `ask --trust <origin>` (spec 07, spec 09); spec 07 L2, V2, V3's sealed-reload cases and B2, and crash row C19 (§3.4 "Placed later"). Budgets, reservations and `policy_versions` exist from M2 |
-| `m4-telemetry` (signing after `m4-vault-wiring`'s unseal) | `daromadar-otel` (OTLP http-proto setup, GenAI attribute constants, ClickHouse DDL, outbox consumer, analytics queries); the outbox producers of the runtime and the store's consumer side (the `telemetry_outbox` table and its insert exist from M2), spans (spec 08 §12, spec 16 §11 S13), `stats rebuild` backfilling what M2 wrote except unsigned checkpoints (spec 08 §15.3); `daromadar-audit` signing (Ed25519 seed from `derive_subkey`) of the checkpoints created from then on, `keys.jsonl`, `--keys`, `--trust-key`, the mirror (`audit.checkpoint_mirror_dir`, `init --checkpoint-mirror-dir`), the ClickHouse copy and spec 08 §8.4's startup quick check; checkpoints created before have no signing basis and are never signed (spec 08 §7.5, spec 14 INV-14); the leak purge (spec 08 §9.2; `AuditLog::purge_payload` exists from M2); `audit acknowledge` with the tests of spec 08 and spec 12 that need it; CLI `audit purge-scan\|purge\|acknowledge\|checkpoint\|pubkey\|export` and `stats usage\|cache\|loops\|approvals\|quota\|backlog\|rebuild\|retry-dead` over `/api/v1/stats/<report>` (spec 08 §17); spec 08's vectors A8, A9 and A11 (§3.4 "Placed later"). Unsigned checkpoint production and `audit_checkpoints` exist from M2 |
+| `m4-telemetry` (signing after `m4-vault-wiring`'s unseal) | `daromadar-otel` (OTLP http-proto setup, GenAI attribute constants, ClickHouse DDL, outbox consumer, analytics queries); the outbox producers of the runtime and the store's consumer side (the `telemetry_outbox` table and its insert exist from M2), spans (spec 08 §12, spec 16 §11 S13), `stats rebuild` backfilling what M2 wrote except unsigned checkpoints (spec 08 §15.3); `daromadar-audit` signing (Ed25519 seed from `derive_subkey`) of the checkpoints created from then on, `keys.jsonl`, `--keys`, `--trust-key`, the mirror (`audit.checkpoint_mirror_dir`, `init --checkpoint-mirror-dir`), the ClickHouse copy and spec 08 §8.4's startup quick check; checkpoints created before have no signing basis and are never signed (spec 08 §7.5, spec 14 INV-14); the leak purge (spec 08 §9.2; `AuditLog::purge_payload` exists from M2); the signing basis as an argument of `AuditLog::set_checkpoint_signature`, a §4 W5 change of the trait, every implementation and contract case 8 together (until then an implementation records `basis = process_memory`, spec 08 §10 "By milestone"); `audit acknowledge` with the tests of spec 08 and spec 12 that need it; CLI `audit purge-scan\|purge\|acknowledge\|checkpoint\|pubkey\|export` and `stats usage\|cache\|loops\|approvals\|quota\|backlog\|rebuild\|retry-dead` over `/api/v1/stats/<report>` (spec 08 §17); spec 08's vectors A8, A9 and A11 (§3.4 "Placed later"). Unsigned checkpoint production and `audit_checkpoints` exist from M2 |
 | `m4-memory` | `daromadar-memory` (remember/recall/forget/timeline, provenance, quarantine and the review queue, indexing jobs, lexical search, notes); `memory_notes`, `memory_index_jobs`; tools `memory_recall`, `memory_remember`, `memory_forget`, `memory_timeline`; CLI `memory recall\|remember\|forget\|restore\|timeline\|review\|reindex\|import\|export`, `memory predicates list\|add` (spec 15, names and flags in spec 09 §9.3.5) |
 | `m4-vault-wiring` (after `m4-policy`) | daemon vault integration: `init` vault step, unseal flow, the vault-backed `ControlMacKey`, release-build Allow decisions, `waiting_unseal` parking and `RunService::on_unsealed`, which replace M2's boot refusal of a non-built-in `policy.toml` (spec 07 §9.5); `vault_list_handles`; CLI `vault *` (spec 09); tools `schedule_create`, `schedule_list`, `schedule_cancel` with `schedules` linked to zaamin cron and `ScheduleStore`; CLI `schedule *`; spec 07 V3's unseal cases, crash row C16, the `--with-schedules` half of spec 09 test 46o. `ask_user` and `answer` ship at M2 |
 | `m4-runtime` (after `m4-vault-wiring`) | the rest of spec 12: skills registry (`SKILL.md` parse, digest pinning, `skills` table, `SkillStore`) and CLI `skills list\|show\|add\|update\|remove`; context compaction (`compact:{n}` step, `context.compacted`); continuation runs (`RunService::continue_conversation`, the parent listing, the parent taint source of `create_run`) and Followup runs (`ask --continue <run-id>`, workflow `followup`); one-shot `at_ms` schedules; owner annotation of `indeterminate` calls (`runs annotate`, spec 12, spec 09); the taint tests of §3.4's "Placed later" list |
@@ -1573,8 +1575,9 @@ has exactly that shape, that `daromadar_owner` owns and that have no connected s
 uses `DROP DATABASE … WITH (FORCE)`, and it lists what it leaves (foreign `it_*` names such as `it_reporting`,
 databases of another owner, databases in use) without touching them.
 
-Each harness has a test that the `daromadar_app` role cannot run DDL in the crate's schema. Name uniqueness uses a
-`system` module (process id + counter + `Uuid::new_v4` under `#[allow(clippy::disallowed_methods)]`).
+Each harness has a test that the `daromadar_app` role cannot run DDL in the crate's schema. Name uniqueness comes from
+the process id, read in the harness's `system` module, and the per-process counter; a name has no random part (the
+workspace's `uuid` has no `v4` feature, spec 00 §5), and a name that exists is settled by the 42P04 retry below.
 
 Every name is unique per process (test databases) or per migration content (templates, below), so several worktrees
 can run their integration tiers against one PostgreSQL server at the same time. A `CREATE DATABASE` that fails with
@@ -3234,6 +3237,20 @@ Integration tier:
     expected hashes depend on those ids, so the golden files cannot hold the scrubber's placeholder. `fixtures check`
     accepts exactly that synthetic shape as a placeholder. A real UUID v7 matches it with a chance of about 2 in 10^10
     (zero `rand_a`, a zero start of `rand_b` and twelve decimal digits), so the check keeps its strength.
+74. Fixes found while building M2's wave 1 (2026-12-04; no owner choice). (1) §5.4 contradicted itself: one sentence
+    made test database names unique with "process id + counter + `Uuid::new_v4`", but the only name shape is
+    `it_<crate>_<pid>_<n>`, and the workspace's `uuid` has no `v4` feature (spec 00 §5). The `Uuid::new_v4` part is
+    dropped: names are `it_<crate>_<pid>_<n>` with a per-process counter, and a `CREATE DATABASE` that fails with
+    42P04 takes the next counter value, as §5.4 already said. `it-clean` and the harnesses keep one shape. (2) §3.4
+    and §3.6: spec 08 §10 gives `set_checkpoint_signature` no signing basis until `m4-telemetry`, which adds it as one
+    §4 W5 change (the trait, every implementation and contract case 8); until then an implementation records
+    `basis = process_memory`, and no daemon path signs. §3.4 says the `AuditLog` trait is whole at M2 but for that
+    argument, and the `m4-telemetry` row lists it. (3) §3.4's M2 fast exit: the audit contract's case 3 (32 appenders
+    × 50 events) runs in the macro's `slow` submodule, because it took about 140 ms on `MemAuditLog` in a debug build
+    on the dev machine, over §5.1's 100 ms per test; it still runs on `MemAuditLog` in the slow tier and on
+    PostgreSQL in the integration tier that the M2 exit requires (spec 08 decision of 2026-12-04). None of this
+    weakens an exit test or an invariant: (1) changes only how a test name is made unique, (2) signs nothing earlier
+    (INV-14 as before), and (3) moves one case between tiers without changing it.
 
 ## Changes from the Gemini draft
 

@@ -2785,6 +2785,7 @@ sweep, 10.3); `api.reauth_extra` (spec 09); `[dev] tools`, `crashpoint` (spec 11
 
 ```rust
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]                                        // variants join by milestone (below)
 pub enum RuntimeError {
     #[error(transparent)] Store(#[from] StoreError),      // spec 13's StoreError
     #[error("zaamin: {0}")] Engine(String),
@@ -2795,13 +2796,19 @@ pub enum RuntimeError {
     #[error("vault is sealed")] VaultSealed,             // a control MAC must be signed (17.6)
     #[error("control row integrity check failed: {0:?}")] Integrity(ControlTable),   // load_pinned_skill (17.6)
     #[error("finished attempt has no stored step result")] StepResultMissing,        // 10.1 step 4a
-    #[error("skill: {0}")] Skill(#[from] SkillError),
-    #[error("invalid schedule: {0}")] InvalidSchedule(String),
+    #[error("skill: {0}")] Skill(#[from] SkillError),                 // from m4-runtime
+    #[error("invalid schedule: {0}")] InvalidSchedule(String),         // from m4-vault-wiring
     #[error("provider: {0}")] Provider(String),   // class name only, never vendor output
 }
 pub enum FailKind { MaxTurns, BudgetExhausted, BudgetDenied, NoEligibleProvider, ContextOverflow, Refused,
                     SkillMissing, IntegrityCheckFailed, EngineTerminal, Internal }
 ```
+
+By milestone (spec 11 §3.4, §3.6; D-98): at M2 `RuntimeError` has neither `Skill` nor `InvalidSchedule`, because no
+M2 code parses a skill or creates a schedule, and it is `#[non_exhaustive]`, so a variant can join later without
+breaking a match outside this crate. `Skill(#[from] SkillError)` joins with `m4-runtime`, which builds the skills
+registry (section 14), and `InvalidSchedule` with `m4-vault-wiring`, which builds `schedule_create` and cron schedules
+(section 15). The other variants and `FailKind` (all ten values, which spec 13's CHECK lists) exist from M2.
 
 `FailKind` (run, `runs.fail_kind`) and `ledger::CallFailKind` (call, `tool_calls.fail_kind`) are separate types.
 Wire form is snake_case; spec 13's `runs.fail_kind` CHECK must list exactly these ten values (`max_turns`,
@@ -3590,6 +3597,11 @@ and the `live` submodule `real_cli_paused_turn`.
   `uncertified` for a violation was said to "stay as it is"; it keeps its state and class, and its `observed_at_ms`
   moves to `now` without a `provider.status_changed`, as spec 05 §10.3 and spec 13's `abandon_turn` say, so a canary
   that failed before the new violation is due again. This can only make a canary due again; it weakens nothing.
+- D-98 Section 20 (found while building M2, 2026-12-04; no owner choice): `RuntimeError` listed `Skill` and
+  `InvalidSchedule`, but skills and schedules arrive later, so M2 would have had to carry an error type with no
+  producer (`SkillError` comes with the `SKILL.md` parser at `m4-runtime`). A "By milestone" paragraph says that at
+  M2 the enum has neither variant and is `#[non_exhaustive]`; `Skill` joins with `m4-runtime` and `InvalidSchedule`
+  with `m4-vault-wiring` (spec 11 §3.6). No M2 path can raise either error, so nothing is weakened.
 
 ## Changes from the Gemini draft
 
