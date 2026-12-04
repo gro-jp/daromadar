@@ -12,13 +12,13 @@ use sqlx::PgPool;
 use crate::error::{INVALID_NAME, INVALID_SCHEMA_NAME, MigrateError, invalid, sql_err};
 
 /// `sql/grants.sql`: spec 13 §4.3's privilege script, with `:app` where the app role goes.
-pub const GRANTS_SQL: &str = include_str!("../sql/grants.sql");
+pub(crate) const GRANTS_SQL: &str = include_str!("../sql/grants.sql");
 
 /// The placeholder of the app role in [`GRANTS_SQL`].
 const APP_PLACEHOLDER: &str = ":app";
 
 /// The engine schemas the generic rule applies to (spec 13 §4.3, resolution A14).
-pub const ENGINE_SCHEMAS: [&str; 4] = ["zaamin", "nuqta", "silsila", "tijori"];
+pub(crate) const ENGINE_SCHEMAS: [&str; 4] = ["zaamin", "nuqta", "silsila", "tijori"];
 
 /// Spec 13 §4.3's generic engine rule; `{s}` is the schema, `{app}` the quoted role.
 const ENGINE_RULE: [&str; 4] = [
@@ -30,7 +30,7 @@ const ENGINE_RULE: [&str; 4] = [
 
 /// True for a role or database name of `^[a-z_][a-z0-9_]{0,62}$` (spec 13 §3.3, §4.2).
 #[must_use]
-pub fn valid_identifier(name: &str) -> bool {
+pub(crate) fn valid_identifier(name: &str) -> bool {
     let bytes = name.as_bytes();
     match bytes.split_first() {
         Some((first, rest)) => {
@@ -63,7 +63,7 @@ fn checked_role(app_role: &str) -> Result<String, MigrateError> {
 /// # Errors
 ///
 /// [`MigrateError::Sql`] with SQLSTATE `42602` when `app_role` fails the role regex.
-pub fn render_grants(app_role: &str) -> Result<String, MigrateError> {
+pub(crate) fn render_grants(app_role: &str) -> Result<String, MigrateError> {
     let role = checked_role(app_role)?;
     Ok(GRANTS_SQL.replace(APP_PLACEHOLDER, &role))
 }
@@ -74,7 +74,10 @@ pub fn render_grants(app_role: &str) -> Result<String, MigrateError> {
 ///
 /// [`MigrateError::Sql`] with SQLSTATE `3F000` when `schema` is not one of [`ENGINE_SCHEMAS`], `42602` when
 /// `app_role` fails the role regex.
-pub fn render_engine_grants(schema: &str, app_role: &str) -> Result<Vec<String>, MigrateError> {
+pub(crate) fn render_engine_grants(
+    schema: &str,
+    app_role: &str,
+) -> Result<Vec<String>, MigrateError> {
     if !ENGINE_SCHEMAS.contains(&schema) {
         return Err(invalid(INVALID_SCHEMA_NAME));
     }

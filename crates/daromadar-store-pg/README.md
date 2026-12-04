@@ -26,7 +26,7 @@ that talks to the database directly: the daemon and the CLI reach PostgreSQL onl
 | `check_schema`, `SchemaVersion::require_current` | the start-up check as the app role: the database version against the binary's; behind and ahead are `DatabaseBehind` and `DatabaseAhead` | 13 §3.4 |
 | `apply_grants` (`sql/grants.sql`) | every privilege of `daromadar_app` in schema `daromadar` | 13 §4.3 |
 | `apply_engine_grants` | the generic rule for an engine schema (`zaamin`, `nuqta`, `silsila`, `tijori`) | 13 §4.3 |
-| `run_bootstrap`, `render_bootstrap`, `render_bootstrap_script` (`sql/bootstrap.sql`) | the two roles and the database, created once by an administrator; or the same as a `psql` script that reads the passwords from their files | 13 §4.2, 10 §5.1 |
+| `run_bootstrap`, `render_bootstrap_script` (`sql/bootstrap.sql`) | the two roles and the database, created once by an administrator; or the same as a `psql` script that reads the passwords from their files | 13 §4.2, 10 §5.1 |
 | `PgPool`, `PgConfig`, `connect_pool`, `OuterMigrationLock` | what the composition root uses instead of naming `sqlx` | 13 §3.3, 00 §3.3 |
 
 ### The migrator
@@ -55,8 +55,8 @@ exactly what spec 13 §4.3 lists. Both functions check their names before substi
 creates `daromadar_owner` and `daromadar_app` only if they are missing, creates the database only if it is missing,
 and then sets its ACL and the app role's settings (`search_path = ''`, `statement_timeout = '30s'`,
 `idle_in_transaction_session_timeout = '60s'`) while connected to it. Re-running it changes nothing. The password
-literals never reach a log: the connections that run the statements log no statement text, `BootstrapStatements`
-hides them in `Debug`, and every error carries a SQLSTATE only. `render_bootstrap_script` prints the same statements
+literals never reach a log: the connections that run the statements log no statement text, the rendered statements
+are never printed, and every error carries a SQLSTATE only. `render_bootstrap_script` prints the same statements
 as a `psql` script that reads the two password files itself, so it holds no password.
 
 `connect_pool(&PgConfig)` opens the one pool the daemon shares with every PostgreSQL adapter, and opens one connection

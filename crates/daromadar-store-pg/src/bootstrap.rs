@@ -24,7 +24,7 @@ use crate::grants::{quote_ident, valid_identifier};
 
 /// `sql/bootstrap.sql`: spec 13 §4.2's statements for the default database name, with `'<generated>'` where the
 /// passwords go.
-pub const BOOTSTRAP_SQL: &str = include_str!("../sql/bootstrap.sql");
+pub(crate) const BOOTSTRAP_SQL: &str = include_str!("../sql/bootstrap.sql");
 
 /// The owner role (spec 13 §4.1).
 pub const OWNER_ROLE: &str = "daromadar_owner";
@@ -42,15 +42,15 @@ const UNIQUE_VIOLATION: &str = "23505";
 
 /// The bootstrap statements for one database name and two passwords.
 #[derive(Clone, PartialEq, Eq)]
-pub struct BootstrapStatements {
+pub(crate) struct BootstrapStatements {
     /// `CREATE ROLE daromadar_owner …`, run only when the role is missing.
-    pub owner_role: String,
+    pub(crate) owner_role: String,
     /// `CREATE ROLE daromadar_app …`, run only when the role is missing.
-    pub app_role: String,
+    pub(crate) app_role: String,
     /// `CREATE DATABASE … OWNER daromadar_owner`, run only when the database is missing.
-    pub create_database: String,
+    pub(crate) create_database: String,
     /// Run connected to the new database: its ACL and the app role's settings in it.
-    pub in_database: Vec<String>,
+    pub(crate) in_database: Vec<String>,
 }
 
 impl std::fmt::Debug for BootstrapStatements {
@@ -66,7 +66,7 @@ impl std::fmt::Debug for BootstrapStatements {
 
 /// PostgreSQL's `quote_literal`: single quotes doubled; with a backslash, backslashes doubled and the `E''` form.
 #[must_use]
-pub fn quote_literal(value: &str) -> String {
+pub(crate) fn quote_literal(value: &str) -> String {
     let quoted = value.replace('\'', "''");
     if value.contains('\\') {
         format!("E'{}'", quoted.replace('\\', "\\\\"))
@@ -114,7 +114,7 @@ fn checked_database(db_name: &str) -> Result<String, MigrateError> {
 /// # Errors
 ///
 /// [`MigrateError::Sql`] with SQLSTATE `42602` when `db_name` fails the name regex.
-pub fn render_bootstrap(
+pub(crate) fn render_bootstrap(
     db_name: &str,
     owner_password: &str,
     app_password: &str,
@@ -196,12 +196,12 @@ pub async fn run_bootstrap(
     let stmts = render_bootstrap(db_name, &owner_password, &app_password)?;
     let opts = connect_options(admin)?;
 
-    let mut conn = connect_one(&opts).await?;
+    let mut conn = connect_one(admin, &opts).await?;
     let result = create_roles_and_database(&mut conn, db_name, &stmts).await;
     let _ = conn.close().await;
     result?;
 
-    let mut conn = connect_one(&opts.clone().database(db_name)).await?;
+    let mut conn = connect_one(admin, &opts.clone().database(db_name)).await?;
     let mut result = Ok(());
     for stmt in &stmts.in_database {
         if let Err(e) = sqlx::raw_sql(sqlx::AssertSqlSafe(stmt.clone()))

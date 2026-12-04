@@ -20,18 +20,11 @@ mod exports;
 mod grants;
 mod migrate;
 
-pub use bootstrap::{
-    APP_ROLE, BOOTSTRAP_SQL, BootstrapStatements, OWNER_ROLE, quote_literal, render_bootstrap,
-    render_bootstrap_script, run_bootstrap,
-};
+pub use bootstrap::{APP_ROLE, OWNER_ROLE, render_bootstrap_script, run_bootstrap};
 pub use error::MigrateError;
 pub use exports::{OuterMigrationLock, PgConfig, PgPool, connect_pool};
-pub use grants::{
-    ENGINE_SCHEMAS, GRANTS_SQL, apply_engine_grants, apply_grants, render_engine_grants,
-    render_grants, valid_identifier,
-};
+pub use grants::{apply_engine_grants, apply_grants};
 pub use migrate::{
-    EXPECTED_VERSION, MIGRATIONS, Migration, MigrationReport, NO_TRANSACTION_HEADER, SchemaVersion,
-    check_schema, checksum, has_no_transaction_header, migrate, migrate_with, parse_file_name,
-    plan,
+    EXPECTED_VERSION, MIGRATIONS, Migration, MigrationReport, SchemaVersion, check_schema, migrate,
+    migrate_with,
 };

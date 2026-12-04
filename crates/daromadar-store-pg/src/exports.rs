@@ -91,11 +91,16 @@ pub async fn connect_pool(cfg: &PgConfig) -> Result<PgPool, MigrateError> {
         .map_err(|e| sql_err(0, &e))
 }
 
-/// Opens one connection outside any pool.
-pub(crate) async fn connect_one(opts: &PgConnectOptions) -> Result<PgConnection, MigrateError> {
-    PgConnection::connect_with(opts)
-        .await
-        .map_err(|e| sql_err(0, &e))
+/// Opens one connection outside any pool, within `cfg.connect_timeout_ms` ([`MigrateError::Unavailable`] after it).
+pub(crate) async fn connect_one(
+    cfg: &PgConfig,
+    opts: &PgConnectOptions,
+) -> Result<PgConnection, MigrateError> {
+    let timeout = Duration::from_millis(cfg.connect_timeout_ms);
+    match tokio::time::timeout(timeout, PgConnection::connect_with(opts)).await {
+        Ok(connected) => connected.map_err(|e| sql_err(0, &e)),
+        Err(_) => Err(MigrateError::Unavailable),
+    }
 }
 
 /// Spec 10 §5.2 step 1: the poll interval of the outer lock.
@@ -168,10 +173,10 @@ impl OuterMigrationLock {
     /// # Errors
     ///
     /// [`MigrateError::LockTimeout`] when another session holds the lock for 60 s; [`MigrateError::Sql`] or
-    /// [`MigrateError::Unavailable`] when the connection fails.
+    /// [`MigrateError::Unavailable`] when the connection fails or does not open within `connect_timeout_ms`.
     pub async fn acquire(owner: &PgConfig, key: i64) -> Result<OuterMigrationLock, MigrateError> {
         let opts = connect_options(owner)?;
-        let mut conn = connect_one(&opts).await?;
+        let mut conn = connect_one(owner, &opts).await?;
         let try_lock: TryLock = try_advisory_lock;
         match poll_lock(&mut conn, LOCK_TRIES, LOCK_POLL, |c| try_lock(c, key)).await {
             Ok(()) => Ok(OuterMigrationLock { conn, key }),

@@ -27,7 +27,7 @@ pub struct Migration {
 }
 
 /// The first line that makes a migration run outside a transaction (spec 13 §3.1).
-pub const NO_TRANSACTION_HEADER: &str = "-- daromadar:no-transaction";
+pub(crate) const NO_TRANSACTION_HEADER: &str = "-- daromadar:no-transaction";
 
 impl Migration {
     /// A migration whose `no_transaction` flag is read from its first line.
@@ -50,7 +50,7 @@ impl Migration {
 
 /// True when the first line of `sql` is exactly [`NO_TRANSACTION_HEADER`] (ended by LF, CRLF or the end of the file).
 #[must_use]
-pub const fn has_no_transaction_header(sql: &str) -> bool {
+pub(crate) const fn has_no_transaction_header(sql: &str) -> bool {
     let text = sql.as_bytes();
     let header = NO_TRANSACTION_HEADER.as_bytes();
     if text.len() < header.len() {
@@ -72,7 +72,7 @@ pub const fn has_no_transaction_header(sql: &str) -> bool {
 /// SHA-256 of the file bytes with every CRLF read as LF (spec 13 §3.2), so a checkout that converts line ends
 /// records the same checksum. A lone CR is kept.
 #[must_use]
-pub fn checksum(sql: &str) -> [u8; 32] {
+pub(crate) fn checksum(sql: &str) -> [u8; 32] {
     if sql.contains("\r\n") {
         canon::sha256(sql.replace("\r\n", "\n").as_bytes())
     } else {
@@ -80,9 +80,11 @@ pub fn checksum(sql: &str) -> [u8; 32] {
     }
 }
 
-/// Parses a migration file name `^(\d{4})_([a-z0-9_]+)\.sql$` into its version and name (spec 13 §3.1).
-#[must_use]
-pub fn parse_file_name(file: &str) -> Option<(i32, &str)> {
+/// Parses a migration file name `^(\d{4})_([a-z0-9_]+)\.sql$` into its version and name (spec 13 §3.1). The
+/// embedded list states versions and names itself; this parser is the unit tests' check that the files of
+/// `migrations/` follow the rule and match that list.
+#[cfg(test)]
+pub(crate) fn parse_file_name(file: &str) -> Option<(i32, &str)> {
     let stem = file.strip_suffix(".sql")?;
     let (digits, name) = stem.split_at_checked(4)?;
     let name = name.strip_prefix('_')?;
@@ -181,7 +183,7 @@ impl SchemaVersion {
 /// [`MigrateError::Gap`] when `embedded` is not numbered `1..=n` in order or the applied versions are not
 /// contiguous from 1; [`MigrateError::DatabaseAhead`] when a version above the last embedded one is applied;
 /// [`MigrateError::ChecksumMismatch`] when an applied checksum differs from the embedded file's.
-pub fn plan(
+pub(crate) fn plan(
     applied: &[(i32, Vec<u8>)],
     embedded: &[Migration],
 ) -> Result<Vec<usize>, MigrateError> {
