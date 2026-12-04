@@ -640,6 +640,21 @@ fn conditional_rules_reject() {
 #[test]
 fn conditional_rules_accept_the_allowed_forms() {
     let ok: Vec<AuditEvent> = vec![
+        BudgetReserved {
+            turn_id: None,
+            turn_no: None,
+            attempt: None,
+            aux_key: Some("tribunal:plan:01937a2e-0000-7000-8000-000000000017".into()),
+            ..reserved()
+        }
+        .into(),
+        ProviderAuxLockdownViolation {
+            purpose: AuxPurpose::Review,
+            call_turn_id: Some(id(11)),
+            run_id: Some(id(3)),
+            ..aux()
+        }
+        .into(),
         RunFinished {
             status: RunFinishedStatus::Cancelled,
             with_schedules: Some(false),
