@@ -12,12 +12,23 @@ publish = false                # daromadar-* crates are not published (spec 00 R
 [lints]
 workspace = true
 
+[features]
+# The contract macro and its cases, MemAuditLog's failure hook, tamper handle and tracker restart (spec 00 §3.4,
+# spec 08 §10). Only dev edges enable it (rule R8).
+test-util = ["dep:futures"]
+
 [dependencies]
-# spec 00 §2 row 18 and spec 08 §1. sha2, ed25519-dalek, zeroize, hex, base64 and parking_lot join with the code
-# that first needs them (chain sealing, signing, MemAuditLog); the event model and the trait need none of them.
+# spec 00 §2 row 18 and spec 08 §1, plus the general-purpose crates allowed everywhere (spec 00 §2). SHA-256 comes
+# through daromadar_types::canon and MemAuditLog uses std::sync::Mutex (spec 08 §6.2 allows either; parking_lot is
+# still a Probe row of spec 00 §12). ed25519-dalek, zeroize and base64 join with signing (m4-telemetry).
 async-trait     = { workspace = true }
 daromadar-types = { workspace = true }
+futures         = { workspace = true, optional = true }   # join_all in the contract cases (test-util only)
 serde           = { workspace = true }
 serde_json      = { workspace = true }
 thiserror       = { workspace = true }
 uuid            = { workspace = true }
+
+[dev-dependencies]
+daromadar-types = { workspace = true, features = ["test-util"] }   # SimulatedClock, SeededIdGen
+futures         = { workspace = true }

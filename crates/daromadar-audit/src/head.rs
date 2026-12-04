@@ -29,7 +29,7 @@ use daromadar_types::{ActorId, ToolClass, WorkspaceId};
 
 use crate::chain::{self, ChainHead, SealedEntry};
 use crate::payloads::AuditHeadMismatch;
-use crate::{AuditError, AuditEvent, HexDigest, NewAuditEvent, payload};
+use crate::{AuditError, AuditEvent, HexDigest, NewAuditEvent, StoredEntry, payload};
 
 /// A detected difference between the expected chain head and the head found in the store (the payload fields of
 /// `audit.head_mismatch`, spec 08 §4.11).
@@ -66,6 +66,25 @@ impl Mismatch {
             found_seq: p.found_seq,
             found_hash: p.found_hash.0,
         }
+    }
+
+    /// The mismatch a stored `audit.head_mismatch` entry records, to seed a tracker from the chain's latest one at
+    /// startup (spec 08 §6.4); `None` for any other event type. A payload that does not parse counts as a
+    /// detection, so a damaged record holds the workspace (fail closed).
+    pub fn from_entry(e: &StoredEntry) -> Option<Mismatch> {
+        if e.header.event_type != "audit.head_mismatch" {
+            return None;
+        }
+        Some(
+            serde_json::from_value::<AuditHeadMismatch>(e.payload.clone())
+                .map(|p| Mismatch::from_payload(&p))
+                .unwrap_or(Mismatch {
+                    expected_seq: e.header.seq,
+                    expected_hash: [0; 32],
+                    found_seq: e.header.seq,
+                    found_hash: e.header.entry_hash,
+                }),
+        )
     }
 
     /// The detection event: `audit.head_mismatch` with no run and the workspace's daemon actor in the header

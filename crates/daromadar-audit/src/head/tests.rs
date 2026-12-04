@@ -441,3 +441,27 @@ fn mismatch_payload_round_trip() {
     assert!(format!("{pending:?}").contains("PendingHead"));
     pending.committed();
 }
+
+#[test]
+fn a_stored_head_mismatch_seeds_the_tracker() {
+    let g = genesis();
+    let m = Mismatch {
+        expected_seq: 0,
+        expected_hash: g.hash,
+        found_seq: 2,
+        found_hash: [2; 32],
+    };
+    let sealed = chain::seal(&g, &m.event(None), 5).unwrap();
+    let mut stored = sealed.into_stored(g.chain_id);
+    assert_eq!(Mismatch::from_entry(&stored), Some(m));
+    // A damaged payload counts as a detection.
+    stored.payload = serde_json::json!({"x": 1});
+    let damaged = Mismatch::from_entry(&stored).unwrap();
+    assert!(damaged.is_detection());
+    assert_eq!(damaged.found_seq, stored.header.seq);
+    // Another event type is no head_mismatch.
+    let other = chain::seal(&g, &status(), 5)
+        .unwrap()
+        .into_stored(g.chain_id);
+    assert_eq!(Mismatch::from_entry(&other), None);
+}
