@@ -609,7 +609,8 @@ of these flags.
 By milestone (spec 11 §3.4; decision of 2026-12-04 below): M2 builds the step engine with steps 1 (also creating
 `<data>/checkpoints/audit/`), 2 (the M2 templates: `policy.toml` = the built-in `balanced`, a claude-only
 `routing.toml` without a `resume` key for claude, spec 05 §11; no mirror offer, because `audit.checkpoint_mirror_dir`
-is refused until `m4-telemetry`), 4, 5, 6 (without the console password, which arrives with `m7-console`), 10 and an
+is refused until `m4-telemetry`), 4, 5, 6 (without the console password, which arrives with `m7-console`; in a
+dev-tools build with `<data>/dev/` and its control-MAC key), 10 and an
 interim step 11 for `claude` (spec 05 §14.5: the profile directories, the terms acknowledgement offline, and the
 vendor login command printed for the owner to run). Steps 7 and 9 arrive with `m4-vault-wiring`, step 8 (the first
 signed checkpoint, after step 7) with `m4-telemetry`, step 11 in full with `m6-router` (`providers login`), and steps
@@ -627,7 +628,7 @@ logged. Failure exit codes are spec 09 §9.2's; the failed step number and the r
 | 3 | `--infra compose`: run `infra render` (§4) and print the `docker compose up` command; wait until `db.url` answers (`--non-interactive`: up to 120 s) | `<config>/infra/compose.yaml` exists and `db.url` answers | not answering after the wait → exit 11 (NEEDS_HUMAN) with the command to run; container runtime not answering → exit 12 |
 | 4 | bootstrap (§5.1) using `--db-admin-url` (compose: `pgadmin` + `infra/secrets/pg-superuser.pass`); write `secrets/pg-owner.pass`, `secrets/pg-app.pass` (0600) first. Without an admin URL: print `daromadar db bootstrap-sql` usage and stop | owner and app can connect; `server_version_num ≥ 160000` | no admin URL → exit 11 (NEEDS_HUMAN); unreachable → exit 12; version < 16 → exit 12 with message (spec 09 §9.2) |
 | 5 | migration and grant pass (§5.2) | `migrate::plan` = `UpToDate` and the grant pass succeeded | exit 6 if the daemon holds the lock; `SchemaTooNew` → exit 78; otherwise exit 1 |
-| 6 | first, if it is missing, create `<data>/auth-mac.key`: 32 bytes from `Entropy`, mode 0600, written atomically (`<file>.tmp` 0600, `fsync`, rename); its content is K_auth, the key that MACs the authentication rows (`auth_mac` of `api_tokens`, `console_sessions`, `console_credentials`; spec 13 owns the columns, spec 09 §3.1 the MAC input and verification). The key is outside the database so that a database writer without `<data>/` (spec 14 ADV-04a) cannot mint or edit a token, session or credential. Then `ControlStore::bootstrap_workspace` (spec 13: workspace `default`, owner and daemon actors, console credential MAC'd under K_auth, audit chain genesis); the console owner password is prompted twice (≥ 12 characters) and hashed as spec 09 §3.2 defines. init records no policy version: a non-built-in row needs the control MAC, which does not exist before step 7. The daemon's boot load records it (spec 07 §9.2, §9.5) | `auth-mac.key` exists (32 bytes, 0600); owner actor + credential row exist | exit 1 |
+| 6 | first, if it is missing, create `<data>/auth-mac.key`: 32 bytes from `Entropy`, mode 0600, written atomically (`<file>.tmp` 0600, `fsync`, rename); its content is K_auth, the key that MACs the authentication rows (`auth_mac` of `api_tokens`, `console_sessions`, `console_credentials`; spec 13 owns the columns, spec 09 §3.1 the MAC input and verification). The key is outside the database so that a database writer without `<data>/` (spec 14 ADV-04a) cannot mint or edit a token, session or credential. Then `ControlStore::bootstrap_workspace` (spec 13: workspace `default`, owner and daemon actors, console credential MAC'd under K_auth, audit chain genesis); the console owner password is prompted twice (≥ 12 characters) and hashed as spec 09 §3.2 defines. init records no policy version: a non-built-in row needs the control MAC, which does not exist before step 7. The daemon's boot load records it (spec 07 §9.2, §9.5). In a binary built with `dev-tools` (spec 11 §3.4) the step also creates `<data>/dev/` (0700) and, if it is missing, `<data>/dev/control-mac.key`: 32 bytes from `Entropy`, 0600, written atomically in the same way; its content is the key of `DevControlMacKey` (spec 07 §9.5). A release build never creates `<data>/dev/` | `auth-mac.key` exists (32 bytes, 0600); owner actor + credential row exist; in a dev build also `<data>/dev/control-mac.key` (32 bytes, 0600) | exit 1 |
 | 7 | create the vault (spec 04): random master key, `passphrase` slot (Argon2id, production parameters); passphrase prompted twice, ≥ 12 characters, must differ from the console password; optional `age` slot (`--age-recipient`, cargo feature) and `keychain` slot (`--keychain-slot`, opt-in); write the first vault checkpoint to `<data>/checkpoints/` | `tijori.vaults` row for the workspace | exit 1 |
 | 8 | first signed audit checkpoint (spec 08; needs the unsealed vault from step 7) | a checkpoint for the chain exists | exit 1 |
 | 9 | seal the vault (drop the master key) | — | — |
@@ -795,7 +796,7 @@ WantedBy=default.target
 | config parse/validation error, unknown key, `config_version` too new | log, exit | 78 (EX_CONFIG; not restarted by systemd) |
 | until `m4-vault-wiring`: a release build whose `policy.toml` compiles to another hash than the built-in `balanced` (spec 07 §9.5) | log the file and `m4-vault-wiring`, exit | 78 |
 | a release build (without `dev-tools`) finds a `[dev]` table, `DAROMADAR_CRASHPOINT` or an existing `<data>/dev/` (spec 11 §3.4 dev build guard; a dev build uses its own data directory and database) | log the key or directory and the rule, exit | 78 |
-| `<data>`, `<data>/checkpoints`, `<config>/secrets`, `<config>/infra/secrets`, `local-api.token`, `auth-mac.key` or any secret file of §4 is missing (`auth-mac.key`), group- or other-accessible, or not owned by the user (doctor `dirs.perms` fail; spec 14) | log the path, the `chmod` (or `chown`) fix and `daromadar doctor --fix` (labelled "planned (available from milestone M7)" until `m7-ops`; missing `auth-mac.key`: `daromadar init`), exit | 78 |
+| `<data>`, `<data>/checkpoints`, `<config>/secrets`, `<config>/infra/secrets`, `local-api.token`, `auth-mac.key` or any secret file of §4 is missing (`auth-mac.key`), group- or other-accessible, or not owned by the user (doctor `dirs.perms` fail; spec 14); in a dev build the same for `<data>/dev/` and `<data>/dev/control-mac.key` (missing, or not exactly 32 bytes, also refuses) | log the path, the `chmod` (or `chown`) fix and `daromadar doctor --fix` (labelled "planned (available from milestone M7)" until `m7-ops`; missing `auth-mac.key` or dev control-MAC key: `daromadar init`), exit | 78 |
 | lowering `RLIMIT_CORE` to 0 fails (§7) | log, exit | 78 |
 | `SchemaTooNew` (database newer than binary) | log, exit | 78 |
 | PostgreSQL unreachable at start | retry with backoff for `db.startup_wait`, then exit | 75 (EX_TEMPFAIL; restarted) |
@@ -1519,8 +1520,10 @@ Fast tier (`daromadar-daemon`, `daromadar-cli`, `xtask`; no network, no database
   on error; lock not acquired within 60 s → `LockTimeout`; pre-migration dump only when something is pending on a
   non-empty database, and skipped with a warning when `backup.age_recipient` is empty.
 - lifecycle table §7.3: each condition maps to the stated exit code (fake checks), including a 0644 `local-api.token`
-  → 78, a missing or 0644 `auth-mac.key` → 78, a fake `auth.rows` failure → 78, pending migrations with `"check"` → 78, a failing fake `setrlimit` → 78, and under `"auto"` a failing fake
-  migrator or missing `pg-owner.pass` → 78 and a fake `LockTimeout` → 75 (spec 09 §9.2).
+  → 78, a missing or 0644 `auth-mac.key` → 78, in a dev build a missing, 0644 or 16-byte `<data>/dev/control-mac.key`
+  and a 0755 `<data>/dev/` → 78, a fake `auth.rows` failure → 78, pending migrations with `"check"` → 78, a failing
+  fake `setrlimit` → 78, and under `"auto"` a failing fake migrator or missing `pg-owner.pass` → 78 and a fake
+  `LockTimeout` → 75 (spec 09 §9.2).
 - shutdown order with recording fakes: stop accepting → wait for turns (bounded by `daemon.shutdown_grace`; MCP
   serving and the zaamin worker running meanwhile, no new attempt, `exec:{id}` claim or auxiliary call) → gates closed →
   subprocess SIGTERM/SIGKILL → MCP server and zaamin stopped, leases released → final checkpoints → outbox flush →
@@ -1547,7 +1550,9 @@ Fast tier (`daromadar-daemon`, `daromadar-cli`, `xtask`; no network, no database
   15, 78 for `SchemaTooNew`); passphrase equal to console password rejected; minimum lengths; `--age-recipient` sets
   `backup.age_recipient`; `--checkpoint-mirror-dir` sets `audit.checkpoint_mirror_dir`; step 6 creates
   `<data>/auth-mac.key` (32 bytes from the fake `Entropy`, 0600, via temp file + rename) before the credential row is
-  written, keeps an existing key on re-run, and the credential and `local_cli` token rows verify under it; init
+  written, keeps an existing key on re-run, and the credential and `local_cli` token rows verify under it; with
+  `dev-tools` it also creates `<data>/dev/` (0700) and `<data>/dev/control-mac.key` (32 bytes, 0600, via temp file +
+  rename) and keeps an existing key on re-run, and without `dev-tools` it creates no `<data>/dev/`; init
   writes no `policy_versions` row; step 11 creates the spec 05 §4.1 profile root and vendor directory (0700) and writes
   no file inside them; the Codex login and status commands carry `-c cli_auth_credentials_store="file"` and
   `CODEX_HOME=<data>/providers/codex/home` (fake spawner).
@@ -1836,6 +1841,11 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
   `"check"`). Until `m4-memory` and `m4-vault-wiring` the daemon's `StoresConfig` lists only `zaamin` and
   `daromadar`, whatever the keys say; the keys keep their defaults and take effect with their adapters, so an M2
   installation needs no edit and makes no early choice of store. A test covers it (Tests, `migrate::plan`).
+  (2) §6 step 6, §7.3: no step created `<data>/dev/` or the dev control-MAC key that spec 07 §9.5 says `init`
+  creates, and no start-up check covered them, although that key confers Allow decisions in a dev build. In a
+  dev-tools build step 6 now creates both atomically (0700 and 0600, 32 bytes), and §7.3's permission row refuses a
+  missing, short or group-accessible key and a group-accessible `<data>/dev/` (spec 09 §10 step 2). A release build
+  never creates `<data>/dev/`. Each change adds a refusal; nothing becomes looser.
 
 ## Changes from the Gemini draft
 
