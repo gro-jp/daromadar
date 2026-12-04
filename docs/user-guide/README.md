@@ -104,6 +104,15 @@ Each provider can be switched off, switched to API-key mode, or allowed to work 
 `allow_unattended = false` for all three subscription providers. The full quotes are in
 [spec 14 §9](../../specs/14-THREAT-MODEL.md#9-vendor-terms-risk-register).
 
+Which provider runs a turn is set in `routing.toml` in your configuration directory (planned, available from milestone
+M2). `daromadar init` writes it once and never overwrites it; the template is
+[`config/routing.example.toml`](../../config/routing.example.toml). Until milestone M6 the file holds only `claude`,
+and `daromadar serve` refuses to start (exit 78) when it names another provider, sets `auth = "oauth_token"` for
+claude (available with the vault in M4), or sets `resume = true` for claude (vendor-session resume arrives in
+M2b; until then every turn sends the whole conversation again). The error names the key and its line and column and
+never repeats the value you typed, in case it was a password pasted into the wrong place. The template runs Claude on
+`claude-sonnet-5-5`; change `models.default` to use another model, or set it to `""` for the vendor's default.
+
 ### 4. Your first task
 
 Planned (available from milestone M2; browser and code tasks from M5).
