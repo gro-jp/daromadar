@@ -645,9 +645,9 @@ A change that weakens an invariant needs an edit to this spec first.
     owner; (2) deferred signing signs only checkpoints whose digest this daemon process created and still holds in
     memory, or whose digest matches a ClickHouse or mirror copy written when the checkpoint
     was created (never one rebuilt or back-filled later), and reports any other as
-    `UNSIGNED_UNVERIFIABLE` without signing it; (3) `daromadar audit verify` without an external `--keys` /
-    `--trust-key` trusts a local file ADV-04b can replace, so the guarantee against ADV-04b needs an external key
-    or the ClickHouse / mirror copy.
+    `UNSIGNED_UNVERIFIABLE` without signing it, once no such copy can still arrive (spec 08 §7.5); (3)
+    `daromadar audit verify` without an external `--keys` / `--trust-key` trusts a local file ADV-04b can replace,
+    so the guarantee against ADV-04b needs an external key or the ClickHouse / mirror copy.
   - Checkpoints created before signing exists (until `m4-telemetry`, spec 11 §3.4) are never signed; history written
     then is protected against ADV-04a up to the newest checkpoint and never against ADV-04b (spec 08 §7.5, §8.5;
     decision 65).
@@ -1622,10 +1622,14 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
     so `Effect` calls stay denied (spec 11 §3.4's interim table already said so). (3) SEC-VND-02's location names
     `daromadar-daemon` beside `daromadar-providers` until `m6-router`, because `init`, which creates the profile
     directories at M2, lives there (spec 05 Tests); the row, its milestone and its pass criterion are unchanged.
-68. Owner decision references (2026-12-04; spec 11 decision 69; no owner choice). In decision 65 a bare "decision
-    8", "decision 9" or "decision 10" read as this spec's own decisions 8 to 10 (the codex process rule, the Origin
-    allowlist, the sensitive actions). Decision 65 now writes "owner decision N of 2026-12-04" every time and says that
-    these numbers are not the owner decisions D1 to D11 of the review record. No invariant, row or test changes.
+68. Fixes from a third check of the M2 spec changes (2026-12-04; spec 11 decision 69; no owner choice). (1) In
+    decision 65 a bare "decision 8", "decision 9" or "decision 10" read as this spec's own decisions 8 to 10 (the
+    codex process rule, the Origin allowlist, the sensitive actions). Decision 65 now writes "owner decision N of
+    2026-12-04" every time and says that these numbers are not the owner decisions D1 to D11 of the review record.
+    (2) INV-14 control (2) reports a checkpoint as `UNSIGNED_UNVERIFIABLE` once no creation-time copy can still
+    arrive, as spec 08 §7.5 now says: a checkpoint whose ClickHouse copy still lags is tried again at the next unseal
+    instead of being passed over for good. What may serve as a signing basis does not change, so the control is not
+    weakened. No row or test changes here.
 
 ## Changes from the Gemini draft
 
