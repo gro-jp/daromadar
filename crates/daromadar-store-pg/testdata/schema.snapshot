@@ -1,0 +1,1830 @@
+# daromadar schema snapshot (spec 13 Tests): regenerate with `cargo xtask schema-snapshot`
+table daromadar._migrations
+  column version integer not null
+  column name text not null
+  column checksum bytea not null
+  column applied_at_ms bigint not null
+  column execution_ms bigint not null
+  column binary_version text not null
+  constraint _migrations_checksum_check CHECK ((octet_length(checksum) = 32))
+  constraint _migrations_execution_ms_check CHECK ((execution_ms >= 0))
+  constraint _migrations_pkey PRIMARY KEY (version)
+  constraint _migrations_version_check CHECK ((version >= 1))
+  index _migrations_pkey CREATE UNIQUE INDEX _migrations_pkey ON daromadar._migrations USING btree (version)
+table daromadar.actors
+  column actor_id uuid not null
+  column workspace_id uuid not null
+  column kind text not null
+  column role text not null
+  column handle text not null
+  column display_name text not null
+  column created_at_ms bigint not null
+  column disabled_at_ms bigint
+  constraint actors_check CHECK (((kind = 'daemon'::text) = (role = 'daemon'::text)))
+  constraint actors_display_name_check CHECK (((length(display_name) >= 1) AND (length(display_name) <= 200)))
+  constraint actors_handle_check CHECK ((handle ~ '^[a-z0-9][a-z0-9._-]{0,62}$'::text))
+  constraint actors_kind_check CHECK ((kind = ANY (ARRAY['human'::text, 'daemon'::text])))
+  constraint actors_pkey PRIMARY KEY (actor_id)
+  constraint actors_role_check CHECK ((role = ANY (ARRAY['owner'::text, 'admin'::text, 'operator'::text, 'viewer'::text, 'daemon'::text])))
+  constraint actors_workspace_id_actor_id_key UNIQUE (workspace_id, actor_id)
+  constraint actors_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES daromadar.workspaces(workspace_id)
+  constraint actors_workspace_id_handle_key UNIQUE (workspace_id, handle)
+  index actors_one_daemon CREATE UNIQUE INDEX actors_one_daemon ON daromadar.actors USING btree (workspace_id) WHERE (kind = 'daemon'::text)
+  index actors_one_owner CREATE UNIQUE INDEX actors_one_owner ON daromadar.actors USING btree (workspace_id) WHERE (role = 'owner'::text)
+  index actors_pkey CREATE UNIQUE INDEX actors_pkey ON daromadar.actors USING btree (actor_id)
+  index actors_workspace_id_actor_id_key CREATE UNIQUE INDEX actors_workspace_id_actor_id_key ON daromadar.actors USING btree (workspace_id, actor_id)
+  index actors_workspace_id_handle_key CREATE UNIQUE INDEX actors_workspace_id_handle_key ON daromadar.actors USING btree (workspace_id, handle)
+table daromadar.api_tokens
+  column token_id uuid not null
+  column workspace_id uuid not null
+  column actor_id uuid not null
+  column kind text not null
+  column name text not null
+  column token_hash bytea not null
+  column display_prefix text not null
+  column scopes text[] not null
+  column created_at_ms bigint not null
+  column last_used_at_ms bigint
+  column expires_at_ms bigint
+  column revoked_at_ms bigint
+  column auth_mac bytea not null
+  constraint api_tokens_auth_mac_check CHECK ((octet_length(auth_mac) = 32))
+  constraint api_tokens_check CHECK (((kind <> 'device'::text) OR (expires_at_ms IS NOT NULL)))
+  constraint api_tokens_display_prefix_check CHECK ((display_prefix ~ '^[A-Za-z0-9_-]{4,12}$'::text))
+  constraint api_tokens_kind_check CHECK ((kind = ANY (ARRAY['local_cli'::text, 'device'::text])))
+  constraint api_tokens_name_check CHECK (((length(name) >= 1) AND (length(name) <= 100)))
+  constraint api_tokens_pkey PRIMARY KEY (token_id)
+  constraint api_tokens_scopes_check CHECK ((cardinality(scopes) >= 1))
+  constraint api_tokens_token_hash_check CHECK ((octet_length(token_hash) = 32))
+  constraint api_tokens_token_hash_key UNIQUE (token_hash)
+  constraint api_tokens_workspace_id_actor_id_fkey FOREIGN KEY (workspace_id, actor_id) REFERENCES daromadar.actors(workspace_id, actor_id)
+  index api_tokens_one_local_cli CREATE UNIQUE INDEX api_tokens_one_local_cli ON daromadar.api_tokens USING btree (workspace_id) WHERE ((kind = 'local_cli'::text) AND (revoked_at_ms IS NULL))
+  index api_tokens_pkey CREATE UNIQUE INDEX api_tokens_pkey ON daromadar.api_tokens USING btree (token_id)
+  index api_tokens_token_hash_key CREATE UNIQUE INDEX api_tokens_token_hash_key ON daromadar.api_tokens USING btree (token_hash)
+table daromadar.approvals
+  column approval_id uuid not null
+  column workspace_id uuid not null
+  column run_id uuid not null
+  column kind text not null
+  column turn_id uuid
+  column call_id uuid
+  column call_digest bytea
+  column egress_origin text
+  column egress_attempts integer not null default 1
+  column budget_threshold bigint
+  column obligations jsonb not null
+  column card jsonb not null
+  column policy_version_id uuid not null
+  column promise_name text
+  column state text not null
+  column decision text
+  column feedback text
+  column decided_by_actor_id uuid
+  column decided_via text
+  column close_reason text
+  column settled_at_ms bigint
+  column deadline_ms bigint not null
+  column inline_wait_ms bigint not null
+  column tribunal_advisory jsonb
+  column created_at_ms bigint not null
+  column promise_resolved_at_ms bigint
+  column control_mac bytea
+  constraint approvals_budget_threshold_check CHECK ((budget_threshold > 0))
+  constraint approvals_call_digest_check CHECK ((octet_length(call_digest) = 32))
+  constraint approvals_card_check CHECK ((jsonb_typeof(card) = 'object'::text))
+  constraint approvals_check CHECK (((kind = 'tool'::text) = (call_id IS NOT NULL)))
+  constraint approvals_check1 CHECK ((((call_id IS NULL) = (turn_id IS NULL)) AND ((call_id IS NULL) = (call_digest IS NULL))))
+  constraint approvals_check10 CHECK (((decision IS NULL) = (decided_via IS NULL)))
+  constraint approvals_check11 CHECK (((state = ANY (ARRAY['expired'::text, 'cancelled'::text])) = (close_reason IS NOT NULL)))
+  constraint approvals_check12 CHECK (((feedback IS NULL) OR (decision = 'deny'::text)))
+  constraint approvals_check13 CHECK (((promise_resolved_at_ms IS NULL) OR ((state <> 'pending'::text) AND (promise_name IS NOT NULL))))
+  constraint approvals_check14 CHECK ((COALESCE((decision = ANY (ARRAY['allow_once'::text, 'allow_for_run'::text, 'always_allow_scoped'::text])), false) = (control_mac IS NOT NULL)))
+  constraint approvals_check2 CHECK (((kind = 'egress'::text) = (egress_origin IS NOT NULL)))
+  constraint approvals_check3 CHECK (((kind = 'budget'::text) = (budget_threshold IS NOT NULL)))
+  constraint approvals_check4 CHECK (((kind = 'egress'::text) OR (egress_attempts = 1)))
+  constraint approvals_check5 CHECK (
+    | CASE
+    |     WHEN (kind = 'egress'::text) THEN (promise_name IS NULL)
+    |     ELSE (promise_name = ('approval:'::text || (approval_id)::text))
+    | END)
+  constraint approvals_check6 CHECK (((kind <> 'egress'::text) OR (decision IS DISTINCT FROM 'allow_once'::text)))
+  constraint approvals_check7 CHECK (((state = 'pending'::text) = (settled_at_ms IS NULL)))
+  constraint approvals_check8 CHECK (
+    | CASE state
+    |     WHEN 'approved'::text THEN COALESCE((decision = ANY (ARRAY['allow_once'::text, 'allow_for_run'::text, 'always_allow_scoped'::text])), false)
+    |     WHEN 'rejected'::text THEN COALESCE((decision = 'deny'::text), false)
+    |     ELSE (decision IS NULL)
+    | END)
+  constraint approvals_check9 CHECK (((decision IS NULL) = (decided_by_actor_id IS NULL)))
+  constraint approvals_close_reason_check CHECK ((close_reason ~ '^[a-z][a-z0-9_]{0,63}$'::text))
+  constraint approvals_control_mac_check CHECK ((octet_length(control_mac) = 32))
+  constraint approvals_decided_via_check CHECK ((decided_via = ANY (ARRAY['console'::text, 'cli'::text, 'api'::text])))
+  constraint approvals_decision_check CHECK ((decision = ANY (ARRAY['allow_once'::text, 'allow_for_run'::text, 'always_allow_scoped'::text, 'deny'::text])))
+  constraint approvals_egress_attempts_check CHECK ((egress_attempts >= 1))
+  constraint approvals_egress_origin_check CHECK (((egress_origin ~ '^[a-z][a-z0-9+.-]*://[^/?#\s]+$'::text) AND (length(split_part(egress_origin, '://'::text, 2)) <= 300)))
+  constraint approvals_feedback_check CHECK ((length(feedback) <= 4000))
+  constraint approvals_inline_wait_ms_check CHECK ((inline_wait_ms >= 0))
+  constraint approvals_kind_check CHECK ((kind = ANY (ARRAY['tool'::text, 'egress'::text, 'budget'::text])))
+  constraint approvals_obligations_check CHECK (((jsonb_typeof(obligations) = 'array'::text) AND (jsonb_array_length(obligations) >= 1)))
+  constraint approvals_pkey PRIMARY KEY (approval_id)
+  constraint approvals_policy_version_id_fkey FOREIGN KEY (policy_version_id) REFERENCES daromadar.policy_versions(policy_version_id)
+  constraint approvals_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'approved'::text, 'rejected'::text, 'expired'::text, 'cancelled'::text])))
+  constraint approvals_workspace_id_approval_id_key UNIQUE (workspace_id, approval_id)
+  constraint approvals_workspace_id_decided_by_actor_id_fkey FOREIGN KEY (workspace_id, decided_by_actor_id) REFERENCES daromadar.actors(workspace_id, actor_id)
+  constraint approvals_workspace_id_run_id_fkey FOREIGN KEY (workspace_id, run_id) REFERENCES daromadar.runs(workspace_id, run_id) ON DELETE CASCADE
+  constraint approvals_workspace_id_run_id_turn_id_call_id_call_digest_fkey FOREIGN KEY (workspace_id, run_id, turn_id, call_id, call_digest) REFERENCES daromadar.tool_calls(workspace_id, run_id, turn_id, call_id, call_digest) ON DELETE CASCADE
+  index approvals_call CREATE INDEX approvals_call ON daromadar.approvals USING btree (call_id) WHERE (call_id IS NOT NULL)
+  index approvals_decider CREATE INDEX approvals_decider ON daromadar.approvals USING btree (decided_by_actor_id) WHERE (decided_by_actor_id IS NOT NULL)
+  index approvals_egress_deadline CREATE INDEX approvals_egress_deadline ON daromadar.approvals USING btree (deadline_ms) WHERE ((state = 'pending'::text) AND (kind = 'egress'::text))
+  index approvals_one_budget_pending CREATE UNIQUE INDEX approvals_one_budget_pending ON daromadar.approvals USING btree (run_id) WHERE ((state = 'pending'::text) AND (kind = 'budget'::text))
+  index approvals_one_egress_card CREATE UNIQUE INDEX approvals_one_egress_card ON daromadar.approvals USING btree (run_id, egress_origin) WHERE ((state = 'pending'::text) AND (kind = 'egress'::text))
+  index approvals_one_pending_per_call CREATE UNIQUE INDEX approvals_one_pending_per_call ON daromadar.approvals USING btree (call_id) WHERE ((state = 'pending'::text) AND (kind = 'tool'::text))
+  index approvals_pending CREATE INDEX approvals_pending ON daromadar.approvals USING btree (workspace_id, created_at_ms, approval_id) WHERE (state = 'pending'::text)
+  index approvals_pkey CREATE UNIQUE INDEX approvals_pkey ON daromadar.approvals USING btree (approval_id)
+  index approvals_policy CREATE INDEX approvals_policy ON daromadar.approvals USING btree (policy_version_id)
+  index approvals_run CREATE INDEX approvals_run ON daromadar.approvals USING btree (run_id, created_at_ms)
+  index approvals_unsynced CREATE INDEX approvals_unsynced ON daromadar.approvals USING btree (settled_at_ms) WHERE ((state <> 'pending'::text) AND (promise_name IS NOT NULL) AND (promise_resolved_at_ms IS NULL))
+  index approvals_workspace_id_approval_id_key CREATE UNIQUE INDEX approvals_workspace_id_approval_id_key ON daromadar.approvals USING btree (workspace_id, approval_id)
+  trigger approvals_guard CREATE TRIGGER approvals_guard BEFORE INSERT OR UPDATE ON daromadar.approvals FOR EACH ROW EXECUTE FUNCTION daromadar.approvals_guard()
+table daromadar.artifacts
+  column artifact_id uuid not null
+  column workspace_id uuid not null
+  column run_id uuid
+  column source_call_id uuid
+  column sha256 bytea not null
+  column size_bytes bigint not null
+  column mime text not null
+  column path text not null
+  column sensitivity text not null
+  column taint integer not null default 0
+  column label text
+  column created_at_ms bigint not null
+  column expires_at_ms bigint
+  column deleted_at_ms bigint
+  constraint artifacts_check CHECK ((path = ((encode(SUBSTRING(sha256 FROM 1 FOR 1), 'hex'::text) || '/'::text) || encode(sha256, 'hex'::text))))
+  constraint artifacts_label_check CHECK ((length(label) <= 300))
+  constraint artifacts_mime_check CHECK ((mime ~ '^[a-z0-9.+-]+/[a-z0-9.+-]+$'::text))
+  constraint artifacts_path_check CHECK ((path ~ '^[0-9a-f]{2}/[0-9a-f]{64}$'::text))
+  constraint artifacts_pkey PRIMARY KEY (artifact_id)
+  constraint artifacts_sensitivity_check CHECK ((sensitivity = ANY (ARRAY['normal'::text, 'untrusted'::text, 'secret_bearing'::text])))
+  constraint artifacts_sha256_check CHECK ((octet_length(sha256) = 32))
+  constraint artifacts_size_bytes_check CHECK ((size_bytes >= 0))
+  constraint artifacts_taint_check CHECK (((taint >= 0) AND (taint <= 65535)))
+  constraint artifacts_workspace_id_artifact_id_key UNIQUE (workspace_id, artifact_id)
+  constraint artifacts_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES daromadar.workspaces(workspace_id)
+  constraint artifacts_workspace_id_run_id_fkey FOREIGN KEY (workspace_id, run_id) REFERENCES daromadar.runs(workspace_id, run_id) ON DELETE CASCADE
+  constraint artifacts_workspace_id_source_call_id_fkey FOREIGN KEY (workspace_id, source_call_id) REFERENCES daromadar.tool_calls(workspace_id, call_id) ON DELETE SET NULL (source_call_id)
+  index artifacts_call CREATE INDEX artifacts_call ON daromadar.artifacts USING btree (source_call_id) WHERE (source_call_id IS NOT NULL)
+  index artifacts_expiry CREATE INDEX artifacts_expiry ON daromadar.artifacts USING btree (expires_at_ms) WHERE ((deleted_at_ms IS NULL) AND (expires_at_ms IS NOT NULL))
+  index artifacts_pkey CREATE UNIQUE INDEX artifacts_pkey ON daromadar.artifacts USING btree (artifact_id)
+  index artifacts_run CREATE INDEX artifacts_run ON daromadar.artifacts USING btree (run_id) WHERE (run_id IS NOT NULL)
+  index artifacts_sha CREATE INDEX artifacts_sha ON daromadar.artifacts USING btree (sha256)
+  index artifacts_workspace_id_artifact_id_key CREATE UNIQUE INDEX artifacts_workspace_id_artifact_id_key ON daromadar.artifacts USING btree (workspace_id, artifact_id)
+table daromadar.audit_chains
+  column chain_id uuid not null
+  column workspace_id uuid not null
+  column genesis_hash bytea not null
+  column head_seq bigint not null default 0
+  column head_hash bytea not null
+  column head_recorded_at_ms bigint
+  column last_checkpoint_no bigint not null default 0
+  column last_checkpoint_seq bigint not null default 0
+  column last_checkpoint_at_ms bigint
+  column created_at_ms bigint not null
+  constraint audit_chains_check CHECK (((head_seq > 0) OR (head_hash = genesis_hash)))
+  constraint audit_chains_check1 CHECK ((last_checkpoint_seq <= head_seq))
+  constraint audit_chains_check2 CHECK (((last_checkpoint_no = 0) = (last_checkpoint_at_ms IS NULL)))
+  constraint audit_chains_genesis_hash_check CHECK ((octet_length(genesis_hash) = 32))
+  constraint audit_chains_head_hash_check CHECK ((octet_length(head_hash) = 32))
+  constraint audit_chains_head_seq_check CHECK ((head_seq >= 0))
+  constraint audit_chains_last_checkpoint_no_check CHECK ((last_checkpoint_no >= 0))
+  constraint audit_chains_last_checkpoint_seq_check CHECK ((last_checkpoint_seq >= 0))
+  constraint audit_chains_pkey PRIMARY KEY (chain_id)
+  constraint audit_chains_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES daromadar.workspaces(workspace_id)
+  constraint audit_chains_workspace_id_key UNIQUE (workspace_id)
+  index audit_chains_pkey CREATE UNIQUE INDEX audit_chains_pkey ON daromadar.audit_chains USING btree (chain_id)
+  index audit_chains_workspace_id_key CREATE UNIQUE INDEX audit_chains_workspace_id_key ON daromadar.audit_chains USING btree (workspace_id)
+  trigger audit_chains_guard CREATE TRIGGER audit_chains_guard BEFORE UPDATE ON daromadar.audit_chains FOR EACH ROW EXECUTE FUNCTION daromadar.audit_chains_guard()
+  trigger audit_chains_no_delete CREATE TRIGGER audit_chains_no_delete BEFORE DELETE ON daromadar.audit_chains FOR EACH ROW EXECUTE FUNCTION daromadar.audit_append_only()
+table daromadar.audit_checkpoints
+  column chain_id uuid not null
+  column checkpoint_no bigint not null
+  column seq bigint not null
+  column entry_hash bytea not null
+  column entry_recorded_at_ms bigint not null
+  column created_at_ms bigint not null
+  column prev_digest bytea
+  column digest bytea not null
+  column public_key bytea
+  column key_id text
+  column signed_at_ms bigint
+  column signature bytea
+  column exported_at_ms bigint
+  constraint audit_checkpoints_chain_id_seq_entry_hash_fkey FOREIGN KEY (chain_id, seq, entry_hash) REFERENCES daromadar.audit_events(chain_id, seq, entry_hash)
+  constraint audit_checkpoints_check CHECK (((checkpoint_no = 1) = (prev_digest IS NULL)))
+  constraint audit_checkpoints_check1 CHECK ((((public_key IS NULL) = (key_id IS NULL)) AND ((key_id IS NULL) = (signed_at_ms IS NULL)) AND ((key_id IS NULL) = (signature IS NULL))))
+  constraint audit_checkpoints_checkpoint_no_check CHECK ((checkpoint_no >= 1))
+  constraint audit_checkpoints_digest_check CHECK ((octet_length(digest) = 32))
+  constraint audit_checkpoints_entry_hash_check CHECK ((octet_length(entry_hash) = 32))
+  constraint audit_checkpoints_key_id_check CHECK ((key_id ~ '^[0-9a-f]{16}$'::text))
+  constraint audit_checkpoints_pkey PRIMARY KEY (chain_id, checkpoint_no)
+  constraint audit_checkpoints_prev_digest_check CHECK ((octet_length(prev_digest) = 32))
+  constraint audit_checkpoints_public_key_check CHECK ((octet_length(public_key) = 32))
+  constraint audit_checkpoints_seq_check CHECK ((seq >= 1))
+  constraint audit_checkpoints_signature_check CHECK ((octet_length(signature) = 64))
+  index audit_checkpoints_pkey CREATE UNIQUE INDEX audit_checkpoints_pkey ON daromadar.audit_checkpoints USING btree (chain_id, checkpoint_no)
+  index audit_checkpoints_seq CREATE INDEX audit_checkpoints_seq ON daromadar.audit_checkpoints USING btree (chain_id, seq, entry_hash)
+  index audit_checkpoints_unsigned CREATE INDEX audit_checkpoints_unsigned ON daromadar.audit_checkpoints USING btree (chain_id, checkpoint_no) WHERE (signature IS NULL)
+  trigger audit_checkpoints_guard CREATE TRIGGER audit_checkpoints_guard BEFORE DELETE OR UPDATE ON daromadar.audit_checkpoints FOR EACH ROW EXECUTE FUNCTION daromadar.audit_checkpoints_guard()
+table daromadar.audit_events
+  column chain_id uuid not null
+  column seq bigint not null
+  column recorded_at_ms bigint not null
+  column event_type text not null
+  column run_id uuid
+  column actor_id uuid
+  column payload_hash bytea not null
+  column prev_hash bytea not null
+  column entry_hash bytea not null
+  constraint audit_events_chain_id_fkey FOREIGN KEY (chain_id) REFERENCES daromadar.audit_chains(chain_id)
+  constraint audit_events_chain_id_seq_entry_hash_key UNIQUE (chain_id, seq, entry_hash)
+  constraint audit_events_chain_id_seq_payload_hash_key UNIQUE (chain_id, seq, payload_hash)
+  constraint audit_events_entry_hash_check CHECK ((octet_length(entry_hash) = 32))
+  constraint audit_events_event_type_check CHECK (((event_type ~ '^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$'::text) AND (octet_length(event_type) <= 64)))
+  constraint audit_events_payload_hash_check CHECK ((octet_length(payload_hash) = 32))
+  constraint audit_events_pkey PRIMARY KEY (chain_id, seq)
+  constraint audit_events_prev_hash_check CHECK ((octet_length(prev_hash) = 32))
+  constraint audit_events_seq_check CHECK ((seq >= 1))
+  index audit_events_chain_id_seq_entry_hash_key CREATE UNIQUE INDEX audit_events_chain_id_seq_entry_hash_key ON daromadar.audit_events USING btree (chain_id, seq, entry_hash)
+  index audit_events_chain_id_seq_payload_hash_key CREATE UNIQUE INDEX audit_events_chain_id_seq_payload_hash_key ON daromadar.audit_events USING btree (chain_id, seq, payload_hash)
+  index audit_events_head_mismatch CREATE INDEX audit_events_head_mismatch ON daromadar.audit_events USING btree (chain_id, seq) WHERE (event_type = 'audit.head_mismatch'::text)
+  index audit_events_pkey CREATE UNIQUE INDEX audit_events_pkey ON daromadar.audit_events USING btree (chain_id, seq)
+  index audit_events_run CREATE INDEX audit_events_run ON daromadar.audit_events USING btree (chain_id, run_id, seq) WHERE (run_id IS NOT NULL)
+  index audit_events_time CREATE INDEX audit_events_time ON daromadar.audit_events USING btree (chain_id, recorded_at_ms)
+  trigger audit_events_append_only CREATE TRIGGER audit_events_append_only BEFORE DELETE OR UPDATE ON daromadar.audit_events FOR EACH ROW EXECUTE FUNCTION daromadar.audit_append_only()
+table daromadar.audit_payloads
+  column chain_id uuid not null
+  column seq bigint not null
+  column payload_hash bytea not null
+  column payload_version smallint not null
+  column payload jsonb not null
+  column purged_at_ms bigint
+  column purge_seq bigint
+  column purge_reason text
+  column purged_by_actor_id uuid
+  constraint audit_payloads_chain_id_purge_seq_fkey FOREIGN KEY (chain_id, purge_seq) REFERENCES daromadar.audit_events(chain_id, seq)
+  constraint audit_payloads_chain_id_seq_payload_hash_fkey FOREIGN KEY (chain_id, seq, payload_hash) REFERENCES daromadar.audit_events(chain_id, seq, payload_hash)
+  constraint audit_payloads_check CHECK (((purged_at_ms IS NULL) = (purge_seq IS NULL)))
+  constraint audit_payloads_check1 CHECK (((purged_at_ms IS NULL) = (purge_reason IS NULL)))
+  constraint audit_payloads_check2 CHECK (((purged_at_ms IS NULL) = (purged_by_actor_id IS NULL)))
+  constraint audit_payloads_check3 CHECK (((purge_seq IS NULL) OR (purge_seq > seq)))
+  constraint audit_payloads_payload_check CHECK ((jsonb_typeof(payload) = 'object'::text))
+  constraint audit_payloads_payload_hash_check CHECK ((octet_length(payload_hash) = 32))
+  constraint audit_payloads_payload_version_check CHECK ((payload_version >= 1))
+  constraint audit_payloads_pkey PRIMARY KEY (chain_id, seq)
+  constraint audit_payloads_purge_reason_check CHECK ((purge_reason = ANY (ARRAY['leaked_secret'::text, 'personal_data'::text, 'operator'::text])))
+  index audit_payloads_pkey CREATE UNIQUE INDEX audit_payloads_pkey ON daromadar.audit_payloads USING btree (chain_id, seq)
+  index audit_payloads_purge CREATE INDEX audit_payloads_purge ON daromadar.audit_payloads USING btree (chain_id, purge_seq) WHERE (purge_seq IS NOT NULL)
+  trigger audit_payloads_guard CREATE TRIGGER audit_payloads_guard BEFORE DELETE OR UPDATE ON daromadar.audit_payloads FOR EACH ROW EXECUTE FUNCTION daromadar.audit_payloads_guard()
+table daromadar.budget_reservations
+  column reservation_id uuid not null
+  column workspace_id uuid not null
+  column run_id uuid not null
+  column turn_id uuid
+  column attempt integer
+  column aux_key text
+  column provider_id text not null
+  column reserved_tokens bigint not null
+  column charged_tokens bigint
+  column usage_source text
+  column state text not null
+  column created_at_ms bigint not null
+  column closed_at_ms bigint
+  constraint budget_reservations_attempt_check CHECK ((attempt >= 1))
+  constraint budget_reservations_aux_key_check CHECK ((aux_key ~ '^(compact:[1-9][0-9]{0,9}|tribunal:(approval|plan):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$'::text))
+  constraint budget_reservations_charged_tokens_check CHECK ((charged_tokens >= 0))
+  constraint budget_reservations_check CHECK (((turn_id IS NULL) = (attempt IS NULL)))
+  constraint budget_reservations_check1 CHECK (((turn_id IS NULL) = (aux_key IS NOT NULL)))
+  constraint budget_reservations_check2 CHECK (((state = 'open'::text) = (closed_at_ms IS NULL)))
+  constraint budget_reservations_check3 CHECK (((state = 'open'::text) = (charged_tokens IS NULL)))
+  constraint budget_reservations_check4 CHECK (((state <> 'released'::text) OR (charged_tokens = 0)))
+  constraint budget_reservations_check5 CHECK (((state <> 'charged_unknown'::text) OR ((charged_tokens = reserved_tokens) AND (usage_source = 'unavailable'::text))))
+  constraint budget_reservations_check6 CHECK (((state <> 'reconciled'::text) OR (usage_source IS NOT NULL)))
+  constraint budget_reservations_pkey PRIMARY KEY (reservation_id)
+  constraint budget_reservations_provider_id_check CHECK ((provider_id ~ '^(claude|codex|agy|api:[a-z0-9][a-z0-9_-]{0,62})$'::text))
+  constraint budget_reservations_reserved_tokens_check CHECK ((reserved_tokens >= 0))
+  constraint budget_reservations_state_check CHECK ((state = ANY (ARRAY['open'::text, 'reconciled'::text, 'released'::text, 'charged_unknown'::text])))
+  constraint budget_reservations_usage_source_check CHECK ((usage_source = ANY (ARRAY['reported'::text, 'derived'::text, 'unavailable'::text])))
+  constraint budget_reservations_workspace_id_run_id_fkey FOREIGN KEY (workspace_id, run_id) REFERENCES daromadar.runs(workspace_id, run_id) ON DELETE CASCADE
+  constraint budget_reservations_workspace_id_run_id_turn_id_fkey FOREIGN KEY (workspace_id, run_id, turn_id) REFERENCES daromadar.turns(workspace_id, run_id, turn_id) ON DELETE CASCADE
+  index budget_gc CREATE INDEX budget_gc ON daromadar.budget_reservations USING btree (closed_at_ms) WHERE (state <> 'open'::text)
+  index budget_one_per_attempt CREATE UNIQUE INDEX budget_one_per_attempt ON daromadar.budget_reservations USING btree (turn_id) WHERE (turn_id IS NOT NULL)
+  index budget_open CREATE INDEX budget_open ON daromadar.budget_reservations USING btree (run_id) WHERE (state = 'open'::text)
+  index budget_open_aux CREATE INDEX budget_open_aux ON daromadar.budget_reservations USING btree (run_id, aux_key) WHERE ((state = 'open'::text) AND (aux_key IS NOT NULL))
+  index budget_reservations_pkey CREATE UNIQUE INDEX budget_reservations_pkey ON daromadar.budget_reservations USING btree (reservation_id)
+  index budget_run CREATE INDEX budget_run ON daromadar.budget_reservations USING btree (run_id, created_at_ms)
+  trigger budget_reservations_guard CREATE TRIGGER budget_reservations_guard BEFORE UPDATE ON daromadar.budget_reservations FOR EACH ROW EXECUTE FUNCTION daromadar.budget_reservations_guard()
+table daromadar.console_credentials
+  column credential_id uuid not null
+  column workspace_id uuid not null
+  column actor_id uuid not null
+  column kind text not null
+  column login_name text not null
+  column phc text not null
+  column created_at_ms bigint not null
+  column updated_at_ms bigint not null
+  column failed_attempts integer not null default 0
+  column locked_until_ms bigint
+  column auth_mac bytea not null
+  constraint console_credentials_actor_id_kind_key UNIQUE (actor_id, kind)
+  constraint console_credentials_auth_mac_check CHECK ((octet_length(auth_mac) = 32))
+  constraint console_credentials_failed_attempts_check CHECK ((failed_attempts >= 0))
+  constraint console_credentials_kind_check CHECK ((kind = 'password'::text))
+  constraint console_credentials_login_name_check CHECK ((login_name ~ '^[a-z0-9][a-z0-9._-]{0,62}$'::text))
+  constraint console_credentials_phc_check CHECK ((phc ~~ '$argon2id$%'::text))
+  constraint console_credentials_pkey PRIMARY KEY (credential_id)
+  constraint console_credentials_workspace_id_actor_id_fkey FOREIGN KEY (workspace_id, actor_id) REFERENCES daromadar.actors(workspace_id, actor_id)
+  constraint console_credentials_workspace_id_login_name_key UNIQUE (workspace_id, login_name)
+  index console_credentials_actor_id_kind_key CREATE UNIQUE INDEX console_credentials_actor_id_kind_key ON daromadar.console_credentials USING btree (actor_id, kind)
+  index console_credentials_pkey CREATE UNIQUE INDEX console_credentials_pkey ON daromadar.console_credentials USING btree (credential_id)
+  index console_credentials_workspace_id_login_name_key CREATE UNIQUE INDEX console_credentials_workspace_id_login_name_key ON daromadar.console_credentials USING btree (workspace_id, login_name)
+table daromadar.console_sessions
+  column session_id uuid not null
+  column workspace_id uuid not null
+  column actor_id uuid not null
+  column token_hash bytea not null
+  column created_at_ms bigint not null
+  column last_seen_at_ms bigint not null
+  column idle_expires_at_ms bigint not null
+  column expires_at_ms bigint not null
+  column reauth_at_ms bigint
+  column revoked_at_ms bigint
+  column user_agent text
+  column auth_mac bytea not null
+  constraint console_sessions_auth_mac_check CHECK ((octet_length(auth_mac) = 32))
+  constraint console_sessions_check CHECK (((expires_at_ms > created_at_ms) AND (idle_expires_at_ms <= expires_at_ms)))
+  constraint console_sessions_pkey PRIMARY KEY (session_id)
+  constraint console_sessions_token_hash_check CHECK ((octet_length(token_hash) = 32))
+  constraint console_sessions_token_hash_key UNIQUE (token_hash)
+  constraint console_sessions_user_agent_check CHECK ((length(user_agent) <= 512))
+  constraint console_sessions_workspace_id_actor_id_fkey FOREIGN KEY (workspace_id, actor_id) REFERENCES daromadar.actors(workspace_id, actor_id)
+  index console_sessions_actor CREATE INDEX console_sessions_actor ON daromadar.console_sessions USING btree (workspace_id, actor_id) WHERE (revoked_at_ms IS NULL)
+  index console_sessions_gc CREATE INDEX console_sessions_gc ON daromadar.console_sessions USING btree (expires_at_ms)
+  index console_sessions_pkey CREATE UNIQUE INDEX console_sessions_pkey ON daromadar.console_sessions USING btree (session_id)
+  index console_sessions_token_hash_key CREATE UNIQUE INDEX console_sessions_token_hash_key ON daromadar.console_sessions USING btree (token_hash)
+table daromadar.grants
+  column grant_id uuid not null
+  column workspace_id uuid not null
+  column actor_id uuid not null
+  column granted_by_actor_id uuid not null
+  column source_approval_id uuid not null
+  column scope text not null
+  column run_id uuid
+  column once_call_id uuid
+  column obligation_kind text not null
+  column rule_id text
+  column cedar_action text not null
+  column resource_constraint jsonb not null
+  column call_digest bytea
+  column taint_snapshot integer
+  column soft_threshold bigint
+  column uses_remaining integer
+  column policy_hash_at_creation bytea not null
+  column grant_digest bytea not null
+  column created_at_ms bigint not null
+  column expires_at_ms bigint
+  column last_used_at_ms bigint
+  column consumed_by_call_id uuid
+  column revoked_at_ms bigint
+  column revoked_by_actor_id uuid
+  column revoke_reason text
+  column control_mac bytea not null
+  constraint grants_call_digest_check CHECK ((octet_length(call_digest) = 32))
+  constraint grants_cedar_action_check CHECK ((cedar_action ~ '^[a-z][a-z0-9_]{0,63}$'::text))
+  constraint grants_check CHECK (((scope = 'permanent'::text) = (run_id IS NULL)))
+  constraint grants_check1 CHECK (((scope = 'once'::text) = (uses_remaining IS NOT NULL)))
+  constraint grants_check10 CHECK (((obligation_kind = 'rule_ask'::text) OR (scope <> 'permanent'::text)))
+  constraint grants_check11 CHECK (((consumed_by_call_id IS NULL) = (uses_remaining IS DISTINCT FROM 0)))
+  constraint grants_check12 CHECK (((revoked_at_ms IS NULL) = (revoked_by_actor_id IS NULL)))
+  constraint grants_check2 CHECK (((scope = 'once'::text) = (once_call_id IS NOT NULL)))
+  constraint grants_check3 CHECK (((consumed_by_call_id IS NULL) OR (consumed_by_call_id = once_call_id)))
+  constraint grants_check4 CHECK (((scope = 'once'::text) = ((resource_constraint ->> 'kind'::text) = 'call_digest'::text)))
+  constraint grants_check5 CHECK ((((resource_constraint ->> 'kind'::text) = 'call_digest'::text) = (call_digest IS NOT NULL)))
+  constraint grants_check6 CHECK (((call_digest IS NULL) OR ((resource_constraint ->> 'digest'::text) = encode(call_digest, 'hex'::text))))
+  constraint grants_check7 CHECK (((obligation_kind = 'rule_ask'::text) = (rule_id IS NOT NULL)))
+  constraint grants_check8 CHECK (((obligation_kind = 'taint_step_up'::text) = (taint_snapshot IS NOT NULL)))
+  constraint grants_check9 CHECK (((obligation_kind = 'soft_budget'::text) = (soft_threshold IS NOT NULL)))
+  constraint grants_control_mac_check CHECK ((octet_length(control_mac) = 32))
+  constraint grants_grant_digest_check CHECK ((octet_length(grant_digest) = 32))
+  constraint grants_obligation_kind_check CHECK ((obligation_kind = ANY (ARRAY['rule_ask'::text, 'taint_step_up'::text, 'soft_budget'::text])))
+  constraint grants_pkey PRIMARY KEY (grant_id)
+  constraint grants_policy_hash_at_creation_check CHECK ((octet_length(policy_hash_at_creation) = 32))
+  constraint grants_resource_constraint_check CHECK (((jsonb_typeof(resource_constraint) = 'object'::text) AND ((resource_constraint ->> 'kind'::text) = ANY (ARRAY['call_digest'::text, 'origin'::text, 'handle_at_origin'::text, 'binary'::text, 'path'::text, 'path_prefix'::text, 'memory_scope'::text, 'schedule_op'::text, 'any_resource'::text]))))
+  constraint grants_revoke_reason_check CHECK ((length(revoke_reason) <= 1000))
+  constraint grants_rule_id_check CHECK ((rule_id ~ '^[A-Za-z0-9_.:-]{1,128}$'::text))
+  constraint grants_scope_check CHECK ((scope = ANY (ARRAY['once'::text, 'run'::text, 'permanent'::text])))
+  constraint grants_soft_threshold_check CHECK ((soft_threshold > 0))
+  constraint grants_taint_snapshot_check CHECK (((taint_snapshot >= 1) AND (taint_snapshot <= 65535)))
+  constraint grants_uses_remaining_check CHECK ((uses_remaining = ANY (ARRAY[0, 1])))
+  constraint grants_workspace_id_actor_id_fkey FOREIGN KEY (workspace_id, actor_id) REFERENCES daromadar.actors(workspace_id, actor_id)
+  constraint grants_workspace_id_grant_id_key UNIQUE (workspace_id, grant_id)
+  constraint grants_workspace_id_granted_by_actor_id_fkey FOREIGN KEY (workspace_id, granted_by_actor_id) REFERENCES daromadar.actors(workspace_id, actor_id)
+  constraint grants_workspace_id_once_call_id_fkey FOREIGN KEY (workspace_id, once_call_id) REFERENCES daromadar.tool_calls(workspace_id, call_id)
+  constraint grants_workspace_id_revoked_by_actor_id_fkey FOREIGN KEY (workspace_id, revoked_by_actor_id) REFERENCES daromadar.actors(workspace_id, actor_id)
+  constraint grants_workspace_id_run_id_fkey FOREIGN KEY (workspace_id, run_id) REFERENCES daromadar.runs(workspace_id, run_id) ON DELETE CASCADE
+  index grants_approval CREATE INDEX grants_approval ON daromadar.grants USING btree (source_approval_id)
+  index grants_candidates CREATE INDEX grants_candidates ON daromadar.grants USING btree (workspace_id, actor_id, cedar_action) WHERE (revoked_at_ms IS NULL)
+  index grants_list CREATE INDEX grants_list ON daromadar.grants USING btree (workspace_id, created_at_ms DESC, grant_id DESC)
+  index grants_once_call CREATE INDEX grants_once_call ON daromadar.grants USING btree (once_call_id) WHERE (once_call_id IS NOT NULL)
+  index grants_pkey CREATE UNIQUE INDEX grants_pkey ON daromadar.grants USING btree (grant_id)
+  index grants_run CREATE INDEX grants_run ON daromadar.grants USING btree (run_id) WHERE (run_id IS NOT NULL)
+  index grants_workspace_id_grant_id_key CREATE UNIQUE INDEX grants_workspace_id_grant_id_key ON daromadar.grants USING btree (workspace_id, grant_id)
+  trigger grants_guard CREATE TRIGGER grants_guard BEFORE INSERT OR UPDATE ON daromadar.grants FOR EACH ROW EXECUTE FUNCTION daromadar.grants_guard()
+table daromadar.memory_index_generations
+  column workspace_id uuid not null
+  column generation_no integer not null
+  column model_id text not null
+  column dims integer not null
+  column lexical_analyzer_id text not null
+  column collection text not null
+  column collection_spec jsonb not null
+  column collection_spec_sha256 bytea not null
+  column backend_id text not null
+  column graph_store_id text not null
+  column state text not null
+  column backfill_cursor jsonb not null default '{}'::jsonb
+  column graph_cursor_main bigint not null default 0
+  column graph_cursor_quarantine bigint not null default 0
+  column failed_code text
+  column created_at_ms bigint not null
+  column activated_at_ms bigint
+  column retired_at_ms bigint
+  column finished_at_ms bigint
+  constraint memory_index_generations_backend_id_check CHECK ((backend_id = ANY (ARRAY['hnsw+pg'::text, 'hnsw+redb'::text, 'qdrant'::text])))
+  constraint memory_index_generations_backfill_cursor_check CHECK ((jsonb_typeof(backfill_cursor) = 'object'::text))
+  constraint memory_index_generations_check CHECK (((state <> ALL (ARRAY['active'::text, 'retired'::text])) OR (activated_at_ms IS NOT NULL)))
+  constraint memory_index_generations_check1 CHECK (((state = ANY (ARRAY['failed'::text, 'dropped'::text])) = (finished_at_ms IS NOT NULL)))
+  constraint memory_index_generations_check2 CHECK (((state = 'failed'::text) = (failed_code IS NOT NULL)))
+  constraint memory_index_generations_collection_check CHECK ((collection ~ '^[a-z0-9][a-z0-9_.:-]{0,127}$'::text))
+  constraint memory_index_generations_collection_key UNIQUE (collection)
+  constraint memory_index_generations_collection_spec_check CHECK ((jsonb_typeof(collection_spec) = 'object'::text))
+  constraint memory_index_generations_collection_spec_sha256_check CHECK ((octet_length(collection_spec_sha256) = 32))
+  constraint memory_index_generations_dims_check CHECK (((dims >= 1) AND (dims <= 4096)))
+  constraint memory_index_generations_failed_code_check CHECK ((failed_code ~ '^[a-z][a-z0-9_]{0,63}$'::text))
+  constraint memory_index_generations_generation_no_check CHECK ((generation_no >= 1))
+  constraint memory_index_generations_graph_cursor_main_check CHECK ((graph_cursor_main >= 0))
+  constraint memory_index_generations_graph_cursor_quarantine_check CHECK ((graph_cursor_quarantine >= 0))
+  constraint memory_index_generations_graph_store_id_check CHECK ((graph_store_id = ANY (ARRAY['pg'::text, 'redb'::text])))
+  constraint memory_index_generations_lexical_analyzer_id_check CHECK (((length(lexical_analyzer_id) >= 1) AND (length(lexical_analyzer_id) <= 64)))
+  constraint memory_index_generations_model_id_check CHECK (((length(model_id) >= 1) AND (length(model_id) <= 256)))
+  constraint memory_index_generations_pkey PRIMARY KEY (workspace_id, generation_no)
+  constraint memory_index_generations_state_check CHECK ((state = ANY (ARRAY['building'::text, 'active'::text, 'retired'::text, 'failed'::text, 'dropped'::text])))
+  constraint memory_index_generations_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES daromadar.workspaces(workspace_id)
+  index memory_index_generations_collection_key CREATE UNIQUE INDEX memory_index_generations_collection_key ON daromadar.memory_index_generations USING btree (collection)
+  index memory_index_generations_one_active CREATE UNIQUE INDEX memory_index_generations_one_active ON daromadar.memory_index_generations USING btree (workspace_id) WHERE (state = 'active'::text)
+  index memory_index_generations_one_building CREATE UNIQUE INDEX memory_index_generations_one_building ON daromadar.memory_index_generations USING btree (workspace_id) WHERE (state = 'building'::text)
+  index memory_index_generations_pkey CREATE UNIQUE INDEX memory_index_generations_pkey ON daromadar.memory_index_generations USING btree (workspace_id, generation_no)
+  trigger memory_index_generations_guard CREATE TRIGGER memory_index_generations_guard BEFORE UPDATE ON daromadar.memory_index_generations FOR EACH ROW EXECUTE FUNCTION daromadar.memory_index_generations_guard()
+table daromadar.memory_index_jobs
+  column job_id uuid not null
+  column workspace_id uuid not null
+  column generation_no integer not null
+  column model_id text not null
+  column item_kind text not null
+  column item_id uuid not null
+  column revision bigint not null
+  column run_id uuid
+  column state text not null
+  column attempts integer not null default 0
+  column next_attempt_at_ms bigint not null
+  column last_error_code text
+  column lease_owner text
+  column lease_expires_at_ms bigint
+  column created_at_ms bigint not null
+  column updated_at_ms bigint not null
+  constraint memory_index_jobs_attempts_check CHECK ((attempts >= 0))
+  constraint memory_index_jobs_check CHECK (((state = 'running'::text) = (lease_expires_at_ms IS NOT NULL)))
+  constraint memory_index_jobs_check1 CHECK (((lease_owner IS NULL) = (lease_expires_at_ms IS NULL)))
+  constraint memory_index_jobs_item_kind_check CHECK ((item_kind = ANY (ARRAY['fact'::text, 'note'::text, 'entity'::text])))
+  constraint memory_index_jobs_last_error_code_check CHECK ((last_error_code ~ '^[a-z][a-z0-9_]{0,63}$'::text))
+  constraint memory_index_jobs_lease_owner_check CHECK (((length(lease_owner) >= 1) AND (length(lease_owner) <= 128)))
+  constraint memory_index_jobs_model_id_check CHECK (((length(model_id) >= 1) AND (length(model_id) <= 256)))
+  constraint memory_index_jobs_pkey PRIMARY KEY (job_id)
+  constraint memory_index_jobs_revision_check CHECK ((revision >= 0))
+  constraint memory_index_jobs_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'running'::text, 'done'::text, 'dead'::text, 'superseded'::text])))
+  constraint memory_index_jobs_workspace_id_generation_no_fkey FOREIGN KEY (workspace_id, generation_no) REFERENCES daromadar.memory_index_generations(workspace_id, generation_no) ON DELETE CASCADE
+  constraint memory_index_jobs_workspace_id_generation_no_item_kind_item_key UNIQUE (workspace_id, generation_no, item_kind, item_id, revision, model_id)
+  constraint memory_index_jobs_workspace_id_run_id_fkey FOREIGN KEY (workspace_id, run_id) REFERENCES daromadar.runs(workspace_id, run_id) ON DELETE SET NULL (run_id)
+  index memory_index_jobs_dead CREATE INDEX memory_index_jobs_dead ON daromadar.memory_index_jobs USING btree (workspace_id, generation_no) WHERE (state = 'dead'::text)
+  index memory_index_jobs_gc CREATE INDEX memory_index_jobs_gc ON daromadar.memory_index_jobs USING btree (updated_at_ms) WHERE (state = ANY (ARRAY['done'::text, 'superseded'::text]))
+  index memory_index_jobs_item CREATE INDEX memory_index_jobs_item ON daromadar.memory_index_jobs USING btree (workspace_id, generation_no, item_kind, item_id, revision DESC)
+  index memory_index_jobs_pkey CREATE UNIQUE INDEX memory_index_jobs_pkey ON daromadar.memory_index_jobs USING btree (job_id)
+  index memory_index_jobs_ready CREATE INDEX memory_index_jobs_ready ON daromadar.memory_index_jobs USING btree (created_at_ms, job_id) WHERE (state = ANY (ARRAY['pending'::text, 'running'::text]))
+  index memory_index_jobs_run CREATE INDEX memory_index_jobs_run ON daromadar.memory_index_jobs USING btree (workspace_id, run_id) WHERE ((run_id IS NOT NULL) AND (state = ANY (ARRAY['pending'::text, 'running'::text])))
+  index memory_index_jobs_workspace_id_generation_no_item_kind_item_key CREATE UNIQUE INDEX memory_index_jobs_workspace_id_generation_no_item_kind_item_key ON daromadar.memory_index_jobs USING btree (workspace_id, generation_no, item_kind, item_id, revision, model_id)
+table daromadar.memory_lexical_docs
+  column workspace_id uuid not null
+  column generation_no integer not null
+  column item_kind text not null
+  column item_id uuid not null
+  column revision bigint not null
+  column chunk_no smallint not null
+  column ns text not null
+  column state text not null
+  column analyzed text not null
+  column exact_keys text[] not null default '{}'::text[]
+  column tsv tsvector generated always as (to_tsvector('simple'::regconfig, analyzed)) stored
+  column updated_at_ms bigint not null
+  constraint memory_lexical_docs_chunk_no_check CHECK ((chunk_no >= 0))
+  constraint memory_lexical_docs_item_kind_check CHECK ((item_kind = ANY (ARRAY['fact'::text, 'note'::text, 'entity'::text])))
+  constraint memory_lexical_docs_ns_check CHECK ((ns = ANY (ARRAY['main'::text, 'quarantine'::text])))
+  constraint memory_lexical_docs_pkey PRIMARY KEY (workspace_id, generation_no, item_kind, item_id, revision, chunk_no)
+  constraint memory_lexical_docs_revision_check CHECK ((revision >= 0))
+  constraint memory_lexical_docs_state_check CHECK ((state = ANY (ARRAY['open'::text, 'closed'::text])))
+  constraint memory_lexical_docs_workspace_id_generation_no_fkey FOREIGN KEY (workspace_id, generation_no) REFERENCES daromadar.memory_index_generations(workspace_id, generation_no) ON DELETE CASCADE
+  index memory_lexical_docs_count CREATE INDEX memory_lexical_docs_count ON daromadar.memory_lexical_docs USING btree (workspace_id, generation_no, item_kind, ns, state)
+  index memory_lexical_docs_keys CREATE INDEX memory_lexical_docs_keys ON daromadar.memory_lexical_docs USING gin (exact_keys)
+  index memory_lexical_docs_pkey CREATE UNIQUE INDEX memory_lexical_docs_pkey ON daromadar.memory_lexical_docs USING btree (workspace_id, generation_no, item_kind, item_id, revision, chunk_no)
+  index memory_lexical_docs_tsv CREATE INDEX memory_lexical_docs_tsv ON daromadar.memory_lexical_docs USING gin (tsv)
+table daromadar.memory_notes
+  column workspace_id uuid not null
+  column note_id uuid not null
+  column revision integer not null
+  column kind text not null
+  column status text not null
+  column trust text not null
+  column origin_trust text not null
+  column taint integer not null default 0
+  column title text
+  column body text not null
+  column tags text[] not null default '{}'::text[]
+  column entity_ids uuid[] not null default '{}'::uuid[]
+  column entity_ns text not null
+  column targets text[] not null default '{}'::text[]
+  column provenance jsonb not null
+  column idempotency_key bytea
+  column content_sha256 bytea not null
+  column chunk_count smallint not null
+  column tx_from_ms bigint not null
+  column tx_to_ms bigint
+  column created_by_actor_id uuid not null
+  column run_id uuid
+  column call_id uuid
+  column status_changed_at_ms bigint not null
+  column status_changed_by_actor_id uuid
+  column purged_at_ms bigint
+  column purge_audit_event_id uuid
+  constraint memory_notes_body_check CHECK ((length(body) <= 65536))
+  constraint memory_notes_check CHECK (((status = 'purged'::text) OR (length(body) >= 1)))
+  constraint memory_notes_check1 CHECK (((status = 'purged'::text) = (purged_at_ms IS NOT NULL)))
+  constraint memory_notes_check2 CHECK (((status = 'purged'::text) = (purge_audit_event_id IS NOT NULL)))
+  constraint memory_notes_check3 CHECK (((status <> 'purged'::text) OR ((body = ''::text) AND (title IS NULL) AND (cardinality(tags) = 0))))
+  constraint memory_notes_check4 CHECK (((tx_to_ms IS NULL) OR (tx_to_ms >= tx_from_ms)))
+  constraint memory_notes_check5 CHECK (((kind <> 'entity_summary'::text) OR (cardinality(entity_ids) = 1)))
+  constraint memory_notes_check6 CHECK (((kind <> 'forget_proposal'::text) OR (cardinality(targets) >= 1)))
+  constraint memory_notes_chunk_count_check CHECK (((chunk_count >= 0) AND (chunk_count <= 64)))
+  constraint memory_notes_content_sha256_check CHECK ((octet_length(content_sha256) = 32))
+  constraint memory_notes_entity_ns_check CHECK ((entity_ns = ANY (ARRAY['main'::text, 'quarantine'::text])))
+  constraint memory_notes_idempotency_key_check CHECK ((octet_length(idempotency_key) = 32))
+  constraint memory_notes_kind_check CHECK ((kind = ANY (ARRAY['note'::text, 'entity_summary'::text, 'forget_proposal'::text])))
+  constraint memory_notes_origin_trust_check CHECK ((origin_trust = ANY (ARRAY['owner'::text, 'daemon'::text, 'trusted_tool'::text, 'untrusted'::text])))
+  constraint memory_notes_pkey PRIMARY KEY (workspace_id, note_id, revision)
+  constraint memory_notes_provenance_check CHECK ((jsonb_typeof(provenance) = 'object'::text))
+  constraint memory_notes_revision_check CHECK ((revision >= 1))
+  constraint memory_notes_status_check CHECK ((status = ANY (ARRAY['active'::text, 'quarantined'::text, 'rejected'::text, 'forgotten'::text, 'expired'::text, 'replaced'::text, 'purged'::text])))
+  constraint memory_notes_taint_check CHECK (((taint >= 0) AND (taint <= 65535)))
+  constraint memory_notes_title_check CHECK ((length(title) <= 300))
+  constraint memory_notes_trust_check CHECK ((trust = ANY (ARRAY['quarantined'::text, 'agent_inferred'::text, 'trusted'::text])))
+  constraint memory_notes_workspace_id_call_id_fkey FOREIGN KEY (workspace_id, call_id) REFERENCES daromadar.tool_calls(workspace_id, call_id) ON DELETE SET NULL (call_id)
+  constraint memory_notes_workspace_id_created_by_actor_id_fkey FOREIGN KEY (workspace_id, created_by_actor_id) REFERENCES daromadar.actors(workspace_id, actor_id)
+  constraint memory_notes_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES daromadar.workspaces(workspace_id)
+  constraint memory_notes_workspace_id_run_id_fkey FOREIGN KEY (workspace_id, run_id) REFERENCES daromadar.runs(workspace_id, run_id) ON DELETE SET NULL (run_id)
+  constraint memory_notes_workspace_id_status_changed_by_actor_id_fkey FOREIGN KEY (workspace_id, status_changed_by_actor_id) REFERENCES daromadar.actors(workspace_id, actor_id)
+  index memory_notes_call CREATE INDEX memory_notes_call ON daromadar.memory_notes USING btree (call_id) WHERE (call_id IS NOT NULL)
+  index memory_notes_content CREATE INDEX memory_notes_content ON daromadar.memory_notes USING btree (workspace_id, content_sha256) WHERE (tx_to_ms IS NULL)
+  index memory_notes_current CREATE UNIQUE INDEX memory_notes_current ON daromadar.memory_notes USING btree (workspace_id, note_id) WHERE (tx_to_ms IS NULL)
+  index memory_notes_entities CREATE INDEX memory_notes_entities ON daromadar.memory_notes USING gin (entity_ids)
+  index memory_notes_idempotency CREATE UNIQUE INDEX memory_notes_idempotency ON daromadar.memory_notes USING btree (workspace_id, idempotency_key) WHERE (idempotency_key IS NOT NULL)
+  index memory_notes_live CREATE INDEX memory_notes_live ON daromadar.memory_notes USING btree (workspace_id, status, tx_from_ms DESC) WHERE (tx_to_ms IS NULL)
+  index memory_notes_one_summary CREATE UNIQUE INDEX memory_notes_one_summary ON daromadar.memory_notes USING btree (workspace_id, (entity_ids[1])) WHERE ((kind = 'entity_summary'::text) AND (status = 'active'::text) AND (tx_to_ms IS NULL))
+  index memory_notes_pkey CREATE UNIQUE INDEX memory_notes_pkey ON daromadar.memory_notes USING btree (workspace_id, note_id, revision)
+  index memory_notes_run CREATE INDEX memory_notes_run ON daromadar.memory_notes USING btree (run_id) WHERE (run_id IS NOT NULL)
+  trigger memory_notes_guard CREATE TRIGGER memory_notes_guard BEFORE UPDATE ON daromadar.memory_notes FOR EACH ROW EXECUTE FUNCTION daromadar.memory_notes_guard()
+  trigger memory_notes_no_delete CREATE TRIGGER memory_notes_no_delete BEFORE DELETE ON daromadar.memory_notes FOR EACH ROW EXECUTE FUNCTION daromadar.audit_append_only()
+table daromadar.messages
+  column workspace_id uuid not null
+  column run_id uuid not null
+  column seq bigint not null
+  column message_id uuid not null
+  column turn_no integer
+  column turn_id uuid
+  column call_id uuid
+  column kind text not null
+  column role text not null
+  column trust text not null
+  column taint integer not null default 0
+  column content jsonb not null
+  column content_digest bytea not null
+  column artifact_id uuid
+  column provider_id text
+  column is_final boolean not null default false
+  column covers_from_turn integer
+  column covers_to_turn integer
+  column provider_visible boolean not null default true
+  column created_at_ms bigint not null
+  column redacted_at_ms bigint
+  column redaction_reason text
+  column redaction_no integer not null default 0
+  constraint messages_check CHECK (((redacted_at_ms IS NULL) = (redaction_reason IS NULL)))
+  constraint messages_check1 CHECK (((redaction_no = 0) = (redacted_at_ms IS NULL)))
+  constraint messages_check2 CHECK ((role =
+    | CASE kind
+    |     WHEN 'owner_input'::text THEN 'owner'::text
+    |     WHEN 'owner_note'::text THEN 'owner'::text
+    |     WHEN 'answer'::text THEN 'owner'::text
+    |     WHEN 'assistant_text'::text THEN 'assistant'::text
+    |     WHEN 'question'::text THEN 'assistant'::text
+    |     ELSE 'daemon'::text
+    | END))
+  constraint messages_check3 CHECK (((kind <> ALL (ARRAY['question'::text, 'answer'::text])) OR (call_id IS NOT NULL)))
+  constraint messages_check4 CHECK (((kind <> 'turn_input'::text) OR ((turn_no IS NOT NULL) AND (turn_id IS NULL))))
+  constraint messages_check5 CHECK (((kind = 'summary'::text) = (covers_from_turn IS NOT NULL)))
+  constraint messages_check6 CHECK (((covers_from_turn IS NULL) = (covers_to_turn IS NULL)))
+  constraint messages_check7 CHECK (((covers_from_turn IS NULL) OR (covers_from_turn <= covers_to_turn)))
+  constraint messages_check8 CHECK (((NOT is_final) OR (kind = 'assistant_text'::text)))
+  constraint messages_content_check CHECK ((jsonb_typeof(content) = 'object'::text))
+  constraint messages_content_digest_check CHECK ((octet_length(content_digest) = 32))
+  constraint messages_covers_from_turn_check CHECK ((covers_from_turn >= 1))
+  constraint messages_covers_to_turn_check CHECK ((covers_to_turn >= 1))
+  constraint messages_kind_check CHECK ((kind = ANY (ARRAY['owner_input'::text, 'owner_note'::text, 'turn_input'::text, 'assistant_text'::text, 'question'::text, 'answer'::text, 'summary'::text, 'notice'::text])))
+  constraint messages_message_id_key UNIQUE (message_id)
+  constraint messages_pkey PRIMARY KEY (run_id, seq)
+  constraint messages_provider_id_check CHECK ((provider_id ~ '^(claude|codex|agy|api:[a-z0-9][a-z0-9_-]{0,62})$'::text))
+  constraint messages_redaction_no_check CHECK ((redaction_no >= 0))
+  constraint messages_redaction_reason_check CHECK (((length(redaction_reason) >= 1) AND (length(redaction_reason) <= 1000)))
+  constraint messages_role_check CHECK ((role = ANY (ARRAY['owner'::text, 'assistant'::text, 'daemon'::text])))
+  constraint messages_seq_check CHECK ((seq >= 1))
+  constraint messages_taint_check CHECK (((taint >= 0) AND (taint <= 65535)))
+  constraint messages_trust_check CHECK ((trust = ANY (ARRAY['owner'::text, 'daemon'::text, 'trusted_tool'::text, 'untrusted'::text])))
+  constraint messages_turn_no_check CHECK ((turn_no >= 1))
+  constraint messages_workspace_id_artifact_id_fkey FOREIGN KEY (workspace_id, artifact_id) REFERENCES daromadar.artifacts(workspace_id, artifact_id) ON DELETE SET NULL (artifact_id)
+  constraint messages_workspace_id_call_id_fkey FOREIGN KEY (workspace_id, call_id) REFERENCES daromadar.tool_calls(workspace_id, call_id) ON DELETE CASCADE
+  constraint messages_workspace_id_run_id_fkey FOREIGN KEY (workspace_id, run_id) REFERENCES daromadar.runs(workspace_id, run_id) ON DELETE CASCADE
+  constraint messages_workspace_id_run_id_turn_id_fkey FOREIGN KEY (workspace_id, run_id, turn_id) REFERENCES daromadar.turns(workspace_id, run_id, turn_id) ON DELETE CASCADE
+  index messages_artifact CREATE INDEX messages_artifact ON daromadar.messages USING btree (artifact_id) WHERE (artifact_id IS NOT NULL)
+  index messages_call CREATE INDEX messages_call ON daromadar.messages USING btree (call_id) WHERE (call_id IS NOT NULL)
+  index messages_message_id_key CREATE UNIQUE INDEX messages_message_id_key ON daromadar.messages USING btree (message_id)
+  index messages_one_answer CREATE UNIQUE INDEX messages_one_answer ON daromadar.messages USING btree (call_id) WHERE (kind = 'answer'::text)
+  index messages_one_question CREATE UNIQUE INDEX messages_one_question ON daromadar.messages USING btree (call_id) WHERE (kind = 'question'::text)
+  index messages_one_summary CREATE UNIQUE INDEX messages_one_summary ON daromadar.messages USING btree (run_id, covers_from_turn, covers_to_turn) WHERE (kind = 'summary'::text)
+  index messages_one_turn_input CREATE UNIQUE INDEX messages_one_turn_input ON daromadar.messages USING btree (run_id, turn_no) WHERE (kind = 'turn_input'::text)
+  index messages_pkey CREATE UNIQUE INDEX messages_pkey ON daromadar.messages USING btree (run_id, seq)
+  index messages_turn CREATE INDEX messages_turn ON daromadar.messages USING btree (turn_id) WHERE (turn_id IS NOT NULL)
+  trigger messages_guard CREATE TRIGGER messages_guard BEFORE UPDATE ON daromadar.messages FOR EACH ROW EXECUTE FUNCTION daromadar.messages_guard()
+table daromadar.notifications
+  column notification_id uuid not null
+  column workspace_id uuid not null
+  column recipient_actor_id uuid not null
+  column run_id uuid
+  column kind text not null
+  column severity text not null
+  column trust text not null
+  column source_taint integer not null default 0
+  column title text not null
+  column body text not null
+  column options text[] not null default '{}'::text[]
+  column ref jsonb not null default '{}'::jsonb
+  column source_call_id uuid
+  column read_state text not null default 'unread'::text
+  column response_state text
+  column response_message_seq bigint
+  column responded_by_actor_id uuid
+  column deadline_ms bigint
+  column promise_resolved_at_ms bigint
+  column created_at_ms bigint not null
+  column read_at_ms bigint
+  column responded_at_ms bigint
+  column redacted_at_ms bigint
+  column redaction_reason text
+  column redaction_no integer not null default 0
+  constraint notifications_body_check CHECK ((length(body) <= 20000))
+  constraint notifications_check CHECK (((kind = 'question'::text) = (response_state IS NOT NULL)))
+  constraint notifications_check1 CHECK (((kind <> 'question'::text) OR (run_id IS NOT NULL)))
+  constraint notifications_check10 CHECK (((redaction_no = 0) = (redacted_at_ms IS NULL)))
+  constraint notifications_check2 CHECK (((kind = 'question'::text) OR (cardinality(options) = 0)))
+  constraint notifications_check3 CHECK (((source_taint = 0) OR (trust = 'untrusted'::text)))
+  constraint notifications_check4 CHECK (((trust <> 'untrusted'::text) OR (kind = ANY (ARRAY['question'::text, 'notify_user'::text]))))
+  constraint notifications_check5 CHECK ((COALESCE((response_state = 'answered'::text), false) = (response_message_seq IS NOT NULL)))
+  constraint notifications_check6 CHECK ((COALESCE((response_state = 'answered'::text), false) = (responded_by_actor_id IS NOT NULL)))
+  constraint notifications_check7 CHECK ((COALESCE((response_state = ANY (ARRAY['answered'::text, 'expired'::text, 'cancelled'::text])), false) = (responded_at_ms IS NOT NULL)))
+  constraint notifications_check8 CHECK (((promise_resolved_at_ms IS NULL) OR (response_state = ANY (ARRAY['answered'::text, 'expired'::text, 'cancelled'::text]))))
+  constraint notifications_check9 CHECK (((redacted_at_ms IS NULL) = (redaction_reason IS NULL)))
+  constraint notifications_kind_check CHECK ((kind = ANY (ARRAY['approval_requested'::text, 'question'::text, 'notify_user'::text, 'run_completed'::text, 'run_failed'::text, 'run_cancelled'::text, 'run_waiting_quota'::text, 'run_waiting_unseal'::text, 'call_indeterminate'::text, 'schedule_tick_skipped'::text, 'breaker_open'::text, 'provider_lockdown_failed'::text, 'provider_auth_required'::text, 'provider_degraded'::text, 'provider_certified'::text, 'memory_review'::text, 'audit_alert'::text])))
+  constraint notifications_pkey PRIMARY KEY (notification_id)
+  constraint notifications_read_state_check CHECK ((read_state = ANY (ARRAY['unread'::text, 'read'::text, 'dismissed'::text])))
+  constraint notifications_redaction_no_check CHECK ((redaction_no >= 0))
+  constraint notifications_redaction_reason_check CHECK (((length(redaction_reason) >= 1) AND (length(redaction_reason) <= 1000)))
+  constraint notifications_ref_check CHECK ((jsonb_typeof(ref) = 'object'::text))
+  constraint notifications_response_state_check CHECK ((response_state = ANY (ARRAY['open'::text, 'answered'::text, 'expired'::text, 'cancelled'::text])))
+  constraint notifications_severity_check CHECK ((severity = ANY (ARRAY['info'::text, 'warning'::text, 'action_required'::text])))
+  constraint notifications_source_call_id_key UNIQUE (source_call_id)
+  constraint notifications_source_taint_check CHECK (((source_taint >= 0) AND (source_taint <= 65535)))
+  constraint notifications_title_check CHECK (((length(title) >= 1) AND (length(title) <= 300)))
+  constraint notifications_trust_check CHECK ((trust = ANY (ARRAY['owner'::text, 'daemon'::text, 'untrusted'::text])))
+  constraint notifications_workspace_id_notification_id_key UNIQUE (workspace_id, notification_id)
+  constraint notifications_workspace_id_recipient_actor_id_fkey FOREIGN KEY (workspace_id, recipient_actor_id) REFERENCES daromadar.actors(workspace_id, actor_id)
+  constraint notifications_workspace_id_responded_by_actor_id_fkey FOREIGN KEY (workspace_id, responded_by_actor_id) REFERENCES daromadar.actors(workspace_id, actor_id)
+  constraint notifications_workspace_id_run_id_fkey FOREIGN KEY (workspace_id, run_id) REFERENCES daromadar.runs(workspace_id, run_id) ON DELETE CASCADE
+  constraint notifications_workspace_id_source_call_id_fkey FOREIGN KEY (workspace_id, source_call_id) REFERENCES daromadar.tool_calls(workspace_id, call_id) ON DELETE SET NULL (source_call_id)
+  index notifications_gc CREATE INDEX notifications_gc ON daromadar.notifications USING btree (created_at_ms) WHERE (read_state <> 'unread'::text)
+  index notifications_list CREATE INDEX notifications_list ON daromadar.notifications USING btree (workspace_id, recipient_actor_id, created_at_ms DESC, notification_id DESC)
+  index notifications_one_memory_review CREATE UNIQUE INDEX notifications_one_memory_review ON daromadar.notifications USING btree (workspace_id, run_id) WHERE (kind = 'memory_review'::text)
+  index notifications_open_q CREATE INDEX notifications_open_q ON daromadar.notifications USING btree (workspace_id, created_at_ms) WHERE (response_state = 'open'::text)
+  index notifications_pkey CREATE UNIQUE INDEX notifications_pkey ON daromadar.notifications USING btree (notification_id)
+  index notifications_run CREATE INDEX notifications_run ON daromadar.notifications USING btree (run_id) WHERE (run_id IS NOT NULL)
+  index notifications_source_call_id_key CREATE UNIQUE INDEX notifications_source_call_id_key ON daromadar.notifications USING btree (source_call_id)
+  index notifications_unread CREATE INDEX notifications_unread ON daromadar.notifications USING btree (workspace_id, recipient_actor_id, created_at_ms DESC) WHERE (read_state = 'unread'::text)
+  index notifications_unsynced CREATE INDEX notifications_unsynced ON daromadar.notifications USING btree (responded_at_ms) WHERE ((response_state = ANY (ARRAY['answered'::text, 'expired'::text, 'cancelled'::text])) AND (promise_resolved_at_ms IS NULL))
+  index notifications_workspace_id_notification_id_key CREATE UNIQUE INDEX notifications_workspace_id_notification_id_key ON daromadar.notifications USING btree (workspace_id, notification_id)
+  trigger notifications_guard CREATE TRIGGER notifications_guard BEFORE UPDATE ON daromadar.notifications FOR EACH ROW EXECUTE FUNCTION daromadar.notifications_guard()
+table daromadar.policy_versions
+  column policy_version_id uuid not null
+  column version_no integer not null
+  column policy_hash bytea not null
+  column source_toml text not null
+  column cedar_files jsonb not null default '[]'::jsonb
+  column cedar_text text not null
+  column warnings text[] not null default '{}'::text[]
+  column loaded_by_actor_id uuid not null
+  column created_at_ms bigint not null
+  column active boolean not null default false
+  column activated_at_ms bigint
+  column deactivated_at_ms bigint
+  column control_mac bytea
+  constraint policy_versions_cedar_files_check CHECK ((jsonb_typeof(cedar_files) = 'array'::text))
+  constraint policy_versions_check CHECK (((NOT active) OR (activated_at_ms IS NOT NULL)))
+  constraint policy_versions_control_mac_check CHECK ((octet_length(control_mac) = 32))
+  constraint policy_versions_loaded_by_actor_id_fkey FOREIGN KEY (loaded_by_actor_id) REFERENCES daromadar.actors(actor_id)
+  constraint policy_versions_pkey PRIMARY KEY (policy_version_id)
+  constraint policy_versions_policy_hash_check CHECK ((octet_length(policy_hash) = 32))
+  constraint policy_versions_policy_hash_key UNIQUE (policy_hash)
+  constraint policy_versions_version_no_check CHECK ((version_no >= 1))
+  constraint policy_versions_version_no_key UNIQUE (version_no)
+  index policy_versions_one_active CREATE UNIQUE INDEX policy_versions_one_active ON daromadar.policy_versions USING btree ((true)) WHERE active
+  index policy_versions_pkey CREATE UNIQUE INDEX policy_versions_pkey ON daromadar.policy_versions USING btree (policy_version_id)
+  index policy_versions_policy_hash_key CREATE UNIQUE INDEX policy_versions_policy_hash_key ON daromadar.policy_versions USING btree (policy_hash)
+  index policy_versions_version_no_key CREATE UNIQUE INDEX policy_versions_version_no_key ON daromadar.policy_versions USING btree (version_no)
+  trigger policy_versions_guard CREATE TRIGGER policy_versions_guard BEFORE UPDATE ON daromadar.policy_versions FOR EACH ROW EXECUTE FUNCTION daromadar.policy_versions_guard()
+table daromadar.provider_profiles
+  column provider_id text not null
+  column kind text not null
+  column auth_mode text not null
+  column binary_path text
+  column profile_dir text
+  column credential_handle text
+  column config_snapshot jsonb not null
+  column config_digest bytea not null
+  column cli_version text
+  column binary_sha256 bytea
+  column certified_version text
+  column certified_binary_sha256 bytea
+  column certified_at_ms bigint
+  column init_baseline jsonb
+  column login_status text not null
+  column login_detail jsonb not null default '{}'::jsonb
+  column terms_ack_at_ms bigint
+  column terms_digest bytea
+  column terms_quote_set_version integer
+  column context_window_tokens bigint
+  column last_selftest_at_ms bigint
+  column last_selftest_ok boolean
+  column last_selftest_report jsonb
+  column last_failed_canary_report jsonb
+  column updated_at_ms bigint not null
+  constraint provider_profiles_auth_mode_check CHECK ((auth_mode = ANY (ARRAY['subscription'::text, 'oauth_token'::text, 'api_key'::text, 'none'::text])))
+  constraint provider_profiles_binary_path_check CHECK (((length(binary_path) >= 1) AND (length(binary_path) <= 4096)))
+  constraint provider_profiles_binary_sha256_check CHECK ((octet_length(binary_sha256) = 32))
+  constraint provider_profiles_certified_binary_sha256_check CHECK ((octet_length(certified_binary_sha256) = 32))
+  constraint provider_profiles_certified_version_check CHECK ((length(certified_version) <= 64))
+  constraint provider_profiles_check CHECK (((provider_id ~~ 'api:%'::text) = (kind = ANY (ARRAY['anthropic_messages'::text, 'openai_chat'::text]))))
+  constraint provider_profiles_check1 CHECK (((provider_id ~~ 'api:%'::text) OR (kind = (provider_id || '_cli'::text))))
+  constraint provider_profiles_check10 CHECK (((certified_version IS NULL) = (certified_at_ms IS NULL)))
+  constraint provider_profiles_check11 CHECK (((terms_ack_at_ms IS NULL) = (terms_digest IS NULL)))
+  constraint provider_profiles_check12 CHECK (((terms_ack_at_ms IS NULL) = (terms_quote_set_version IS NULL)))
+  constraint provider_profiles_check13 CHECK (((last_selftest_at_ms IS NULL) = (last_selftest_ok IS NULL)))
+  constraint provider_profiles_check14 CHECK (((last_failed_canary_report IS NULL) OR (last_selftest_at_ms IS NOT NULL)))
+  constraint provider_profiles_check2 CHECK (((kind = ANY (ARRAY['claude_cli'::text, 'codex_cli'::text, 'agy_cli'::text])) = (profile_dir IS NOT NULL)))
+  constraint provider_profiles_check3 CHECK (((kind = ANY (ARRAY['claude_cli'::text, 'codex_cli'::text, 'agy_cli'::text])) OR (binary_path IS NULL)))
+  constraint provider_profiles_check4 CHECK (((auth_mode <> ALL (ARRAY['api_key'::text, 'oauth_token'::text])) OR (credential_handle IS NOT NULL) OR ((auth_mode = 'api_key'::text) AND (kind = ANY (ARRAY['claude_cli'::text, 'codex_cli'::text])))))
+  constraint provider_profiles_check5 CHECK (((NOT ((auth_mode = 'api_key'::text) AND (kind = ANY (ARRAY['claude_cli'::text, 'codex_cli'::text])))) OR (credential_handle IS NULL)))
+  constraint provider_profiles_check6 CHECK (((auth_mode <> 'oauth_token'::text) OR (kind = 'claude_cli'::text)))
+  constraint provider_profiles_check7 CHECK (((auth_mode <> 'subscription'::text) OR (kind = ANY (ARRAY['claude_cli'::text, 'codex_cli'::text, 'agy_cli'::text]))))
+  constraint provider_profiles_check8 CHECK (((auth_mode <> 'none'::text) OR (kind = ANY (ARRAY['anthropic_messages'::text, 'openai_chat'::text]))))
+  constraint provider_profiles_check9 CHECK (((certified_version IS NULL) = (certified_binary_sha256 IS NULL)))
+  constraint provider_profiles_cli_version_check CHECK ((length(cli_version) <= 64))
+  constraint provider_profiles_config_digest_check CHECK ((octet_length(config_digest) = 32))
+  constraint provider_profiles_context_window_tokens_check CHECK ((context_window_tokens > 0))
+  constraint provider_profiles_credential_handle_check CHECK ((credential_handle ~ '^vault://[a-z0-9][a-z0-9_-]{0,62}/[a-z0-9][a-z0-9_.-]{0,126}$'::text))
+  constraint provider_profiles_kind_check CHECK ((kind = ANY (ARRAY['claude_cli'::text, 'codex_cli'::text, 'agy_cli'::text, 'anthropic_messages'::text, 'openai_chat'::text])))
+  constraint provider_profiles_login_detail_check CHECK ((jsonb_typeof(login_detail) = 'object'::text))
+  constraint provider_profiles_login_status_check CHECK ((login_status = ANY (ARRAY['logged_in'::text, 'logged_out'::text, 'keyring_locked'::text, 'api_key'::text, 'unknown'::text])))
+  constraint provider_profiles_pkey PRIMARY KEY (provider_id)
+  constraint provider_profiles_provider_id_check CHECK ((provider_id ~ '^(claude|codex|agy|api:[a-z0-9][a-z0-9_-]{0,62})$'::text))
+  constraint provider_profiles_terms_digest_check CHECK ((octet_length(terms_digest) = 32))
+  constraint provider_profiles_terms_quote_set_version_check CHECK ((terms_quote_set_version >= 1))
+  index provider_profiles_pkey CREATE UNIQUE INDEX provider_profiles_pkey ON daromadar.provider_profiles USING btree (provider_id)
+table daromadar.provider_status
+  column provider_id text not null
+  column quota_window text not null
+  column state text not null
+  column utilization double precision
+  column resets_at_ms bigint
+  column backoff_until_ms bigint
+  column consecutive_failures integer not null default 0
+  column cooldown_step integer not null default 0
+  column source text
+  column last_error_class text
+  column observed_at_ms bigint not null
+  column detail jsonb
+  constraint provider_status_check CHECK (((state <> 'exhausted'::text) OR (resets_at_ms IS NOT NULL)))
+  constraint provider_status_check1 CHECK (((state <> 'backoff'::text) OR (backoff_until_ms IS NOT NULL)))
+  constraint provider_status_consecutive_failures_check CHECK ((consecutive_failures >= 0))
+  constraint provider_status_cooldown_step_check CHECK ((cooldown_step >= 0))
+  constraint provider_status_last_error_class_check CHECK ((last_error_class ~ '^[a-z][a-z0-9_]{0,63}$'::text))
+  constraint provider_status_pkey PRIMARY KEY (provider_id, quota_window)
+  constraint provider_status_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES daromadar.provider_profiles(provider_id)
+  constraint provider_status_quota_window_check CHECK ((quota_window ~ '^(five_hour|seven_day|seven_day_model:[A-Za-z0-9._-]{1,64}|overage|api|unknown|provider)$'::text))
+  constraint provider_status_source_check CHECK ((source = ANY (ARRAY['rate_limit_event'::text, 'error_text'::text, 'usage_command'::text, 'http_headers'::text, 'cooldown_default'::text])))
+  constraint provider_status_state_check CHECK ((state = ANY (ARRAY['available'::text, 'warning'::text, 'exhausted'::text, 'backoff'::text, 'auth_required'::text, 'uncertified'::text, 'disabled'::text])))
+  constraint provider_status_utilization_check CHECK (((utilization IS NULL) OR ((utilization >= (0)::double precision) AND (utilization <= (1)::double precision))))
+  index provider_status_pkey CREATE UNIQUE INDEX provider_status_pkey ON daromadar.provider_status USING btree (provider_id, quota_window)
+table daromadar.runs
+  column run_id uuid not null
+  column workspace_id uuid not null
+  column actor_id uuid not null
+  column parent_run_id uuid
+  column trigger_origin text not null
+  column schedule_id uuid
+  column skill_id uuid
+  column client_request_id text
+  column title text not null
+  column routing_role text not null
+  column workflow_name text not null
+  column workflow_version integer not null
+  column policy_version_id uuid not null
+  column rules_digest bytea
+  column status text not null
+  column status_detail jsonb not null default '{}'::jsonb
+  column wait_key text
+  column wait_deadline_ms bigint
+  column blocked_reason text
+  column fail_kind text
+  column taint integer not null default 0
+  column tainted_at_ms bigint
+  column trusted_origins text[] not null default '{}'::text[]
+  column workspace_origins text[] not null default '{}'::text[]
+  column budget_limits jsonb not null default '{}'::jsonb
+  column tokens_used bigint not null default 0
+  column turns_used integer not null default 0
+  column consecutive_tool_errors integer not null default 0
+  column consecutive_unknown_usage integer not null default 0
+  column usage_incomplete boolean not null default false
+  column last_message_seq bigint not null default 0
+  column last_change_seq bigint not null default 0
+  column current_provider_id text
+  column vendor_session jsonb
+  column trace_id text
+  column created_at_ms bigint not null
+  column engine_started_at_ms bigint
+  column started_at_ms bigint
+  column updated_at_ms bigint not null
+  column cancel_requested_at_ms bigint
+  column engine_cancelled_at_ms bigint
+  column finished_at_ms bigint
+  constraint runs_blocked_reason_check CHECK ((blocked_reason = 'version_missing'::text))
+  constraint runs_budget_limits_check CHECK ((jsonb_typeof(budget_limits) = 'object'::text))
+  constraint runs_check CHECK (((taint = 0) = (tainted_at_ms IS NULL)))
+  constraint runs_check1 CHECK (((status = ANY (ARRAY['completed'::text, 'failed'::text, 'cancelled'::text])) = (finished_at_ms IS NOT NULL)))
+  constraint runs_check2 CHECK (((status = 'failed'::text) = (fail_kind IS NOT NULL)))
+  constraint runs_check3 CHECK (((status = ANY (ARRAY['waiting_approval'::text, 'waiting_user'::text, 'waiting_quota'::text, 'waiting_unseal'::text, 'sleeping'::text])) = (wait_key IS NOT NULL)))
+  constraint runs_check4 CHECK (((wait_deadline_ms IS NULL) OR (wait_key IS NOT NULL)))
+  constraint runs_check5 CHECK (((engine_cancelled_at_ms IS NULL) OR (cancel_requested_at_ms IS NOT NULL)))
+  constraint runs_check6 CHECK (((trigger_origin <> 'scheduled'::text) OR (schedule_id IS NOT NULL)))
+  constraint runs_check7 CHECK (((trigger_origin = ANY (ARRAY['scheduled'::text, 'followup'::text])) OR (schedule_id IS NULL)))
+  constraint runs_client_request_id_check CHECK ((client_request_id ~ '^[A-Za-z0-9._:-]{1,128}$'::text))
+  constraint runs_consecutive_tool_errors_check CHECK ((consecutive_tool_errors >= 0))
+  constraint runs_consecutive_unknown_usage_check CHECK ((consecutive_unknown_usage >= 0))
+  constraint runs_current_provider_id_check CHECK ((current_provider_id ~ '^(claude|codex|agy|api:[a-z0-9][a-z0-9_-]{0,62})$'::text))
+  constraint runs_fail_kind_check CHECK ((fail_kind = ANY (ARRAY['max_turns'::text, 'budget_exhausted'::text, 'budget_denied'::text, 'no_eligible_provider'::text, 'context_overflow'::text, 'refused'::text, 'skill_missing'::text, 'integrity_check_failed'::text, 'engine_terminal'::text, 'internal'::text])))
+  constraint runs_last_change_seq_check CHECK ((last_change_seq >= 0))
+  constraint runs_last_message_seq_check CHECK ((last_message_seq >= 0))
+  constraint runs_pkey PRIMARY KEY (run_id)
+  constraint runs_policy_version_id_fkey FOREIGN KEY (policy_version_id) REFERENCES daromadar.policy_versions(policy_version_id)
+  constraint runs_routing_role_check CHECK ((routing_role ~ '^[a-z0-9_-]{1,64}$'::text))
+  constraint runs_rules_digest_check CHECK ((octet_length(rules_digest) = 32))
+  constraint runs_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'running'::text, 'waiting_approval'::text, 'waiting_user'::text, 'waiting_quota'::text, 'waiting_unseal'::text, 'sleeping'::text, 'completed'::text, 'failed'::text, 'cancelled'::text])))
+  constraint runs_status_detail_check CHECK ((jsonb_typeof(status_detail) = 'object'::text))
+  constraint runs_taint_check CHECK (((taint >= 0) AND (taint <= 65535)))
+  constraint runs_title_check CHECK (((length(title) >= 1) AND (length(title) <= 300)))
+  constraint runs_tokens_used_check CHECK ((tokens_used >= 0))
+  constraint runs_trace_id_check CHECK ((trace_id ~ '^[0-9a-f]{32}$'::text))
+  constraint runs_trigger_origin_check CHECK ((trigger_origin = ANY (ARRAY['interactive'::text, 'scheduled'::text, 'followup'::text, 'api'::text])))
+  constraint runs_turns_used_check CHECK ((turns_used >= 0))
+  constraint runs_vendor_session_check CHECK (((vendor_session IS NULL) OR (jsonb_typeof(vendor_session) = 'object'::text)))
+  constraint runs_wait_key_check CHECK ((wait_key ~ '^[a-z_]+(:[A-Za-z0-9_-]{1,64}){0,3}$'::text))
+  constraint runs_workflow_name_check CHECK ((workflow_name ~ '^[a-z][a-z0-9_]{0,63}$'::text))
+  constraint runs_workflow_version_check CHECK ((workflow_version >= 1))
+  constraint runs_workspace_id_actor_id_fkey FOREIGN KEY (workspace_id, actor_id) REFERENCES daromadar.actors(workspace_id, actor_id)
+  constraint runs_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES daromadar.workspaces(workspace_id)
+  constraint runs_workspace_id_parent_run_id_fkey FOREIGN KEY (workspace_id, parent_run_id) REFERENCES daromadar.runs(workspace_id, run_id) ON DELETE SET NULL (parent_run_id)
+  constraint runs_workspace_id_run_id_key UNIQUE (workspace_id, run_id)
+  constraint runs_workspace_id_schedule_id_fkey FOREIGN KEY (workspace_id, schedule_id) REFERENCES daromadar.schedules(workspace_id, schedule_id)
+  constraint runs_workspace_id_skill_id_fkey FOREIGN KEY (workspace_id, skill_id) REFERENCES daromadar.skills(workspace_id, skill_id)
+  index runs_active CREATE INDEX runs_active ON daromadar.runs USING btree (workspace_id, updated_at_ms DESC) WHERE (status <> ALL (ARRAY['completed'::text, 'failed'::text, 'cancelled'::text]))
+  index runs_by_status CREATE INDEX runs_by_status ON daromadar.runs USING btree (workspace_id, status, created_at_ms DESC, run_id DESC)
+  index runs_cancel_todo CREATE INDEX runs_cancel_todo ON daromadar.runs USING btree (cancel_requested_at_ms) WHERE ((cancel_requested_at_ms IS NOT NULL) AND (engine_cancelled_at_ms IS NULL))
+  index runs_client_request CREATE UNIQUE INDEX runs_client_request ON daromadar.runs USING btree (workspace_id, client_request_id) WHERE (client_request_id IS NOT NULL)
+  index runs_engine_todo CREATE INDEX runs_engine_todo ON daromadar.runs USING btree (created_at_ms) WHERE (engine_started_at_ms IS NULL)
+  index runs_gc CREATE INDEX runs_gc ON daromadar.runs USING btree (finished_at_ms) WHERE (finished_at_ms IS NOT NULL)
+  index runs_list CREATE INDEX runs_list ON daromadar.runs USING btree (workspace_id, created_at_ms DESC, run_id DESC)
+  index runs_parent CREATE INDEX runs_parent ON daromadar.runs USING btree (parent_run_id) WHERE (parent_run_id IS NOT NULL)
+  index runs_pkey CREATE UNIQUE INDEX runs_pkey ON daromadar.runs USING btree (run_id)
+  index runs_policy CREATE INDEX runs_policy ON daromadar.runs USING btree (policy_version_id)
+  index runs_schedule CREATE INDEX runs_schedule ON daromadar.runs USING btree (schedule_id, created_at_ms DESC) WHERE (schedule_id IS NOT NULL)
+  index runs_workspace_id_run_id_key CREATE UNIQUE INDEX runs_workspace_id_run_id_key ON daromadar.runs USING btree (workspace_id, run_id)
+  trigger runs_guard CREATE TRIGGER runs_guard BEFORE INSERT OR UPDATE ON daromadar.runs FOR EACH ROW EXECUTE FUNCTION daromadar.runs_guard()
+table daromadar.sandbox_volumes
+  column workspace_id uuid not null
+  column volume_name text not null
+  column taint integer not null default 0
+  column tainted_at_ms bigint
+  column last_tainted_by_run_id uuid
+  column marked_trusted_at_ms bigint
+  column marked_trusted_by_actor_id uuid
+  column created_at_ms bigint not null
+  column updated_at_ms bigint not null
+  constraint sandbox_volumes_check CHECK (((taint = 0) = (tainted_at_ms IS NULL)))
+  constraint sandbox_volumes_check1 CHECK (((marked_trusted_at_ms IS NULL) = (marked_trusted_by_actor_id IS NULL)))
+  constraint sandbox_volumes_pkey PRIMARY KEY (workspace_id, volume_name)
+  constraint sandbox_volumes_taint_check CHECK (((taint >= 0) AND (taint <= 65535)))
+  constraint sandbox_volumes_volume_name_check CHECK ((volume_name ~ '^dmr-[a-z0-9][a-z0-9_.-]{0,250}$'::text))
+  constraint sandbox_volumes_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES daromadar.workspaces(workspace_id)
+  constraint sandbox_volumes_workspace_id_last_tainted_by_run_id_fkey FOREIGN KEY (workspace_id, last_tainted_by_run_id) REFERENCES daromadar.runs(workspace_id, run_id) ON DELETE SET NULL (last_tainted_by_run_id)
+  constraint sandbox_volumes_workspace_id_marked_trusted_by_actor_id_fkey FOREIGN KEY (workspace_id, marked_trusted_by_actor_id) REFERENCES daromadar.actors(workspace_id, actor_id)
+  index sandbox_volumes_marker CREATE INDEX sandbox_volumes_marker ON daromadar.sandbox_volumes USING btree (marked_trusted_by_actor_id) WHERE (marked_trusted_by_actor_id IS NOT NULL)
+  index sandbox_volumes_pkey CREATE UNIQUE INDEX sandbox_volumes_pkey ON daromadar.sandbox_volumes USING btree (workspace_id, volume_name)
+  index sandbox_volumes_run CREATE INDEX sandbox_volumes_run ON daromadar.sandbox_volumes USING btree (last_tainted_by_run_id) WHERE (last_tainted_by_run_id IS NOT NULL)
+  trigger sandbox_volumes_guard CREATE TRIGGER sandbox_volumes_guard BEFORE UPDATE ON daromadar.sandbox_volumes FOR EACH ROW EXECUTE FUNCTION daromadar.sandbox_volumes_guard()
+table daromadar.schedule_ticks
+  column workspace_id uuid not null
+  column schedule_id uuid not null
+  column tick_ms bigint not null
+  column state text not null
+  column run_id uuid
+  column skip_reason text
+  column created_at_ms bigint not null
+  column updated_at_ms bigint not null
+  constraint schedule_ticks_check CHECK (((state = 'skipped'::text) = (skip_reason IS NOT NULL)))
+  constraint schedule_ticks_check1 CHECK (((state <> 'pending'::text) OR (run_id IS NULL)))
+  constraint schedule_ticks_pkey PRIMARY KEY (schedule_id, tick_ms)
+  constraint schedule_ticks_skip_reason_check CHECK ((skip_reason = ANY (ARRAY['skipped_overlap'::text, 'skipped_disabled'::text, 'skipped_expired'::text, 'skipped_queue_full'::text])))
+  constraint schedule_ticks_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'started'::text, 'skipped'::text])))
+  constraint schedule_ticks_workspace_id_run_id_fkey FOREIGN KEY (workspace_id, run_id) REFERENCES daromadar.runs(workspace_id, run_id) ON DELETE SET NULL (run_id)
+  constraint schedule_ticks_workspace_id_schedule_id_fkey FOREIGN KEY (workspace_id, schedule_id) REFERENCES daromadar.schedules(workspace_id, schedule_id)
+  index schedule_ticks_gc CREATE INDEX schedule_ticks_gc ON daromadar.schedule_ticks USING btree (tick_ms) WHERE (state <> 'pending'::text)
+  index schedule_ticks_pending CREATE INDEX schedule_ticks_pending ON daromadar.schedule_ticks USING btree (schedule_id, tick_ms) WHERE (state = 'pending'::text)
+  index schedule_ticks_pkey CREATE UNIQUE INDEX schedule_ticks_pkey ON daromadar.schedule_ticks USING btree (schedule_id, tick_ms)
+  index schedule_ticks_run CREATE INDEX schedule_ticks_run ON daromadar.schedule_ticks USING btree (run_id) WHERE (run_id IS NOT NULL)
+  trigger schedule_ticks_guard CREATE TRIGGER schedule_ticks_guard BEFORE UPDATE ON daromadar.schedule_ticks FOR EACH ROW EXECUTE FUNCTION daromadar.schedule_ticks_guard()
+table daromadar.schedules
+  column schedule_id uuid not null
+  column workspace_id uuid not null
+  column owner_actor_id uuid not null
+  column kind text not null
+  column name text not null
+  column cron_expr text
+  column time_zone text
+  column misfire_policy text
+  column due_at_ms bigint
+  column end_at_ms bigint
+  column overlap text not null default 'skip'::text
+  column task_text text not null
+  column skill_id uuid
+  column routing_role text not null
+  column created_by_run_id uuid
+  column created_by_call_id uuid
+  column origin_call_digest bytea
+  column taint_at_create integer not null default 0
+  column trusted_origins_at_create text[] not null default '{}'::text[]
+  column zaamin_run_id uuid
+  column zaamin_schedule_id uuid
+  column enabled boolean not null default true
+  column created_at_ms bigint not null
+  column updated_at_ms bigint not null
+  column engine_registered_at_ms bigint
+  column cancelled_at_ms bigint
+  column last_tick_ms bigint
+  column last_tick_outcome text
+  column last_fired_at_ms bigint
+  column last_run_id uuid
+  column control_mac bytea not null
+  constraint schedules_check CHECK (((kind = 'cron'::text) = (cron_expr IS NOT NULL)))
+  constraint schedules_check1 CHECK (((kind = 'cron'::text) = (time_zone IS NOT NULL)))
+  constraint schedules_check10 CHECK (((cancelled_at_ms IS NULL) OR (NOT enabled)))
+  constraint schedules_check2 CHECK (((kind = 'cron'::text) = (misfire_policy IS NOT NULL)))
+  constraint schedules_check3 CHECK (((kind = 'cron'::text) = (due_at_ms IS NULL)))
+  constraint schedules_check4 CHECK (((end_at_ms IS NULL) OR ((kind = 'cron'::text) AND (end_at_ms > created_at_ms))))
+  constraint schedules_check5 CHECK (((kind <> 'followup'::text) OR (created_by_run_id IS NOT NULL) OR (engine_registered_at_ms IS NOT NULL)))
+  constraint schedules_check6 CHECK (((zaamin_run_id IS NULL) OR (kind <> 'cron'::text)))
+  constraint schedules_check7 CHECK (((zaamin_schedule_id IS NULL) OR (kind = 'cron'::text)))
+  constraint schedules_check8 CHECK (((kind <> 'cron'::text) OR (engine_registered_at_ms IS NULL) OR (zaamin_schedule_id IS NOT NULL)))
+  constraint schedules_check9 CHECK (((taint_at_create = 0) OR (created_by_run_id IS NOT NULL) OR (engine_registered_at_ms IS NOT NULL)))
+  constraint schedules_control_mac_check CHECK ((octet_length(control_mac) = 32))
+  constraint schedules_cron_expr_check CHECK (((length(cron_expr) >= 1) AND (length(cron_expr) <= 200)))
+  constraint schedules_kind_check CHECK ((kind = ANY (ARRAY['cron'::text, 'once'::text, 'followup'::text])))
+  constraint schedules_last_tick_outcome_check CHECK ((last_tick_outcome = ANY (ARRAY['started'::text, 'skipped_overlap'::text, 'skipped_disabled'::text, 'skipped_expired'::text, 'skipped_queue_full'::text, 'failed'::text])))
+  constraint schedules_misfire_policy_check CHECK ((misfire_policy = ANY (ARRAY['skip'::text, 'run_once'::text, 'run_all'::text])))
+  constraint schedules_name_check CHECK ((name ~ '^[a-z0-9][a-z0-9_-]{0,62}$'::text))
+  constraint schedules_origin_call_digest_check CHECK ((octet_length(origin_call_digest) = 32))
+  constraint schedules_overlap_check CHECK ((overlap = ANY (ARRAY['skip'::text, 'queue'::text, 'allow'::text])))
+  constraint schedules_pkey PRIMARY KEY (schedule_id)
+  constraint schedules_routing_role_check CHECK ((routing_role ~ '^[a-z0-9_-]{1,64}$'::text))
+  constraint schedules_taint_at_create_check CHECK (((taint_at_create >= 0) AND (taint_at_create <= 65535)))
+  constraint schedules_task_text_check CHECK (((length(task_text) >= 1) AND (length(task_text) <= 20000)))
+  constraint schedules_time_zone_check CHECK (((length(time_zone) >= 1) AND (length(time_zone) <= 64)))
+  constraint schedules_workspace_id_created_by_call_id_fkey FOREIGN KEY (workspace_id, created_by_call_id) REFERENCES daromadar.tool_calls(workspace_id, call_id) ON DELETE SET NULL (created_by_call_id)
+  constraint schedules_workspace_id_created_by_run_id_fkey FOREIGN KEY (workspace_id, created_by_run_id) REFERENCES daromadar.runs(workspace_id, run_id) ON DELETE SET NULL (created_by_run_id)
+  constraint schedules_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES daromadar.workspaces(workspace_id)
+  constraint schedules_workspace_id_last_run_id_fkey FOREIGN KEY (workspace_id, last_run_id) REFERENCES daromadar.runs(workspace_id, run_id) ON DELETE SET NULL (last_run_id)
+  constraint schedules_workspace_id_owner_actor_id_fkey FOREIGN KEY (workspace_id, owner_actor_id) REFERENCES daromadar.actors(workspace_id, actor_id)
+  constraint schedules_workspace_id_schedule_id_key UNIQUE (workspace_id, schedule_id)
+  constraint schedules_workspace_id_skill_id_fkey FOREIGN KEY (workspace_id, skill_id) REFERENCES daromadar.skills(workspace_id, skill_id)
+  index schedules_call CREATE INDEX schedules_call ON daromadar.schedules USING btree (created_by_call_id) WHERE (created_by_call_id IS NOT NULL)
+  index schedules_call_digest CREATE UNIQUE INDEX schedules_call_digest ON daromadar.schedules USING btree (workspace_id, origin_call_digest) WHERE (origin_call_digest IS NOT NULL)
+  index schedules_created_by CREATE INDEX schedules_created_by ON daromadar.schedules USING btree (created_by_run_id) WHERE (created_by_run_id IS NOT NULL)
+  index schedules_engine_todo CREATE INDEX schedules_engine_todo ON daromadar.schedules USING btree (created_at_ms) WHERE ((engine_registered_at_ms IS NULL) AND (cancelled_at_ms IS NULL))
+  index schedules_last_run CREATE INDEX schedules_last_run ON daromadar.schedules USING btree (last_run_id) WHERE (last_run_id IS NOT NULL)
+  index schedules_live_name CREATE UNIQUE INDEX schedules_live_name ON daromadar.schedules USING btree (workspace_id, name) WHERE (cancelled_at_ms IS NULL)
+  index schedules_pkey CREATE UNIQUE INDEX schedules_pkey ON daromadar.schedules USING btree (schedule_id)
+  index schedules_workspace_id_schedule_id_key CREATE UNIQUE INDEX schedules_workspace_id_schedule_id_key ON daromadar.schedules USING btree (workspace_id, schedule_id)
+  trigger schedules_guard CREATE TRIGGER schedules_guard BEFORE UPDATE ON daromadar.schedules FOR EACH ROW EXECUTE FUNCTION daromadar.schedules_guard()
+table daromadar.skills
+  column skill_id uuid not null
+  column workspace_id uuid not null
+  column name text not null
+  column version text not null
+  column content_digest bytea not null
+  column manifest jsonb not null
+  column body text not null
+  column source text not null
+  column path text not null
+  column declared_domains text[] not null default '{}'::text[]
+  column allowed_tools text[]
+  column trust text not null
+  column enabled boolean not null default false
+  column approved_by_actor_id uuid
+  column approved_at_ms bigint
+  column installed_at_ms bigint not null
+  column removed_at_ms bigint
+  column control_mac bytea
+  constraint skills_check CHECK (((approved_at_ms IS NULL) = (approved_by_actor_id IS NULL)))
+  constraint skills_check1 CHECK (((NOT enabled) OR ((approved_at_ms IS NOT NULL) AND (removed_at_ms IS NULL))))
+  constraint skills_check2 CHECK (((approved_at_ms IS NULL) OR (control_mac IS NOT NULL)))
+  constraint skills_content_digest_check CHECK ((octet_length(content_digest) = 32))
+  constraint skills_control_mac_check CHECK ((octet_length(control_mac) = 32))
+  constraint skills_manifest_check CHECK ((jsonb_typeof(manifest) = 'object'::text))
+  constraint skills_name_check CHECK ((name ~ '^[a-z0-9][a-z0-9-]{0,62}$'::text))
+  constraint skills_path_check CHECK (((length(path) >= 1) AND (length(path) <= 1024)))
+  constraint skills_pkey PRIMARY KEY (skill_id)
+  constraint skills_source_check CHECK ((source = ANY (ARRAY['builtin'::text, 'user_dir'::text, 'imported'::text])))
+  constraint skills_trust_check CHECK ((trust = ANY (ARRAY['owner'::text, 'untrusted'::text])))
+  constraint skills_version_check CHECK ((version ~ '^\d{1,9}\.\d{1,9}\.\d{1,9}$'::text))
+  constraint skills_workspace_id_approved_by_actor_id_fkey FOREIGN KEY (workspace_id, approved_by_actor_id) REFERENCES daromadar.actors(workspace_id, actor_id)
+  constraint skills_workspace_id_content_digest_key UNIQUE (workspace_id, content_digest)
+  constraint skills_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES daromadar.workspaces(workspace_id)
+  constraint skills_workspace_id_name_version_key UNIQUE (workspace_id, name, version)
+  constraint skills_workspace_id_skill_id_key UNIQUE (workspace_id, skill_id)
+  index skills_pkey CREATE UNIQUE INDEX skills_pkey ON daromadar.skills USING btree (skill_id)
+  index skills_workspace_id_content_digest_key CREATE UNIQUE INDEX skills_workspace_id_content_digest_key ON daromadar.skills USING btree (workspace_id, content_digest)
+  index skills_workspace_id_name_version_key CREATE UNIQUE INDEX skills_workspace_id_name_version_key ON daromadar.skills USING btree (workspace_id, name, version)
+  index skills_workspace_id_skill_id_key CREATE UNIQUE INDEX skills_workspace_id_skill_id_key ON daromadar.skills USING btree (workspace_id, skill_id)
+  trigger skills_guard CREATE TRIGGER skills_guard BEFORE UPDATE ON daromadar.skills FOR EACH ROW EXECUTE FUNCTION daromadar.skills_guard()
+table daromadar.telemetry_outbox
+  column id bigint not null generated always as identity
+  column event_id uuid not null
+  column workspace_id uuid
+  column target text not null
+  column entity_id uuid not null
+  column row jsonb not null
+  column created_at_ms bigint not null
+  column attempts integer not null default 0
+  column next_attempt_at_ms bigint not null
+  column claimed_until_ms bigint
+  column delivered_at_ms bigint
+  column dead_at_ms bigint
+  column last_error_class text
+  constraint telemetry_outbox_attempts_check CHECK ((attempts >= 0))
+  constraint telemetry_outbox_check CHECK (((delivered_at_ms IS NULL) OR (dead_at_ms IS NULL)))
+  constraint telemetry_outbox_event_id_key UNIQUE (event_id)
+  constraint telemetry_outbox_last_error_class_check CHECK ((last_error_class ~ '^[a-z][a-z0-9_]{0,63}$'::text))
+  constraint telemetry_outbox_pkey PRIMARY KEY (id)
+  constraint telemetry_outbox_row_check CHECK ((jsonb_typeof("row") = 'object'::text))
+  constraint telemetry_outbox_target_check CHECK ((target = ANY (ARRAY['llm_turns'::text, 'tool_calls'::text, 'egress_events'::text, 'approvals'::text, 'audit_checkpoints'::text])))
+  constraint telemetry_outbox_workspace_id_fkey FOREIGN KEY (workspace_id) REFERENCES daromadar.workspaces(workspace_id)
+  index telemetry_outbox_dead CREATE INDEX telemetry_outbox_dead ON daromadar.telemetry_outbox USING btree (dead_at_ms) WHERE (dead_at_ms IS NOT NULL)
+  index telemetry_outbox_delivered CREATE INDEX telemetry_outbox_delivered ON daromadar.telemetry_outbox USING btree (delivered_at_ms) WHERE (delivered_at_ms IS NOT NULL)
+  index telemetry_outbox_event_id_key CREATE UNIQUE INDEX telemetry_outbox_event_id_key ON daromadar.telemetry_outbox USING btree (event_id)
+  index telemetry_outbox_pkey CREATE UNIQUE INDEX telemetry_outbox_pkey ON daromadar.telemetry_outbox USING btree (id)
+  index telemetry_outbox_ready CREATE INDEX telemetry_outbox_ready ON daromadar.telemetry_outbox USING btree (id) WHERE ((delivered_at_ms IS NULL) AND (dead_at_ms IS NULL))
+  index telemetry_outbox_target CREATE INDEX telemetry_outbox_target ON daromadar.telemetry_outbox USING btree (target, id) WHERE ((delivered_at_ms IS NULL) AND (dead_at_ms IS NULL))
+  index telemetry_outbox_ws CREATE INDEX telemetry_outbox_ws ON daromadar.telemetry_outbox USING btree (workspace_id) WHERE (workspace_id IS NOT NULL)
+table daromadar.tool_calls
+  column call_id uuid not null
+  column workspace_id uuid not null
+  column run_id uuid not null
+  column turn_id uuid not null
+  column turn_no integer not null
+  column attempt integer not null
+  column call_seq integer not null
+  column change_seq bigint not null
+  column vendor_call_id text
+  column origin text not null
+  column tool_name text not null
+  column tool_class text not null
+  column cedar_action text not null
+  column args jsonb not null
+  column resource_binding jsonb not null
+  column call_digest bytea not null
+  column state text not null
+  column deny_source text
+  column deny_reason text
+  column reject_source text
+  column fail_kind text
+  column reason_text text
+  column approval_id uuid
+  column verdict text
+  column obligations jsonb not null default '[]'::jsonb
+  column determining_policy_ids text[] not null default '{}'::text[]
+  column policy_version_id uuid
+  column taint_at_request integer not null
+  column taint_added integer not null default 0
+  column result jsonb
+  column result_artifact_id uuid
+  column result_trust text
+  column is_error boolean
+  column execution_ms bigint
+  column receipt_required boolean not null default false
+  column receipt_turn_no integer
+  column owner_annotation jsonb
+  column owner_annotated_at_ms bigint
+  column requested_at_ms bigint not null
+  column decided_at_ms bigint
+  column executing_at_ms bigint
+  column executing_from text
+  column finished_at_ms bigint
+  column redacted_at_ms bigint
+  column redaction_no integer not null default 0
+  column trace_id text
+  column span_id text
+  constraint tool_calls_attempt_check CHECK ((attempt >= 1))
+  constraint tool_calls_call_digest_check CHECK ((octet_length(call_digest) = 32))
+  constraint tool_calls_call_seq_check CHECK ((call_seq >= 1))
+  constraint tool_calls_cedar_action_check CHECK ((cedar_action ~ '^[a-z][a-z0-9_]{0,63}$'::text))
+  constraint tool_calls_change_seq_check CHECK ((change_seq >= 1))
+  constraint tool_calls_check CHECK (((state <> ALL (ARRAY['pending_approval'::text, 'allowed'::text, 'approved'::text])) OR (verdict IS NOT NULL)))
+  constraint tool_calls_check1 CHECK (((verdict IS NULL) = (decided_at_ms IS NULL)))
+  constraint tool_calls_check10 CHECK (((state = ANY (ARRAY['denied'::text, 'rejected'::text, 'expired'::text, 'cancelled'::text, 'done'::text, 'failed'::text, 'indeterminate'::text])) = (finished_at_ms IS NOT NULL)))
+  constraint tool_calls_check11 CHECK (((state <> ALL (ARRAY['done'::text, 'failed'::text])) OR (is_error IS NOT NULL)))
+  constraint tool_calls_check12 CHECK ((((result IS NULL) AND (result_artifact_id IS NULL)) OR (result_trust IS NOT NULL)))
+  constraint tool_calls_check13 CHECK (((state <> 'indeterminate'::text) OR (tool_class = 'effect'::text)))
+  constraint tool_calls_check14 CHECK (((receipt_turn_no IS NULL) OR receipt_required))
+  constraint tool_calls_check15 CHECK (((owner_annotation IS NULL) = (owner_annotated_at_ms IS NULL)))
+  constraint tool_calls_check16 CHECK (((owner_annotation IS NULL) OR (state = 'indeterminate'::text)))
+  constraint tool_calls_check17 CHECK (((redaction_no = 0) = (redacted_at_ms IS NULL)))
+  constraint tool_calls_check2 CHECK (((state = 'denied'::text) = (deny_source IS NOT NULL)))
+  constraint tool_calls_check3 CHECK (((state = 'rejected'::text) = (reject_source IS NOT NULL)))
+  constraint tool_calls_check4 CHECK (((state = 'failed'::text) = (fail_kind IS NOT NULL)))
+  constraint tool_calls_check5 CHECK (((deny_source IS DISTINCT FROM 'policy'::text) OR (deny_reason IS NOT NULL)))
+  constraint tool_calls_check6 CHECK (((fail_kind IS DISTINCT FROM 'interrupted_idempotent'::text) OR (tool_class = 'idempotent_write'::text)))
+  constraint tool_calls_check7 CHECK (((state <> ALL (ARRAY['pending_approval'::text, 'approved'::text])) OR (approval_id IS NOT NULL)))
+  constraint tool_calls_check8 CHECK (((state <> ALL (ARRAY['executing'::text, 'indeterminate'::text])) OR (executing_at_ms IS NOT NULL)))
+  constraint tool_calls_check9 CHECK (((executing_at_ms IS NULL) = (executing_from IS NULL)))
+  constraint tool_calls_deny_reason_check CHECK ((deny_reason ~ '^[a-z][a-z0-9_]{0,63}$'::text))
+  constraint tool_calls_deny_source_check CHECK ((deny_source = ANY (ARRAY['policy'::text, 'approval'::text, 'policy_recheck'::text, 'turn_paused'::text, 'skill_scope'::text, 'audit_integrity'::text, 'attempt_abandoned'::text, 'run_cancelled'::text])))
+  constraint tool_calls_executing_from_check CHECK ((executing_from = ANY (ARRAY['allowed'::text, 'approved'::text])))
+  constraint tool_calls_execution_ms_check CHECK ((execution_ms >= 0))
+  constraint tool_calls_fail_kind_check CHECK ((fail_kind = ANY (ARRAY['handler'::text, 'timeout'::text, 'client_cancelled'::text, 'interrupted'::text, 'interrupted_idempotent'::text, 'vault_sealed'::text, 'binding_changed'::text, 'reeval_blocked'::text])))
+  constraint tool_calls_obligations_check CHECK ((jsonb_typeof(obligations) = 'array'::text))
+  constraint tool_calls_origin_check CHECK ((origin = ANY (ARRAY['mcp'::text, 'api_provider'::text])))
+  constraint tool_calls_owner_annotation_check CHECK (((owner_annotation IS NULL) OR (jsonb_typeof(owner_annotation) = 'object'::text)))
+  constraint tool_calls_pkey PRIMARY KEY (call_id)
+  constraint tool_calls_policy_version_id_fkey FOREIGN KEY (policy_version_id) REFERENCES daromadar.policy_versions(policy_version_id)
+  constraint tool_calls_reason_text_check CHECK ((length(reason_text) <= 4000))
+  constraint tool_calls_receipt_turn_no_check CHECK ((receipt_turn_no >= 1))
+  constraint tool_calls_redaction_no_check CHECK ((redaction_no >= 0))
+  constraint tool_calls_reject_source_check CHECK ((reject_source = 'owner'::text))
+  constraint tool_calls_resource_binding_check CHECK ((jsonb_typeof(resource_binding) = 'object'::text))
+  constraint tool_calls_result_trust_check CHECK ((result_trust = ANY (ARRAY['owner'::text, 'daemon'::text, 'trusted_tool'::text, 'untrusted'::text])))
+  constraint tool_calls_span_id_check CHECK ((span_id ~ '^[0-9a-f]{16}$'::text))
+  constraint tool_calls_state_check CHECK ((state = ANY (ARRAY['requested'::text, 'denied'::text, 'pending_approval'::text, 'allowed'::text, 'approved'::text, 'rejected'::text, 'expired'::text, 'cancelled'::text, 'executing'::text, 'done'::text, 'failed'::text, 'indeterminate'::text])))
+  constraint tool_calls_taint_added_check CHECK (((taint_added >= 0) AND (taint_added <= 65535)))
+  constraint tool_calls_taint_at_request_check CHECK (((taint_at_request >= 0) AND (taint_at_request <= 65535)))
+  constraint tool_calls_tool_class_check CHECK ((tool_class = ANY (ARRAY['read'::text, 'idempotent_write'::text, 'effect'::text])))
+  constraint tool_calls_tool_name_check CHECK ((tool_name ~ '^[a-z][a-z0-9_]{0,63}$'::text))
+  constraint tool_calls_trace_id_check CHECK ((trace_id ~ '^[0-9a-f]{32}$'::text))
+  constraint tool_calls_turn_id_call_seq_key UNIQUE (turn_id, call_seq)
+  constraint tool_calls_turn_no_check CHECK ((turn_no >= 1))
+  constraint tool_calls_vendor_call_id_check CHECK (((length(vendor_call_id) >= 1) AND (length(vendor_call_id) <= 200)))
+  constraint tool_calls_verdict_check CHECK ((verdict = ANY (ARRAY['allow'::text, 'ask'::text, 'deny'::text])))
+  constraint tool_calls_workspace_id_approval_id_fkey FOREIGN KEY (workspace_id, approval_id) REFERENCES daromadar.approvals(workspace_id, approval_id) ON DELETE SET NULL (approval_id)
+  constraint tool_calls_workspace_id_call_id_key UNIQUE (workspace_id, call_id)
+  constraint tool_calls_workspace_id_result_artifact_id_fkey FOREIGN KEY (workspace_id, result_artifact_id) REFERENCES daromadar.artifacts(workspace_id, artifact_id) ON DELETE SET NULL (result_artifact_id)
+  constraint tool_calls_workspace_id_run_id_turn_id_call_id_call_digest_key UNIQUE (workspace_id, run_id, turn_id, call_id, call_digest)
+  constraint tool_calls_workspace_id_run_id_turn_id_fkey FOREIGN KEY (workspace_id, run_id, turn_id) REFERENCES daromadar.turns(workspace_id, run_id, turn_id) ON DELETE CASCADE
+  index tool_calls_approval CREATE INDEX tool_calls_approval ON daromadar.tool_calls USING btree (approval_id) WHERE (approval_id IS NOT NULL)
+  index tool_calls_artifact CREATE INDEX tool_calls_artifact ON daromadar.tool_calls USING btree (result_artifact_id) WHERE (result_artifact_id IS NOT NULL)
+  index tool_calls_change CREATE UNIQUE INDEX tool_calls_change ON daromadar.tool_calls USING btree (run_id, change_seq)
+  index tool_calls_open CREATE INDEX tool_calls_open ON daromadar.tool_calls USING btree (run_id) WHERE (state = ANY (ARRAY['requested'::text, 'pending_approval'::text, 'allowed'::text, 'approved'::text, 'executing'::text]))
+  index tool_calls_owed CREATE INDEX tool_calls_owed ON daromadar.tool_calls USING btree (run_id) WHERE (receipt_required AND (receipt_turn_no IS NULL))
+  index tool_calls_pkey CREATE UNIQUE INDEX tool_calls_pkey ON daromadar.tool_calls USING btree (call_id)
+  index tool_calls_policy CREATE INDEX tool_calls_policy ON daromadar.tool_calls USING btree (policy_version_id) WHERE (policy_version_id IS NOT NULL)
+  index tool_calls_run CREATE INDEX tool_calls_run ON daromadar.tool_calls USING btree (run_id, requested_at_ms)
+  index tool_calls_turn_id_call_seq_key CREATE UNIQUE INDEX tool_calls_turn_id_call_seq_key ON daromadar.tool_calls USING btree (turn_id, call_seq)
+  index tool_calls_turn_no CREATE INDEX tool_calls_turn_no ON daromadar.tool_calls USING btree (run_id, turn_no, attempt, call_seq)
+  index tool_calls_vendor_dedupe CREATE UNIQUE INDEX tool_calls_vendor_dedupe ON daromadar.tool_calls USING btree (turn_id, vendor_call_id) WHERE (vendor_call_id IS NOT NULL)
+  index tool_calls_workspace_id_call_id_key CREATE UNIQUE INDEX tool_calls_workspace_id_call_id_key ON daromadar.tool_calls USING btree (workspace_id, call_id)
+  index tool_calls_workspace_id_run_id_turn_id_call_id_call_digest_key CREATE UNIQUE INDEX tool_calls_workspace_id_run_id_turn_id_call_id_call_digest_key ON daromadar.tool_calls USING btree (workspace_id, run_id, turn_id, call_id, call_digest)
+  trigger tool_calls_guard CREATE TRIGGER tool_calls_guard BEFORE UPDATE ON daromadar.tool_calls FOR EACH ROW EXECUTE FUNCTION daromadar.tool_calls_guard()
+table daromadar.turns
+  column turn_id uuid not null
+  column workspace_id uuid not null
+  column run_id uuid not null
+  column turn_no integer not null
+  column attempt integer not null
+  column provider_id text not null
+  column model text
+  column state text not null
+  column pause_reason text
+  column session_mode text not null
+  column provider_pid integer
+  column outcome text
+  column outcome_detail jsonb not null default '{}'::jsonb
+  column end_kind text
+  column step_result jsonb
+  column mcp_token_hash bytea
+  column mcp_token_expires_at_ms bigint
+  column mcp_token_revoked_at_ms bigint
+  column stop_violation boolean not null default false
+  column stop_refusal boolean not null default false
+  column vendor_session_id text
+  column input_digest bytea not null
+  column context_manifest jsonb not null default '{}'::jsonb
+  column skill_id uuid
+  column last_call_seq integer not null default 0
+  column change_seq bigint not null
+  column input_tokens bigint
+  column cache_read_input_tokens bigint
+  column cache_write_input_tokens bigint
+  column output_tokens bigint
+  column reasoning_output_tokens bigint
+  column usage_source text not null default 'unavailable'::text
+  column usage_field_sources jsonb not null default '{}'::jsonb
+  column usage_raw jsonb
+  column cost_estimate_usd_micros bigint
+  column compacted boolean not null default false
+  column exit_code integer
+  column ttft_ms bigint
+  column latency_ms bigint
+  column trace_id text
+  column span_id text
+  column started_at_ms bigint not null
+  column running_at_ms bigint
+  column paused_at_ms bigint
+  column ended_at_ms bigint
+  constraint turns_attempt_check CHECK ((attempt >= 1))
+  constraint turns_cache_read_input_tokens_check CHECK ((cache_read_input_tokens >= 0))
+  constraint turns_cache_write_input_tokens_check CHECK ((cache_write_input_tokens >= 0))
+  constraint turns_change_seq_check CHECK ((change_seq >= 1))
+  constraint turns_check CHECK (((state = ANY (ARRAY['finished'::text, 'abandoned'::text])) = (ended_at_ms IS NOT NULL)))
+  constraint turns_check1 CHECK (((state <> 'finished'::text) OR (outcome IS NOT NULL)))
+  constraint turns_check2 CHECK (((state <> 'finished'::text) OR (outcome = 'not_started'::text) OR (step_result IS NOT NULL)))
+  constraint turns_check3 CHECK (((state <> 'paused'::text) OR ((pause_reason IS NOT NULL) AND (paused_at_ms IS NOT NULL))))
+  constraint turns_check4 CHECK (((pause_reason IS NULL) = (paused_at_ms IS NULL)))
+  constraint turns_check5 CHECK (((mcp_token_hash IS NULL) = (mcp_token_expires_at_ms IS NULL)))
+  constraint turns_check6 CHECK (((state <> ALL (ARRAY['finished'::text, 'abandoned'::text])) OR (mcp_token_hash IS NULL) OR (mcp_token_revoked_at_ms IS NOT NULL)))
+  constraint turns_check7 CHECK (((usage_source <> 'unavailable'::text) OR ((input_tokens IS NULL) AND (cache_read_input_tokens IS NULL) AND (cache_write_input_tokens IS NULL) AND (output_tokens IS NULL) AND (reasoning_output_tokens IS NULL))))
+  constraint turns_cost_estimate_usd_micros_check CHECK ((cost_estimate_usd_micros >= 0))
+  constraint turns_end_kind_check CHECK ((end_kind ~ '^[a-z][a-z0-9_]{0,63}$'::text))
+  constraint turns_input_digest_check CHECK ((octet_length(input_digest) = 32))
+  constraint turns_input_tokens_check CHECK ((input_tokens >= 0))
+  constraint turns_last_call_seq_check CHECK ((last_call_seq >= 0))
+  constraint turns_latency_ms_check CHECK ((latency_ms >= 0))
+  constraint turns_mcp_token_hash_check CHECK ((octet_length(mcp_token_hash) = 32))
+  constraint turns_mcp_token_hash_key UNIQUE (mcp_token_hash)
+  constraint turns_model_check CHECK ((length(model) <= 128))
+  constraint turns_outcome_check CHECK ((outcome = ANY (ARRAY['completed'::text, 'paused_for_approval'::text, 'asked_user'::text, 'quota_exhausted'::text, 'provider_error'::text, 'interrupted'::text, 'not_started'::text])))
+  constraint turns_outcome_detail_check CHECK ((jsonb_typeof(outcome_detail) = 'object'::text))
+  constraint turns_output_tokens_check CHECK ((output_tokens >= 0))
+  constraint turns_pause_reason_check CHECK ((pause_reason = ANY (ARRAY['approval'::text, 'user_question'::text, 'vault_sealed'::text])))
+  constraint turns_pkey PRIMARY KEY (turn_id)
+  constraint turns_provider_id_check CHECK ((provider_id ~ '^(claude|codex|agy|api:[a-z0-9][a-z0-9_-]{0,62})$'::text))
+  constraint turns_provider_pid_check CHECK ((provider_pid > 0))
+  constraint turns_reasoning_output_tokens_check CHECK ((reasoning_output_tokens >= 0))
+  constraint turns_run_id_turn_no_attempt_key UNIQUE (run_id, turn_no, attempt)
+  constraint turns_session_mode_check CHECK ((session_mode = ANY (ARRAY['resume'::text, 'replay'::text])))
+  constraint turns_span_id_check CHECK ((span_id ~ '^[0-9a-f]{16}$'::text))
+  constraint turns_state_check CHECK ((state = ANY (ARRAY['starting'::text, 'running'::text, 'paused'::text, 'finished'::text, 'abandoned'::text])))
+  constraint turns_step_result_check CHECK (((step_result IS NULL) OR (jsonb_typeof(step_result) = 'object'::text)))
+  constraint turns_trace_id_check CHECK ((trace_id ~ '^[0-9a-f]{32}$'::text))
+  constraint turns_ttft_ms_check CHECK ((ttft_ms >= 0))
+  constraint turns_turn_no_check CHECK ((turn_no >= 1))
+  constraint turns_usage_field_sources_check CHECK ((jsonb_typeof(usage_field_sources) = 'object'::text))
+  constraint turns_usage_source_check CHECK ((usage_source = ANY (ARRAY['reported'::text, 'derived'::text, 'unavailable'::text])))
+  constraint turns_vendor_session_id_check CHECK (((length(vendor_session_id) >= 1) AND (length(vendor_session_id) <= 200)))
+  constraint turns_workspace_id_run_id_fkey FOREIGN KEY (workspace_id, run_id) REFERENCES daromadar.runs(workspace_id, run_id) ON DELETE CASCADE
+  constraint turns_workspace_id_run_id_turn_id_key UNIQUE (workspace_id, run_id, turn_id)
+  constraint turns_workspace_id_skill_id_fkey FOREIGN KEY (workspace_id, skill_id) REFERENCES daromadar.skills(workspace_id, skill_id)
+  index turns_change CREATE UNIQUE INDEX turns_change ON daromadar.turns USING btree (run_id, change_seq)
+  index turns_mcp_token_hash_key CREATE UNIQUE INDEX turns_mcp_token_hash_key ON daromadar.turns USING btree (mcp_token_hash)
+  index turns_open CREATE INDEX turns_open ON daromadar.turns USING btree (run_id) WHERE (state = ANY (ARRAY['starting'::text, 'running'::text, 'paused'::text]))
+  index turns_pkey CREATE UNIQUE INDEX turns_pkey ON daromadar.turns USING btree (turn_id)
+  index turns_run_id_turn_no_attempt_key CREATE UNIQUE INDEX turns_run_id_turn_no_attempt_key ON daromadar.turns USING btree (run_id, turn_no, attempt)
+  index turns_skill CREATE INDEX turns_skill ON daromadar.turns USING btree (skill_id) WHERE (skill_id IS NOT NULL)
+  index turns_workspace_id_run_id_turn_id_key CREATE UNIQUE INDEX turns_workspace_id_run_id_turn_id_key ON daromadar.turns USING btree (workspace_id, run_id, turn_id)
+  trigger turns_guard CREATE TRIGGER turns_guard BEFORE UPDATE ON daromadar.turns FOR EACH ROW EXECUTE FUNCTION daromadar.turns_guard()
+table daromadar.workspaces
+  column workspace_id uuid not null
+  column slug text not null
+  column display_name text not null
+  column time_zone text not null
+  column created_at_ms bigint not null
+  column archived_at_ms bigint
+  constraint workspaces_display_name_check CHECK (((length(display_name) >= 1) AND (length(display_name) <= 200)))
+  constraint workspaces_pkey PRIMARY KEY (workspace_id)
+  constraint workspaces_slug_check CHECK ((slug ~ '^[a-z0-9][a-z0-9-]{0,62}$'::text))
+  constraint workspaces_slug_key UNIQUE (slug)
+  constraint workspaces_time_zone_check CHECK (((length(time_zone) >= 1) AND (length(time_zone) <= 64)))
+  index workspaces_pkey CREATE UNIQUE INDEX workspaces_pkey ON daromadar.workspaces USING btree (workspace_id)
+  index workspaces_slug_key CREATE UNIQUE INDEX workspaces_slug_key ON daromadar.workspaces USING btree (slug)
+function daromadar.approvals_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     IF TG_OP = 'UPDATE' THEN
+    |         IF daromadar.remac_only(TG_TABLE_NAME, to_jsonb(OLD), to_jsonb(NEW)) THEN RETURN NEW; END IF;   -- §6.10
+    |         IF (NEW.workspace_id, NEW.run_id, NEW.kind, NEW.turn_id, NEW.call_id, NEW.call_digest, NEW.egress_origin,
+    |             NEW.budget_threshold, NEW.obligations, NEW.promise_name, NEW.deadline_ms, NEW.inline_wait_ms, NEW.created_at_ms)
+    |            IS DISTINCT FROM
+    |            (OLD.workspace_id, OLD.run_id, OLD.kind, OLD.turn_id, OLD.call_id, OLD.call_digest, OLD.egress_origin,
+    |             OLD.budget_threshold, OLD.obligations, OLD.promise_name, OLD.deadline_ms, OLD.inline_wait_ms, OLD.created_at_ms) THEN
+    |             RAISE EXCEPTION 'approvals: identity columns are immutable' USING ERRCODE = 'check_violation';
+    |         END IF;
+    |         IF OLD.state <> 'pending' AND (NEW.state, NEW.decision, NEW.feedback, NEW.decided_by_actor_id, NEW.decided_via,
+    |                                        NEW.close_reason, NEW.settled_at_ms, NEW.control_mac)
+    |            IS DISTINCT FROM (OLD.state, OLD.decision, OLD.feedback, OLD.decided_by_actor_id, OLD.decided_via,
+    |                              OLD.close_reason, OLD.settled_at_ms, OLD.control_mac) THEN
+    |             RAISE EXCEPTION 'approvals: a settled approval is final' USING ERRCODE = 'check_violation';
+    |         END IF;
+    |         IF NEW.egress_attempts < OLD.egress_attempts THEN
+    |             RAISE EXCEPTION 'approvals: egress_attempts may only grow' USING ERRCODE = 'check_violation';
+    |         END IF;
+    |         IF OLD.promise_resolved_at_ms IS NOT NULL AND NEW.promise_resolved_at_ms IS DISTINCT FROM OLD.promise_resolved_at_ms THEN
+    |             RAISE EXCEPTION 'approvals: promise_resolved_at_ms is set once' USING ERRCODE = 'check_violation';
+    |         END IF;
+    |     END IF;
+    |     IF NEW.decided_by_actor_id IS NOT NULL AND NOT daromadar.is_owner_actor(NEW.workspace_id, NEW.decided_by_actor_id) THEN
+    |         RAISE EXCEPTION 'approvals: only an enabled owner actor decides (INV-08)' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
+function daromadar.audit_append_only() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     RAISE EXCEPTION '%: rows are append-only', TG_TABLE_NAME USING ERRCODE = 'check_violation';
+    | END
+function daromadar.audit_chains_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     IF (NEW.chain_id, NEW.workspace_id, NEW.genesis_hash, NEW.created_at_ms)
+    |        IS DISTINCT FROM (OLD.chain_id, OLD.workspace_id, OLD.genesis_hash, OLD.created_at_ms) THEN
+    |         RAISE EXCEPTION 'audit_chains: identity is immutable' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.head_seq < OLD.head_seq OR (NEW.head_seq = OLD.head_seq AND NEW.head_hash <> OLD.head_hash) THEN
+    |         RAISE EXCEPTION 'audit_chains: head may only advance' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.last_checkpoint_no < OLD.last_checkpoint_no OR NEW.last_checkpoint_seq < OLD.last_checkpoint_seq THEN
+    |         RAISE EXCEPTION 'audit_chains: checkpoint position may only advance' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
+function daromadar.audit_checkpoints_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     IF TG_OP = 'DELETE' THEN
+    |         RAISE EXCEPTION 'audit_checkpoints: rows are never deleted' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF (NEW.chain_id, NEW.checkpoint_no, NEW.seq, NEW.entry_hash, NEW.entry_recorded_at_ms, NEW.created_at_ms,
+    |         NEW.prev_digest, NEW.digest)
+    |        IS DISTINCT FROM (OLD.chain_id, OLD.checkpoint_no, OLD.seq, OLD.entry_hash, OLD.entry_recorded_at_ms,
+    |         OLD.created_at_ms, OLD.prev_digest, OLD.digest) THEN
+    |         RAISE EXCEPTION 'audit_checkpoints: content is immutable' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF OLD.signature IS NOT NULL AND (NEW.public_key, NEW.key_id, NEW.signed_at_ms, NEW.signature)
+    |        IS DISTINCT FROM (OLD.public_key, OLD.key_id, OLD.signed_at_ms, OLD.signature) THEN
+    |         RAISE EXCEPTION 'audit_checkpoints: a signature is set once' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF OLD.exported_at_ms IS NOT NULL AND NEW.exported_at_ms IS DISTINCT FROM OLD.exported_at_ms THEN
+    |         RAISE EXCEPTION 'audit_checkpoints: exported_at_ms is set once' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
+function daromadar.audit_payloads_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     IF TG_OP = 'DELETE' THEN
+    |         RAISE EXCEPTION 'audit_payloads: rows are never deleted' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF (NEW.chain_id, NEW.seq, NEW.payload_hash, NEW.payload_version)
+    |        IS DISTINCT FROM (OLD.chain_id, OLD.seq, OLD.payload_hash, OLD.payload_version) THEN
+    |         RAISE EXCEPTION 'audit_payloads: identity is immutable' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     -- spec 08 §5.4: every purge (a first one or a later one for a newly found leak) sets all five purge columns
+    |     -- together with a purge_seq above the previous one (or above seq for the first purge); nothing else changes
+    |     IF ROW(NEW.*) IS DISTINCT FROM ROW(OLD.*)
+    |        AND NOT (NEW.purge_seq IS NOT NULL AND NEW.purge_seq > coalesce(OLD.purge_seq, OLD.seq)
+    |                 AND NEW.purged_at_ms IS NOT NULL AND NEW.purge_reason IS NOT NULL
+    |                 AND NEW.purged_by_actor_id IS NOT NULL) THEN
+    |         RAISE EXCEPTION 'audit_payloads: changes only by a purge with a later purge_seq' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.purge_seq IS NOT NULL AND NOT coalesce((NEW.payload->>'_purged')::boolean, false) THEN
+    |         RAISE EXCEPTION 'audit_payloads: a purged payload carries "_purged": true' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
+function daromadar.budget_reservations_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     IF (NEW.reservation_id, NEW.workspace_id, NEW.run_id, NEW.turn_id, NEW.attempt, NEW.aux_key, NEW.provider_id,
+    |         NEW.reserved_tokens, NEW.created_at_ms)
+    |        IS DISTINCT FROM (OLD.reservation_id, OLD.workspace_id, OLD.run_id, OLD.turn_id, OLD.attempt, OLD.aux_key,
+    |         OLD.provider_id, OLD.reserved_tokens, OLD.created_at_ms) THEN
+    |         RAISE EXCEPTION 'budget_reservations: identity is immutable' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF OLD.state <> 'open' AND ROW(NEW.*) IS DISTINCT FROM ROW(OLD.*) THEN
+    |         RAISE EXCEPTION 'budget_reservations: a closed reservation is final' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
+function daromadar.call_transition_ok(from_s text, to_s text, cls text) returns boolean language sql immutable set search_path=pg_catalog
+    |     SELECT (from_s, to_s) IN (VALUES
+    |         ('requested','denied'), ('requested','pending_approval'), ('requested','allowed'),
+    |         ('pending_approval','approved'), ('pending_approval','rejected'), ('pending_approval','expired'),
+    |         ('pending_approval','cancelled'),
+    |         ('allowed','executing'), ('allowed','failed'),
+    |         ('approved','executing'), ('approved','failed'), ('approved','pending_approval'), ('approved','cancelled'),
+    |         ('executing','done'), ('executing','failed'))
+    |     OR (cls = 'effect' AND (from_s, to_s) = ('executing','indeterminate'))
+    |     OR (cls = 'read'   AND (from_s, to_s) = ('allowed','done'))
+function daromadar.db_now_ms() returns bigint language sql volatile set search_path=pg_catalog
+    |  SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint
+function daromadar.grants_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     IF TG_OP = 'INSERT' THEN
+    |         IF NOT daromadar.is_owner_actor(NEW.workspace_id, NEW.granted_by_actor_id) THEN
+    |             RAISE EXCEPTION 'grants: only an enabled owner actor grants' USING ERRCODE = 'check_violation';
+    |         END IF;
+    |         IF NOT EXISTS (SELECT 1 FROM daromadar.approvals a
+    |                        WHERE a.workspace_id = NEW.workspace_id AND a.approval_id = NEW.source_approval_id
+    |                          AND a.state = 'approved') THEN
+    |             RAISE EXCEPTION 'grants: source approval must be an approved approval of the workspace' USING ERRCODE = 'check_violation';
+    |         END IF;
+    |         RETURN NEW;
+    |     END IF;
+    |     IF daromadar.remac_only(TG_TABLE_NAME, to_jsonb(OLD), to_jsonb(NEW)) THEN RETURN NEW; END IF;   -- §6.10
+    |     IF (NEW.workspace_id, NEW.actor_id, NEW.granted_by_actor_id, NEW.source_approval_id, NEW.scope, NEW.run_id,
+    |         NEW.once_call_id, NEW.obligation_kind, NEW.rule_id, NEW.cedar_action, NEW.resource_constraint, NEW.call_digest,
+    |         NEW.taint_snapshot, NEW.soft_threshold, NEW.policy_hash_at_creation, NEW.grant_digest, NEW.created_at_ms,
+    |         NEW.expires_at_ms, NEW.control_mac)
+    |        IS DISTINCT FROM
+    |        (OLD.workspace_id, OLD.actor_id, OLD.granted_by_actor_id, OLD.source_approval_id, OLD.scope, OLD.run_id,
+    |         OLD.once_call_id, OLD.obligation_kind, OLD.rule_id, OLD.cedar_action, OLD.resource_constraint, OLD.call_digest,
+    |         OLD.taint_snapshot, OLD.soft_threshold, OLD.policy_hash_at_creation, OLD.grant_digest, OLD.created_at_ms,
+    |         OLD.expires_at_ms, OLD.control_mac) THEN
+    |         RAISE EXCEPTION 'grants: content is immutable' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.uses_remaining IS DISTINCT FROM OLD.uses_remaining AND NOT (OLD.uses_remaining = 1 AND NEW.uses_remaining = 0) THEN
+    |         RAISE EXCEPTION 'grants: uses_remaining only goes 1 -> 0' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF OLD.revoked_at_ms IS NOT NULL AND (NEW.revoked_at_ms, NEW.revoked_by_actor_id, NEW.revoke_reason)
+    |        IS DISTINCT FROM (OLD.revoked_at_ms, OLD.revoked_by_actor_id, OLD.revoke_reason) THEN
+    |         RAISE EXCEPTION 'grants: revocation is final' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
+function daromadar.is_owner_actor(ws uuid, a uuid) returns boolean language sql stable set search_path=pg_catalog
+    |     SELECT EXISTS (SELECT 1 FROM daromadar.actors
+    |                    WHERE workspace_id = ws AND actor_id = a AND kind = 'human' AND role = 'owner'
+    |                      AND disabled_at_ms IS NULL)
+function daromadar.memory_generation_ok(from_s text, to_s text) returns boolean language sql immutable set search_path=pg_catalog
+    |     SELECT (from_s, to_s) IN (VALUES ('building','active'), ('building','failed'), ('active','retired'),
+    |                                      ('retired','dropped'))
+function daromadar.memory_index_generations_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     IF (NEW.workspace_id, NEW.generation_no, NEW.model_id, NEW.dims, NEW.lexical_analyzer_id, NEW.collection,
+    |         NEW.collection_spec, NEW.collection_spec_sha256, NEW.graph_store_id, NEW.created_at_ms)
+    |        IS DISTINCT FROM (OLD.workspace_id, OLD.generation_no, OLD.model_id, OLD.dims, OLD.lexical_analyzer_id,
+    |         OLD.collection, OLD.collection_spec, OLD.collection_spec_sha256, OLD.graph_store_id, OLD.created_at_ms) THEN
+    |         RAISE EXCEPTION 'memory_index_generations: identity is immutable' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.state <> OLD.state AND NOT daromadar.memory_generation_ok(OLD.state, NEW.state) THEN
+    |         RAISE EXCEPTION 'memory_index_generations: illegal transition % -> %', OLD.state, NEW.state USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.backend_id IS DISTINCT FROM OLD.backend_id AND OLD.state NOT IN ('building','active') THEN
+    |         RAISE EXCEPTION 'memory_index_generations: backend_id changes only on a building or active generation'
+    |             USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.graph_cursor_main < OLD.graph_cursor_main OR NEW.graph_cursor_quarantine < OLD.graph_cursor_quarantine THEN
+    |         RAISE EXCEPTION 'memory_index_generations: graph cursors may only grow' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
+function daromadar.memory_notes_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | DECLARE
+    |     ticket  text  := coalesce(current_setting('daromadar.purge_ticket', true), '');
+    |     old_row jsonb := to_jsonb(OLD) - 'run_id' - 'call_id';
+    |     new_row jsonb := to_jsonb(NEW) - 'run_id' - 'call_id';
+    |     purge_cols text[] := ARRAY['status','title','body','tags','provenance','purged_at_ms','purge_audit_event_id',
+    |                                'status_changed_at_ms','status_changed_by_actor_id'];
+    | BEGIN
+    |     IF new_row = old_row THEN
+    |         RETURN NEW;                                                            -- (0)
+    |     END IF;
+    |     IF OLD.tx_to_ms IS NULL AND NEW.tx_to_ms IS NOT NULL
+    |        AND (new_row - 'tx_to_ms') = (old_row - 'tx_to_ms') THEN
+    |         RETURN NEW;                                                            -- (1)
+    |     END IF;
+    |     IF OLD.status <> 'purged' AND NEW.status = 'purged' THEN                   -- (2)
+    |         IF ticket = '' OR ticket IS DISTINCT FROM NEW.purge_audit_event_id::text THEN
+    |             RAISE EXCEPTION 'memory_notes: purge needs daromadar.purge_ticket = purge_audit_event_id'
+    |                 USING ERRCODE = 'check_violation';
+    |         END IF;
+    |         -- jsonb_set create_missing = false: only a source that already has a url key (ToolResult) is blanked
+    |         IF NEW.title IS NOT NULL OR NEW.body <> '' OR cardinality(NEW.tags) <> 0
+    |            OR NEW.provenance IS DISTINCT FROM jsonb_set(OLD.provenance, '{source,url}', 'null'::jsonb, false) THEN
+    |             RAISE EXCEPTION 'memory_notes: purge blanks title, body, tags and provenance.source.url'
+    |                 USING ERRCODE = 'check_violation';
+    |         END IF;
+    |         IF (new_row - purge_cols) IS DISTINCT FROM (old_row - purge_cols) THEN
+    |             RAISE EXCEPTION 'memory_notes: purge changes no other column' USING ERRCODE = 'check_violation';
+    |         END IF;
+    |         RETURN NEW;
+    |     END IF;
+    |     RAISE EXCEPTION 'memory_notes: only closing a revision and the ticketed purge update a row (status % -> %)',
+    |         OLD.status, NEW.status USING ERRCODE = 'check_violation';
+    | END
+function daromadar.messages_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     IF (NEW.workspace_id, NEW.run_id, NEW.seq, NEW.message_id, NEW.turn_no, NEW.turn_id, NEW.call_id, NEW.kind,
+    |         NEW.role, NEW.trust, NEW.taint, NEW.content_digest, NEW.covers_from_turn, NEW.covers_to_turn, NEW.created_at_ms)
+    |        IS DISTINCT FROM
+    |        (OLD.workspace_id, OLD.run_id, OLD.seq, OLD.message_id, OLD.turn_no, OLD.turn_id, OLD.call_id, OLD.kind,
+    |         OLD.role, OLD.trust, OLD.taint, OLD.content_digest, OLD.covers_from_turn, OLD.covers_to_turn, OLD.created_at_ms) THEN
+    |         RAISE EXCEPTION 'messages: identity columns are immutable' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     -- a redaction is the only content change; every redaction takes redaction_no + 1 (spec 08 §9.2: repeatable,
+    |     -- so a second leak found later in an already redacted row can still be removed)
+    |     IF NEW.redaction_no <> OLD.redaction_no
+    |        AND NOT (NEW.redaction_no = OLD.redaction_no + 1 AND NEW.redacted_at_ms IS NOT NULL) THEN
+    |         RAISE EXCEPTION 'messages: redaction_no advances by one per redaction' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.content IS DISTINCT FROM OLD.content
+    |        AND NOT (NEW.redaction_no = OLD.redaction_no + 1 AND NEW.redacted_at_ms IS NOT NULL) THEN
+    |         RAISE EXCEPTION 'messages: content changes only by a redaction (redaction_no + 1)' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF (NEW.redacted_at_ms, NEW.redaction_reason) IS DISTINCT FROM (OLD.redacted_at_ms, OLD.redaction_reason)
+    |        AND NEW.redaction_no = OLD.redaction_no THEN
+    |         RAISE EXCEPTION 'messages: redaction columns change only with redaction_no + 1' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
+function daromadar.notifications_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     IF (NEW.workspace_id, NEW.recipient_actor_id, NEW.kind, NEW.severity, NEW.trust, NEW.source_taint, NEW.title,
+    |         NEW.options, NEW.deadline_ms, NEW.created_at_ms)
+    |        IS DISTINCT FROM
+    |        (OLD.workspace_id, OLD.recipient_actor_id, OLD.kind, OLD.severity, OLD.trust, OLD.source_taint, OLD.title,
+    |         OLD.options, OLD.deadline_ms, OLD.created_at_ms) THEN
+    |         RAISE EXCEPTION 'notifications: content and trust label are immutable' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     -- body changes only by a redaction (redact_matches), which takes redaction_no + 1 and may be repeated
+    |     IF NEW.redaction_no <> OLD.redaction_no
+    |        AND NOT (NEW.redaction_no = OLD.redaction_no + 1 AND NEW.redacted_at_ms IS NOT NULL) THEN
+    |         RAISE EXCEPTION 'notifications: redaction_no advances by one per redaction' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.body IS DISTINCT FROM OLD.body
+    |        AND NOT (NEW.redaction_no = OLD.redaction_no + 1 AND NEW.redacted_at_ms IS NOT NULL) THEN
+    |         RAISE EXCEPTION 'notifications: body changes only by a redaction (redaction_no + 1)' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF (NEW.redacted_at_ms, NEW.redaction_reason) IS DISTINCT FROM (OLD.redacted_at_ms, OLD.redaction_reason)
+    |        AND NEW.redaction_no = OLD.redaction_no THEN
+    |         RAISE EXCEPTION 'notifications: redaction columns change only with redaction_no + 1' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF OLD.response_state IS DISTINCT FROM 'open' AND NEW.response_state IS DISTINCT FROM OLD.response_state THEN
+    |         RAISE EXCEPTION 'notifications: a settled question is final' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF OLD.promise_resolved_at_ms IS NOT NULL AND NEW.promise_resolved_at_ms IS DISTINCT FROM OLD.promise_resolved_at_ms THEN
+    |         RAISE EXCEPTION 'notifications: promise_resolved_at_ms is set once' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
+function daromadar.policy_versions_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     IF daromadar.remac_only(TG_TABLE_NAME, to_jsonb(OLD), to_jsonb(NEW)) THEN RETURN NEW; END IF;   -- §6.10
+    |     IF (NEW.policy_version_id, NEW.version_no, NEW.policy_hash, NEW.source_toml, NEW.cedar_files, NEW.cedar_text,
+    |         NEW.warnings, NEW.loaded_by_actor_id, NEW.created_at_ms, NEW.control_mac)
+    |        IS DISTINCT FROM
+    |        (OLD.policy_version_id, OLD.version_no, OLD.policy_hash, OLD.source_toml, OLD.cedar_files, OLD.cedar_text,
+    |         OLD.warnings, OLD.loaded_by_actor_id, OLD.created_at_ms, OLD.control_mac) THEN
+    |         RAISE EXCEPTION 'policy_versions: content is immutable' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
+function daromadar.remac_only(tbl text, old_row jsonb, new_row jsonb) returns boolean language sql stable set search_path=pg_catalog
+    |     SELECT coalesce(current_setting('daromadar.remac_table', true) = tbl, false)
+    |        AND old_row ->> 'control_mac' IS NOT NULL AND new_row ->> 'control_mac' IS NOT NULL
+    |        AND (old_row - 'control_mac') = (new_row - 'control_mac')
+function daromadar.runs_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     IF TG_OP = 'INSERT' THEN
+    |         IF NEW.trigger_origin = 'followup' AND NEW.parent_run_id IS NULL THEN
+    |             RAISE EXCEPTION 'runs: followup needs a parent' USING ERRCODE = 'check_violation';
+    |         END IF;
+    |         RETURN NEW;
+    |     END IF;
+    |     -- TG_OP = 'UPDATE' from here on; parent_run_id is not checked, so the FK's SET NULL is never blocked
+    |     IF (NEW.workspace_id, NEW.actor_id, NEW.trigger_origin, NEW.created_at_ms)
+    |        IS DISTINCT FROM (OLD.workspace_id, OLD.actor_id, OLD.trigger_origin, OLD.created_at_ms) THEN
+    |         RAISE EXCEPTION 'runs: identity columns are immutable' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF (NEW.taint & OLD.taint) <> OLD.taint THEN
+    |         RAISE EXCEPTION 'runs: taint may only grow' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF OLD.tainted_at_ms IS NOT NULL AND NEW.tainted_at_ms IS DISTINCT FROM OLD.tainted_at_ms THEN
+    |         RAISE EXCEPTION 'runs: tainted_at_ms is set once' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NOT (NEW.trusted_origins @> OLD.trusted_origins) OR NOT (NEW.workspace_origins @> OLD.workspace_origins) THEN
+    |         RAISE EXCEPTION 'runs: trusted origin sets may only grow' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.last_message_seq < OLD.last_message_seq OR NEW.last_change_seq < OLD.last_change_seq
+    |        OR NEW.tokens_used < OLD.tokens_used OR NEW.turns_used < OLD.turns_used THEN
+    |         RAISE EXCEPTION 'runs: counters may only grow' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF OLD.status IN ('completed','failed','cancelled') AND NEW.status <> OLD.status THEN
+    |         RAISE EXCEPTION 'runs: terminal status is final' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.status = 'queued' AND OLD.status <> 'queued' THEN
+    |         RAISE EXCEPTION 'runs: cannot return to queued' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
+function daromadar.sandbox_volumes_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | DECLARE
+    |     owner_clear boolean := NEW.taint = 0 AND NEW.tainted_at_ms IS NULL
+    |         AND NEW.marked_trusted_at_ms IS NOT NULL
+    |         AND NEW.marked_trusted_at_ms IS DISTINCT FROM OLD.marked_trusted_at_ms
+    |         AND daromadar.is_owner_actor(NEW.workspace_id, NEW.marked_trusted_by_actor_id);
+    | BEGIN
+    |     IF (NEW.workspace_id, NEW.volume_name, NEW.created_at_ms) IS DISTINCT FROM (OLD.workspace_id, OLD.volume_name, OLD.created_at_ms) THEN
+    |         RAISE EXCEPTION 'sandbox_volumes: identity is immutable' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF (NEW.marked_trusted_at_ms, NEW.marked_trusted_by_actor_id)
+    |        IS DISTINCT FROM (OLD.marked_trusted_at_ms, OLD.marked_trusted_by_actor_id) AND NOT owner_clear THEN
+    |         RAISE EXCEPTION 'sandbox_volumes: only an owner clear sets marked_trusted_*' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF (NEW.taint & OLD.taint) <> OLD.taint AND NOT owner_clear THEN
+    |         RAISE EXCEPTION 'sandbox_volumes: taint only grows, except an owner clear to 0' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF OLD.tainted_at_ms IS NOT NULL AND NEW.tainted_at_ms IS DISTINCT FROM OLD.tainted_at_ms AND NOT owner_clear THEN
+    |         RAISE EXCEPTION 'sandbox_volumes: tainted_at_ms is set once per tainting' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
+function daromadar.schedule_ticks_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     IF (NEW.workspace_id, NEW.schedule_id, NEW.tick_ms, NEW.created_at_ms)
+    |        IS DISTINCT FROM (OLD.workspace_id, OLD.schedule_id, OLD.tick_ms, OLD.created_at_ms) THEN
+    |         RAISE EXCEPTION 'schedule_ticks: identity is immutable' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     -- pending -> started | skipped; settled rows change only by the referential SET NULL of run_id
+    |     IF OLD.state <> 'pending' AND (NEW.state, NEW.skip_reason) IS DISTINCT FROM (OLD.state, OLD.skip_reason) THEN
+    |         RAISE EXCEPTION 'schedule_ticks: a settled tick is final' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
+function daromadar.schedules_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     IF daromadar.remac_only(TG_TABLE_NAME, to_jsonb(OLD), to_jsonb(NEW)) THEN RETURN NEW; END IF;   -- §6.10
+    |     IF (NEW.workspace_id, NEW.owner_actor_id, NEW.kind, NEW.task_text, NEW.cron_expr, NEW.time_zone, NEW.misfire_policy,
+    |         NEW.due_at_ms, NEW.end_at_ms, NEW.overlap, NEW.skill_id, NEW.routing_role, NEW.origin_call_digest,
+    |         NEW.taint_at_create, NEW.trusted_origins_at_create, NEW.created_at_ms, NEW.control_mac)
+    |        IS DISTINCT FROM (OLD.workspace_id, OLD.owner_actor_id, OLD.kind, OLD.task_text, OLD.cron_expr, OLD.time_zone,
+    |         OLD.misfire_policy, OLD.due_at_ms, OLD.end_at_ms, OLD.overlap, OLD.skill_id, OLD.routing_role,
+    |         OLD.origin_call_digest, OLD.taint_at_create, OLD.trusted_origins_at_create, OLD.created_at_ms, OLD.control_mac) THEN
+    |         RAISE EXCEPTION 'schedules: identity and approved instruction are immutable' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF OLD.zaamin_schedule_id IS NOT NULL AND NEW.zaamin_schedule_id IS DISTINCT FROM OLD.zaamin_schedule_id THEN
+    |         RAISE EXCEPTION 'schedules: zaamin_schedule_id is immutable once set' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF OLD.cancelled_at_ms IS NOT NULL AND (NEW.cancelled_at_ms IS DISTINCT FROM OLD.cancelled_at_ms OR NEW.enabled) THEN
+    |         RAISE EXCEPTION 'schedules: cancellation is final' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
+function daromadar.skills_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     IF (NEW.workspace_id, NEW.name, NEW.version, NEW.content_digest, NEW.manifest, NEW.body)
+    |        IS DISTINCT FROM (OLD.workspace_id, OLD.name, OLD.version, OLD.content_digest, OLD.manifest, OLD.body) THEN
+    |         RAISE EXCEPTION 'skills: a version is immutable' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
+function daromadar.tool_calls_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     IF (NEW.workspace_id, NEW.run_id, NEW.turn_id, NEW.turn_no, NEW.attempt, NEW.call_seq, NEW.vendor_call_id,
+    |         NEW.origin, NEW.tool_name, NEW.tool_class, NEW.cedar_action, NEW.call_digest, NEW.taint_at_request,
+    |         NEW.requested_at_ms)
+    |        IS DISTINCT FROM
+    |        (OLD.workspace_id, OLD.run_id, OLD.turn_id, OLD.turn_no, OLD.attempt, OLD.call_seq, OLD.vendor_call_id,
+    |         OLD.origin, OLD.tool_name, OLD.tool_class, OLD.cedar_action, OLD.call_digest, OLD.taint_at_request,
+    |         OLD.requested_at_ms) THEN
+    |         RAISE EXCEPTION 'tool_calls: identity columns are immutable' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.state <> OLD.state AND NOT daromadar.call_transition_ok(OLD.state, NEW.state, OLD.tool_class) THEN
+    |         RAISE EXCEPTION 'tool_calls: illegal transition % -> %', OLD.state, NEW.state USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     -- every redaction takes redaction_no + 1 and may be repeated (spec 08 §9.2); the first result write is the only
+    |     -- other change of args/result
+    |     IF NEW.redaction_no <> OLD.redaction_no
+    |        AND NOT (NEW.redaction_no = OLD.redaction_no + 1 AND NEW.redacted_at_ms IS NOT NULL) THEN
+    |         RAISE EXCEPTION 'tool_calls: redaction_no advances by one per redaction' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF (NEW.args, NEW.result) IS DISTINCT FROM (OLD.args, OLD.result)
+    |        AND NOT (NEW.redaction_no = OLD.redaction_no + 1 AND NEW.redacted_at_ms IS NOT NULL)
+    |        AND NOT (OLD.result IS NULL AND NEW.args = OLD.args AND NEW.redaction_no = OLD.redaction_no) THEN
+    |         RAISE EXCEPTION 'tool_calls: args/result change only by first write or a redaction (redaction_no + 1)' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.redacted_at_ms IS DISTINCT FROM OLD.redacted_at_ms AND NEW.redaction_no = OLD.redaction_no THEN
+    |         RAISE EXCEPTION 'tool_calls: redacted_at_ms changes only with redaction_no + 1' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF OLD.receipt_turn_no IS NOT NULL AND NEW.receipt_turn_no IS DISTINCT FROM OLD.receipt_turn_no
+    |        AND NOT (NEW.receipt_turn_no IS NULL AND (
+    |             NEW.owner_annotated_at_ms IS DISTINCT FROM OLD.owner_annotated_at_ms
+    |             OR EXISTS (SELECT 1 FROM daromadar.turns t       -- end_turn / abandon_turn update the turn first
+    |                        WHERE t.run_id = OLD.run_id AND t.turn_no = OLD.receipt_turn_no
+    |                          AND NOT EXISTS (SELECT 1 FROM daromadar.turns l   -- the last attempt decides
+    |                                          WHERE l.run_id = t.run_id AND l.turn_no = t.turn_no AND l.attempt > t.attempt)
+    |                          AND ((t.state = 'finished'
+    |                                AND t.outcome IN ('quota_exhausted','provider_error','interrupted','not_started'))
+    |                               OR (t.state = 'abandoned' AND (t.stop_violation OR t.stop_refusal)))))) THEN
+    |         RAISE EXCEPTION 'tool_calls: a reported receipt is owed again only by a new owner annotation or the failed end of the reporting turn' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.change_seq <= OLD.change_seq          -- referential SET NULL of approval_id / result_artifact_id is exempt
+    |        AND (to_jsonb(NEW) - 'approval_id' - 'result_artifact_id') IS DISTINCT FROM
+    |            (to_jsonb(OLD) - 'approval_id' - 'result_artifact_id') THEN
+    |         RAISE EXCEPTION 'tool_calls: every update takes a new change_seq' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
+function daromadar.turn_state_ok(from_s text, to_s text) returns boolean language sql immutable set search_path=pg_catalog
+    |     SELECT (from_s, to_s) IN (VALUES
+    |         ('starting','running'), ('starting','paused'), ('starting','finished'), ('starting','abandoned'),
+    |         ('running','paused'), ('running','finished'), ('running','abandoned'),
+    |         ('paused','finished'), ('paused','abandoned'))
+function daromadar.turns_guard() returns trigger language plpgsql volatile set search_path=pg_catalog
+    | BEGIN
+    |     IF (NEW.workspace_id, NEW.run_id, NEW.turn_no, NEW.attempt, NEW.provider_id, NEW.input_digest, NEW.started_at_ms,
+    |         NEW.session_mode)
+    |        IS DISTINCT FROM
+    |        (OLD.workspace_id, OLD.run_id, OLD.turn_no, OLD.attempt, OLD.provider_id, OLD.input_digest, OLD.started_at_ms,
+    |         OLD.session_mode) THEN
+    |         RAISE EXCEPTION 'turns: identity columns are immutable' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF OLD.state IN ('finished','abandoned') AND ROW(NEW.*) IS DISTINCT FROM ROW(OLD.*) THEN
+    |         RAISE EXCEPTION 'turns: an ended attempt is final' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.state <> OLD.state AND NOT daromadar.turn_state_ok(OLD.state, NEW.state) THEN
+    |         RAISE EXCEPTION 'turns: illegal transition % -> %', OLD.state, NEW.state USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF OLD.pause_reason IS NOT NULL AND NEW.pause_reason IS DISTINCT FROM OLD.pause_reason THEN
+    |         RAISE EXCEPTION 'turns: pause_reason is set once (first wins)' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF (OLD.mcp_token_hash, OLD.mcp_token_expires_at_ms) IS DISTINCT FROM (NEW.mcp_token_hash, NEW.mcp_token_expires_at_ms) THEN
+    |         RAISE EXCEPTION 'turns: the token hash is set at insert only' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF OLD.mcp_token_revoked_at_ms IS NOT NULL AND NEW.mcp_token_revoked_at_ms IS DISTINCT FROM OLD.mcp_token_revoked_at_ms THEN
+    |         RAISE EXCEPTION 'turns: revocation is final' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF (OLD.stop_violation AND NOT NEW.stop_violation) OR (OLD.stop_refusal AND NOT NEW.stop_refusal) THEN
+    |         RAISE EXCEPTION 'turns: stop facts are sticky' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.last_call_seq < OLD.last_call_seq THEN
+    |         RAISE EXCEPTION 'turns: last_call_seq may only grow' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     IF NEW.change_seq <= OLD.change_seq THEN
+    |         RAISE EXCEPTION 'turns: every update takes a new change_seq' USING ERRCODE = 'check_violation';
+    |     END IF;
+    |     RETURN NEW;
+    | END
