@@ -148,7 +148,7 @@ tokenizers          = { version = "0.23", default-features = false, features = [
 # nuqta-embed's StaticEmbedder re-implements the inference with its own safetensors reader (spec 02 §20.4).
 
 # ---- policy ----
-cedar-policy = { version = "4.15" }   # default features (ipaddr, decimal, datetime); never partial-eval/tpe/protobufs
+cedar-policy = { version = "4.15" }   # default features (ipaddr, decimal, datetime); datetime pulls chrono through cedar-policy-core and cannot be turned off in 4.15.0; never partial-eval/tpe/protobufs
 
 # ---- http / web / tls ----
 rustls      = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }  # Probe: line + features

@@ -63,7 +63,7 @@ deny = [
   { crate = "ring", deny-multiple-versions = true, reason = "exactly one ring" },
   { crate = "rustls", deny-multiple-versions = true, reason = "one rustls, one installed CryptoProvider" },
   # ---- replaced or unmaintained ----
-  { crate = "chrono",     use-instead = "jiff", reason = "RUSTSEC-2026-0543 unmaintained [research: deps Q6-chrono]" },
+  { crate = "chrono",     use-instead = "jiff", wrappers = ["cedar-policy-core"], reason = "RUSTSEC-2026-0543 unmaintained [research: deps Q6-chrono]; only cedar-policy-core may use it (its default datetime feature, always on in cedar-policy 4.15.0)" },
   { crate = "chrono-tz",  use-instead = "jiff", reason = "chrono-bound" },
   { crate = "fred",       use-instead = "redis", reason = "MIT, no release or commit since 2025-02-27 [research: deps Q2-fred-license]" },
   { crate = "saffron",    reason = "licence field non-standard, depends on chrono [research: deps Q7-support-crates]" },
@@ -123,5 +123,6 @@ unsound = "all"
 yanked = "deny"
 # Every entry needs an id, a reason and an expiry (review) date (key name per the installed cargo-deny).
 ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono (unmaintained) reaches the tree only through cedar-policy-core's default datetime feature, which cedar-policy 4.15.0 always enables; the bans wrapper keeps every other path out; review by 2027-06-01 or when a cedar release makes chrono optional" },
   { id = "RUSTSEC-2024-0436", reason = "paste (unmaintained, archived, no patched version; proc-macro only) is a normal dependency of gemm 0.19 (candle-core) and tokenizers 0.23, both under nuqta-embed features candle/model2vec; review by 2027-06-01 or when candle/tokenizers move to pastey" },
 ]
