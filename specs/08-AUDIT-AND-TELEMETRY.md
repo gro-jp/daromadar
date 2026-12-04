@@ -125,7 +125,10 @@ Every chain entry carries these fields. All of them are covered by `entry_hash`:
   - `tx`: same transaction as the state change it records.
   - `before`: standalone append that must commit before the action proceeds; on failure the action is denied.
   - `after`: best-effort append after the fact, retried from a bounded in-memory queue (1,000 events, 5 min). When
-    the queue overflows, the dropped count is logged and shown by `daromadar doctor`.
+    the queue overflows, the dropped count is logged and shown by `daromadar doctor`. The queue is a pure structure
+    in `daromadar-audit` (`after::AfterQueue`: push, the entries due at a given time by the §6.3 backoff, the drop
+    counter; no task, no clock of its own). The daemon owns the one instance and drives it: it takes the due entries
+    with its injected `Clock`, appends them through `AuditLog::append` and publishes `AuditChanged` after each commit.
 - Every committed `before` / `after`-queue append and every `sys` fan-out append publishes `AuditChanged { ws }` on
   the daemon bus for each chain written (§6.3, spec 09 §8.3).
 
@@ -666,11 +669,28 @@ A `parking_lot::Mutex<BTreeMap<WorkspaceId, MemChain>>` (or `std::sync::Mutex`) 
 change, so mem atomicity matches PG. It uses the same `HeadTracker` protocol: `committed()` when the change is
 applied, drop when an injected failure (test hook) aborts it, so the §6.4 rules are tested in the fast tier.
 
+The transaction API that `MemControlStore` uses is named, so both crates code against one shape:
+
+```rust
+impl MemAuditLog {
+    /// Takes the mutex; the guard lives in the transaction. Never held across `.await`.
+    pub fn begin_tx(&self) -> MemAuditTx<'_>;
+}
+impl MemAuditTx<'_> {
+    /// Like `append_in_tx` (§6.1 rule 4): seals in order, keeps the `PendingHead` of each chain written, returns the
+    /// receipts. `IntegrityHold` as in §6.4 rule 3.
+    pub fn append(&mut self, target: AuditTarget, events: Vec<NewAuditEvent>) -> Result<Vec<AuditReceipt>, AuditError>;
+    /// Applies the sealed entries and calls `committed()` on every `PendingHead`.
+    pub fn commit(self);
+}
+// Dropping a MemAuditTx without commit() discards its entries and drops its PendingHeads (the rollback path).
+```
+
 ### 6.3 Failure behaviour
 
 | class | append fails → |
 |---|---|
-| `tx` | the whole transaction rolls back; the caller gets `ControlStoreError::Audit` and the transition does not happen |
+| `tx` | the whole transaction rolls back and the transition does not happen; the store method returns spec 13 §12's mapping of the `AuditError` (`ChainNotFound` → `NotFound { entity: "audit_chain" }`; `PayloadNotCanonical`, `PayloadTooLarge` → `Constraint { name: "audit_payload" }`; `Storage` → `Unavailable` or `Backend`; `IntegrityHold` → `StaleState { entity: "audit_chain" }`, §6.4 rule 3) |
 | `before` | the action is denied. For vault use the append runs in `UseGate::before_use` (spec 04 §11.2 step 9), before tijori builds any delivery (and, for `leak_scan`, before `Vault::leak_matcher` builds the matcher): tijori returns `UseDenyReason::AuditUnavailable`, the tool gets `VaultUseDenied{reason: audit_unavailable}`, no header, fill, keystroke or child environment is written, and the denial is queued as `after` |
 | `after` | queued in memory; retried with backoff 1 s → 30 s for at most 5 min; then dropped with a counter |
 
@@ -705,7 +725,8 @@ The expected head changes only once the transaction's outcome is known, by these
    transaction commits, and stays true until a committed acknowledgement. If the detecting transaction does not
    commit, the expected head is still the old one, so the next append detects the same foreign append again; in
    addition the drop of an uncommitted detecting `PendingHead` queues a standalone append of `audit.head_mismatch`
-   alone (its own transaction, retried with the §6.3 `after` backoff), so the detection reaches the
+   alone (the tracker keeps the detection until the daemon takes it with `drain_detections()`; the daemon appends
+   it in its own transaction, retried with the §6.3 `after` backoff), so the detection reaches the
    chain even when no other append follows. A detection is therefore never lost to a rollback, and a rolled-back
    normal append never produces a false mismatch.
 3. **No `Effect` marker commits under a detection or a hold.** A transaction whose events include
@@ -754,18 +775,23 @@ pub struct Mismatch { pub expected_seq: u64, pub expected_hash: [u8; 32], pub fo
 pub enum HeadCheck { Match, Mismatch(Mismatch) }
 
 impl HeadTracker {
-    pub fn seed(&self, head: &ChainHead);                          // startup; also seeds the hold from the chain
+    /// Startup: the expected head, and the hold from the chain's latest `audit.head_mismatch` (a detection when its
+    /// expected_* ≠ found_*; resolved when equal; None when the chain has none).
+    pub fn seed(&self, head: &ChainHead, latest_head_mismatch: Option<&Mismatch>);
     /// Under the chain-head lock: promotes an in-flight head equal to `db_head` (rule 1), then compares.
     pub fn check(&self, ws: WorkspaceId, db_head: &ChainHead) -> HeadCheck;
     /// Records the sealed head as in flight; on a detection sets the hold at once (rule 2).
     pub fn begin(&self, ws: WorkspaceId, sealed: &ChainHead, detection: Option<Mismatch>) -> PendingHead;
     pub fn hold(&self, ws: WorkspaceId) -> bool;
     pub fn acknowledge(&self, ws: WorkspaceId, found_seq: u64) -> Result<(), AckError>;   // NotLatestDetection → CONFLICT
+    /// The detections of dropped uncommitted `PendingHead`s (rule 2), oldest first. The daemon drains them and
+    /// queues each `audit.head_mismatch` as a standalone `after` append (§6.3); the tracker keeps the hold set.
+    pub fn drain_detections(&self) -> Vec<(WorkspaceId, Mismatch)>;
 }
 impl PendingHead {
     pub fn committed(self);        // after COMMIT: expected head := sealed head (no-op for a stale ticket)
 }
-impl Drop for PendingHead { /* uncommitted: expected head unchanged; a detection is queued as a standalone append */ }
+impl Drop for PendingHead { /* uncommitted: expected head unchanged; a detection is kept for drain_detections() */ }
 ```
 
 On startup the tracker is seeded from the DB head. It is then verified against the latest signed checkpoint (§8.4
@@ -990,8 +1016,12 @@ message naming `m4-telemetry`. A file line or DB row that carries a signature is
 Error, exit 9): no genuine signature can exist yet.
 
 ClickHouse comparison is on by default whenever `telemetry.clickhouse.enabled = true`. `--no-compare-clickhouse`
-turns it off for offline use; the report then says so. The flag list above is normative for spec 09 §9.3's
-`audit verify` row (there is no `--compare-clickhouse` flag, and `--trust-key` takes the full 64-hex public key, §7.2).
+turns it off for offline use; the report then says so. A source that is not configured (`telemetry.clickhouse.enabled
+= false`, or no `audit.checkpoint_mirror_dir` and no `--mirror-dir`) is reported `disabled`, with no finding; only a
+configured source that cannot be reached is `unavailable` with an `EXTERNAL_UNAVAILABLE` Warning. A chain with no
+checkpoint at all and no key gets the `NO_CHECKPOINT` Warning of §8.2 step 8 and exits 0 when nothing else is wrong.
+The flag list above is normative for spec 09 §9.3's `audit verify` row (there is no `--compare-clickhouse` flag,
+and `--trust-key` takes the full 64-hex public key, §7.2).
 
 ### 8.2 Algorithm (`daromadar_audit::verify::Verifier`, pure, streaming)
 
@@ -1098,7 +1128,7 @@ workspace 01937a2e-…  chain 01937a2e-…
   anchor       checkpoint #188  seq 48128  signed 2026-11-29T10:41:07Z  key 5a1c09d2e4f37b10 (file)
   tail         seq 48129..48213 (85 entries) not covered by a signed checkpoint
   key trust    local keys.jsonl (trust on first use; a data-dir writer can replace it)
-  external     clickhouse: 188 checkpoints compared, 0 behind; mirror: not configured
+  external     clickhouse: 188 checkpoints compared, 0 behind; mirror: disabled (not configured)
   findings     none
   result       OK: tamper-evident through seq 48128
 ```
@@ -1545,7 +1575,10 @@ Rules:
 3. Error status carries an error class code only.
 4. Unknown usage values are omitted, never written as `0`.
 5. Span names and attribute keys are constants in `daromadar_otel::semconv::daromadar` (custom),
-   `semconv::genai` (§13.1) and `semconv::resource` (§11); no crate spells them inline. There are no OTel metrics in v1 (§1): counters other specs
+   `semconv::genai` (§13.1) and `semconv::resource` (§11); no crate spells them inline. One exception: `daromadar-mcp`
+   depends on `daromadar-types` only (spec 00 R12), so it keeps the S13 name and attribute keys as constants of its
+   own (`daromadar_mcp::semconv`), and a fast test in `daromadar-daemon`, which sees both crates, asserts that each
+   equals its `daromadar_otel::semconv::daromadar` counterpart. There are no OTel metrics in v1 (§1): counters other specs
    name (spec 16 §11 `daromadar.mcp.*`/`daromadar.tools.*`, spec 06 `daromadar.egress.events_dropped`) are
    in-process counters reported by `daromadar doctor` and the health API, or span attributes in this table. MCP
    requests rejected before authentication get an S13 span with `daromadar.mcp.reject_reason` and no parent.
@@ -3021,8 +3054,27 @@ holds only `OutboxRecord` and `AnalyticsTable` and is inactive in `xtask/src/cra
   `mirror_never_backfilled` and `skipped_checkpoint_reported_once` at `m4-telemetry`. Items (1), (2), (4), (5) and (7)
   restate a mechanism or tighten it. Items (3) and (6) leave a residual: history written before `m4-telemetry` is never
   protected against ADV-04b, also after signing arrives, and the mirror that could have given its checkpoints a
-  creation-time basis is refused until then. The owner accepted that residual with decision 8 (the cut, which defers the
-  mirror) and decision 9 (unsigned checkpoints, with rebuilt rows never a signing basis); spec 14 INV-14 states it.
+  creation-time basis is refused until then. Decisions 8 (the cut, which defers the mirror) and 9 (unsigned
+  checkpoints, with rebuilt rows never a signing basis) implied that residual, and owner decision 11 (2026-12-04)
+  accepted it explicitly. Question: "Audit history daromadar writes before milestone M4 (when checkpoint signing
+  arrives) will stay unprotected forever against someone who can change both the database and daromadar's checkpoint
+  folder in <data>/checkpoints/. Someone who can change only the database is still caught. Do you accept that for the
+  M2 period?" Answer: "Accept it (Recommended)". So audit history written before `m4-telemetry` stays unprotected
+  against ADV-04b (a writer of the database and `<data>/checkpoints/`), also after signing arrives; ADV-04a (a writer
+  of the database only) is still detected up to the newest checkpoint; and `audit.checkpoint_mirror_dir` stays refused
+  until `m4-telemetry`. Spec 14 INV-14 and decision 65 state the same.
+- Interface fixes found while planning M2 (2026-12-04; spec 11 decision 65; no owner choice). (1) §6.3: a failed
+  `tx` append returns spec 13 §12's mapping of `AuditError` to `StoreError`; the `ControlStoreError::Audit` named here
+  never existed. (2) §6.4: `HeadTracker::seed` takes the chain's latest `audit.head_mismatch`, so the hold is seeded
+  from the chain as the text already required, and `drain_detections()` is the channel through which the daemon
+  appends the detection of a rolled-back transaction (rule 2); §6.2 names `MemAuditLog`'s transaction API
+  (`begin_tx`, `MemAuditTx::append`, `commit`, rollback on drop), which `MemControlStore` uses. (3) §3.2: the `after`
+  queue is a pure structure in this crate, driven by the daemon, so `daromadar-audit` stays free of tasks and clocks.
+  (4) §8.1, §8.3: a source that is not configured is reported `disabled` with no finding, and a chain with no
+  checkpoint and no key exits 0 with `NO_CHECKPOINT` (the exit-12 rule of item (4) above already said so). (5) §12
+  rule 5: `daromadar-mcp` cannot depend on `daromadar-otel`, so it keeps its own S13 constants and a daemon test
+  compares them with this crate's. Vector A11 is in `daromadar-otel` (Tests). None of this changes what the chain,
+  the hold or the verifier detect.
 
 ## Changes from the Gemini draft
 
