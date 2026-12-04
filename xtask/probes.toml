@@ -2068,9 +2068,9 @@ method = "Settle against the pinned version (spec 07, marker near line 216)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
-consumers = ["m4-policy"]
-result = ""
+status = "confirmed"
+consumers = ["M2", "m4-policy"]
+result = "2026-12-04, cedar-policy 4.15.0 (newest on crates.io) in a scratch crate outside the workspace: `Schema::from_cedarschema_str` parses spec 07 §3's schema text byte for byte with zero warnings (16 actions, 10 entity types), and with the `dev_effect` line inserted before the closing brace (17 actions, zero warnings). `ip?: ipaddr` resolves to the ipaddr extension type: strict validation accepts `context.ip.isInRange(ip(…))` and rejects `context.ip like …` with `expected String but saw ipaddr`; the misspelling `ipaddress` fails with `failed to resolve type: ipaddress`. The `entity X in [P] = { … }` attribute records reach the validator: `resource.host`, `resource.pins.contains(…)` and `principal.trigger_origin` pass, and `resource.hostname` fails with `attribute hostname on entity type Daromadar::Origin not found`. Schema-checked `Entities::from_entities` and `Request::new` accept spec 07 §4.3's entities and a context with `ip`; test S1's zero-warning check holds"
 
 [[probe]]
 id = "PZ-07-2"
@@ -2107,9 +2107,9 @@ method = "Settle against the pinned version (spec 07, marker near line 389)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
-consumers = ["m4-policy"]
-result = ""
+status = "confirmed"
+consumers = ["M2", "m4-policy"]
+result = "2026-12-04, cedar-policy and cedar-policy-core 4.15.0 source plus a scratch test outside the workspace: `Authorizer::is_authorized` converts the core `PartialResponse` with `From<PartialResponse> for Response` (core src/authorizer/partial_response.rs), whose reason set is `must_be_determining()`: every satisfied forbid when at least one forbid is satisfied, else every satisfied permit; an erroring policy counts as not satisfied (`ErrorHandling::Skip`, core src/authorizer.rs). Test: two satisfied forbids, one false forbid, one erroring forbid and two satisfied permits give Deny with reason = exactly the two satisfied forbids (and one error); a satisfied forbid with no satisfied permit gives Deny with that forbid; nothing satisfied gives Deny with an empty reason; Allow lists every satisfied permit; an erroring forbid alone does not deny (Allow with one error), which spec 07 §5.1 step 3 turns into Deny(EvaluationError); with spec 07's schema, an `egress_connect` to 10.1.2.3 gives Deny with the one private-range forbid. The reason set is a HashSet, so callers sort (spec 07 §2 does); `@id` does not replace the PolicyId"
 
 [[probe]]
 id = "PZ-07-5"
@@ -2869,14 +2869,14 @@ result = "2026-12-04, PostgreSQL 16 keyword appendix (`ROW`: non-reserved, canno
 id = "PZ-13-6"
 group = "Z"
 spec = "13"
-question = "a `STORED` generated column using `to_tsvector` with a constant `regconfig` is accepted as immutable on PostgreSQL 16; and spec 15's `lexical_pg_tokenization_parity` probe for non-ASCII terms."
-method = "Settle against the pinned version (spec 13, marker near line 2029)."
+question = "a `STORED` generated column using `to_tsvector` with a constant `regconfig` is accepted as immutable on PostgreSQL 16."
+method = "Settle against the pinned version (spec 13, marker near line 2087)."
 recipe = ""
 fixture = ""
 turns = 0
-status = "pending"
-consumers = ["m4-memory"]
-result = ""
+status = "confirmed"
+consumers = ["M2", "m4-memory"]
+result = "2026-12-04, local PostgreSQL 18.7 integration server (throwaway database, dropped) plus the PostgreSQL 16 manual and REL_16_STABLE source: spec 13 §6.8's `memory_lexical_docs` DDL runs verbatim (attgenerated `s`, expression `to_tsvector('simple'::regconfig, analyzed)`), the GIN index serves `tsv @@ to_tsquery('simple', …)`, updates recompute `tsv`, and `default_text_search_config` does not change it; spec 15 §12.4's spelling `to_tsvector('simple', analyzed)` is stored as the same expression; the one-argument form and `'simple'::text::regconfig` fail with `generation expression is not immutable`. PostgreSQL 16 is the same: `to_tsvector(regconfig, text)` takes the default provolatile `i` in REL_16_STABLE pg_proc.dat (pg_proc.h `BKI_DEFAULT(i)`), the 16 manual requires immutable generation functions (§5.3) and shows a STORED `to_tsvector('english', …)` column (§12.2.2), and a cast on a bare literal assigns the type at parse time (§4.2.9). Spec 13's probe test `generated_tsvector_column` repeats the check live in CI's integration matrix (PostgreSQL 16 and 18). Non-ASCII tokenization is PZ-15-2's question"
 
 [[probe]]
 id = "PZ-14-1"
