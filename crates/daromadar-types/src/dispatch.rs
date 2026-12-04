@@ -444,11 +444,13 @@ pub struct CredentialLookupError;
 #[async_trait::async_trait]
 pub trait TurnCredentials: Send + Sync + 'static {
     /// The runtime's attempt registry answers first: an entry whose [`AttemptGate`] is closed is
-    /// `Ok(None)` and never falls through to the store. Otherwise
-    /// `Some` only when the turns row has this hash, its state is `starting`, `running` or
-    /// `paused`, `mcp_token_revoked_at_ms` is NULL and the token is unexpired by the store clock.
-    /// `now_ms` is the caller's clock for any in-memory cache (`now_ms < expires_at_ms`). A
-    /// store failure is `Err`, never `Ok(None)`.
+    /// `Ok(None)` and never falls through to the store (the entry stays until the durable
+    /// revocation committed and `execute_turn` returned, spec 12 §6.1). Otherwise `Some` only
+    /// when the turns row has this hash, its state is `starting`, `running` or `paused`,
+    /// `mcp_token_revoked_at_ms` is NULL and the token is unexpired by the store clock. `now_ms`
+    /// is the caller's clock for any in-memory cache (`now_ms < expires_at_ms`); an expired
+    /// registry entry has its gate closed before `Ok(None)`. A store failure is `Err`, never
+    /// `Ok(None)`.
     async fn lookup(
         &self,
         h: &TokenHash,
