@@ -30,7 +30,7 @@ serde_json      = { workspace = true }
 sha2            = { workspace = true }   # streaming SHA-256 of a vendor binary (spec 05 §4.3)
 thiserror       = { workspace = true }
 tokio           = { workspace = true, features = ["sync", "process", "io-util", "time", "rt", "macros"] }
-toml            = { workspace = true }   # <turn-dir>/child.pid (spec 05 §4.4 step 6)
+toml            = { workspace = true }   # <turn-dir>/child.pid (spec 05 §4.4 step 6) and routing.toml (spec 05 §11)
 url             = { workspace = true }   # ToolExposure::Mcp.url
 uuid            = { workspace = true }   # SessionDirective::Fresh
 

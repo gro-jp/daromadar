@@ -1,0 +1,44 @@
+# routing.toml: which model provider runs each turn (spec 05 §11).
+#
+# `daromadar init` writes this file once and never overwrites it. Until milestone M6 it holds only the `claude`
+# provider: another provider id or kind is an error. Durations are a whole number followed by ms, s, m, h or d
+# ("30s", "15m"). Unknown keys are errors.
+version = 1
+
+[defaults]
+role = "general"                     # the role a run uses when it names none
+sticky = true                        # prefer the previous turn's provider while it is eligible
+max_transient_retries = 2            # retries on the same provider after a transient error
+on_all_exhausted = "sleep_until_earliest_reset"   # or "fail"
+unknown_reset_cooldown = "15m"       # how long a quota rejection without a reset time blocks; doubles each time
+max_unknown_reset_cooldown = "4h"
+turn_timeout = "30m"                 # the deadline of one turn
+idle_timeout = "5m"                  # a turn with no output and no running tool call this long is stopped
+startup_timeout = "25s"              # from the prompt to the vendor CLI's init line
+pause_grace = "30s"                  # how long the model may go on after it was told to end its turn
+interrupt_grace = "10s"              # from SIGINT to the next step of a stop
+kill_grace = "5s"                    # from SIGTERM to SIGKILL
+slot_wait = "10m"                    # how long a turn waits for a free provider slot
+
+[sessions]
+resume = true                        # master switch for vendor-session resume
+resume_max_idle = "1h"
+
+[roles.general]
+chain = ["claude"]
+
+[providers.claude]
+kind = "claude_cli"
+enabled = true
+auth = "subscription"                # subscription | api_key ("oauth_token" arrives with M4)
+allow_unattended = false             # scheduled and follow-up runs never use your Claude plan unless you allow it
+reserve_utilization = 0.8
+interactive_ceiling = 1.0
+allow_overage = false
+max_concurrent_turns = 1
+# No `resume` key: vendor-session resume for claude is on from milestone M2b. Until then every turn replays the
+# transcript, and `resume = true` here is an error.
+binary = ""                          # "" = find `claude` on PATH when `daromadar serve` starts
+on_version_change = "self_test"      # self_test | disable
+models = { default = "claude-sonnet-5-5" }   # the model of the certification canary and of every turn
+effort = ""                          # never passed to claude before M6

@@ -18,7 +18,9 @@
 //! | [`state`] | [`ProviderStateStore`] (with `certify`), [`ProviderProfileRow`], [`MemProviderStateStore`], [`config_digest`], [`baseline_digest`] (§3.3, §4.4, §4.10) |
 //! | [`facts`] | [`ProviderAuditFact`], the audit facts the harness and the store cause (§16) |
 //! | [`reports`] | [`SelfTestReport`], [`InitBaseline`] (§4.10) |
+//! | [`router`] | [`Router`], [`decide`] (§12) |
 //! | [`router_api`] | [`RouteRequest`], [`RouteNeeds`], [`RouteDecision`], [`SkipReason`], [`Harnesses`] (§12.1) |
+//! | [`routing`] | [`RoutingConfig`], its validation errors, the `routing.toml` [`TEMPLATE`] (§11) |
 //! | [`terms`] | [`TERMS_QUOTE_SETS`], [`terms_digest`] (§14.4, §15) |
 //! | [`error`] | [`StoreError`] |
 //! | `contract` | the provider state store contract macro (feature `test-util`) |
@@ -47,7 +49,9 @@ pub mod harness;
 pub mod ports;
 pub mod quota;
 pub mod reports;
+pub mod router;
 pub mod router_api;
+pub mod routing;
 pub mod state;
 pub mod system;
 pub mod terms;
@@ -75,7 +79,9 @@ pub use quota::{
 pub use reports::{
     BaselineDifference, ClaudeBaseline, InitBaseline, PluginEntry, SelfTestKind, SelfTestReport,
 };
+pub use router::{Router, decide};
 pub use router_api::{Harnesses, RouteDecision, RouteNeeds, RouteRequest, SkipReason, ToolNeed};
+pub use routing::{RoutingConfig, RoutingError, RoutingErrorKind, RoutingErrors, TEMPLATE};
 pub use state::{
     MemProviderStateStore, ProviderProfileRow, ProviderStateStore, baseline_digest, certifies,
     config_digest,
