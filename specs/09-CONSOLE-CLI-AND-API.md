@@ -2064,10 +2064,10 @@ that gets `CARGO_BIN_EXE_daromadar` (spec 11 §5.1); they drive the `daromadar-s
     features it needs and the workspace list stays a minimal floor (spec 00 §4). The feature has no dependencies, so no
     crate is added.
 57. First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)"), 9 ("Follow
-    spec 08: unsigned (Recommended)") and 10 ("Accept the bundle (Recommended)": D4 (a) `ask_user`, `answer` and the
-    answer endpoint at M2; D6 (a) the interim behaviours; O6 (a) Claude enrollment through `init`; O8 the CLI and API
-    scope: `ask --watch`, SSE and `init --rotate-token` at `m7-console`, `approve --run` and `--always` refused until
-    M4). What this spec records, each until the milestone it names:
+    spec 08: unsigned (Recommended)") and 10 ("Accept the bundle (Recommended)"; the bundle's items that touch this
+    spec: `ask_user`, `answer` and the answer endpoint at M2; the interim behaviours; Claude enrollment through
+    `init`; the CLI and API scope, with `ask --watch`, SSE and `init --rotate-token` at `m7-console` and `approve
+    --run` and `--always` refused until M4). What this spec records, each until the milestone it names:
     - §7.2, §9.3: `POST /api/v1/runs/{id}/answer`, `…/resume` and `…/cancel`, and the commands `answer`, `runs
       cancel` and `runs resume`, exist from M2. `runs resume` is how the owner resets a tripped error breaker (spec 07
       §12.6), so no run is stranded on `resume:{n}`; it is the owner's decision through the authenticated local API

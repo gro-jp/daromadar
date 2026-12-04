@@ -1796,8 +1796,9 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
   `restore`, `uninstall`, `config upgrade`) must appear in spec 09's command list with these flags; `cargo xtask
   lint-deploy` and `cargo xtask images pin` belong in spec 11's xtask list and ops milestone.
 - First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)"), 9 ("Follow
-  spec 08: unsigned (Recommended)") and 10 ("Accept the bundle (Recommended)", with D2 (a) `DevControlMacKey` in dev
-  builds only, D6 (a) the interim behaviours and O6 (a) Claude enrollment through `init`). (1) §6: M2 builds the step
+  spec 08: unsigned (Recommended)") and 10 ("Accept the bundle (Recommended)"; the bundle's items that touch this
+  spec: `DevControlMacKey` in dev builds only, the interim behaviours, and Claude enrollment through `init`). (1) §6:
+  M2 builds the step
   engine with steps 1 (also `<data>/checkpoints/audit/`), 2 (the M2 templates, no mirror offer), 4, 5, 6, 10 and an
   interim step 11 for `claude` that records the terms offline and prints the vendor login command instead of running
   `providers login` (spec 05 §14.5); the other steps arrive with their milestones, step 8 (the first signed checkpoint)
