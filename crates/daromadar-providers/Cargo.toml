@@ -11,3 +11,24 @@ publish = false                # daromadar-* crates are not published (spec 00 R
 
 [lints]
 workspace = true
+
+[features]
+# The provider state store contract macro and its case files (spec 00 §3.4, spec 05 Tests). Only dev edges
+# enable it (rule R8).
+test-util = []
+
+[dependencies]
+# Spec 00 §2 row 27 and spec 05 §1, plus the general-purpose crates allowed everywhere (spec 00 §2). tokio's
+# process, io-util, time, rt and macros features, rustix, sha2, toml, futures and bytes arrive with the CLI
+# machinery, the routing file, the router and the API adapters.
+async-trait     = { workspace = true }
+daromadar-types = { workspace = true }
+serde           = { workspace = true }
+serde_json      = { workspace = true }
+thiserror       = { workspace = true }
+tokio           = { workspace = true, features = ["sync"] }   # watch (TurnRequest.control); the AsyncRead / AsyncWrite traits
+url             = { workspace = true }   # ToolExposure::Mcp.url
+uuid            = { workspace = true }   # SessionDirective::Fresh
+
+[dev-dependencies]
+daromadar-types = { workspace = true, features = ["test-util"] }

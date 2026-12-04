@@ -1,0 +1,256 @@
+//! Unit tests of the profile row and the mem store beyond the contract cases: `apply_sync` under a
+//! caller's lock (the decertification `abandon_turn` writes, spec 13 §12), the `config_digest` encoding
+//! and the `credential_handle` pattern.
+
+use std::sync::Mutex;
+
+use daromadar_types::canon;
+
+use super::*;
+use crate::contract::{CONTRACT_START_MS as T, block_on, claude_profile};
+use crate::quota::ProviderState;
+
+fn violation() -> StatusEvent {
+    StatusEvent::GateFailed {
+        class: ProviderErrorClass::LockdownViolation,
+        canary: false,
+    }
+}
+
+#[test]
+fn apply_sync_decertifies_under_a_callers_lock_with_one_fact() {
+    let store = MemProviderStateStore::new();
+    block_on(store.save_profile(&claude_profile(T))).unwrap();
+    // The caller's own lock (spec 13's MemControlStore) is held across the call: apply_sync takes only
+    // the store's lock and never awaits.
+    let caller = Mutex::new(());
+    let guard = caller.lock().unwrap();
+    let facts = store
+        .apply_sync(&ProviderId::claude(), violation(), T + 1)
+        .unwrap();
+    drop(guard);
+    assert_eq!(
+        facts,
+        vec![ProviderAuditFact::StatusChanged {
+            provider_id: ProviderId::claude(),
+            window: StatusWindow::Provider,
+            from: ProviderState::Available,
+            to: ProviderState::Uncertified,
+            last_error_class: Some(ProviderErrorClass::LockdownViolation),
+            utilization_permille: None,
+            resets_at_ms: None,
+            backoff_until_ms: None,
+        }]
+    );
+    assert_eq!(
+        store.facts(),
+        vec![],
+        "the caller appends the facts; the store records none"
+    );
+    let rows = block_on(store.load_status()).unwrap();
+    assert_eq!((rows.len(), rows[0].state), (1, ProviderState::Uncertified));
+    // An already uncertified row: written again (the violation's time moves) but no second fact.
+    assert_eq!(
+        store
+            .apply_sync(&ProviderId::claude(), violation(), T + 2)
+            .unwrap(),
+        vec![]
+    );
+    assert_eq!(
+        block_on(store.load_status()).unwrap()[0].observed_at_ms,
+        T + 2
+    );
+    // A disabled row stays disabled.
+    let disabled = MemProviderStateStore::new();
+    block_on(disabled.save_profile(&claude_profile(T))).unwrap();
+    disabled
+        .apply_sync(&ProviderId::claude(), StatusEvent::ConfigOff, T)
+        .unwrap();
+    assert_eq!(
+        disabled
+            .apply_sync(&ProviderId::claude(), violation(), T + 1)
+            .unwrap(),
+        vec![]
+    );
+    assert_eq!(
+        block_on(disabled.load_status()).unwrap()[0].state,
+        ProviderState::Disabled
+    );
+    // No profile row: the foreign key refuses it.
+    assert_eq!(
+        MemProviderStateStore::new().apply_sync(&ProviderId::claude(), violation(), T),
+        Err(StoreError::backend(FOREIGN_KEY_VIOLATION))
+    );
+}
+
+#[test]
+fn drain_hands_over_the_recorded_facts_once() {
+    let store = MemProviderStateStore::new();
+    let row = ProviderProfileRow {
+        login_status: LoginStatusKind::LoggedIn,
+        ..claude_profile(T)
+    };
+    block_on(store.save_profile(&row)).unwrap();
+    block_on(store.apply(
+        &ProviderId::claude(),
+        StatusEvent::AuthFailure {
+            class: ProviderErrorClass::KeyringLocked,
+        },
+        T + 1,
+    ))
+    .unwrap();
+    let drained = store.drain_facts();
+    assert_eq!(
+        drained.len(),
+        3,
+        "logged in, auth_required, keyring_locked: {drained:?}"
+    );
+    assert_eq!(store.drain_facts(), vec![]);
+    let profile = block_on(store.load_profile(&ProviderId::claude()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (profile.login_status, profile.updated_at_ms),
+        (LoginStatusKind::KeyringLocked, T + 1)
+    );
+    // An API provider's auth failure leaves its profile's login state alone.
+    let api = ProviderProfileRow {
+        provider_id: ProviderId::api("anthropic").unwrap(),
+        kind: ProviderKind::AnthropicMessages,
+        auth_mode: AuthMode::ApiKey,
+        profile_dir: None,
+        credential_handle: Some("vault://providers/anthropic-api-key".into()),
+        login_status: LoginStatusKind::ApiKey,
+        ..claude_profile(T)
+    };
+    block_on(store.save_profile(&api)).unwrap();
+    store.drain_facts();
+    block_on(store.apply(
+        &api.provider_id,
+        StatusEvent::AuthFailure {
+            class: ProviderErrorClass::AuthRequired,
+        },
+        T + 2,
+    ))
+    .unwrap();
+    assert_eq!(
+        block_on(store.load_profile(&api.provider_id))
+            .unwrap()
+            .unwrap()
+            .login_status,
+        LoginStatusKind::ApiKey
+    );
+    assert_eq!(store.drain_facts().len(), 1, "only the status change");
+}
+
+#[test]
+fn config_digest_follows_section_4_4() {
+    let id = ProviderId::claude();
+    let snapshot = serde_json::json!({"b": 1, "a": "x"});
+    let mut e = canon::Encoder::new("daromadar.provider.config.v1").unwrap();
+    e.field(1, canon::Value::Str("claude"))
+        .unwrap()
+        .field(2, canon::Value::Json(&snapshot))
+        .unwrap();
+    assert_eq!(config_digest(&id, &snapshot), canon::sha256(&e.finish()));
+    let decoded = canon::decode(&{
+        let mut e = canon::Encoder::new(CONFIG_DIGEST_DOMAIN).unwrap();
+        e.field(1, canon::Value::Str("claude")).unwrap();
+        e.finish()
+    })
+    .unwrap();
+    assert_eq!(decoded.domain, "daromadar.provider.config.v1");
+    // key order does not matter (canon sorts object keys); the provider id does
+    assert_eq!(
+        config_digest(&id, &serde_json::json!({"a": "x", "b": 1})),
+        config_digest(&id, &snapshot)
+    );
+    assert_ne!(
+        config_digest(&ProviderId::codex(), &snapshot),
+        config_digest(&id, &snapshot)
+    );
+}
+
+#[test]
+fn credential_handle_pattern() {
+    for good in [
+        "vault://providers/claude-oauth-token",
+        "vault://a/b",
+        "vault://p_1-x/name.v2",
+        &format!("vault://{}/{}", "a".repeat(63), "b".repeat(127)),
+    ] {
+        assert!(is_valid_credential_handle(good), "{good}");
+    }
+    for bad in [
+        "",
+        "vault://",
+        "vault://providers",
+        "vault://providers/",
+        "vault:///name",
+        "vault://Providers/k",
+        "vault://providers/K",
+        "vault://_p/k",
+        "vault://p/.k",
+        "vault://p/k/l",
+        "vault://p.q/k",
+        "https://p/k",
+        &format!("vault://{}/k", "a".repeat(64)),
+        &format!("vault://p/{}", "b".repeat(128)),
+    ] {
+        assert!(!is_valid_credential_handle(bad), "{bad}");
+    }
+}
+
+#[test]
+fn login_status_from_columns() {
+    let mut row = claude_profile(T);
+    assert_eq!(
+        row.login(),
+        LoginStatus::Unknown {
+            detail: String::new()
+        }
+    );
+    row.login_status = LoginStatusKind::LoggedIn;
+    row.login_detail = LoginDetail {
+        method: Some("subscription".into()),
+        expires_at_ms: Some(9),
+    };
+    assert_eq!(
+        row.login(),
+        LoginStatus::LoggedIn {
+            method: "subscription".into(),
+            expires_at_ms: Some(9)
+        }
+    );
+    for (kind, status) in [
+        (LoginStatusKind::LoggedOut, LoginStatus::LoggedOut),
+        (LoginStatusKind::KeyringLocked, LoginStatus::KeyringLocked),
+        (
+            LoginStatusKind::ApiKey,
+            LoginStatus::ApiKey { handle: None },
+        ),
+    ] {
+        row.login_status = kind;
+        assert_eq!(row.login(), status);
+        let (back, _) = status.to_columns();
+        assert_eq!(back, kind);
+    }
+}
+
+#[test]
+fn each_check_has_a_name() {
+    let mut row = claude_profile(T);
+    assert_eq!(row.constraint_violation(), None);
+    row.context_window_tokens = Some(-1);
+    assert_eq!(
+        row.constraint_violation(),
+        Some("context_window_tokens > 0")
+    );
+    row.context_window_tokens = Some(1);
+    row.binary_path = Some("é".repeat(4096));
+    assert_eq!(
+        row.constraint_violation(),
+        None,
+        "length counts characters, as PostgreSQL's length()"
+    );
+}
