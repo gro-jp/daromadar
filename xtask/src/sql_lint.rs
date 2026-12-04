@@ -5,8 +5,9 @@
 //! of 23514. Spec 13 §2 therefore writes longer limits as `+`/`*` plus a separate `length(...)` predicate,
 //! and the fast-tier test `check_regex_bounds_within_re_dupmax` (in this module's tests) reads every
 //! `crates/*/migrations/*.sql` file of the workspace, daromadar's and the engines', extracts every
-//! `~ '...'` literal and fails on a `{m}`, `{m,}` or `{m,n}` bound above 255. It compiles no SQL. It lives in
-//! xtask because no single crate owns every migration.
+//! `~ '...'` literal (also an escape string `E'...'` or a Unicode string `U&'...'`, read to its value) and
+//! fails on a `{m}`, `{m,}` or `{m,n}` bound above 255. It compiles no SQL. It lives in xtask because no
+//! single crate owns every migration.
 
 use std::path::{Path, PathBuf};
 
@@ -23,7 +24,9 @@ pub struct RegexLiteral {
 }
 
 /// Every string literal that follows a regex match operator (`~`, `~*`, `!~`, `!~*`) in `sql`, skipping
-/// `--` and `/* */` comments and the contents of other string literals.
+/// `--` and `/* */` comments and the contents of other string literals. A literal may be a plain string,
+/// an escape string `E'...'` or a Unicode string `U&'...'` (see `Quoting`); its pattern is the string's
+/// value, so `E'a\{300}'` yields `a{300}`.
 pub fn regex_literals(sql: &str) -> Vec<RegexLiteral> {
     let chars: Vec<char> = sql.chars().collect();
     let mut out = Vec::new();
@@ -32,6 +35,19 @@ pub fn regex_literals(sql: &str) -> Vec<RegexLiteral> {
     // Set by `~` (or `~*`): the next string literal, after whitespace only, is a pattern.
     let mut after_operator = false;
     while i < chars.len() {
+        if let Some((open, quoting)) = string_start(&chars, i) {
+            let start_line = line;
+            let (pattern, end) = read_string(&chars, open, quoting, &mut line);
+            if after_operator {
+                out.push(RegexLiteral {
+                    line: start_line,
+                    pattern,
+                });
+            }
+            after_operator = false;
+            i = end;
+            continue;
+        }
         let c = chars[i];
         let next = chars.get(i + 1).copied();
         match c {
@@ -66,34 +82,6 @@ pub fn regex_literals(sql: &str) -> Vec<RegexLiteral> {
                 }
                 after_operator = false;
             }
-            '\'' => {
-                let start_line = line;
-                let mut text = String::new();
-                i += 1;
-                while i < chars.len() {
-                    if chars[i] == '\'' {
-                        if chars.get(i + 1) == Some(&'\'') {
-                            text.push('\'');
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    if chars[i] == '\n' {
-                        line += 1;
-                    }
-                    text.push(chars[i]);
-                    i += 1;
-                }
-                if after_operator {
-                    out.push(RegexLiteral {
-                        line: start_line,
-                        pattern: text,
-                    });
-                }
-                after_operator = false;
-            }
             '~' if next == Some('~') => {
                 // `~~`, `~~*`, `!~~`, `!~~*` are LIKE and ILIKE: their patterns are not regular expressions
                 after_operator = false;
@@ -111,6 +99,124 @@ pub fn regex_literals(sql: &str) -> Vec<RegexLiteral> {
         }
     }
     out
+}
+
+/// How a string constant treats a backslash (PostgreSQL documentation, "Lexical Structure", string
+/// constants; checked on PostgreSQL 14.7: `E'x\{3}'` is `x{3}`, `E'\x7b'`, `E'\173'`, `E'\u007b'` and
+/// `U&'\007b'` are `{`). Every kind takes `''` as a quote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Quoting {
+    /// `'...'`: a backslash is an ordinary character (`standard_conforming_strings`, on by default).
+    Standard,
+    /// `E'...'` or `e'...'`: C-style escapes `\b \f \n \r \t`, octal `\o` to `\ooo`, hex `\xh` and
+    /// `\xhh`, `\uXXXX`, `\UXXXXXXXX`; a backslash before any other character (`\'` among them) stands
+    /// for that character.
+    Escape,
+    /// `U&'...'` or `u&'...'`: `\XXXX`, `\+XXXXXX` and `\\` with the default escape character (a
+    /// `UESCAPE` clause is not followed).
+    Unicode,
+}
+
+/// Where a string constant starts at `chars[i]`, if one does: the index of its opening quote and how it
+/// treats backslashes. A prefix letter that ends a longer word (`DATE'...'`, a typed literal) is no prefix.
+fn string_start(chars: &[char], i: usize) -> Option<(usize, Quoting)> {
+    let at = |k: usize| chars.get(k).copied();
+    let word_before = i
+        .checked_sub(1)
+        .and_then(at)
+        .is_some_and(|p| p.is_alphanumeric() || p == '_' || p == '$');
+    match (at(i)?, at(i + 1), at(i + 2)) {
+        ('\'', _, _) => Some((i, Quoting::Standard)),
+        ('E' | 'e', Some('\''), _) if !word_before => Some((i + 1, Quoting::Escape)),
+        ('U' | 'u', Some('&'), Some('\'')) if !word_before => Some((i + 2, Quoting::Unicode)),
+        _ => None,
+    }
+}
+
+/// Reads the string constant whose opening quote is `chars[open]`: its value and the index after the
+/// closing quote. Counts the newlines it spans into `line`.
+fn read_string(chars: &[char], open: usize, quoting: Quoting, line: &mut usize) -> (String, usize) {
+    let mut text = String::new();
+    let mut i = open + 1;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            if chars.get(i + 1) == Some(&'\'') {
+                text.push('\'');
+                i += 2;
+                continue;
+            }
+            return (text, i + 1);
+        }
+        let (value, len) = match (c, quoting) {
+            ('\\', Quoting::Escape) => c_escape(&chars[i + 1..]),
+            ('\\', Quoting::Unicode) => unicode_escape(&chars[i + 1..]),
+            _ => (c, 0),
+        };
+        *line += chars[i..=i + len].iter().filter(|c| **c == '\n').count();
+        text.push(value);
+        i += 1 + len;
+    }
+    (text, i)
+}
+
+/// The character an `E'...'` escape stands for, given the text after its backslash, and how many
+/// characters of that text it takes.
+fn c_escape(rest: &[char]) -> (char, usize) {
+    let Some(&first) = rest.first() else {
+        return ('\\', 0);
+    };
+    let simple = match first {
+        'b' => Some('\u{8}'),
+        'f' => Some('\u{c}'),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        _ => None,
+    };
+    if let Some(value) = simple {
+        return (value, 1);
+    }
+    let coded = match first {
+        '0'..='7' => digits(rest, 0, 8, 1, 3),
+        'x' => digits(rest, 1, 16, 1, 2),
+        'u' => digits(rest, 1, 16, 4, 4),
+        'U' => digits(rest, 1, 16, 8, 8),
+        _ => None,
+    };
+    coded.unwrap_or((first, 1))
+}
+
+/// The character a `U&'...'` escape stands for, given the text after its backslash, and how many
+/// characters of that text it takes. A backslash that starts no escape stands for itself.
+fn unicode_escape(rest: &[char]) -> (char, usize) {
+    match rest.first() {
+        Some('\\') => Some(('\\', 1)),
+        Some('+') => digits(rest, 1, 16, 6, 6),
+        Some(_) => digits(rest, 0, 16, 4, 4),
+        None => None,
+    }
+    .unwrap_or(('\\', 0))
+}
+
+/// Reads `min..=max` digits of `radix` from `rest[skip..]` as one character code: the character (U+FFFD
+/// for a code that is none) and the characters taken, counting the `skip` ones; `None` when fewer than
+/// `min` digits follow.
+fn digits(rest: &[char], skip: usize, radix: u32, min: usize, max: usize) -> Option<(char, usize)> {
+    let taken: String = rest
+        .iter()
+        .skip(skip)
+        .take(max)
+        .take_while(|c| c.is_digit(radix))
+        .collect();
+    if taken.len() < min {
+        return None;
+    }
+    let code = u32::from_str_radix(&taken, radix).ok()?;
+    Some((
+        char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER),
+        skip + taken.len(),
+    ))
 }
 
 /// Every repetition count in `pattern` above [`RE_DUPMAX`]. A bound is `{m}`, `{m,}` or `{m,n}`; braces
@@ -289,6 +395,59 @@ mod tests {
         let lits = regex_literals(sql);
         let got: Vec<(usize, &str)> = lits.iter().map(|l| (l.line, l.pattern.as_str())).collect();
         assert_eq!(got, [(2, "^[a-z]{1,64}$"), (3, "x{2}"), (4, "y"), (4, "z")]);
+    }
+
+    #[test]
+    fn escape_and_unicode_strings_are_read_to_their_value() {
+        let got = |sql: &str| -> Vec<String> {
+            regex_literals(sql).into_iter().map(|l| l.pattern).collect()
+        };
+        let counts = |sql: &str| -> Vec<Vec<u64>> {
+            check_sql(Path::new("f.sql"), sql)
+                .into_iter()
+                .map(|v| v.counts)
+                .collect()
+        };
+        assert_eq!(counts("a ~ E'x{300}'"), [vec![300]]);
+        assert_eq!(counts("a ~* e'x{256}'"), [vec![256]], "lower-case prefix");
+        // `\'` does not end an escape string, so the next literal pairs correctly
+        let sql = r"a ~ E'it\'s' AND b ~ 'y{999}'";
+        assert_eq!(got(sql), ["it's", "y{999}"]);
+        let v = check_sql(Path::new("f.sql"), sql);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(
+            (v[0].pattern.as_str(), v[0].counts.clone()),
+            ("y{999}", vec![999])
+        );
+        // a backslash before another character stands for it; `\\` is one backslash, which the regex reads
+        assert_eq!(got(r"a ~ E'a\{300}'"), ["a{300}"]);
+        assert_eq!(counts(r"a ~ E'a\{300}'"), [vec![300]]);
+        assert_eq!(got(r"a ~ E'a\\{300}'"), [r"a\{300}"]);
+        assert!(
+            counts(r"a ~ E'a\\{300}'").is_empty(),
+            "an escaped brace in the regex"
+        );
+        // coded escapes: octal takes at most three digits, hex at most two
+        assert_eq!(
+            got(
+                r"a ~ E'a\173300}' AND b ~ E'a\x7b300}' AND c ~ E'\u007b\U0000007d\b\f\n\r\t\q\xg'"
+            ),
+            ["a{300}", "a{300}", "{}\u{8}\u{c}\n\r\tqxg"]
+        );
+        assert_eq!(got(r"a ~ E'\uD800' AND b ~ E'\u12'"), ["\u{fffd}", "u12"]);
+        assert_eq!(
+            got(r"a ~ U&'a\007b300}' AND b ~ u&'\+00007b\\it''s\zz'"),
+            ["a{300}", r"{\it's\zz"]
+        );
+        assert_eq!(counts(r"a ~ U&'a\007b300}'"), [vec![300]]);
+        // a typed literal whose type ends in `e` is a plain string: its backslash ends nothing early
+        assert_eq!(got(r"d <> DATE'2026\' AND b ~ 'y{999}'"), ["y{999}"]);
+        // an escaped newline still counts as a line; an unterminated string ends the text
+        let lits = regex_literals("a ~ E'x\\\ny' AND\nb ~ 'z'");
+        let lines: Vec<usize> = lits.iter().map(|l| l.line).collect();
+        assert_eq!(lines, [1, 3]);
+        assert_eq!(got(r"a ~ E'open\"), ["open\\"]);
+        assert_eq!(got("a ~ U&'\\"), ["\\"]);
     }
 
     #[test]
