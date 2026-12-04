@@ -2093,9 +2093,9 @@ First cut of M2 (decision 64; owner decisions 8 and 10): DSP-04 (the API-provide
 split like a row split by provider, their later part extending the same tests: EFF-03's case (a), the API tool loop
 (a duplicate `vendor_call_id` in one attempt; `r1:call_0` and `r2:call_0`), at `m6-router`, with cases (b) to (i) and
 the store case `insert_call_request_scoped_ids_are_distinct` at M2; VND-02's `providers login` path at `m6-router`
-(at M2 its test covers every spawn, the `claude auth status` call and `init`'s directory creation, because daromadar
-has no login path then, spec 05 §14.5); CRD-02's `doctor` half at `m7-ops` (its M2 half still finds `daromadar doctor
---fix` in the exit-78 message); CRD-05's proxy-credential half at `m5-egress` (its M2 half covers the MCP token and
+(at M2 its test covers every spawn, the `claude auth status` call and `init`'s directory creation, the last in
+`daromadar-daemon`, because daromadar has no login path then, spec 05 §14.5); CRD-02's `doctor` half at `m7-ops`
+(its M2 half still finds `daromadar doctor --fix` in the exit-78 message); CRD-05's proxy-credential half at `m5-egress` (its M2 half covers the MCP token and
 the `RunLifecycle::on_turn_end` call). At M2 none of the code these parts test exists, so no path goes untested.
 TNT-07 exercises both `m7-console`'s re-auth and `m5-sandbox`'s volume records, so its test is written in the M7
 follow-up branch for M5 pages (§3.9), and `invariants --milestone M7` passes only once M5 has merged.
@@ -3084,6 +3084,9 @@ Integration tier:
     (8) §3.1's `schema-snapshot` row left the meaning of `CARGO_TARGET_TMPDIR` to the package that builds it, against
     CLAUDE.md rule 5. It now cites the Cargo reference (the variable, and `build.build-dir`'s default) and Cargo's own
     test for where the directory lies, both read on 2026-12-04, so no probe is needed.
+    (9) Spec 14: INV-07 names `--console` for `auth = "api_key"`, INV-14 says that `init` offers the mirror from
+    `m4-telemetry` and that nothing clears an integrity hold before then, and SEC-VND-02's location names
+    `daromadar-daemon` for `init`'s part until `m6-router`; §10.2 says the same (spec 14 decision 67).
 
 ## Changes from the Gemini draft
 

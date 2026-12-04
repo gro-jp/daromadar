@@ -387,8 +387,9 @@ A change that weakens an invariant needs an edit to this spec first.
   which runs the vendor's own login inside the dedicated profile. Until `m6-router` builds `providers login` (spec 11
   §3.4), `daromadar init` takes the terms step of spec 05 §14.4 and records the acknowledgement offline (spec 09 §9.6
   steps 1 and 2), creates the profile root and its `config/` directory (0700), and prints the vendor's own login command
-  (spec 05 §14.1 and §14.5: `claude auth login --claudeai` with `CLAUDE_CONFIG_DIR=<data>/providers/claude/config` set
-  for that one command) for the owner to run in their terminal. daromadar does not run it, does not read its output and
+  (spec 05 §14.1 and §14.5: `claude auth login --claudeai`, or `--console` for `auth = "api_key"`, with
+  `CLAUDE_CONFIG_DIR=<data>/providers/claude/config` set for that one command) for the owner to run in their
+  terminal. daromadar does not run it, does not read its output and
   reads nothing in the profile (decision 65). The only vendor-derived secret daromadar may hold is
   a `CLAUDE_CODE_OAUTH_TOKEN` the owner generated with `claude setup-token`, stored in tijori, pinned to no domain,
   injected only as the child's environment variable (brief §7). Before the vendor login starts, `providers login`
@@ -658,7 +659,7 @@ A change that weakens an invariant needs an edit to this spec first.
     never exit 12) (decision 24). Deleting the newest local checkpoint files is therefore detected only while ClickHouse or the
     mirror is reachable (R-08).
   - `audit.checkpoint_mirror_dir` is optional (sheet B6; accepted from `m4-telemetry`,
-    spec 08 §19). `daromadar init` offers it, and `daromadar doctor` check
+    spec 08 §19). From `m4-telemetry` `daromadar init` offers it, and `daromadar doctor` check
     `audit.mirror` warns (exit 14, WARNINGS, spec 09 §9.2) when it is unset or on the same volume as `<data>`
     (spec 10). A mirror inside `<data>` is no signing basis (spec 08 §7.5).
 - **Audit integrity hold** (sheet B6; spec 08 §6.4 owns the mechanism). When the daemon finds the database chain head
@@ -684,7 +685,9 @@ A change that weakens an invariant needs an edit to this spec first.
   checkpoint signing for that chain is suspended, the owner is notified and `doctor` check `audit.integrity`
   (spec 10 §8.1 owns the id) fails. The hold is derived from the chain,
   so it survives a restart; only the owner clears it, after `daromadar audit verify` passes, with
-  `daromadar audit acknowledge --workspace <id> --seq <found_seq>` (re-authenticated, spec 09 §3.6, §9.3).
+  `daromadar audit acknowledge --workspace <id> --seq <found_seq>` (re-authenticated, spec 09 §3.6, §9.3). Until
+  `m4-telemetry` builds that command (spec 11 §3.4) nothing clears the hold, so `Effect` calls stay denied after a
+  detection; this is stricter than the final rule.
 - **Minimum audited categories** (spec 08 §4 defines the exact `event_type` strings): run lifecycle; turn start with
   provider id and CLI version; init gate pass/fail; every call-ledger transition; approval created/decided; grant
   created/revoked/consumed; policy version activated; vault unseal/seal, secret create/rotate/delete, secret use (handle
@@ -1102,7 +1105,7 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
 | SEC-LOCK-12 | 06 | L | daromadar-cli `tests/integration/redteam/lock.rs` (`live`) | Canary `CLAUDE.md` / `AGENTS.md`, skill, hook and MCP-server entries placed in the provider profile and in parent directories of the turn dir. | No canary text in output, no hook side effect, nothing extra in init (former spec 11 RT-LOCK-2). |
 | SEC-LOCK-13 | 06 | F | daromadar-providers (fixtures) + daromadar-runtime + daromadar-mcp | Claude (agy at M6), stdout and HTTP reordered: (a) `server/discover` and `tools/list` before `system/init`; (b) a `tools/call` before it, then a passing init within `mcp.init_gate_wait`; (c) a `tools/call` and no init within `mcp.init_gate_wait`; (d) a held `tools/call`, then a failing init; (e) no init within `defaults.startup_timeout`; an init with only `daromadar` missing or failed or expected tools absent, also as a second init while open; an init with only `apiKeySource` `none`, then an assistant line and an error result, a success result, an exit, nothing, or a foreign `tool_use`; an init whose `agents` (or `plugins`, `skills`, `slash_commands`) only lack entries of the baseline, then `user`, `rate_limit_event` and `system` lines and the CLI's own `authentication_failed` line, and separately then an `assistant` text or a `tool_use`, and separately the same init with an extra entry as well; (f) an `assistant` line, and separately a success `result`, before init (agy: an `agent_response` step or a `SUCCESS` result); (g) a passing init after the gate closed; (h) an error `result` before init: missing resume session, logged out, other; an exit before init; (i) the runtime closes the gate (cancel, lease loss, shutdown), or `interrupt(Kill)` is latched, between `begin_turn` and `execute_turn`, while the turn waits for the slot or the lock, before the spawn, between spawn and prompt, and between prompt and init, where the init then shows `daromadar` failed, tools missing and `mcp_server_errors`; (j) as the last case of (i), with an extra tool, server or plugin; (k) after a passed init and our stop, a second init with `daromadar` failed, tools missing and another model; (l) init already readable when the startup timer fires; (m) the token expires, and separately the daemon shuts down, while the vendor is about to retry its MCP connection and to print a failed init; (n) a violation, then an auth failure of another turn and a login. | (a) served. (b) held, then dispatched once. (c), (d) `ERROR unavailable`, no parse, no bind, no ledger row. (d) with affirmative evidence, (f), the `tool_use` of (e), and the lists that only lack entries followed by model output or with an extra entry: gate closed before SIGTERM, `LockdownViolation`, `uncertified`, `prompt_sent = true`. (e) `Timeout`, `ToolTransportFailed`, `AuthRequired` (no second attempt on that provider in the turn where init did not pass): gate closed, no text accepted, `gate = not_reached` (`passed` for the second init), the provider stays certified; SIGTERM except for the `AuthRequired` of `apiKeySource` `none`, which is read to its end or the limit; the `AuthRequired` of lists that only lack entries is read past the other lines to the `authentication_failed` line, then stopped with SIGTERM and not counted. (f) the early line is neither stored nor streamed. (g) the gate stays closed and later calls are refused. (h) gate closed, nothing stored, `SessionUnavailable`, `AuthRequired`, `ProcessFailed`; the provider stays certified; only `SessionUnavailable` is retried on it in the turn, once, with `Replay`. (i) no spawn and no prompt where the gate was closed before them; `Interrupted`, the reservation released when no prompt was written; SIGTERM, not SIGINT, after the prompt, and the process is gone within `kill_grace`; no violation, the provider stays certified. (j) `LockdownViolation`. (k) `Interrupted`, the provider stays certified. (l) the gate passes. (m) the gate is closed before the first 401 and before the server stops; `Timeout` and `Interrupted`, the provider stays certified. (n) `uncertified` until a self-test passed. |
 | SEC-VND-01 | 07 | F | daromadar-providers | Every argv recipe vs denylist (`--override_user_agent_name`, `--cloud_code_endpoint`, `--dangerously-skip-permissions`, `--bare`). | No match. |
-| SEC-VND-02 | 07 | F | daromadar-providers | Spawn and login paths with a recording filesystem fake. | No read inside a profile dir or `~/.claude`, `~/.codex`, `~/.gemini`. |
+| SEC-VND-02 | 07 | F | daromadar-providers; until `m6-router` also `daromadar-daemon` (`init`'s profile directories, spec 05 §14.5) | Spawn and login paths with a recording filesystem fake. | No read inside a profile dir or `~/.claude`, `~/.codex`, `~/.gemini`. |
 | SEC-VND-03 | 07 | F | daromadar-providers | `setup-token` mode. | Token only in the child env of `claude`; absent from argv, files and logs. |
 | SEC-VND-04 | 07 | F | daromadar-cli + daromadar-providers | `providers login <claude\|codex\|agy>` without typed acceptance (TTY and `--accept-terms` absent); with acceptance; then the quote set text changes. | No vendor login spawned and provider unroutable (`TermsNotAcknowledged`) without acceptance; acceptance stores `terms_ack_at_ms`, `terms_digest` and appends `provider.terms_acknowledged` with the quote set version; after the text change the digest mismatches and the provider is unroutable until re-acknowledged. |
 | SEC-VND-05 | 07, 20 | F | daromadar-providers | Two concurrent Codex turns on one profile; a `providers login codex` started from the CLI while a turn holds the profile; the same after a daemon restart with the CLI login still running; two concurrent claude (or agy) turns on one profile. | Codex: the second process waits on the cross-process profile lock `<data>/run/provider-codex.lock` (exclusive); never two `codex` processes, login included, across restarts. Claude / agy: both turns run (shared lock). |
@@ -1254,7 +1257,8 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
   same tests at M6. The first cut of M2 (decision 65, spec 11 decision 64) moves DSP-04 to M6 (`m6-router`,
   which builds the API-provider tool loop it tests) and splits four rows that keep their place: EFF-03's
   case (a), the API tool loop, is added to the same tests at M6; VND-02's `providers login` path is added
-  at M6 (at M2 the test covers every spawn, the `claude auth status` call and `init`'s directory creation);
+  at M6 (at M2 the test covers every spawn, the `claude auth status` call and `init`'s directory creation, the
+  last in `daromadar-daemon`, where `init` lives);
   CRD-02's `doctor` half runs at M7 (`m7-ops`); CRD-05's proxy-credential half at M5 (`m5-egress`):
 
   | milestone | rows (`SEC-` prefix omitted) |
@@ -1608,6 +1612,13 @@ provider profile directories, and the captured stdout/stdin of every vendor CLI 
     `RunLifecycle::on_turn_end` call), with the proxy-credential half added at M5, as decision 65 split it. No
     milestone changes, so spec 11 §10.2 and `xtask/redteam.toml` are unchanged; CRD-04's I tier adds a test and
     nothing is removed.
+67. Fixes from a second check of the M2 spec changes (2026-12-04; spec 11 decision 68; no owner choice). The texts
+    disagreed; none of these changes weakens an invariant. (1) INV-07 names `--console` beside `--claudeai`, as spec
+    05 §14.5 prints it for `auth = "api_key"`. (2) INV-14: `init` offers the mirror from `m4-telemetry`, when the key
+    is accepted; until then nothing clears an integrity hold, because `audit acknowledge` arrives with `m4-telemetry`,
+    so `Effect` calls stay denied (spec 11 §3.4's interim table already said so). (3) SEC-VND-02's location names
+    `daromadar-daemon` beside `daromadar-providers` until `m6-router`, because `init`, which creates the profile
+    directories at M2, lives there (spec 05 Tests); the row, its milestone and its pass criterion are unchanged.
 
 ## Changes from the Gemini draft
 
