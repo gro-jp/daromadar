@@ -519,6 +519,8 @@ as strict as the final one:
 | a request of the legacy MCP era gets HTTP 400 with JSON-RPC −32600 and is never dispatched; every result is JSON; `mcp.sse_keep_alive` and `mcp.progress_interval` are refused at load | M2b (`m2b-mcp`) | spec 16 §3.1, §3.2, §3.5 |
 | a release `serve` refuses to start (exit 78) when `policy.toml` compiles to another hash than the built-in `balanced` | `m4-vault-wiring` | spec 07 §9.5, spec 14 INV-21 |
 | each soft run-token threshold acts as a hard limit; no budget approval is opened | `m4-policy` | spec 07 §5.1 step 2, §12.2 |
+| `preset = "strict"`, `overrides` and a non-empty `cedar_files` in `policy.toml` are load errors naming `m4-policy` (exit 78), in dev and release builds | `m4-policy` | spec 07 §6.1, §8.3 |
+| the migration pass, `status` and `plan` use only the `zaamin` and `daromadar` schemas, whatever `memory.point_log`, `memory.graph_store` and `vault.store` say | `m4-memory` (nuqta, silsila), `m4-vault-wiring` (tijori) | spec 10 §5.2 |
 | `policy.toml` and `routing.toml` are read at boot only; a SIGHUP that finds a changed valid file stops `serve` (exit 78) | `m4-policy` (policy), `m6-router` (routing) | spec 07 §9.2, spec 09 §10 |
 | checkpoints are created unsigned; `audit verify` trusts no key and reports what the unsigned checkpoints cover | `m4-telemetry` | spec 08 §7.5, §8.3 |
 | `audit.checkpoint_mirror_dir` and `init --checkpoint-mirror-dir` are refused | `m4-telemetry` | spec 08 §19 |
@@ -3072,7 +3074,8 @@ Integration tier:
     point to it (spec 13's bullet, spec 12 D-94, spec 08's bullet).
     (4) Spec 10 §5.2: until `m4-memory` and `m4-vault-wiring` the migration pass, `status` and `plan` use only the
     `zaamin` and `daromadar` schemas, whatever `memory.point_log`, `memory.graph_store` and `vault.store` say,
-    because those keys default to `pg` and M2 links none of their adapters (spec 10's bullet, with a test).
+    because those keys default to `pg` and M2 links none of their adapters (spec 10's bullet, with a test); §3.4's
+    interim table lists the rule.
     (5) Spec 12: `RuntimeError` gains `NotResumable`, which `RunService::resume` already returned; the context blocks
     that need skills, memory, derived runs or compaction are empty at M2, and the fast tests use no `MemoryService`
     until `m4-memory` (D-94).
@@ -3095,7 +3098,8 @@ Integration tier:
     naming `m4-policy`, and `[lint]` loads without effect, as owner decision 10's M2 policy scope leaves those
     features out; their tests run with `m4-policy`. Taint step-up holds at M2 for `dev_effect`, because spec 07's test
     S3 asserts it and a deferral would have been looser than spec 07 §10.3 in dev builds; §3.4's policy deliverable
-    deferred all of step-up to `m4-policy` and now names that exception (spec 07's bullet).
+    deferred all of step-up to `m4-policy` and now names that exception (spec 07's bullet). §3.4's interim table lists
+    the load errors.
     (12) Not decided here: cedar-policy 4.15.0 brings in `chrono`, which spec 00 §6 bans and whose advisory
     `cargo deny check` reports, so the policy engine cannot pass the verification loop until the owner chooses an
     exception or another route. Spec 00 records it as an open question with the evidence and the options; it must be
