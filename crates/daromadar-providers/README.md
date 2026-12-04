@@ -84,7 +84,8 @@ each stdout and stderr line; `CliMachinery` does the rest of spec 05 §4.4:
 - **The per-call directory.** `<data>/run/<run_id>/<turn_no>-<attempt>-<turn_id>/` is created 0700 with a `tmp/`
   subdirectory (the child's `TMPDIR`). The generated files are written 0600 and removed when the attempt ends,
   token-bearing files first. `child.pid` records the child's pid, boot id, start time and executable, so the boot
-  reaper never signals a reused pid. The scrubbed `stream.jsonl` and `stderr.log` stay until the daemon's scratch
+  reaper never signals a reused pid. When that identity cannot be read right after the spawn, the attempt is
+  stopped before the prompt: without the record a crash would leave a process that no reaper could stop. The scrubbed `stream.jsonl` and `stderr.log` stay until the daemon's scratch
   sweeper removes the directory.
 - **The environment is an allowlist.** `PATH` (the system directories and the vendor binary's directory), `HOME`,
   `USER`, `LOGNAME`, `LANG`, `TERM=dumb`, `TMPDIR`, on Linux the two keyring variables, then the provider's own
@@ -98,7 +99,8 @@ each stdout and stderr line; `CliMachinery` does the rest of spec 05 §4.4:
 - **Why it stopped decides the end.** The machinery records the cause of its stop before it signals, and that cause,
   not the vendor's result or exit status, decides how the attempt ends (`Timeout` for the deadline, idle and startup
   limits, `Interrupted` for a cancel, and so on). The first cause stands, except that a lockdown violation replaces
-  any cause and a refusal replaces a timeout, a protocol error or an init failure.
+  any cause and a refusal replaces a timeout, a protocol error or an init failure. Once the vendor's result arrived,
+  it decides the end: a later cancel only reaps the process.
 - **Timers.** The turn deadline, the idle limit (no stdout line and no tool call in flight; a call waiting for an open
   gate does not count), the startup limit (no init 25 s after the prompt), the pause grace (30 s after the dispatcher
   told the model to end its turn) and, after the result, at most 10 s for the exit. They run on `tokio::time`, so the
@@ -108,7 +110,8 @@ each stdout and stderr line; `CliMachinery` does the rest of spec 05 §4.4:
   the child and releases everything; `interrupt(.., Kill)` waits for that.
 - **The boot reaper.** At daemon start, before the first route, `reap_orphans` reads every `child.pid` under
   `<data>/run/` and signals a group only when the boot id, the start time and the executable all still match;
-  anything else is deleted without a signal.
+  anything else is deleted without a signal, except a record whose process could not be read, which is kept for the
+  next start.
 - **The binary is the file itself.** `system::resolve_binary` follows every symlink, so a vendor update that moves
   `~/.local/bin/claude` to another versioned file shows up as another resolved file (a version change).
 

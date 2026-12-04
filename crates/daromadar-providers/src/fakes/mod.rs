@@ -74,6 +74,7 @@ struct InspectorState {
     any_process: bool,
     procs: BTreeMap<u32, ProcessIdentity>,
     gone: Vec<u32>,
+    unreadable: Vec<u32>,
     dies_on: BTreeMap<u32, Signal>,
     signals: Vec<InspectorSignal>,
     binaries: BTreeMap<PathBuf, BinaryIdentity>,
@@ -114,6 +115,11 @@ impl FakeProcessInspector {
         self.st().dies_on.insert(pid, sig);
     }
 
+    /// `identity(pid)` fails from now on.
+    pub fn fail_identity(&self, pid: u32) {
+        self.st().unreadable.push(pid);
+    }
+
     /// `boot_id` fails from now on.
     pub fn fail_boot_id(&self) {
         self.st().boot_fails = true;
@@ -142,6 +148,9 @@ impl ProcessInspector for FakeProcessInspector {
 
     async fn identity(&self, pid: u32) -> std::io::Result<Option<ProcessIdentity>> {
         let st = self.st();
+        if st.unreadable.contains(&pid) {
+            return Err(std::io::Error::other("identity unavailable"));
+        }
         if st.gone.contains(&pid) {
             return Ok(None);
         }

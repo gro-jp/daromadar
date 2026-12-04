@@ -51,7 +51,8 @@ use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use crate::events::{ProviderEvent, ProviderEventSink};
 use crate::harness::InterruptKind;
 use crate::ports::{
-    LockMode, LogScrubber, ProcessInspector, ProcessSpawner, ProfileLocks, Signal, TurnDir,
+    ChildControl, LockMode, LogScrubber, ProcessInspector, ProcessSpawner, ProfileLocks, Signal,
+    TurnDir,
 };
 use crate::types::{
     ExitInfo, InitGateOutcome, ProviderError, ProviderErrorClass, ProviderKind, TurnAttemptRef,
@@ -172,7 +173,7 @@ pub trait CliProtocol: Send + 'static {
 }
 
 /// What the adapter asks the machinery to spawn (§4.4 steps 3, 5, 7).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SpawnPlan {
     /// The resolved vendor binary (§4.3), absolute.
     pub program: PathBuf,
@@ -184,6 +185,30 @@ pub struct SpawnPlan {
     pub files: Vec<GeneratedFile>,
     /// Written to stdin right after the spawn (Claude's one input line, §5.4); the gate is checked right before.
     pub input: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for SpawnPlan {
+    /// The environment's names and the sizes only: a value or the input may hold a secret or the prompt (INV-02).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpawnPlan")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env_names", &self.env.keys().collect::<Vec<_>>())
+            .field("files", &self.files)
+            .field("input_len", &self.input.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
+/// The one function that signals a turn's process group (§4.6a): it closes the attempt's gate first and awaits
+/// nothing before the signal, so no database write or event can stand in front of it.
+pub(crate) async fn close_gate_then_signal(
+    gate: &AttemptGate,
+    control: &mut dyn ChildControl,
+    sig: Signal,
+) -> std::io::Result<()> {
+    gate.close();
+    control.signal_group(sig).await
 }
 
 /// The facts of one attempt that the machinery observed, handed to [`CliProtocol::finish`].

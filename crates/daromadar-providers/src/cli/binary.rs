@@ -113,10 +113,26 @@ pub async fn read_version(
         .map_err(|e| VersionError::Spawn(e.kind))?;
     drop(child.stdin.take());
     let mut out = Vec::new();
-    let run = async {
-        if let Some(stdout) = child.stdout.take() {
-            let _ = stdout.take(VERSION_MAX_BYTES).read_to_end(&mut out).await;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    // both pipes are drained to the end, so a long banner cannot block the child
+    let read_out = async {
+        if let Some(mut stdout) = stdout {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = stdout.read(&mut buf).await {
+                let room = usize::try_from(VERSION_MAX_BYTES)
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(out.len());
+                out.extend_from_slice(&buf[..n.min(room)]);
+            }
         }
+    };
+    let drain_err = async {
+        if let Some(mut stderr) = stderr {
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        }
+    };
+    let run = async {
+        tokio::join!(read_out, drain_err);
         child.control.wait().await
     };
     let exit = match tokio::time::timeout(Duration::from_millis(VERSION_TIMEOUT_MS), run).await {
@@ -249,6 +265,27 @@ mod tests {
             first_version_token,
         );
         assert_eq!(v.await, Err(VersionError::Unparsed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_output_on_both_pipes_does_not_block_the_version_read() {
+        let spawner = ScriptedSpawner::new();
+        let mut out = b"2.1.332 (Claude Code)\n".to_vec();
+        out.extend(std::iter::repeat_n(b'x', 200_000));
+        spawner.push(
+            Script::new()
+                .stderr(0, &vec![b'w'; 200_000])
+                .stdout(0, &out)
+                .exit(0, 0),
+        );
+        let v = read_version(
+            &spawner,
+            Path::new("/v/c"),
+            BTreeMap::new(),
+            Path::new("/"),
+            first_version_token,
+        );
+        assert_eq!(v.await.as_deref(), Ok("2.1.332"));
     }
 
     #[tokio::test(start_paused = true)]

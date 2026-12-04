@@ -42,6 +42,7 @@ pub(crate) struct TestProtocol {
     base: BaseEnv,
     program: PathBuf,
     args: Option<Vec<std::ffi::OsString>>,
+    input: Option<Vec<u8>>,
     result_ok: Option<bool>,
     stderr: Arc<Mutex<Vec<Vec<u8>>>>,
     facts: Arc<Mutex<Option<AttemptFacts>>>,
@@ -57,6 +58,7 @@ impl TestProtocol {
             ),
             program: PathBuf::from(program),
             args: Some(args.iter().map(std::ffi::OsString::from).collect()),
+            input: Some(INPUT.to_vec()),
             result_ok: None,
             stderr: Arc::default(),
             facts: Arc::default(),
@@ -96,7 +98,7 @@ impl CliProtocol for TestProtocol {
                     token_bearing: true,
                 },
             ],
-            input: Some(INPUT.to_vec()),
+            input: self.input.clone(),
         })
     }
 
@@ -180,6 +182,7 @@ impl Sink {
 
 struct Rig {
     spawner: ScriptedSpawner,
+    insp: FakeProcessInspector,
     fs: MemTurnDir,
     locks: MemProfileLocks,
     m: CliMachinery,
@@ -196,7 +199,7 @@ fn rig_with(max: u32, clock: Arc<dyn Clock>, timings: CliTimings) -> Rig {
         spawner: Arc::new(spawner.clone()),
         turn_dir: Arc::new(fs.clone()),
         locks: Arc::new(locks.clone()),
-        inspector: Arc::new(insp),
+        inspector: Arc::new(insp.clone()),
         scrubber: Arc::new(PatternLogScrubber::new(&[TOKEN])),
         clock,
     };
@@ -211,6 +214,7 @@ fn rig_with(max: u32, clock: Arc<dyn Clock>, timings: CliTimings) -> Rig {
     };
     Rig {
         spawner,
+        insp,
         fs,
         locks,
         m: CliMachinery::new(ports, cfg),
@@ -232,6 +236,19 @@ impl Rig {
             ),
             program: PathBuf::from("/v/claude"),
             args: None,
+            input: Some(INPUT.to_vec()),
+            result_ok: None,
+            stderr: Arc::clone(&self.stderr),
+            facts: Arc::clone(&self.facts),
+        })
+    }
+
+    fn protocol_without_input(&self) -> Box<dyn CliProtocol> {
+        Box::new(TestProtocol {
+            base: BaseEnv::capture(Os::MacOs, &MapEnv::new()),
+            program: PathBuf::from("/v/agy"),
+            args: None,
+            input: None,
             result_ok: None,
             stderr: Arc::clone(&self.stderr),
             facts: Arc::clone(&self.facts),
@@ -1137,6 +1154,20 @@ async fn lingering_process_after_the_result_is_reaped_with_kill() {
     assert_eq!(rig.facts().cause, Some(StopCause::ReapAfterResult));
     assert_eq!(rig.spawner.signals()[0].pid, Some(4242));
 
+    // an interrupt after the result only reaps: the result's end stands
+    let rig = new_rig(1);
+    rig.spawner.push(init_then_hang().stdout(10, RESULT_OK));
+    let r = turn(1);
+    let stop = async {
+        tokio::time::sleep(ms(1_000)).await;
+        rig.m.interrupt(r.turn, InterruptKind::Graceful).await
+    };
+    let (res, stopped) = tokio::join!(rig.m.execute(r.req, rig.protocol(), &sink), stop);
+    assert_eq!(stopped, Ok(true));
+    assert_eq!(end(&res), TurnEnd::Completed);
+    assert_eq!(signals(&rig.spawner.signals()), [Signal::Term]);
+    assert_eq!(rig.facts().cause, Some(StopCause::ReapAfterResult));
+
     // an error result before init: the gate closes without a signal, and a lingering process is reaped at the
     // startup limit at the latest
     let rig = new_rig(1);
@@ -1269,4 +1300,66 @@ async fn no_call_reads_under_the_profile_tree() {
             .iter()
             .any(|c| matches!(c, TurnDirCall::EnsureDir(_)))
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_limit_runs_from_the_spawn_without_an_input_line() {
+    let rig = new_rig(1);
+    rig.spawner.push(Script::new().hang());
+    let start = Instant::now();
+    let sink = Sink::default();
+    let res = rig
+        .m
+        .execute(turn(1).req, rig.protocol_without_input(), &sink)
+        .await;
+    assert!(timeout_end(&end(&res)));
+    assert!(res.as_ref().unwrap().prompt_sent);
+    assert_eq!(rig.facts().cause, Some(StopCause::Startup));
+    assert_eq!(rig.spawner.signals()[0].at - start, ms(25_000));
+    assert!(rig.spawner.stdin(0).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn child_identity_failure_fails_closed_and_a_gone_child_writes_no_record() {
+    let rig = new_rig(1);
+    rig.spawner.push(claude_like());
+    rig.insp.fail_boot_id();
+    let sink = Sink::default();
+    let err = rig
+        .m
+        .execute(turn(1).req, rig.protocol(), &sink)
+        .await
+        .unwrap_err();
+    assert_eq!(err.class, ProviderErrorClass::ProcessFailed);
+    assert!(err.detail.starts_with("child identity:"));
+    assert_eq!(signals(&rig.spawner.signals()), [Signal::Term]);
+    assert!(rig.spawner.stdin(0).is_empty());
+    assert_eq!(rig.lock_holders(), (0, false));
+
+    let rig = new_rig(1);
+    rig.spawner.push(claude_like().pid(77));
+    rig.insp.signal_group(77, Signal::Kill).await.unwrap();
+    let res = rig.m.execute(turn(1).req, rig.protocol(), &sink).await;
+    assert_eq!(end(&res), TurnEnd::Completed);
+    let wrote_pid = rig
+        .fs
+        .calls()
+        .iter()
+        .any(|c| matches!(c, TurnDirCall::WritePrivate(p) if p.ends_with(CHILD_PID)));
+    assert!(!wrote_pid);
+}
+
+#[test]
+fn spawn_plan_debug_hides_values_and_input() {
+    let plan = SpawnPlan {
+        program: "/v/claude".into(),
+        args: vec!["-p".into()],
+        env: [("CLAUDE_CODE_OAUTH_TOKEN".into(), "sk-secret".into())].into(),
+        files: Vec::new(),
+        input: Some(b"the prompt".to_vec()),
+    };
+    let text = format!("{plan:?}");
+    assert!(text.contains("CLAUDE_CODE_OAUTH_TOKEN") && text.contains("input_len: Some(10)"));
+    assert!(!text.contains("sk-secret") && !text.contains("the prompt"));
+    assert!(format!("{:?}", new_rig(1).m).contains("CliMachinery"));
 }
