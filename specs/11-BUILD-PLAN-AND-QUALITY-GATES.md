@@ -3078,6 +3078,9 @@ Integration tier:
     decisions: `init` step 6 creates `<data>/dev/` and the key in a dev build (spec 10 §6), `serve` checks both like
     the other secret files (spec 09 §10 step 2), and §3.4's minimal `init` and the dev build guard table name them
     (spec 07's, spec 09's and spec 10's records).
+    (7) Spec 10 §6 step 4 prints the bootstrap SQL itself instead of naming `db bootstrap-sql` (`m7-ops`), and the
+    `auth.rows` failure text labels `init --reset-password --rotate-token` as planned until `m7-console`, so no M2
+    message points to a command that does not work yet.
 
 ## Changes from the Gemini draft
 
