@@ -27,6 +27,7 @@ serde           = { workspace = true }
 serde_json      = { workspace = true }
 thiserror       = { workspace = true }
 tokio           = { workspace = true, features = ["sync"] }   # watch (TurnRequest.control); the AsyncRead / AsyncWrite traits
+toml            = { workspace = true }   # routing.toml (spec 05 §11)
 url             = { workspace = true }   # ToolExposure::Mcp.url
 uuid            = { workspace = true }   # SessionDirective::Fresh
 

@@ -1,9 +1,8 @@
 //! The router's request and decision types (spec 05 §12.1).
 //!
-//! The `Router` itself, the pure `decide` function and the `routing.toml` schema (`RoutingConfig`) come
-//! with the router package of M2; nothing calls them before, because the runtime reaches the router only
-//! through its own port. Their M2 signatures are fixed here (§12.1; the struct holds its configuration in
-//! a `std::sync::RwLock<Arc<RoutingConfig>>`, spec 00 §2 row 27):
+//! The `Router` itself and the pure `decide` function are in [`crate::router`], the `routing.toml` schema
+//! (`RoutingConfig`) in [`crate::routing`]. Their M2 signatures (§12.1; the struct holds its configuration
+//! in a `std::sync::RwLock<Arc<RoutingConfig>>`, spec 00 §2 row 27):
 //!
 //! ```text
 //! impl Router {
