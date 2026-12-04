@@ -541,7 +541,8 @@ Deliverables:
   ledger, approvals, artifact records, notifications (questions included) and the maintenance reads (`db_now_ms`,
   `schema_status`), plus `GrantStore`, `BudgetStore`, `PolicyVersionStore` and `ProviderStateStore`; `ScheduleStore`
   arrives with `m4-vault-wiring`, `SkillStore` with `m4-runtime`, `VolumeTrustStore` with `m5-sandbox`, each with its
-  contract cases. `AuditLog` with checkpoint storage (`audit_checkpoints`); `Emit.outbox` and its insert, with no
+  contract cases, and the other maintenance methods form `HousekeepingStore`, which arrives at M4 (spec 13 §12 "By
+  milestone"). `AuditLog` with checkpoint storage (`audit_checkpoints`); `Emit.outbox` and its insert, with no
   producer until `m4-telemetry`; `testdata/schema.snapshot` and `cargo xtask schema-snapshot` (§3.1). `api_tokens` rows
   carry `auth_mac` under `K_auth` (`<data>/auth-mac.key`, spec 09 §3.1, spec 14 INV-22): the store returns `auth_mac`
   and the joined role verbatim, and the daemon's `AuthStore` never yields a `Caller` from a row whose `auth_mac` fails
@@ -3060,6 +3061,10 @@ Integration tier:
     (2) Owner decision 10's item on Claude enrollment through `init` includes the canary model: M2's `routing.toml`
     template sets `[providers.claude] models.default = "claude-sonnet-5-5"` (spec 05 decision 85, which closes spec
     05's open question 1). §3.4's live paragraph and the open questions below follow it.
+    (3) Owner decision 10's item that the `ControlStore` sub-traits grow by milestone had no M2 shape in the spec
+    that owns the trait. Spec 13 §12 now gives the M2 blanket and names the second maintenance trait,
+    `HousekeepingStore`, with the worktree of each of its methods at M4; spec 12 §18 and §3.4's store deliverable
+    point to it (spec 13's bullet, spec 12 D-94, spec 08's bullet).
 
 ## Changes from the Gemini draft
 

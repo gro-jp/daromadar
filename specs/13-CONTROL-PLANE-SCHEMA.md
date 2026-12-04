@@ -2190,7 +2190,7 @@ Host-root rotation (spec 07 §9.5 "Host-root rotation", spec 04 §4.6). `K_ctl` 
 `rotate_host_root`; the daemon exports the previous `daromadar.control-mac/v1` sub-key and, before the new key is
 used, re-signs the rows that verify under the old one:
 1. per table (`grants`, `approvals` with an Allow* decision, `schedules`, `skills`, `policy_versions`), read every row
-   with `MaintenanceStore::control_rows(table, after, limit)` (id, row digest, stored `control_mac`; the digest is
+   with `HousekeepingStore::control_rows(table, after, limit)` (id, row digest, stored `control_mac`; the digest is
    computed by the same function the table's verifier uses, §6.10 table);
 2. verify each under the previous key; compute the new MAC only for rows that verify `Valid`. `Invalid` and
    `Missing` rows are left untouched and stay findings;
@@ -2671,7 +2671,8 @@ inherit it (§10.3).
 
 ## 11. Retention
 
-GC runs in the daemon once per hour (`MaintenanceStore::gc`), deleting in batches of 1,000 rows per transaction.
+GC runs in the daemon once per hour (`HousekeepingStore::gc`, from M4: §12 "By milestone"), deleting in batches of
+1,000 rows per transaction.
 
 | data | rule | default |
 |---|---|---|
@@ -3246,9 +3247,13 @@ pub trait VolumeTrustStore: Send + Sync {
 }
 
 #[async_trait::async_trait]
-pub trait MaintenanceStore: Send + Sync {
+pub trait MaintenanceStore: Send + Sync {                                 // from M2 ("By milestone" below)
     async fn db_now_ms(&self) -> StoreResult<EpochMs>;                      // store clock (§2)
     async fn schema_status(&self) -> StoreResult<Vec<SchemaStatusRow>>;
+}
+
+#[async_trait::async_trait]
+pub trait HousekeepingStore: Send + Sync {                               // from M4, method by method ("By milestone")
     async fn gc(&self, policy: RetentionPolicy, now: EpochMs) -> StoreResult<GcReport>;
     async fn consistency_report(&self, ws: WorkspaceId) -> StoreResult<ConsistencyReport>;
     /// Leak purge (spec 08 §9.2): for each `RedactRow`, under the run lock of its run, read the string at
@@ -3286,11 +3291,38 @@ pub struct RemacRow { pub id: uuid::Uuid, pub old_mac: Sha256, pub new_mac: Sha2
 
 pub trait ControlStore: TenancyStore + RunStore + TurnStore + TranscriptStore + LedgerStore + ApprovalStore
     + ScheduleStore + SkillStore + ArtifactRecordStore + NotificationStore + VolumeTrustStore + MaintenanceStore
+    + HousekeepingStore
     + daromadar_policy::GrantStore + daromadar_policy::BudgetStore + daromadar_policy::PolicyVersionStore {}
 impl<T> ControlStore for T where T: TenancyStore + RunStore + TurnStore + TranscriptStore + LedgerStore + ApprovalStore
     + ScheduleStore + SkillStore + ArtifactRecordStore + NotificationStore + VolumeTrustStore + MaintenanceStore
+    + HousekeepingStore
     + daromadar_policy::GrantStore + daromadar_policy::BudgetStore + daromadar_policy::PolicyVersionStore {}
 ```
+
+By milestone (spec 11 §3.4; owner decision 10, "Accept the bundle (Recommended)", whose item says that the blanket
+`ControlStore` grows by milestone). The block above is the v1 trait. At M2 the blanket is:
+
+```rust
+pub trait ControlStore: TenancyStore + RunStore + TurnStore + TranscriptStore + LedgerStore + ApprovalStore
+    + ArtifactRecordStore + NotificationStore + MaintenanceStore
+    + daromadar_policy::GrantStore + daromadar_policy::BudgetStore + daromadar_policy::PolicyVersionStore {}
+```
+
+with the same blanket `impl`, and `MaintenanceStore` holds only `db_now_ms` and `schema_status`. Each later trait
+joins the blanket in the worktree that builds its feature, together with its contract cases, its PostgreSQL and mem
+implementations and the macro change, in one branch (spec 11 §4 W5):
+- `ScheduleStore` with `m4-vault-wiring` (schedules), `SkillStore` with `m4-runtime` (skills), `VolumeTrustStore`
+  with `m5-sandbox` (project volumes).
+- `HousekeepingStore`, the second maintenance trait, at M4. It joins the blanket with the first worktree that builds
+  one of its methods, and each further method is added by its own worktree in the same way: `control_rows` and
+  `remac_rows` with `m4-policy`, which runs the re-MAC cases (§6.10, spec 07 §9.5; `vault rekey
+  --rotate-host-root` calls them from `m4-vault-wiring`); `redact_matches` with `m4-telemetry`, which builds the leak
+  purge (spec 08 §9.2); `gc` with the retention GC (§11; spec 11 §3.4 "Placed later": M4).
+- `consistency_report` has no caller in any spec yet, and `ConsistencyReport` has no fields. It joins
+  `HousekeepingStore` with the retention GC; that worktree gives it a caller, its fields and a contract case, or
+  removes it from this section if nothing needs it.
+
+Until `gc` exists, retention deletes nothing, so every row of §11 is kept.
 
 `MemControlStore` (in `daromadar-runtime`, one `std::sync::Mutex<State>`, never held across `.await`) implements every
 trait (including the three spec 07 supertraits, delegating to spec 07's mem semantics) with the same transition
@@ -4058,12 +4090,12 @@ from a migrated template database as spec 11 §5.4 says):
   only, so its new values need no CHECK here.
 - First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)") and 10
   ("Accept the bundle (Recommended)"; the bundle's items that touch this spec: the `ControlStore` sub-traits grow by
-  milestone, and all nine migrations at M2). Tests (spec 11 G3): `derived_run_inherits_taint`'s continuation and
-  followup variants move to `m4-runtime`, because no derived run can be created before it (spec 12 §3.3); the
-  assertions that a mutation inserts the outbox snapshot the runtime would pass move to `m4-telemetry`, which adds the
-  producers, while the store's insert of a caller-supplied record stays at M2, and the outbox consumer cases run with
-  the consumer side at `m4-telemetry`; the cases of a later sub-trait move with it, and the cases of features that
-  later milestones build run with them (spec 11 §3.4 "Placed later").
+  milestone, §12 "By milestone", and all nine migrations at M2). Tests (spec 11 G3): `derived_run_inherits_taint`'s
+  continuation and followup variants move to `m4-runtime`, because no derived run can be created before it (spec 12
+  §3.3); the assertions that a mutation inserts the outbox snapshot the runtime would pass move to `m4-telemetry`,
+  which adds the producers, while the store's insert of a caller-supplied record stays at M2, and the outbox consumer
+  cases run with the consumer side at `m4-telemetry`; the cases of a later sub-trait move with it, and the cases of
+  features that later milestones build run with them (spec 11 §3.4 "Placed later").
   `migrate_from_empty_matches_snapshot` always writes the actual catalogue dump under `CARGO_TARGET_TMPDIR`, which
   `cargo xtask schema-snapshot` copies over the snapshot, so no new integration variable is needed (spec 11 §3.1).
   No DDL changes.
@@ -4095,6 +4127,16 @@ from a migrated template database as spec 11 §5.4 says):
   marker no longer carries spec 15's tokenization question, which has its own probe (spec 15 §12.4). M2 builds
   `0008_memory.sql` (owner decision 10, "Accept the bundle (Recommended)", put all nine migrations in M2), so the
   probe gains the consumer `M2`. No DDL changes.
+- Fixes from a second check of the M2 spec changes (2026-12-04; spec 11 decision 68). (1) §12: owner decision 10
+  ("Accept the bundle (Recommended)") says that the blanket `ControlStore` grows by milestone and that a second
+  maintenance trait arrives at M4, but §12 still gave only the v1 trait, so the M2 shape had to be guessed. The new
+  "By milestone" paragraph gives the M2 blanket; `MaintenanceStore` keeps `db_now_ms` and `schema_status`, and
+  `gc`, `consistency_report`, `redact_matches`, `control_rows` and `remac_rows` form `HousekeepingStore`, each
+  method arriving with the worktree that builds its feature (`m4-policy` for the re-MAC, `m4-telemetry` for the leak
+  purge, the retention GC at M4); `ScheduleStore`, `SkillStore` and `VolumeTrustStore` join with
+  `m4-vault-wiring`, `m4-runtime` and `m5-sandbox`, each with its contract cases in one branch.
+  `consistency_report`, which no spec calls, goes with the retention GC. The v1 trait and every method are unchanged;
+  `ControlStore::remac_rows` and `ControlStore::redact_matches` still name the v1 blanket. No DDL changes.
 
 ## Changes from the Gemini draft
 
