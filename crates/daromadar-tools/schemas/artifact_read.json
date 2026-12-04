@@ -1,0 +1,5 @@
+{"type":"object","additionalProperties":false,"required":["artifact_id"],"properties":{
+ "artifact_id":{"type":"string"},
+ "offset":{"type":"integer","minimum":0,"default":0},
+ "limit":{"type":"integer","minimum":1,"maximum":40000,"default":20000},
+ "search":{"type":"string","minLength":1,"maxLength":200,"description":"Return up to 20 match offsets (from offset onwards) with 200 characters of context each, instead of content."}}}

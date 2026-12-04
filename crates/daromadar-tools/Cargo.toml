@@ -11,3 +11,25 @@ publish = false                # daromadar-* crates are not published (spec 00 R
 
 [lints]
 workspace = true
+
+[features]
+# dev_effect_append (spec 16 §5.2 row 31) and the DevLog binding; enabled only through daromadar-daemon/dev-tools (R8)
+dev-tools = []
+# test_util: registry builder with test handlers and service fakes (spec 16 §9); only dev edges enable it (R8)
+test-util = ["daromadar-types/test-util", "dep:tokio"]
+
+[dependencies]
+# spec 00 §2 row 25; daromadar-memory, daromadar-egress, daromadar-sandbox and tijori-core arrive with the
+# milestones that build the services needing them (spec 16 §9 "By milestone")
+async-trait     = { workspace = true }
+daromadar-types = { workspace = true }
+jiff            = { workspace = true }   # ParseEnv time zone, RFC 3339 normalisation (spec 16 §7.3, §7.5)
+serde           = { workspace = true }
+serde_json      = { workspace = true }
+thiserror       = { workspace = true }
+tokio           = { workspace = true, optional = true, features = ["sync"] }   # test_util hold handler only
+
+[dev-dependencies]
+daromadar-types = { workspace = true, features = ["test-util"] }
+proptest        = { workspace = true }
+tokio           = { workspace = true, features = ["macros", "rt", "sync"] }

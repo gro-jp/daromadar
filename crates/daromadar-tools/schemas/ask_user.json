@@ -1,0 +1,4 @@
+{"type":"object","additionalProperties":false,"required":["question"],"properties":{
+ "question":{"type":"string","minLength":1,"maxLength":4000},
+ "options":{"type":"array","maxItems":6,"items":{"type":"string","minLength":1,"maxLength":200},"description":"Suggested answers shown as buttons."},
+ "allow_free_text":{"type":"boolean","default":true}}}
