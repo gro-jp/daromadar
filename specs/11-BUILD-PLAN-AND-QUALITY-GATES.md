@@ -125,7 +125,7 @@ xtask subcommands:
 | `install-tools` | installs cargo-deny, cargo-llvm-cov, cargo-nextest at spec 00's versions, and the 1.94 toolchain (`rustup toolchain install 1.94 --profile minimal`) for the MSRV check of §7.2 (spec 00 §7) | M0 | owner (once), CI |
 | `ci-images --check` | §8; no-op until `deploy/compose.yaml` exists | M0 | `verify --full` |
 | `invariants` | §10.3: SEC/INV catalogue of spec 14 vs tests in the tree | M2 | `verify` |
-| `schema-snapshot [--check]` | runs `daromadar-store-pg`'s integration test `migrate_from_empty_matches_snapshot` (spec 13 Tests) with `DAROMADAR_IT_REQUIRED=1`. The test always writes the catalogue dump of a freshly migrated database to `concat!(env!("CARGO_TARGET_TMPDIR"), "/schema.snapshot.actual")`, then compares it with `crates/daromadar-store-pg/testdata/schema.snapshot`. `--check` passes exactly when the test passes. Without `--check`, xtask copies the actual file over `testdata/schema.snapshot` when this run wrote it, whatever the comparison said; any other failure is an error. xtask finds the target directory with `cargo metadata`. No integration variable beyond `DAROMADAR_IT_PG_URL` is needed (decision 64). `CARGO_TARGET_TMPDIR` is the directory Cargo gives integration tests and benches at compile time; the package that builds this confirms its meaning in the Cargo reference before relying on it (CLAUDE.md rule 5) | M2 | `verify --full` (`--check`) |
+| `schema-snapshot [--check]` | runs `daromadar-store-pg`'s integration test `migrate_from_empty_matches_snapshot` (spec 13 Tests) with `DAROMADAR_IT_REQUIRED=1`. The test always writes the catalogue dump of a freshly migrated database to `concat!(env!("CARGO_TARGET_TMPDIR"), "/schema.snapshot.actual")`, then compares it with `crates/daromadar-store-pg/testdata/schema.snapshot`. `--check` passes exactly when the test passes. Without `--check`, xtask copies the actual file over `testdata/schema.snapshot` when this run wrote it, whatever the comparison said; any other failure is an error. xtask finds the target directory with `cargo metadata`. No integration variable beyond `DAROMADAR_IT_PG_URL` is needed (decision 64). Cargo sets `CARGO_TARGET_TMPDIR` only when it builds integration tests and benchmarks: a directory inside the target directory that Cargo creates and whose content it leaves to the tests (Cargo reference, "Environment variables Cargo sets for crates", read 2026-12-04). Cargo's own test `cargo_tmpdir_should_output_to_build_dir` puts it at `<build-dir>/tmp`, and `build.build-dir` defaults to `build.target-dir` (Cargo reference, "Configuration"); this repository sets neither, so xtask looks for `<target dir>/tmp/schema.snapshot.actual` | M2 | `verify --full` (`--check`) |
 | `images build` | builds workspace, browser, relay and fixture-site images (spec 06 §13) against the engine of spec 10 §3.5, then prints the `[sandbox.images]` lines (`workspace\|browser\|relay = { tag = "…", id = "sha256:<local image id>" }`) for the owner to put into `daromadar.toml` (spec 10 §3.6, spec 06 §15); it never edits `daromadar.toml` itself | M5 | owner (after each `containers/` change), CI integration job |
 | `images pin` | resolves and rewrites the image digests in `deploy/compose.yaml` (spec 10 §4) | `m7-ops` | owner, at step P / upgrades |
 | `lint-deploy [--release]` | spec 10 §4 text rules over `deploy/compose.yaml`; no-op until the file exists | `m7-ops` | `verify` |
@@ -2309,8 +2309,8 @@ Integration tier:
   `it-clean` drops leftovers (names of the §5.4 shape owned by `daromadar_owner`) and leaves foreign `it_*`
   databases, databases of another owner and in-use databases.
 - `schema-snapshot --check` fails after a migration changes a column without regenerating the snapshot (fixture
-  migration); the run writes the actual dump to `<target dir>/tmp/schema.snapshot.actual` (`CARGO_TARGET_TMPDIR`,
-  §3.1), and `schema-snapshot` without `--check` copies that file over the snapshot, after which `--check` passes.
+  migration); the run writes the actual dump to `<target dir>/tmp/schema.snapshot.actual` (`CARGO_TARGET_TMPDIR`
+  with no `build.build-dir` set, §3.1), and `schema-snapshot` without `--check` copies that file over the snapshot, after which `--check` passes.
 - T-2/T-3 toolchain checks re-run as slow-tier tests against the two-crate fixture workspace
   `xtask/testdata/toolchain/` (M0, before M1 starts; §3.1).
 
@@ -3081,6 +3081,9 @@ Integration tier:
     (7) Spec 10 §6 step 4 prints the bootstrap SQL itself instead of naming `db bootstrap-sql` (`m7-ops`), and the
     `auth.rows` failure text labels `init --reset-password --rotate-token` as planned until `m7-console`, so no M2
     message points to a command that does not work yet.
+    (8) §3.1's `schema-snapshot` row left the meaning of `CARGO_TARGET_TMPDIR` to the package that builds it, against
+    CLAUDE.md rule 5. It now cites the Cargo reference (the variable, and `build.build-dir`'s default) and Cargo's own
+    test for where the directory lies, both read on 2026-12-04, so no probe is needed.
 
 ## Changes from the Gemini draft
 
