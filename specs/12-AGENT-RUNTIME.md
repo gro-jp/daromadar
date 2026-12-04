@@ -1922,6 +1922,9 @@ the next interval.
 | B4 history | parent-run summary (continuations, followups), run summary (if compacted), then recent turns rendered from `messages` + the ledger of each turn's final attempt | grows | per message |
 | B5 current input | owner input / owner notes / receipts / answer / notices | per turn | owner or daemon |
 
+By milestone (spec 11 §3.4): B1 is empty until `m4-runtime` builds skills, B3 until `m4-memory` builds memory, and
+B4 has neither a parent-run summary nor a run summary until `m4-runtime` builds derived runs and compaction.
+
 B0 is placed in the vendor's system-prompt slot where one exists (Claude `--system-prompt-file`), otherwise at the
 top of the first message (spec 05). Volatile content is last so the stable prefix B0–B2 can be reused by vendor
 prompt caches. Tool names in B2 are bare (`memory_recall`), because the model-visible MCP name differs per client
@@ -2776,6 +2779,7 @@ pub enum RuntimeError {
     #[error("zaamin: {0}")] Engine(String),
     #[error("run not found")] RunNotFound,
     #[error("run is terminal")] RunTerminal,
+    #[error("run is not waiting on a resume")] NotResumable,   // RunService::resume (3.3); spec 09: 409, exit 6
     #[error("not authorised")] Forbidden,
     #[error("vault is sealed")] VaultSealed,             // a control MAC must be signed (17.6)
     #[error("control row integrity check failed: {0:?}")] Integrity(ControlTable),   // load_pinned_skill (17.6)
@@ -2832,7 +2836,9 @@ Fast tier (`cargo nextest run -p daromadar-runtime --lib`; `MemJournal` from zaa
 `ToolExposure::InProcess`, the latter from `m6-router`), fake policy
 and fake tools; no I/O). Context-assembly and dispatcher tests get
 `MemoryService` from `daromadar_memory::MemoryService::in_memory_for_tests` (a dev-dependency edge with feature
-`test-util`):
+`test-util`) from `m4-memory` on. Until then (spec 11 §3.4) `daromadar-memory` is not built, so B3 is empty, B1 is
+empty too until `m4-runtime` brings skills, and the fast tests use no `MemoryService` and no dev edge to
+`daromadar-memory`; `b3_instruction_channel_trusted_only` runs at `m4-memory` (spec 11 §3.4 "Placed later"):
 
 - `ledger::table_exhaustive` — all 12×12 pairs × 3 classes against table 5.2.
 - `ledger::audit_event_per_edge` — every row of table 5.2 emits exactly the spec 08 §4.3/§4.4 strings listed there;
@@ -3553,7 +3559,10 @@ and the `live` submodule `real_cli_paused_turn`.
 - D-94 Fixes from a second check of the M2 spec changes (2026-12-04; spec 11 decision 68; no owner choice beyond owner
   decision 10). (1) Section 18 points to spec 13 §12's "By milestone" paragraph, which gives the M2 blanket
   `ControlStore` and names `HousekeepingStore`, the second maintenance trait, so the store traits frozen at M2 have
-  one definition.
+  one definition. (2) Section 20: `RuntimeError::NotResumable`, which 3.3 says `resume` returns and spec 09 maps to
+  409 `not_resumable` (exit 6), was missing from the enum. (3) 11.1 and Tests: B1 and B3 are empty at M2, and B4 has
+  no summaries, as spec 11 §3.4 places skills, memory, derived runs and compaction later; until `m4-memory` the fast
+  tests use no `MemoryService`.
 
 ## Changes from the Gemini draft
 
