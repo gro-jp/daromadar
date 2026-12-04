@@ -2626,12 +2626,14 @@ vault-credentialed provider, and the only M2 provider, `claude` with the owner's
 
 ## 18. `ControlStore` (spec 13)
 
-Spec 13 §12 owns the trait (`TenancyStore` … `MaintenanceStore` with the blanket `ControlStore`), `StoreError`,
-`Emit { audit: Vec<NewAuditEvent>, outbox, notifications }`, `Created<T>` and the macro
-`daromadar_runtime::assert_control_store_contract!(ctor)`. The trait and `MemControlStore` are compiled in this
-crate (module `store`), the PostgreSQL implementation in `daromadar-store-pg`. Grants and budget reservations are
-accessed only through spec 07's `GrantStore` and `BudgetStore`; provider status through spec 05's
-`ProviderStateStore`; artifacts through spec 16's tool-facing `ArtifactStore`.
+Spec 13 §12 owns the trait (`TenancyStore` … `MaintenanceStore` and `HousekeepingStore` with the blanket
+`ControlStore`), `StoreError`, `Emit { audit: Vec<NewAuditEvent>, outbox, notifications }`, `Created<T>` and the macro
+`daromadar_runtime::assert_control_store_contract!(ctor)`. Spec 13 §12's "By milestone" paragraph gives the M2 blanket
+and the worktree in which each later sub-trait joins it; the rows below that name a later sub-trait (`SkillStore`,
+`ScheduleStore`) apply from that worktree. The trait and `MemControlStore` are compiled in this crate (module
+`store`), the PostgreSQL implementation in `daromadar-store-pg`. Grants and budget reservations are accessed only
+through spec 07's `GrantStore` and `BudgetStore`; provider status through spec 05's `ProviderStateStore`; artifacts
+through spec 16's tool-facing `ArtifactStore`.
 
 What the runtime requires of spec 13's methods:
 
@@ -3548,6 +3550,10 @@ and the `live` submodule `real_cli_paused_turn`.
   `transcript::render_for_owner`. (7) Tests: `b0_and_mcp_instructions_agree` reads `daromadar_tools::text`. (8) 10.2:
   `dev_effect_append`'s `hold_ms` for C20, C21 and C28, the scripted CLI only, and the 2 s reconcile interval of the
   scenarios that hold a call. None changes a state machine, a ledger edge or a crash outcome.
+- D-94 Fixes from a second check of the M2 spec changes (2026-12-04; spec 11 decision 68; no owner choice beyond owner
+  decision 10). (1) Section 18 points to spec 13 §12's "By milestone" paragraph, which gives the M2 blanket
+  `ControlStore` and names `HousekeepingStore`, the second maintenance trait, so the store traits frozen at M2 have
+  one definition.
 
 ## Changes from the Gemini draft
 

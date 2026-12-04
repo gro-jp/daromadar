@@ -390,7 +390,7 @@ row, where purge (§9) can remove it. "tx with" for facts is the silsila write t
 | `schedule.changed` | ws/tx | `schedules` update | `schedule_id`, `change` (`cancelled\|paused\|resumed`) |
 | `skill.registered` | ws/tx | `skills` insert | `name`, `version`, `digest`, `enabled:bool` |
 | `skill.enabled_changed` | ws/tx | `skills` update (`SkillStore::set_skill_enabled`, spec 13; disabling via `daromadar skills remove`, re-enabling, spec 09) | `name`, `version`, `digest`, `enabled:bool` (the new value), `via` (`console\|cli\|api`). Header `actor_id` = the owner |
-| `data.redacted` | ws/tx | the redacted row | `table` (`messages\|tool_calls\|notifications\|artifacts`), `row_id`, `column?`, `reason` (`leaked_secret\|personal_data\|operator`), `scan_id?`. Emitted by spec 13's `TranscriptStore::redact_message`, `LedgerStore::redact_call` and `MaintenanceStore::redact_matches` (which covers messages, tool_calls and notifications), and by the artifact rewrite (§9.2). Never for `memory_notes`: notes are purged whole and write `memory.purged` (spec 15 §9.3) |
+| `data.redacted` | ws/tx | the redacted row | `table` (`messages\|tool_calls\|notifications\|artifacts`), `row_id`, `column?`, `reason` (`leaked_secret\|personal_data\|operator`), `scan_id?`. Emitted by spec 13's `TranscriptStore::redact_message`, `LedgerStore::redact_call` and `HousekeepingStore::redact_matches` (which covers messages, tool_calls and notifications), and by the artifact rewrite (§9.2). Never for `memory_notes`: notes are purged whole and write `memory.purged` (spec 15 §9.3) |
 
 ### 4.10 Console and API authentication (spec 09)
 
@@ -3075,6 +3075,10 @@ holds only `OutboxRecord` and `AnalyticsTable` and is inactive in `xtask/src/cra
   rule 5: `daromadar-mcp` cannot depend on `daromadar-otel`, so it keeps its own S13 constants and a daemon test
   compares them with this crate's. Vector A11 is in `daromadar-otel` (Tests). None of this changes what the chain,
   the hold or the verifier detect.
+- Fixes from a second check of the M2 spec changes (2026-12-04; spec 11 decision 68; no owner choice). §4.9's
+  `data.redacted` row names `HousekeepingStore::redact_matches`: spec 13 §12 split its maintenance trait, and the leak
+  purge's store method is now in the second one, which `m4-telemetry` adds with the leak purge. The event and its
+  payload do not change.
 
 ## Changes from the Gemini draft
 
