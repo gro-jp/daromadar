@@ -563,10 +563,12 @@ Deliverables:
   `fn assert_send<T: Send>(_: &T)` check passes on `AgentRun::body`'s future.
 - `daromadar-policy` (owner decision 10: "yes, without `reload`"; decision 64): Cedar schema and evaluator for the M2
   actions, fail-closed diagnostics, the guardrails, the `balanced` preset and the `policy.toml` compiler of spec 07 §6.1
-  to §6.4 (no `strict`, overrides, raw `.cedar` files or lint), `@ask` obligation collection, `grants_for_decision` for
+  to §6.4 (no `strict`, overrides, raw `.cedar` files or lint: the first three are a load error naming `m4-policy`
+  and `[lint]` loads without effect, spec 07 §6.1), `@ask` obligation collection, `grants_for_decision` for
   `AllowOnce` and `Deny`, `summarize`, `deny_text`, the sealed hold, `PolicyVersionStore`, budgets with reservations,
-  the hard-budget step and the consecutive-error breaker. Each soft threshold acts as a hard limit (spec 07 §12.2). No
-  `reload` (spec 07 §9.2), taint step-up or trusted host set until `m4-policy`.
+  the hard-budget step and the consecutive-error breaker. Each soft threshold acts as a hard limit (spec 07 §12.2).
+  Taint step-up holds for `dev_effect`, the one M2 action in the step-up set (spec 07 §10.3, test S3). No `reload`
+  (spec 07 §9.2), no other step-up arm and no trusted host set until `m4-policy`.
 - `daromadar-audit`: event model (typed variants for the events M2 emits; `EVENT_TYPES` complete, spec 08 §3.4),
   canonical encoding, hash chain, `HeadTracker` with the Effect hold, verifier, `AuditLog` + mem impl +
   `assert_audit_log_contract!`. Checkpoints are created unsigned, exactly as when sealed (spec 08 §7.5; owner decision
@@ -3089,6 +3091,11 @@ Integration tier:
     `daromadar-daemon` for `init`'s part until `m6-router`; §10.2 says the same (spec 14 decision 67).
     (10) The terms step of `init` reads the provider profile before it writes the whole row back, so a re-run after a
     changed quote set keeps the certification (spec 05 decision 86, spec 09 decision 59, spec 13's bullet).
+    (11) Spec 07: in an M2 build `preset = "strict"`, `overrides` and a non-empty `cedar_files` are a load error
+    naming `m4-policy`, and `[lint]` loads without effect, as owner decision 10's M2 policy scope leaves those
+    features out; their tests run with `m4-policy`. Taint step-up holds at M2 for `dev_effect`, because spec 07's test
+    S3 asserts it and a deferral would have been looser than spec 07 §10.3 in dev builds; §3.4's policy deliverable
+    deferred all of step-up to `m4-policy` and now names that exception (spec 07's bullet).
 
 ## Changes from the Gemini draft
 
