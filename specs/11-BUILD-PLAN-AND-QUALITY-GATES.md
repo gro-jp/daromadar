@@ -493,7 +493,8 @@ owner wants them actually run, so `not-run` needs a new owner decision, and a `r
 an M2 exit test goes back to the owner first (G3). The group Z entries with the consumer `M2` (crate API names,
 PostgreSQL behaviour, the managed settings of spec 14 R-16) are settled before code depends on them, from crate
 sources, documentation and a local PostgreSQL test, with no vendor quota (CLAUDE.md rule 5); the 11 that were still
-`pending` were settled on 2026-12-04 (decision 63). Until the four Claude probes have run, M2 builds on the cautious
+`pending` were settled on 2026-12-04 (decision 63), and PZ-07-1, PZ-07-4 and PZ-13-6, which gained the consumer `M2`
+with the first cut, on the same day (decision 67). Until the four Claude probes have run, M2 builds on the cautious
 side of each: tool results stay at the default `max_result_chars` (45 000), below the 49 000 characters of PC-9, and
 nothing uses the 50 000 cap (spec 16 §6.4); nothing relies on Claude honouring the per-server `timeout` (PC-8, spec 05
 §4.8); the schemas that M2 publishes use neither `propertyNames` nor `format` (PR-16-08, spec 16 §5.3); SEC-LOCK-12
@@ -3035,6 +3036,20 @@ Integration tier:
     decision 65): "Accept it (Recommended)" for audit history written before `m4-telemetry` staying unprotected
     against ADV-04b, also after signing arrives; `audit.checkpoint_mirror_dir` stays refused until `m4-telemetry`.
     Nothing in this spec changes for it.
+67. Three more group Z entries settled before M2 code uses them (2026-12-04), from primary sources and with no vendor
+    quota. The first cut puts the `balanced` policy compiler and all nine migrations in M2 (owner decision 10, "Accept
+    the bundle (Recommended)", decision 64). So PZ-07-1 (spec 07 §3's schema text: the `ipaddr` spelling and the
+    `entity X = { … }` attribute records), PZ-07-4 (on a Deny caused by a forbid, `Diagnostics::reason()` lists the
+    satisfied forbids) and PZ-13-6 (spec 13 §6.8's generated `tsv` column) gain the consumer `M2` beside their later
+    ones (`m4-policy`, `m4-memory`). PZ-07-1 and PZ-07-4 were answered from the cedar-policy 4.15.0 source and a
+    scratch crate outside the workspace that parses spec 07 §3's schema text byte for byte, with and without the
+    `dev_effect` line. PZ-13-6 was answered on the PostgreSQL 18.7 integration server (a throwaway database, dropped
+    afterwards) plus the PostgreSQL 16 manual and source. All three are `confirmed`, and each result line in
+    `xtask/probes.toml` names its source. Spec 07 does not change. PZ-13-6 now asks only about the generated column
+    (spec 13's decision bullet). Whether the `simple` parser keeps non-ASCII terms whole stays with spec 15 §12.4's
+    probe PZ-15-2, which M2 does not need, because M2 builds no lexical search. A test on PostgreSQL 18.7 found that
+    this answer depends on the database's LC_CTYPE: under `C` every tested term stayed whole, while under
+    `en_US.UTF-8` (macOS libc) Arabic-Indic digits were dropped.
 
 ## Changes from the Gemini draft
 

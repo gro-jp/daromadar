@@ -2085,7 +2085,8 @@ are per silsila namespace, because silsila revisions are numbered per namespace 
 `failed_code` is set with the `failed` state. Lexical documents store terms that the shared Rust analyser already produced and
 are indexed under the `simple` configuration only (spec 15 D9); `memory_notes` has no `tsvector` of its own.
 **Probe:** a `STORED` generated column using `to_tsvector` with a constant `regconfig` is accepted as immutable on
-PostgreSQL 16; and spec 15's `lexical_pg_tokenization_parity` probe for non-ASCII terms.
+PostgreSQL 16 — settled `confirmed` 2026-12-04 (PZ-13-6). Whether the `simple` parser keeps non-ASCII terms whole is
+spec 15 §12.4's own probe.
 
 ### 6.9 `0009_sandbox_volumes.sql`
 
@@ -4086,6 +4087,14 @@ from a migrated template database as spec 11 §5.4 says):
   `daromadar-daemon` re-exports for the CLI's tests; integration tests clone a migrated template database (spec 11
   §5.4). No DDL changes. INV-22 is unchanged: no `Caller` comes from a row whose `auth_mac` fails; only the text now
   names the one component that checks.
+- The §6.8 probe on the generated `tsv` column is settled `confirmed` (2026-12-04, PZ-13-6; spec 11 decision 67).
+  PostgreSQL 18.7 runs the DDL as written and refuses the one-argument `to_tsvector` and a run-time `text` →
+  `regconfig` cast with "generation expression is not immutable". PostgreSQL 16 declares `to_tsvector(regconfig,
+  text)` immutable, and its manual (§5.3, §12.2.2) shows the same kind of stored column. `STORED` stays explicit:
+  PostgreSQL 18 makes a generated column without it virtual, and the GIN index is built on the stored `tsv`. The
+  marker no longer carries spec 15's tokenization question, which has its own probe (spec 15 §12.4). M2 builds
+  `0008_memory.sql` (owner decision 10, "Accept the bundle (Recommended)", put all nine migrations in M2), so the
+  probe gains the consumer `M2`. No DDL changes.
 
 ## Changes from the Gemini draft
 
