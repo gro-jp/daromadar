@@ -25,11 +25,16 @@ use crate::report::{
     FindingCode as C, Findings, KeyTrust, VerifyExit, VerifyReport,
 };
 use crate::{
-    AuditError, AuditLog, ChainInfo, Checkpoint, EVENT_TYPES, HexDigest, StoredEntry, chain,
+    AuditError, AuditLog, ChainHead, ChainInfo, Checkpoint, EVENT_TYPES, HexDigest, StoredEntry,
+    chain,
 };
 
 /// How many entries [`verify_workspace`] reads per page (spec 08 §8.2).
 pub const PAGE_SIZE: u32 = 10_000;
+
+/// How many times [`verify_workspace`] reads the chain row again when the entries it read run past the head it
+/// holds: appends that commit while it reads (a running daemon's) move the head on.
+pub const HEAD_REREADS: u32 = 3;
 
 /// The inputs of `daromadar audit verify` beyond the workspace selection (spec 08 §8.1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -101,6 +106,12 @@ impl VerifyError {
 
 /// Verifies the chain of `ws` (spec 08 §8.2): the chain row, the checkpoint rows and the checkpoint file are read
 /// first, then the entries in pages of [`PAGE_SIZE`].
+///
+/// The reads are not one snapshot, and `audit verify` may run while the daemon appends (spec 08 §8.1). An append
+/// commits its entries and the chain row's head together (§6.1), so entries that run past the head read first were
+/// committed later: the chain row is read again, the entries after the last one read are streamed too, and step 3
+/// compares the entries with the head of that later read. This repeats at most [`HEAD_REREADS`] times. Entries past
+/// the head of the last read, such as a tail appended without moving the chain row, are still `HEAD_MISMATCH`.
 pub async fn verify_workspace(
     log: &dyn AuditLog,
     files: &dyn CheckpointFileStore,
@@ -108,10 +119,7 @@ pub async fn verify_workspace(
     opts: &VerifyOptions,
 ) -> Result<VerifyReport, VerifyError> {
     opts.check()?;
-    let info = log.chain(ws).await.map_err(|e| match e {
-        AuditError::ChainNotFound(w) => VerifyError::NoChain(w),
-        other => VerifyError::Store(other),
-    })?;
+    let info = read_chain(log, ws).await?;
     let db = log.checkpoints(ws, 1).await.map_err(VerifyError::Store)?;
     let lines = match files.read_all(ws) {
         Ok(lines) => lines,
@@ -124,25 +132,63 @@ pub async fn verify_workspace(
         Err(e) => return Err(VerifyError::File(e)),
     };
     let mut verifier = Verifier::new(&info, &lines, db, opts)?;
-    let mut from = 1;
+    let mut head = info.head;
+    let mut last = stream_entries(log, ws, 1, &mut verifier)
+        .await?
+        .unwrap_or(0);
+    for _ in 0..HEAD_REREADS {
+        if last <= head.seq {
+            break;
+        }
+        head = read_chain(log, ws).await?.head;
+        if head.seq <= last {
+            break;
+        }
+        let from = last.saturating_add(1);
+        last = stream_entries(log, ws, from, &mut verifier)
+            .await?
+            .unwrap_or(last);
+    }
+    verifier.set_head(head);
+    Ok(verifier.finish())
+}
+
+async fn read_chain(log: &dyn AuditLog, ws: WorkspaceId) -> Result<ChainInfo, VerifyError> {
+    log.chain(ws).await.map_err(|e| match e {
+        AuditError::ChainNotFound(w) => VerifyError::NoChain(w),
+        other => VerifyError::Store(other),
+    })
+}
+
+/// Pushes the entries of `ws` from seq `from` on into `verifier`, a page of [`PAGE_SIZE`] at a time, until a page
+/// is not full. Returns the seq of the last entry read, `None` when there was none.
+async fn stream_entries(
+    log: &dyn AuditLog,
+    ws: WorkspaceId,
+    mut from: u64,
+    verifier: &mut Verifier,
+) -> Result<Option<u64>, VerifyError> {
+    let mut last = None;
     loop {
         let page = log
             .read_range(ws, from, PAGE_SIZE)
             .await
             .map_err(VerifyError::Store)?;
-        let Some(next) = page.last().map(|e| e.header.seq.saturating_add(1)) else {
+        let Some(top) = page.last().map(|e| e.header.seq) else {
             break;
         };
         for e in &page {
             verifier.push(e);
         }
+        last = Some(top);
+        let next = top.saturating_add(1);
         let full = u32::try_from(page.len()).is_ok_and(|n| n == PAGE_SIZE);
         if !full || next <= from {
             break;
         }
         from = next;
     }
-    Ok(verifier.finish())
+    Ok(last)
 }
 
 /// Verifies every chain (`audit verify --all`), in the order [`AuditLog::workspaces`] returns them.
@@ -230,7 +276,8 @@ impl Verifier {
             db,
             trust_through,
             anchored,
-            prev: info.genesis_hash,
+            // Step 2 starts from the recomputed genesis, not the stored one.
+            prev: genesis,
             expect: 1,
             last_t: i64::MIN,
             entries_checked: 0,
@@ -322,6 +369,12 @@ impl Verifier {
         self.prev = h.entry_hash;
         self.expect = seq.saturating_add(1);
         self.last_t = h.recorded_at_ms;
+    }
+
+    /// Replaces the chain row's head that step 3 compares the entries with. [`verify_workspace`] passes the head of a
+    /// chain row read after the entries, so that appends committed while it read them are not `HEAD_MISMATCH`.
+    pub fn set_head(&mut self, head: ChainHead) {
+        self.info.head = head;
     }
 
     /// Steps 3, 4, 6 and 8, and the report.

@@ -2,7 +2,7 @@
 //! entry and purge findings, the proptest; the slow tier repeats the proptest at 10,000 cases and verifies a
 //! 1,000,000-entry chain.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use daromadar_types::{ActorId, RunId, WorkspaceId};
 use proptest::prelude::*;
@@ -13,7 +13,10 @@ use super::*;
 use crate::contract::block_on;
 use crate::report::{FindingCode, Severity};
 use crate::test_support::{START_MS, Scenario, codes};
-use crate::{ChainHead, CheckpointSig, MAX_FINDINGS, PurgeReason, SealedEntryHeader, VerifyExit};
+use crate::{
+    AuditReceipt, AuditTarget, ChainHead, CheckpointSig, MAX_FINDINGS, NewAuditEvent, PurgeReason,
+    SealedEntryHeader, VerifyExit,
+};
 
 fn sig() -> CheckpointSig {
     CheckpointSig {
@@ -531,7 +534,8 @@ fn entry_findings() {
     );
     assert_eq!((r.findings[0].seq, r.findings[1].seq), (Some(2), Some(4)));
 
-    // A chain row whose head and genesis are not the entries'.
+    // A chain row whose head and stored genesis are not the entries'. Step 2 links seq 1 to the recomputed genesis,
+    // so the stored one is reported once (spec 08 §8.2 steps 1 and 2).
     let mut s = Scenario::new();
     s.append(2);
     assert!(s.log.tamper().edit_chain(s.ws, |c| {
@@ -541,14 +545,20 @@ fn entry_findings() {
     let r = s.verify();
     assert_eq!(
         codes(&r),
-        [
-            "GENESIS_MISMATCH",
-            "PREV_HASH_MISMATCH",
-            "HEAD_MISMATCH",
-            "NO_CHECKPOINT"
-        ]
+        ["GENESIS_MISMATCH", "HEAD_MISMATCH", "NO_CHECKPOINT"]
     );
-    assert_eq!(r.findings[2].seq, Some(4));
+    assert_eq!(r.findings[1].seq, Some(4));
+
+    // The creation time changed instead: the recomputed genesis differs, and so does seq 1's link to it.
+    let mut s = Scenario::new();
+    s.append(2);
+    assert!(s.log.tamper().edit_chain(s.ws, |c| c.created_at_ms += 1));
+    let r = s.verify();
+    assert_eq!(
+        codes(&r),
+        ["GENESIS_MISMATCH", "PREV_HASH_MISMATCH", "NO_CHECKPOINT"]
+    );
+    assert_eq!(r.findings[1].seq, Some(1));
 
     // An event type outside the catalogue is a warning, still hashed.
     let (info, entries) = built_chain(2, |i| if i == 0 { "run.created" } else { "x.unknown" });
@@ -732,6 +742,168 @@ fn verify_all_and_error_exits() {
     assert_eq!(file.exit().code(), 12);
 }
 
+/// An `AuditLog` over a scenario's `MemAuditLog` that appends while the verifier reads, as a running daemon does:
+/// one event commits before each page is read and, with `after_page`, one more after it, until `events` runs out.
+/// It counts the chain row reads.
+struct BusyLog {
+    log: Arc<dyn AuditLog>,
+    events: Mutex<Vec<NewAuditEvent>>,
+    after_page: bool,
+    chain_reads: Mutex<u32>,
+}
+
+impl BusyLog {
+    fn new(s: &Scenario, events: usize, after_page: bool) -> BusyLog {
+        BusyLog {
+            log: s.log.clone(),
+            events: Mutex::new((0..events).map(|i| s.event(1_000 + i)).collect()),
+            after_page,
+            chain_reads: Mutex::new(0),
+        }
+    }
+
+    fn chain_reads(&self) -> u32 {
+        *self.chain_reads.lock().unwrap()
+    }
+
+    async fn append_one(&self, ws: WorkspaceId) -> Result<(), AuditError> {
+        let next = self.events.lock().unwrap().pop();
+        if let Some(event) = next {
+            self.log
+                .append(AuditTarget::Workspace(ws), vec![event])
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl AuditLog for BusyLog {
+    async fn append(
+        &self,
+        target: AuditTarget,
+        events: Vec<NewAuditEvent>,
+    ) -> Result<Vec<AuditReceipt>, AuditError> {
+        self.log.append(target, events).await
+    }
+    async fn ensure_chain(&self, ws: WorkspaceId) -> Result<ChainHead, AuditError> {
+        self.log.ensure_chain(ws).await
+    }
+    async fn head(&self, ws: WorkspaceId) -> Result<ChainHead, AuditError> {
+        self.log.head(ws).await
+    }
+    async fn chain(&self, ws: WorkspaceId) -> Result<ChainInfo, AuditError> {
+        *self.chain_reads.lock().unwrap() += 1;
+        self.log.chain(ws).await
+    }
+    async fn read_range(
+        &self,
+        ws: WorkspaceId,
+        from_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<StoredEntry>, AuditError> {
+        self.append_one(ws).await?;
+        let page = self.log.read_range(ws, from_seq, limit).await?;
+        if self.after_page {
+            self.append_one(ws).await?;
+        }
+        Ok(page)
+    }
+    async fn put_checkpoint(&self, cp: &Checkpoint) -> Result<AuditReceipt, AuditError> {
+        self.log.put_checkpoint(cp).await
+    }
+    async fn set_checkpoint_signature(
+        &self,
+        chain_id: Uuid,
+        no: u64,
+        sig: &CheckpointSig,
+    ) -> Result<AuditReceipt, AuditError> {
+        self.log.set_checkpoint_signature(chain_id, no, sig).await
+    }
+    async fn checkpoints(
+        &self,
+        ws: WorkspaceId,
+        from_no: u64,
+    ) -> Result<Vec<Checkpoint>, AuditError> {
+        self.log.checkpoints(ws, from_no).await
+    }
+    async fn purge_payload(
+        &self,
+        ws: WorkspaceId,
+        target_seq: u64,
+        redacted: Value,
+        reason: PurgeReason,
+        scan_id: Option<Uuid>,
+        by: ActorId,
+    ) -> Result<AuditReceipt, AuditError> {
+        self.log
+            .purge_payload(ws, target_seq, redacted, reason, scan_id, by)
+            .await
+    }
+    async fn workspaces(&self) -> Result<Vec<WorkspaceId>, AuditError> {
+        self.log.workspaces().await
+    }
+}
+
+#[test]
+fn appends_during_verify_are_not_head_mismatch() {
+    let verify = |log: &BusyLog, s: &Scenario| {
+        block_on(verify_workspace(
+            log,
+            &*s.files,
+            s.ws,
+            &VerifyOptions::default(),
+        ))
+        .unwrap()
+    };
+    // Seqs 1 to 4, checkpoint #1 at seq 4, its audit.checkpoint_written at seq 5. An event commits after the chain
+    // row is read and before the entries are: the row is read again.
+    let mut s = Scenario::new();
+    s.append(3);
+    s.checkpoint();
+    let busy = BusyLog::new(&s, 1, false);
+    let r = verify(&busy, &s);
+    assert_eq!(r.error_count, 0, "{:?}", r.findings);
+    assert_eq!((r.head_seq, r.entries_checked), (6, 6));
+    assert_eq!(busy.chain_reads(), 2);
+
+    // Another one commits before that second read: the entries after the last one read are streamed too.
+    let busy = BusyLog::new(&s, 2, true);
+    let r = verify(&busy, &s);
+    assert_eq!(r.error_count, 0, "{:?}", r.findings);
+    assert_eq!((r.head_seq, r.entries_checked), (8, 8));
+    assert_eq!(busy.chain_reads(), 2);
+
+    // Appends that never stop: the row is read again HEAD_REREADS times, then the entries past its head are
+    // HEAD_MISMATCH.
+    let busy = BusyLog::new(&s, 20, true);
+    let r = verify(&busy, &s);
+    assert_eq!(busy.chain_reads(), 1 + HEAD_REREADS);
+    assert_eq!(
+        codes(&r),
+        ["HEAD_MISMATCH", "NO_CHECKPOINT", "UNSIGNED_CHECKPOINT"]
+    );
+    assert_eq!(r.findings[0].seq, Some(r.head_seq - 1));
+}
+
+#[test]
+fn tail_appended_without_moving_the_chain_row_is_head_mismatch() {
+    // A well-formed entry sealed onto the head and stored, with the chain row's head left where it was: reading the
+    // row again does not hide it.
+    let mut s = Scenario::new();
+    s.append(3);
+    let head = s.chain().head;
+    let t = s.log.tamper();
+    t.append_foreign(s.ws, s.event(99)).unwrap();
+    assert!(t.edit_chain(s.ws, |c| c.head = head));
+    let r = s.verify();
+    assert_eq!(codes(&r), ["HEAD_MISMATCH", "NO_CHECKPOINT"]);
+    assert_eq!(
+        (r.findings[0].seq, r.head_seq),
+        (Some(head.seq), head.seq + 1)
+    );
+}
+
 /// A chain of 32 (fast tier) or 500 (slow tier) entries, built once per test process; the proptests take prefixes
 /// of it.
 fn base(max: usize) -> &'static (ChainInfo, Vec<StoredEntry>) {
@@ -789,12 +961,9 @@ fn error_at(r: &VerifyReport, seq: u64) -> bool {
         .any(|f| f.severity == Severity::Error && f.seq == Some(seq))
 }
 
+/// `cases` cases; a failing case is saved under `proptest-regressions/`, which is committed (spec 11 §5.1).
 fn proptest_cases(cases: u32) -> ProptestConfig {
-    ProptestConfig {
-        cases,
-        failure_persistence: None,
-        ..ProptestConfig::default()
-    }
+    ProptestConfig::with_cases(cases)
 }
 
 /// The four properties of spec 08's verifier proptest, over chains of up to `max` entries.
@@ -933,13 +1102,13 @@ mod slow {
         }
         page.drain(..).for_each(|e| v.push(&e));
         // The chain row, known only now that the chain is generated.
-        v.info.head = ChainHead {
+        v.set_head(ChainHead {
             chain_id,
             workspace_id: ws,
             seq: N,
             hash: prev,
             recorded_at_ms: START_MS,
-        };
+        });
         let r = v.finish();
         assert_eq!((r.error_count, r.entries_checked, r.head_seq), (0, N, N));
     }

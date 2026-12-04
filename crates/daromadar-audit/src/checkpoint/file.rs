@@ -26,7 +26,8 @@ pub const LINE_FORMAT: u32 = 1;
 /// two apart (spec 08 §8.3: a missing directory while a checkpoint exists is exit 12).
 ///
 /// By milestone: the key-file methods of spec 08 §7.4 (`read_keys`, `append_key`, `replace_keys`) arrive with
-/// signing at `m4-telemetry`, and `supersede` and `read_superseded` with the restore acceptance of §8.6.
+/// signing at `m4-telemetry`, and `supersede` and `read_superseded` with the restore acceptance of §8.6. Adding them
+/// is a spec 11 W5 change: this trait, `FsCheckpointStore` and [`MemCheckpointStore`] in one branch.
 pub trait CheckpointFileStore: Send + Sync {
     /// Appends `line` (one JSON object, no newline) to the file of `ws`: opened `O_APPEND`, mode 0600, the file
     /// fsynced, the directory fsynced when the file was created.
@@ -151,8 +152,9 @@ impl CheckpointLine {
     }
 }
 
-/// An in-memory [`CheckpointFileStore`] for tests (spec 08 §7.4). It starts with its directory present; it can
-/// lose the directory, have its lines replaced (spec 14 ADV-04b) and fail appends on request.
+/// An in-memory [`CheckpointFileStore`] for tests (spec 08 §7.4). It starts with its directory present. Under
+/// `cfg(test)` and feature `test-util` (spec 00 §3.4) it can also start without the directory, lose it, have its
+/// lines replaced (spec 14 ADV-04b) and fail appends on request.
 #[derive(Debug)]
 pub struct MemCheckpointStore {
     state: Mutex<MemFiles>,
@@ -183,13 +185,6 @@ impl MemCheckpointStore {
         }
     }
 
-    /// A store whose checkpoint directory does not exist: reads fail with `NotFound`, and so do appends.
-    pub fn without_directory() -> MemCheckpointStore {
-        let store = MemCheckpointStore::new();
-        store.lock().dir_present = false;
-        store
-    }
-
     fn lock(&self) -> MutexGuard<'_, MemFiles> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -197,6 +192,17 @@ impl MemCheckpointStore {
     /// The lines of `ws`'s file.
     pub fn lines(&self, ws: WorkspaceId) -> Vec<String> {
         self.lock().files.get(&ws).cloned().unwrap_or_default()
+    }
+}
+
+/// The test hooks: compiled only under `cfg(test)` and feature `test-util`, like `MemAuditLog`'s (spec 08 §10).
+#[cfg(any(test, feature = "test-util"))]
+impl MemCheckpointStore {
+    /// A store whose checkpoint directory does not exist: reads fail with `NotFound`, and so do appends.
+    pub fn without_directory() -> MemCheckpointStore {
+        let store = MemCheckpointStore::new();
+        store.lock().dir_present = false;
+        store
     }
 
     /// Replaces the lines of `ws`'s file, as a writer of `<data>/checkpoints/` would (spec 14 ADV-04b).

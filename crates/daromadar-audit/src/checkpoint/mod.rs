@@ -45,9 +45,13 @@ impl Cadence {
     /// `head − last_checkpoint_seq ≥ every_events`, or `every_ms` elapsed since the last checkpoint (since the
     /// chain's creation before the first) while the chain grew by more than the last checkpoint's own
     /// `audit.checkpoint_written`.
+    ///
+    /// The event rule also needs the chain to have grown by more than that one event, so an `every_events` below 2
+    /// acts as 2. Spec 08 §19 sets no lower bound; without this, 0 or 1 would make an idle chain checkpoint itself
+    /// at every tick, which is what §7.3's `+1` rule is there to prevent.
     pub fn due(&self, info: &ChainInfo, head: &ChainHead, now_ms: i64) -> Option<Trigger> {
         let grown = head.seq.saturating_sub(info.last_checkpoint_seq);
-        if grown >= self.every_events {
+        if grown >= self.every_events && grown > 1 {
             return Some(Trigger::Events);
         }
         let since = info.last_checkpoint_at_ms.unwrap_or(info.created_at_ms);

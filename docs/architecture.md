@@ -763,7 +763,8 @@ tokens (including reasoning), reasoning tokens where the vendor reports them, la
 list-price cost estimate. A field the vendor does not report is stored as unavailable rather than guessed.
 
 `daromadar audit verify` (planned, available from milestone M2) runs in the CLI process against PostgreSQL and the
-checkpoint files, so it works while the daemon is down. It exits 0 when it finds no tamper (warnings allowed), 9 when
+checkpoint files, so it works while the daemon is down. While the daemon runs, events it appends during the check
+are not reported as tamper. It exits 0 when it finds no tamper (warnings allowed), 9 when
 it finds tamper evidence and 12 when it could not run. Until milestone M4 (`m4-telemetry`) the daemon writes its
 checkpoints unsigned, and those checkpoints are never signed later: they detect someone who changed only the
 database, up to the newest checkpoint, but not someone who can also change `<data>/checkpoints/`. The report says

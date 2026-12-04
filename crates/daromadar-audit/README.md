@@ -106,7 +106,8 @@ writer.shutdown().await?;              // clean shutdown, before the database po
 ```
 
 A checkpoint is due after `checkpoint_every_events` new events, or after `checkpoint_every` when the chain grew by
-more than the last checkpoint's own `audit.checkpoint_written` event, so an idle chain is not checkpointed again. The
+more than the last checkpoint's own `audit.checkpoint_written` event, so an idle chain is not checkpointed again.
+That event alone never counts as growth, so a `checkpoint_every_events` below 2 acts as 2. The
 checkpoint anchors the head the daemon last committed, never a fresh read of the database. If writing the database
 row fails after the file line was written, the same checkpoint is stored at the next call, so a checkpoint number
 never gets two different lines. At startup, file lines that a crash left without their row are inserted when they
@@ -127,7 +128,9 @@ std::process::exit(i32::from(report.exit().code()));
 It recomputes the genesis, every link, entry hash and payload hash, checks purged payloads against their purge
 records, and checks each checkpoint line: its digest, its link to the previous checkpoint, and that the entry it
 anchors still has the same hash. It reports every finding in one pass (at most 1,000 listed per chain; the exit code
-counts all of them). With unsigned checkpoints the report looks like this:
+counts all of them). It may also run while the daemon appends: when the entries run past the chain head it read
+first, it reads the chain row again (at most three times) and compares the entries with that later head, so events
+appended during the check are not reported as `HEAD_MISMATCH`. With unsigned checkpoints the report looks like this:
 
 ```text
 workspace 019b76da-…  chain 019b76da-…
@@ -156,7 +159,7 @@ milestone M2). Unknown keys are errors; durations and sizes are unit strings.
 
 | key | default | meaning |
 |---|---|---|
-| `checkpoint_every_events` | `256` | a checkpoint is due when the chain has grown by this many events |
+| `checkpoint_every_events` | `256` | a checkpoint is due when the chain has grown by this many events (a value below 2 acts as 2) |
 | `checkpoint_every` | `"10m"` | a checkpoint is due when this much time has passed and the chain grew |
 | `checkpoint_dir` | `""` | where checkpoint files go; empty means `<data>/checkpoints/audit` |
 | `checkpoint_mirror_dir` | `""` | a second copy; any other value is refused until milestone M4 (`m4-telemetry`) |

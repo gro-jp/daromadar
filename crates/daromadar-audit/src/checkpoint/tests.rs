@@ -46,6 +46,14 @@ fn cadence_rules() {
         Some(Trigger::Interval)
     );
     assert_eq!(c.due(&info, &head(296), t0), Some(Trigger::Events));
+
+    // every_events of 1 or 0 on an idle chain: the last checkpoint's own checkpoint_written is not growth either.
+    for every_events in [0, 1] {
+        let c = Cadence { every_events, ..c };
+        assert_eq!(c.due(&info, &head(40), t0 + 1_000), None);
+        assert_eq!(c.due(&info, &head(41), t0 + 1_000), None);
+        assert_eq!(c.due(&info, &head(42), t0 + 1_000), Some(Trigger::Events));
+    }
 }
 
 #[test]
