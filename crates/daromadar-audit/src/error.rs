@@ -13,7 +13,6 @@ use uuid::Uuid;
 /// "audit_payload" }`; `Storage` → `Unavailable` or `Backend`; `IntegrityHold` → `StaleState { entity:
 /// "audit_chain" }`.
 #[derive(thiserror::Error, Debug)]
-#[non_exhaustive]
 pub enum AuditError {
     /// The workspace has no audit chain yet.
     #[error("chain not found for workspace {0}")]

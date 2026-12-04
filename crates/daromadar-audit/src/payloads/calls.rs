@@ -8,10 +8,12 @@ use daromadar_types::{
 use serde::{Deserialize, Serialize};
 
 use super::{Evaluation, PayloadRules, Via, rule};
-use crate::{AuditError, HexDigest};
+use crate::{AuditError, HexDigest, payload};
 
 /// `tool_call.requested` (ws/tx, `tool_calls` insert). `args` are the normalised arguments after `tijori-core`
-/// stream scrubbing (§3.3 rule 4).
+/// stream scrubbing (§3.3 rule 4), a JSON object. The emitter passes them whole, with `args_truncated: false` unless
+/// it cut them itself: [`crate::AuditEvent::payload_json`] cuts them to [`ARGS_CAP_BYTES`] and sets
+/// `args_truncated` ([`ToolCallRequested::with_capped_args`]).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ToolCallRequested {
@@ -28,9 +30,33 @@ pub struct ToolCallRequested {
     pub args_truncated: bool,
 }
 
-/// `args` are at most 8 KiB of canonical bytes (spec 08 §3.3 rule 4); the emitter cuts larger arguments and sets
-/// `args_truncated`.
+/// `args` are at most 8 KiB of canonical bytes (spec 08 §3.3 rule 4), measured after U+0000 is replaced (rule 3);
+/// [`ToolCallRequested::with_capped_args`] cuts larger arguments and sets `args_truncated`.
 pub const ARGS_CAP_BYTES: usize = 8 * 1024;
+
+impl ToolCallRequested {
+    /// This payload with `args` as spec 08 §3.3 stores them: U+0000 replaced by U+FFFD (rule 3) and, when their
+    /// canonical encoding is then larger than [`ARGS_CAP_BYTES`], cut to fit by [`payload::cut_to`] (still an
+    /// object) with `args_truncated` set to `true` (rule 4). Arguments that fit keep the emitter's `args_truncated`.
+    /// [`crate::AuditEvent::payload_json`] calls it before the row's rules run, so a large call is recorded, not
+    /// refused.
+    ///
+    /// Fails with `PayloadNotCanonical("nul key collision")` from [`payload::normalise`]. `args` that are not an
+    /// object are not cut, and the row's rule then rejects them.
+    pub fn with_capped_args(&self) -> Result<ToolCallRequested, AuditError> {
+        let mut capped = self.clone();
+        payload::normalise(&mut capped.args)?;
+        if capped.args.is_object() && payload::canonical_len(&capped.args) > ARGS_CAP_BYTES {
+            capped.args = payload::cut_to(&capped.args, ARGS_CAP_BYTES).ok_or(
+                AuditError::PayloadNotCanonical(
+                    "tool_call.requested: args over 8 KiB of canonical bytes",
+                ),
+            )?;
+            capped.args_truncated = true;
+        }
+        Ok(capped)
+    }
+}
 
 impl PayloadRules for ToolCallRequested {
     fn check(&self) -> Result<(), AuditError> {

@@ -252,22 +252,94 @@ fn float_in_args_is_rejected() {
 }
 
 #[test]
-fn args_over_8_kib_are_rejected() {
+fn args_at_the_cap_are_kept_whole() {
     // {"s": <string>}: 5 (object) + 4 + 1 (key) + 5 (string header) = 15 bytes around the string.
     let at_cap = json!({ "s": "x".repeat(ARGS_CAP_BYTES - 15) });
     assert_eq!(payload::canonical_len(&at_cap), ARGS_CAP_BYTES);
-    let ok = AuditEvent::from(ToolCallRequested {
-        args: at_cap,
-        args_truncated: true,
+    for emitter_cut in [false, true] {
+        let ev = AuditEvent::from(ToolCallRequested {
+            args: at_cap.clone(),
+            args_truncated: emitter_cut,
+            ..requested()
+        });
+        let stored = ev.payload_json().unwrap();
+        assert_eq!(stored["args"], at_cap);
+        assert_eq!(stored["args_truncated"], json!(emitter_cut));
+    }
+}
+
+#[test]
+fn args_over_8_kib_are_cut_and_flagged() {
+    // A long `notify_user` text: the keys before "text" in byte order stay whole, the text is cut, and the keys
+    // after it are dropped (spec 08 §3.3 rule 4).
+    let args = json!({
+        "level": 2,
+        "text": "é".repeat(ARGS_CAP_BYTES),
+        "title": "kept only if it fits",
+    });
+    let ev = AuditEvent::from(ToolCallRequested {
+        args,
         ..requested()
     });
-    assert!(ok.payload_json().is_ok());
-    let over = AuditEvent::from(ToolCallRequested {
-        args: json!({ "s": "x".repeat(ARGS_CAP_BYTES - 14) }),
+    let stored = ev.payload_json().unwrap();
+    assert_eq!(stored["args_truncated"], json!(true));
+    let cut = &stored["args"];
+    assert!(payload::canonical_len(cut) <= ARGS_CAP_BYTES);
+    // 5 (object) + 4 + 5 + 9 ("level": 2) + 4 + 4 + 5 ("text" and its string header) = 36 bytes; the text takes the
+    // rest down to a whole two-byte character.
+    assert_eq!(cut["level"], json!(2));
+    let text = cut["text"].as_str().unwrap();
+    assert_eq!(text.len(), ARGS_CAP_BYTES - 36);
+    assert!(text.chars().all(|c| c == 'é'));
+    assert!(cut.get("title").is_none());
+    // Deterministic, and the stored form is accepted back unchanged.
+    assert_eq!(ev.payload_json().unwrap(), stored);
+    let back = AuditEvent::from_payload("tool_call.requested", stored.clone()).unwrap();
+    assert_eq!(back.payload_json().unwrap(), stored);
+}
+
+#[test]
+fn args_are_measured_after_nul_replacement() {
+    // 3,000 U+0000 characters fit as 3,015 canonical bytes, but each becomes the three-byte U+FFFD, which makes
+    // 9,015 bytes, over the cap.
+    let ev = AuditEvent::from(ToolCallRequested {
+        args: json!({ "s": "\u{0}".repeat(3000) }),
+        ..requested()
+    });
+    let stored = ev.payload_json().unwrap();
+    assert_eq!(stored["args_truncated"], json!(true));
+    assert!(payload::canonical_len(&stored["args"]) <= ARGS_CAP_BYTES);
+    let s = stored["args"]["s"].as_str().unwrap();
+    assert!(!s.is_empty() && s.chars().all(|c| c == '\u{FFFD}'));
+}
+
+#[test]
+fn nul_key_collision_is_rejected() {
+    let ev = AuditEvent::from(ToolCallRequested {
+        args: json!({ "k\u{0}": "requested", "k\u{FFFD}": "shown" }),
         ..requested()
     });
     assert!(matches!(
-        over.payload_json(),
+        ev.payload_json(),
+        Err(AuditError::PayloadNotCanonical("nul key collision"))
+    ));
+    let nested = AuditEvent::from(ToolCallRequested {
+        args: json!({ "o": { "\u{0}": 1, "\u{FFFD}": 2 } }),
+        ..requested()
+    });
+    assert!(matches!(
+        nested.payload_json(),
+        Err(AuditError::PayloadNotCanonical("nul key collision"))
+    ));
+}
+
+#[test]
+fn stored_args_over_8_kib_are_rejected() {
+    // from_payload checks the stored form: a writer that skipped the cap is caught.
+    let mut stored = AuditEvent::from(requested()).payload_json().unwrap();
+    stored["args"] = json!({ "s": "x".repeat(ARGS_CAP_BYTES) });
+    assert!(matches!(
+        AuditEvent::from_payload("tool_call.requested", stored),
         Err(AuditError::PayloadNotCanonical(
             "tool_call.requested: args over 8 KiB of canonical bytes"
         ))

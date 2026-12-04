@@ -1,9 +1,11 @@
 //! Payload rules of spec 08 §3.3 that apply to any payload JSON, whatever its event type.
 //!
 //! [`crate::AuditEvent::payload_json`] runs them in this order: [`normalise`] (rule 3), [`cap_text`] (rule 4, the
-//! owner feedback cap) and [`validate`] (rule 1). The chain code hashes a payload only after [`validate`] passed
-//! (spec 08 §5.2), so the float tag of spec 00's `jv` encoding never occurs in an audit hash. [`check_size`] is
-//! rule 5; its limit, `audit.max_payload_size`, comes from the daemon's configuration.
+//! owner feedback cap) and [`validate`] (rule 1). The tool-argument cap of rule 4 is
+//! [`crate::payloads::ToolCallRequested::with_capped_args`], built on [`cut_to`]; `payload_json` applies it before the
+//! row's rules. The chain code hashes a payload only after [`validate`] passed (spec 08 §5.2), so the float tag of
+//! spec 00's `jv` encoding never occurs in an audit hash. [`check_size`] is rule 5; its limit,
+//! `audit.max_payload_size`, comes from the daemon's configuration.
 
 use serde_json::Value;
 
@@ -70,24 +72,31 @@ fn no_nul(s: &str) -> Result<(), AuditError> {
 }
 
 /// Replaces U+0000 with U+FFFD in every string and object key, at any depth (spec 08 §3.3 rule 3).
-pub fn normalise(payload: &mut Value) {
+///
+/// Fails with `PayloadNotCanonical("nul key collision")` when two keys of one object become equal, for example
+/// `"k\u0000"` beside `"k\u{FFFD}"`: keeping either value would misstate the payload. On an error `payload` is left
+/// part-normalised and must be dropped.
+pub fn normalise(payload: &mut Value) -> Result<(), AuditError> {
     match payload {
         Value::String(s) => {
             if s.contains('\0') {
                 *s = s.replace('\0', "\u{FFFD}");
             }
+            Ok(())
         }
-        Value::Array(items) => items.iter_mut().for_each(normalise),
+        Value::Array(items) => items.iter_mut().try_for_each(normalise),
         Value::Object(map) => {
             if map.keys().any(|k| k.contains('\0')) {
                 let old = std::mem::take(map);
                 for (k, v) in old {
-                    map.insert(k.replace('\0', "\u{FFFD}"), v);
+                    if map.insert(k.replace('\0', "\u{FFFD}"), v).is_some() {
+                        return Err(AuditError::PayloadNotCanonical("nul key collision"));
+                    }
                 }
             }
-            map.values_mut().for_each(normalise);
+            map.values_mut().try_for_each(normalise)
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
     }
 }
 
@@ -124,6 +133,71 @@ fn jv_len(v: &Value) -> usize {
                 .iter()
                 .map(|(k, item)| 4 + k.len() + jv_len(item))
                 .sum::<usize>()
+        }
+    }
+}
+
+/// Cuts `v` to at most `max_bytes` of canonical bytes ([`canonical_len`]), the same way for the same input (spec 08
+/// §3.3 rule 4: the result is hashed).
+///
+/// A value that fits is returned whole. Otherwise the result is a prefix of `v` in canonical order: object entries
+/// in key byte order (the order `jv` encodes them), array items in order. Entries and items are kept whole while they
+/// fit; the first one that does not is cut in turn (a string at a character boundary, an object or array by the same
+/// rule) or left out when not even its empty form fits, and everything after it is dropped. A number, bool or null is
+/// never cut, only kept or left out. An object stays an object and an array an array. Returns `None` when not even
+/// the empty value of `v`'s kind fits.
+pub fn cut_to(v: &Value, max_bytes: usize) -> Option<Value> {
+    if jv_len(v) <= max_bytes {
+        return Some(v.clone());
+    }
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => None,
+        Value::String(s) => {
+            // jv_len(v) = 5 + s.len() > max_bytes, so end < s.len().
+            let mut end = max_bytes.checked_sub(5)?;
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            Some(Value::String(s[..end].to_owned()))
+        }
+        Value::Array(items) => {
+            let mut room = max_bytes.checked_sub(5)?;
+            let mut kept = Vec::new();
+            for item in items {
+                let len = jv_len(item);
+                if len <= room {
+                    kept.push(item.clone());
+                    room -= len;
+                    continue;
+                }
+                if let Some(cut) = cut_to(item, room) {
+                    kept.push(cut);
+                }
+                break;
+            }
+            Some(Value::Array(kept))
+        }
+        Value::Object(map) => {
+            let mut room = max_bytes.checked_sub(5)?;
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+            let mut kept = serde_json::Map::new();
+            for (k, item) in entries {
+                let Some(item_room) = room.checked_sub(4 + k.len()) else {
+                    break;
+                };
+                let len = jv_len(item);
+                if len <= item_room {
+                    kept.insert(k.clone(), item.clone());
+                    room = item_room - len;
+                    continue;
+                }
+                if let Some(cut) = cut_to(item, item_room) {
+                    kept.insert(k.clone(), cut);
+                }
+                break;
+            }
+            Some(Value::Object(kept))
         }
     }
 }
@@ -191,7 +265,7 @@ mod tests {
             validate(&v),
             Err(AuditError::PayloadNotCanonical("nul"))
         ));
-        normalise(&mut v);
+        normalise(&mut v).unwrap();
         assert_eq!(
             v,
             json!({"a\u{FFFD}": ["x\u{FFFD}y", {"k": "\u{FFFD}"}], "n": 1})
@@ -202,8 +276,98 @@ mod tests {
             validate(&key_only),
             Err(AuditError::PayloadNotCanonical("nul"))
         ));
-        normalise(&mut key_only);
+        normalise(&mut key_only).unwrap();
         assert_eq!(key_only, json!({"x": {"\u{FFFD}": 1}}));
+    }
+
+    #[test]
+    fn nul_key_collision_fails() {
+        for mut v in [
+            json!({"k\u{0}": 1, "k\u{FFFD}": 2}),
+            json!({"a": [{"\u{0}": 1, "\u{FFFD}": 2}]}),
+        ] {
+            assert!(matches!(
+                normalise(&mut v),
+                Err(AuditError::PayloadNotCanonical("nul key collision"))
+            ));
+        }
+        // Two keys that differ elsewhere do not collide.
+        let mut v = json!({"a\u{0}": 1, "b\u{FFFD}": 2});
+        normalise(&mut v).unwrap();
+        assert_eq!(v, json!({"a\u{FFFD}": 1, "b\u{FFFD}": 2}));
+    }
+
+    #[test]
+    fn cut_to_keeps_a_value_that_fits() {
+        let v = json!({"b": [1, "x"], "a": null});
+        assert_eq!(cut_to(&v, canonical_len(&v)), Some(v.clone()));
+        assert_eq!(cut_to(&json!(7), 9), Some(json!(7)));
+    }
+
+    #[test]
+    fn cut_to_keeps_a_prefix_in_key_byte_order() {
+        // "B" (0x42) sorts before "a" (0x61); the cut stops at "a" and drops "b".
+        let v = json!({"b": "later", "a": "x".repeat(100), "B": true});
+        // 5 (object) + 6 ("B": true) + 5 + 5 ("a" and its string header) + 9 characters.
+        let cut = cut_to(&v, 30).unwrap();
+        assert_eq!(cut, json!({"B": true, "a": "x".repeat(9)}));
+        assert_eq!(canonical_len(&cut), 30);
+        // Not even the key "a" (at 15), or "a" with an empty string (at 20), fits: only "B" is left.
+        assert_eq!(cut_to(&v, 15), Some(json!({"B": true})));
+        assert_eq!(cut_to(&v, 20), Some(json!({"B": true})));
+        // Not even an empty object fits.
+        assert_eq!(cut_to(&v, 4), None);
+    }
+
+    #[test]
+    fn cut_to_drops_scalars_that_do_not_fit_and_everything_after() {
+        // "a": 1 needs 4 + 1 + 9 bytes; with 13 left after the header it is dropped, and "b" with it, although "b"
+        // alone would fit.
+        let v = json!({"a": 1, "b": null});
+        assert_eq!(cut_to(&v, 18), Some(json!({})));
+        assert_eq!(cut_to(&json!(1), 8), None);
+        assert_eq!(cut_to(&json!(null), 0), None);
+    }
+
+    #[test]
+    fn cut_to_cuts_nested_values_and_arrays() {
+        let v = json!({"a": {"x": "y".repeat(50), "z": 1}, "b": [1, 2]});
+        // 5 + (4 + 1) + inner object: 5 + (4 + 1) + 5 + 20 characters = 45.
+        let cut = cut_to(&v, 45).unwrap();
+        assert_eq!(cut, json!({"a": {"x": "y".repeat(20)}}));
+        let arr = json!(["abc", "defgh", 3]);
+        // 5 + 8 ("abc") + 5 + 2 characters of "defgh".
+        assert_eq!(cut_to(&arr, 20), Some(json!(["abc", "de"])));
+        assert_eq!(cut_to(&arr, 12), Some(json!(["ab"])));
+        assert_eq!(cut_to(&arr, 9), Some(json!([])));
+    }
+
+    #[test]
+    fn cut_to_string_ends_at_a_char_boundary() {
+        let v = json!("é".repeat(10)); // 20 bytes, 25 canonical
+        assert_eq!(cut_to(&v, 10), Some(json!("éé")));
+        assert_eq!(cut_to(&v, 5), Some(json!("")));
+        assert_eq!(cut_to(&v, 4), None);
+    }
+
+    #[test]
+    fn cut_to_never_exceeds_the_limit() {
+        let v = json!({
+            "args": {"path": "/tmp/ü", "n": [1, 2, 3], "deep": {"k": ["é".repeat(30), true, null]}},
+            "z": "end",
+        });
+        let full = canonical_len(&v);
+        for max in 0..=full + 1 {
+            match cut_to(&v, max) {
+                Some(cut) => {
+                    assert!(canonical_len(&cut) <= max, "max {max}");
+                    assert!(cut.is_object());
+                    assert_eq!(cut_to(&v, max), Some(cut), "deterministic at {max}");
+                }
+                None => assert!(max < 5, "max {max}"),
+            }
+        }
+        assert_eq!(cut_to(&v, full), Some(v));
     }
 
     #[test]

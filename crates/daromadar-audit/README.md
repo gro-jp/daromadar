@@ -15,7 +15,7 @@ Every important action daromadar takes is written to an audit log whose entries 
 | `AuditEvent` | one event with its typed payload. Only the 55 event types that M2 writes have a variant (`TYPED_EVENT_TYPES`); the others get theirs with the code that first writes them | 08 §3.4, §4 |
 | `NewAuditEvent`, `AuditTarget`, `Scope`, `WriteClass` | what an emitter hands to the store: the event, the run and actor of the header, and which chains it goes to | 08 §3.2, §3.4 |
 | `payloads::*` | one struct per typed event, with exactly the fields of its §4 row (`deny_unknown_fields`), and the shared objects `Evaluation`, `AuditUsage` and the grant constraint | 08 §4 |
-| `payload::{validate, normalise, cap_text, check_size}` | the payload rules: a JSON object, no floating-point numbers, U+0000 replaced, owner feedback cut to 1 KiB, and the size limit `audit.max_payload_size` | 08 §3.3, §5.2 |
+| `payload::{validate, normalise, cap_text, cut_to, check_size}` | the payload rules: a JSON object, no floating-point numbers, U+0000 replaced (two keys that would become equal are an error), owner feedback cut to 1 KiB, tool arguments cut to 8 KiB, and the size limit `audit.max_payload_size` | 08 §3.3, §5.2 |
 | `Checkpoint`, `CheckpointSig` | one checkpoint and its stored signature fields; `Checkpoint::digest()` is the checkpoint digest (golden vectors A6 and A7) | 08 §7.1 |
 | `AuditLog`, `AuditReceipt`, `StoredEntry`, `ChainInfo`, `ChainHead`, `PurgeReason` | the storage trait that the in-memory log and the PostgreSQL store implement, with `purge_payload` and the checkpoint methods | 08 §10 |
 | `AuditError` | the one error type; its messages name rules, ids and sizes, never payload content | 08 §10 |
@@ -40,6 +40,11 @@ let stored = event.event.payload_json()?; // the JSON object that is stored and 
 
 `payload_json` checks the row's conditional rules (for example `tool_call.failed` needs `blocked_by` exactly when
 `error_class` is `reeval_blocked`) and fails with `AuditError::PayloadNotCanonical` naming the rule.
+
+For `tool_call.requested`, pass the scrubbed arguments whole. When their canonical encoding is larger than 8 KiB,
+`payload_json` cuts them (`ToolCallRequested::with_capped_args`) and sets `args_truncated: true`. The cut is the same
+every time: object keys are kept in byte order while they fit, the first one that does not fit is cut, and the
+rest are dropped.
 
 ## Working on this crate
 

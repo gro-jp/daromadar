@@ -208,13 +208,21 @@ impl AuditEvent {
         PAYLOAD_VERSION_V1
     }
 
-    /// The payload JSON object that is stored and hashed, with spec 08 §3.3 applied: the row's conditional rules,
-    /// U+0000 replaced (rule 3), owner feedback capped at 1 KiB (rule 4), and no float at any depth (rule 1,
+    /// The payload JSON object that is stored and hashed, with spec 08 §3.3 applied: U+0000 replaced (rule 3;
+    /// `PayloadNotCanonical("nul key collision")` when two keys of one object become equal), tool arguments cut to
+    /// 8 KiB with `args_truncated` set ([`ToolCallRequested::with_capped_args`], rule 4), the row's conditional
+    /// rules, owner feedback capped at 1 KiB (rule 4), and no float at any depth (rule 1,
     /// `PayloadNotCanonical("float")`). The size limit of rule 5 depends on configuration: see
     /// [`payload::check_size`].
     pub fn payload_json(&self) -> Result<serde_json::Value, AuditError> {
-        let mut value = self.checked_value()?;
-        payload::normalise(&mut value);
+        let mut value = match self {
+            // The args cap runs before the row's rules, which check the stored form (spec 08 §3.3 rules 4 and 5).
+            AuditEvent::ToolCallRequested(p) => {
+                AuditEvent::ToolCallRequested(p.with_capped_args()?).checked_value()?
+            }
+            _ => self.checked_value()?,
+        };
+        payload::normalise(&mut value)?;
         payload::cap_text(&mut value);
         payload::validate(&value)?;
         Ok(value)
