@@ -92,6 +92,14 @@ Response headers set by the perimeter on every response: `Cache-Control: no-stor
 `X-Accel-Buffering: no` [research: mcp Q1c]. It never sets `Mcp-Session-Id`. An inbound `Mcp-Session-Id` is ignored
 [research: mcp Q1h].
 
+Measured with Claude 2.1.332 (PM-2, 2026-12-01, Sonnet 5.5, one full turn per status code; the same two requests in two
+earlier captures per code): a 401 or a 403 to `server/discover` is followed by exactly one legacy `initialize`
+(2025-11-25, without an `MCP-Protocol-Version` header), 6 ms later, which gets the same answer. Then the client asked
+for no `/.well-known` path and did not retry, for about 61 s before the prompt and 15 s after `system/init` with stdin
+open. `system/init` showed the server `failed` with no tools, and the vendor went on with the turn; the init gate stops
+it (spec 05 §5.5), not the client. The 403 was forced at step 4 (a valid bearer, `"forbidden origin"`); step 3 and a
+401 after a successful connect were not tried. The rejected counter therefore sees two requests per refused start.
+
 The perimeter emits an OTel span per request (§11). Rejections at steps 3–5 increment the counter
 `daromadar.mcp.rejected{reason}`. Rejected request bodies and headers are never logged.
 
@@ -137,7 +145,7 @@ pub struct McpToolCall {
 }
 
 pub enum McpCallOutcome {
-    Result(daromadar_types::dispatch::ToolResult),  // encoded per era (§6.1)
+    Result(daromadar_types::dispatch::ToolResult),  // encoded per era and principal (§6.1)
     UnknownTool,                                    // JSON-RPC error -32602 [research: mcp Q1f]
     InvalidCallId,                                  // JSON-RPC error -32602 "missing or malformed call id" (§7.4 step 5)
 }
@@ -191,6 +199,23 @@ every attempt left open by a previous process (§4.3).
   validation, `resultType`, `ttlMs`/`cacheScope`, and error codes −32020/−32021/−32022; (e) whether the handler's
   cancellation token fires when an SSE stream closes. Every deviation from §3 is fixed in `RmcpServer` (a wrapper
   layer or a pre/post filter) or reported upstream. The §13 conformance suite fails until it is fixed.
+  Result for rmcp 3.12.0 (PR-16-06, 2026-11-30, one self-test run without a model):
+  - (a) holds. (d) holds for what was sent: `server/discover`, −32020, −32022, `resultType`, `ttlMs` and `cacheScope`;
+    −32021, a missing `Mcp-Method` or `Mcp-Name` header, the base64 form of `Mcp-Name` and an unknown modern method were
+    not sent, and the conformance suite covers them.
+  - (c) deviates. The `initialize` answers are right, but a legacy request with the unknown header value 2024-01-01 got
+    400 with a plain-text body, not JSON-RPC −32600. The rmcp source (`ProtocolVersion::KNOWN_VERSIONS`,
+    `validate_protocol_version_header`) also lets 2024-11-05 and 2025-03-26 through as known. So `RmcpServer` checks
+    the header itself before rmcp, against §3.2's list, and answers every other value with 400 and −32600
+    `"unsupported MCP-Protocol-Version"`.
+  - (b) A stream without a progressToken was forced in the run: for a legacy call by a second service with
+    `json_response = false`, for a modern call only by sending a notification first (the one mechanism tried; the rmcp
+    source waits for a first message in both modes). §3.5 takes JSON for that modern case.
+  - (e) rmcp's handler token fired when a legacy SSE stream was closed (one stream with a progressToken; modern and JSON
+    were not tried). The rmcp source also cancels the handler when a client disconnects before the handler's first
+    message, for a JSON answer too, in both eras. Design rule, not a probe result: `RmcpServer` never maps rmcp's token
+    to the call's `CancelSignal`; only `InflightRegistry` cancels (§8.1), and the dispatch runs in a task of its own,
+    so that dropping rmcp's handler future does not end it.
 
 ## 3. Protocol eras
 
@@ -199,7 +224,8 @@ every attempt left open by a previous process (§4.3).
 A request is **Modern** if its `MCP-Protocol-Version` header is `2026-07-28`, or its body has
 `params._meta["io.modelcontextprotocol/protocolVersion"]` [research: mcp Q6b]. Otherwise it is **Legacy**.
 The era is recorded in `RequestMeta.era` and decides cancellation semantics (§8). **Probe (PR-16-01..03):** the exact
-`_meta` key names (protocol version and client capabilities) that each client sends.
+`_meta` key names (protocol version and client capabilities) that each client sends; Claude's are known (PR-16-01,
+below), Codex's and agy's are not (PR-16-02, PR-16-03).
 
 Measured with Claude 2.1.332 (step P, 2026-11-30, one HTTP MCP server, protocol 2026-07-28; spec 11 decision 55 lists F1
 to F7 and how often each was seen). What they mean for this server:
@@ -209,8 +235,23 @@ to F7 and how often each was seen). What they mean for this server:
 - F2: every `tools/call` carried `params._meta["claudecode/toolUseId"]`, equal to the id of the `tool_use` block in
   the stream. It is the dedupe key of §7.4 step 5.
 - F3: the same call can arrive twice with the same `toolUseId` and a new JSON-RPC id. After SIGTERM the client sent a
-  new `server/discover` and then the call again (one run).
-- F5: the client sent no `notifications/cancelled` after SIGINT or SIGTERM (§8.1; one run each).
+  new `server/discover` and then the call again (one run, a read-only idempotent call). Its JSON-RPC id was 0 after 1,
+  and its `progressToken` 0 after 1: in this run the ids started again on the new connection, under the same bearer
+  (§7.4 step 2). A destructive call was not repeated, after SIGTERM or after a dropped connection (one run each,
+  2026-12-01, PR-16-11); that is no proof that it never is.
+- F5: the client sent no `notifications/cancelled` after SIGINT or SIGTERM (§8.1; SIGINT once, SIGTERM twice) or after
+  a dropped connection (once).
+- PR-16-01 (2026-11-30, default runtime; 13 of 13 `tools/call` requests of 2026-11-30 and 2026-12-01): every modern
+  request carried `MCP-Protocol-Version` and `Mcp-Method`, and `tools/call` also `Mcp-Name`; `_meta` held
+  `io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientInfo` and
+  `io.modelcontextprotocol/clientCapabilities` (the capabilities of `tools/call` lacked the `extensions` that
+  `server/discover` and `tools/list` had). The JSON-RPC id of `server/discover` was a string, the others integers.
+  Every `tools/call` also carried `progressToken`, equal to its JSON-RPC id, and `claudecode/toolUseId` (F2). No request
+  carried `Origin` or `Mcp-Session-Id`, and none was a `DELETE` (PM-1).
+- PR-16-01b: with `MCP_SDK_GENERATION=v1` Claude sent `initialize` with `protocolVersion` 2025-11-25 and no
+  `MCP-Protocol-Version` header, then `notifications/initialized`, a `GET /mcp` (405, after which it went on) and
+  `tools/list`, all with the header 2025-11-25; no `server/discover`, no `Mcp-Method`. A `tools/call` under v1 was not
+  measured, so daromadar never sets that variable (spec 05 §5.2).
 
 ### 3.2 Legacy era (initialize-based; 2025-06-18 and 2025-11-25)
 
@@ -223,7 +264,7 @@ to F7 and how often each was seen). What they mean for this server:
 | `tools/call` | §7 |
 | header `MCP-Protocol-Version` ∈ {2025-06-18, 2025-11-25} | accepted |
 | header missing | accepted as legacy. The spec says to assume 2025-03-26 [research: mcp Q1h]. The tool and list shapes used here are the same across those revisions, so the request is served |
-| header present with any other value (not 2026-07-28) | `400`, JSON-RPC error `-32600` `"unsupported MCP-Protocol-Version"` [research: mcp Q1h] |
+| header present with any other value (not 2026-07-28) | `400`, JSON-RPC error `-32600` `"unsupported MCP-Protocol-Version"` [research: mcp Q1h]. Answered by `RmcpServer` before rmcp, which would let 2024-11-05 and 2025-03-26 through and answer other values in plain text (PR-16-06 (c), §2.5) |
 | unknown method | JSON-RPC error `-32601` (HTTP 200) |
 
 `instructions` (exact text, constant `daromadar_tools::text::SERVER_INSTRUCTIONS`, also returned by
@@ -243,7 +284,7 @@ so a client that relies only on the server instructions also stops after VAULT_S
 
 | request | behaviour [research: mcp Q1a, Q1e, Q1h] |
 |---|---|
-| `server/discover` | MUST be implemented. Supported versions `["2026-07-28", "2025-11-25", "2025-06-18"]`, capabilities (§2.5), serverInfo, instructions, `resultType: "complete"`, `ttlMs: 3600000`, `cacheScope: "private"` |
+| `server/discover` | MUST be implemented. Supported versions `["2026-07-28", "2025-11-25", "2025-06-18"]`, capabilities (§2.5), serverInfo (where rmcp 3.12.0 puts it, `result._meta["io.modelcontextprotocol/serverInfo"]`, which Claude 2.1.332 accepted: PR-16-06, PR-16-01), instructions, `resultType: "complete"`, `ttlMs: 3600000`, `cacheScope: "private"` |
 | every request | `_meta` carries the protocol version and client capabilities. The `MCP-Protocol-Version` header must equal `_meta`'s version, otherwise `400` + `-32020` (HeaderMismatch). `Mcp-Method` must equal the body `method`. On `tools/call`, `Mcp-Name` must equal `params.name` (base64 `=?base64?…?=` form decoded [research: mcp Q6b]). Mismatch → `400` + `-32020` |
 | unsupported modern version | `400` + `-32022` (UnsupportedProtocolVersion) listing supported versions |
 | `tools/list` | catalog order, no `nextCursor`, `resultType: "complete"`, `ttlMs: 3600000`, `cacheScope: "private"`. The list does not vary per connection |
@@ -275,19 +316,25 @@ port and ends every open attempt, and with it every token (§4.3), so clients re
   an inline approval (≤ `approval.inline_wait`, default 20 s, brief §1) still answers in JSON. 20 s is below every
   client's default first-byte or per-call timeout (60 s Claude HTTP, 60 s Codex, 180 s agy [research: mcp Q3f]). A call
   held at the init gate (§7.1 rule 6, at most `mcp.init_gate_wait`) adds at most 10 s to that.
-- `Slow` tools (`http_request`, `browser_*`, `workspace_exec`) answer with `text/event-stream`. The handler makes
-  rmcp start the stream at once. When the request carried `_meta.progressToken`, the first `notifications/progress`
-  (`progress: 0`, `message: "started"`) is sent immediately. **Probe (PR-16-06b):** the rmcp mechanism to force SSE
-  when there is no progressToken. If none exists, the call answers in JSON, which is still correct because of the
-  generated client timeouts (§4.5).
+- `Slow` tools (`http_request`, `browser_*`, `workspace_exec`) answer with `text/event-stream` when the request
+  carried `_meta.progressToken` or is a legacy request. rmcp 3.12.0 opens a stream only with a first message
+  (PR-16-06 (b), §2.5), so the handler starts it at once with that message: the first `notifications/progress`
+  (`progress: 0`, `message: "started"`) for a token. A legacy call without a token is streamed by a second service with
+  `json_response = false`. A modern call without a token answers in JSON: its only way to a stream would be a
+  notification that the protocol does not define, which no client was shown. JSON is still correct because of the
+  generated client timeouts (§4.5), and Claude sent a `progressToken` with every recorded call (PR-16-01).
 - While an SSE response is open, rmcp sends SSE comment keep-alives every `mcp.sse_keep_alive`. When a
   `progressToken` is present, the backend also sends `notifications/progress {progressToken, progress: <elapsed
   seconds>, message: "running"}` every `mcp.progress_interval` (default `"30s"`). Progress is sent only when the
   request asked for it [research: mcp Q3a]. Progress resets Claude's idle window [research: mcp Q3c]. It does not
   extend Claude's per-server wall-clock `timeout` [research: claude Q6c]. No progress reset was found in Codex
   [research: mcp Q3d].
-- **Probe (PR-16-04):** whether Claude counts SSE headers or comment keep-alives as the "first response byte" or
-  as idle activity. The research rates this as inference, not documented [research: mcp Q3f skeptic].
+- Whether Claude counts SSE headers or comment keep-alives as the "first response byte" or as idle activity is not
+  known; the research rates it as inference, not documented [research: mcp Q3f skeptic]. PR-16-04 (2026-11-30, one
+  run): a 90 s SSE call with the generated `timeout` and progress every 30 s succeeded. The owner narrowed the probe to
+  that (2026-12-02): the 600 s timeout covers such a call whatever counts as a first byte, and under 2026-07-28 rmcp
+  sends no comment before the first message, so a stream of comments alone does not occur in production. Nothing in
+  this spec relies on either.
 
 ## 4. Per-turn bearer tokens
 
@@ -665,14 +712,19 @@ Approval resolution and vault administration are human-only interfaces (spec 09)
  "annotations":{"readOnlyHint":<b>,"destructiveHint":<b>,"idempotentHint":<b>,"openWorldHint":<b>}}
 ```
 
-No `outputSchema`, `icons` or `_meta`. `anthropic/maxResultSizeChars` is not set because results stay at or below
-the 50 000-character threshold (§6.4) [research: mcp Q4a]. Schemas use only `type`, `properties`, `required`,
-`additionalProperties`, `enum`, `minimum`/`maximum`, `minLength`/`maxLength`, `minItems`/`maxItems`,
-`maxProperties`, `pattern`,
-`format`, `default` and `description`. No `$schema`, `$ref`, `oneOf`/`anyOf`/`allOf`. Mutually exclusive fields are
-validated by the handler. The descriptor list is serialised once at boot. A golden test (`testdata/tools_list.json`)
-fixes the bytes. Every schema change in §5.4 regenerates that golden and the `catalog_digest` golden (§5.1) in the
-same change, and adds a line to this schema changelog:
+No `outputSchema`, `icons` or `_meta`. `anthropic/maxResultSizeChars` is not set because results stay at or below the
+50 000-character threshold (§6.4) [research: mcp Q4a]. Schemas use only `type`, `properties`, `required`,
+`additionalProperties`, `items`, `enum`, `minimum`/`maximum`, `minLength`/`maxLength`, `minItems`/`maxItems`,
+`maxProperties`, `pattern`, `format`, `default` and `description` (`items` was missing from this list until 2026-12-03;
+§5.4 uses it in `memory_recall`, `memory_remember`, `browser_select_option` and `ask_user`). No `$schema`, `$ref`,
+`oneOf`/`anyOf`/`allOf`. Until PR-16-08 passes (it must be run and settled before M2 closes, spec 11 decision 62), the
+schemas that M2 publishes use neither `propertyNames` nor `format`: the descriptor leaves a `format` out and the handler
+still checks it (in M2 only `artifact_read`'s `artifact_id`, a UUID), and a `propertyNames` takes §5.4.18's fallback.
+§5.4 keeps the full schemas, which PR-16-08 offers Claude; once it passes, the published schemas follow §5.4, with a
+line in the changelog below (decision 68). Mutually exclusive fields are validated by the handler. The descriptor list is
+serialised once at boot. A golden test (`testdata/tools_list.json`) fixes the bytes. Every schema change in §5.4
+regenerates that golden and the `catalog_digest` golden (§5.1) in the same change, and adds a line to this schema
+changelog:
 - 2026-11-29 (round 2): `memory_recall` gains `ids` and drops `"required":["query"]` (exactly one of `query`/`ids`,
   handler-checked); the `subject` fields of `memory_recall`, `memory_remember` and `memory_timeline` describe the
   entity-id form; `schedule_create.end_at` gains its description (cron only).
@@ -682,7 +734,7 @@ same change, and adds a line to this schema changelog:
 ### 5.4 Tool definitions
 
 Each tool lists its model-facing `description`, its `inputSchema` (the content of `schemas/<name>.json`), the
-structuredContent fields of a successful result (`status: "ok"` is always the first field and is omitted below), and
+structuredContent fields of a successful result (`status: "ok"` is always present and is omitted below), and
 the handler mapping (§9). Times exchanged with the model are RFC 3339 strings. Outputs are always UTC `…Z`. Inputs may
 carry an offset. Internally they are `i64` ms. Every schema has `"additionalProperties": false`.
 
@@ -1131,7 +1183,7 @@ Binding `DevLog` (no fields). Output: `appended: true`, `bytes`.
 pub struct ToolResult {
     pub status: ResultStatus,
     pub is_error: bool,
-    pub structured: serde_json::Map<String, serde_json::Value>,  // always an object; first key "status"
+    pub structured: serde_json::Map<String, serde_json::Value>,  // always an object with the key "status"
     pub text: String,                                            // §6.2 or §6.6; ≤ limits of §6.4
     pub images: Vec<ImagePart>,                                  // §6.5
     pub turn_effect: Option<TurnEffect>,                         // read by the dispatcher (spec 12)
@@ -1173,14 +1225,31 @@ Wire form (`CallToolResult`):
 ```
 The modern era adds `"resultType":"complete"`. `structuredContent` is always a JSON object, because 2025-11-25
 requires an object [research: mcp Q1f]. The text block is always first and carries the same information, because a
-client may show only one of the two (**Probe PR-16-07:** which view Claude gives the model; Codex: PX-10, agy: PA-10). `isError` is always
+client may show only one of the two (PR-16-07 for Claude, below; Codex: PX-10, agy: PA-10). `isError` is always
 written explicitly.
+
+Claude 2.1.332 (PR-16-07, 2026-11-30, era 2026-07-28): in 7 of 7 successful calls whose result had
+`structuredContent`, the `tool_result` that the model got held only its compact JSON, as a string, and not the text
+block; asked for exactly the returned text, the model quoted the structured value. Without `structuredContent` the text
+block reached the model (one call). `isError` results and images were not measured. The fixed texts of §6.6, the status
+word at the start of a result that the stop sentence of §3.2 refers to, and exact file content (decision 15) exist only
+in the text. Therefore the wire result for a principal whose provider is `claude` (`TurnBinding.provider`, or the
+`ProviderId` of a canary, §4.2a) has **no** `structuredContent`; it is encoded per era and principal. The provider
+comes from the binding, never from what the client declares. Everything else of the wire form, and
+`ToolResult.structured`, `StoredResult` and the ledger, stay as they are; no `outputSchema` is published (§5.3), so the
+field is optional. Codex and agy keep both views until PX-10 and PA-10. A PENDING_APPROVAL result was not measured;
+live scenario A1 with the real `claude` at M2's close (spec 11 §3.4, step 3) is the first run that returns one.
+
+Key order: the workspace's `serde_json` has no `preserve_order` feature (spec 00 §12), so a `serde_json::Map` keeps
+its keys sorted by name, on the wire too (the probe server built `view` before `text`; the wire and Claude had `text`
+first). `structured` is therefore an object with the key `status`, not one whose first key is `status`, and §6.2
+renders in key order.
 
 ### 6.2 Text mirror (status `ok`)
 
 `render_text(tool, structured)` is deterministic:
 1. First line `OK <tool>`.
-2. Then each top-level field except `status`, in declaration order:
+2. Then each top-level field except `status`, in the key order of the map (sorted by name, §6.1):
    - null, bool or number → `name: <JSON literal>`
    - a string with no newline and ≤ 200 chars → `name: <string as is>`
    - any other string → `name:` then a line `----- begin name -----`, the string verbatim, a line
@@ -1215,7 +1284,9 @@ Limits (config `[tools]`, validated at boot):
 - `max_result_chars` default 45 000, must be ≤ 50 000. Claude saves text results over 50 000 chars to a file the
   model cannot read when built-in tools are removed [research: claude Q6b; mcp Q4a]. The default leaves headroom
   [consult: agy Q11]. It applies to `text` and to the compact JSON of `structuredContent`, each counted in Unicode
-  scalar values.
+  scalar values. Until PC-9 (spec 11 §3.2: a 49 000-character result reaches the model intact) passes, which must
+  happen before M2 closes (spec 11 decision 62), tool results stay at the default 45 000: no configuration, test or
+  live scenario of M2 sets a larger value or relies on the 50 000 cap, which stays the boot check (decision 68).
 - `max_error_chars` 10 000 for `isError` texts. Claude truncates longer error texts to the first and last 5 000
   characters [research: claude Q6b].
 - Claude's 25 000-token default for MCP output [research: mcp Q4a] is not exceeded at 45 000 chars of typical text.
@@ -1692,10 +1763,13 @@ pub enum OutNode { Null, Bool(bool), Int(i64), Float(f64), Str(String), Untruste
 `DaromadarBackend` (daromadar-mcp), for `Principal::Turn` (a canary call is answered before step 1, §4.2a):
 1. Look up `name` in the descriptor list. If absent → `McpCallOutcome::UnknownTool` (−32602). There is no ledger row,
    and the warning is logged with the name cut to 64 chars.
-2. Register the call in the `InflightRegistry` under the key `(token_key, request_id)`, indexed by `turn_id` and
-   `run_id` for `McpAttemptWatch`. A duplicate in-flight key → JSON-RPC error −32600 `"duplicate request id"`.
-3. If the descriptor's `latency` is `ToolLatency::Slow`, switch the response to SSE (§3.5) and start the progress
-   ticker when a progressToken is present.
+2. Register the call in the `InflightRegistry` as a request instance of its own (an id that the server assigns per
+   HTTP request), indexed by `(token_key, request_id)` for `notifications/cancelled` and by `turn_id` and `run_id` for
+   `McpAttemptWatch`. A second live request with the same `(token_key, request_id)` is registered too: JSON-RPC ids
+   start again on a new client connection under the same bearer (F3), so a repeat or a new call can reuse an id that a
+   running call still holds, and must reach the dispatcher's dedupe (§6.8) instead of an error (decision 63).
+3. If the descriptor's `latency` is `ToolLatency::Slow`, switch the response to SSE where §3.5 allows it and start the
+   progress ticker when a progressToken is present.
 4. No concurrency check happens here: the cap is the dispatcher's (step 2c below), because only the dispatcher can tell a
    redelivery from a new call.
 5. `vendor_call_id` (resolution B14, as settled by step P): v1 sets it only from a `_meta`
@@ -1713,7 +1787,7 @@ pub enum OutNode { Null, Bool(bool), Int(i64), Float(f64), Str(String), Untruste
    providers (spec 05 §8.1) always pass the vendor's tool-use id, scoped to the model request, so the dedupe by `(turn_attempt, vendor_call_id)` applies
    to them too.
 6. `dispatcher.dispatch(DispatchRequest{…})` under `tokio::time::timeout(max_call)` (§4.5).
-7. Deregister the in-flight entry, encode per era (§6.1), and return.
+7. Deregister the in-flight entry, encode per era and principal (§6.1), and return.
 
 The dispatcher (spec 12 implements; this order is required here):
 1. Enter the join registry, then the `AttemptGate` (Closed → `ERROR unavailable`; `Waiting` → hold, §7.1 rule 6), then
@@ -1855,23 +1929,27 @@ handler.
 
 | event | Legacy era | Modern era |
 |---|---|---|
-| `notifications/cancelled {requestId}` (POST → 202) | cancel the call `(token_key, requestId)` with `ClientCancelled` [research: mcp Q3a] | the same (accepted defensively) |
+| `notifications/cancelled {requestId}` (POST → 202) | cancel every live entry under `(token_key, requestId)` with `ClientCancelled` (usually one; ids can repeat across connections, §7.4 step 2) [research: mcp Q3a] | the same (accepted defensively) |
 | client closes the SSE stream or HTTP connection before the response | **not** a cancel. The call runs to completion and the result is stored in the ledger; the next turn's receipts report it [research: mcp Q3a] | cancel with `ClientDisconnected` ("Closing the SSE response stream MUST be treated by the server as cancellation" [research: mcp Q3a]) |
 | the attempt's gate closed, the attempt ended, or the run was cancelled (`AttemptRevocations::attempt_ended` / `run_ended` from the runtime, §4.3) | cancel all in-flight calls of that attempt (or run) with `TokenRevoked` | same |
 | `max_call` (§4.5) elapsed | `ServerDeadline` | same |
 | daemon shutdown (after `mcp.shutdown_grace`, default `"15s"`) | `Shutdown` | same |
 
-A response-body guard detects disconnects: the perimeter wraps the response body, and a drop before end-of-stream
-calls `InflightRegistry::on_disconnect(key, era)`. That is a no-op for Legacy and a cancel for Modern. It does not
-rely on rmcp's cancellation behaviour (Probe PR-16-06e).
+A response guard detects disconnects: the perimeter wraps both the pending service future and the response body, and
+a drop of either before end-of-stream calls `InflightRegistry::on_disconnect(entry, era)`. The future matters for a
+call that answers in JSON, which has no body until its end. That is a no-op for Legacy and a cancel for Modern. It does
+not rely on rmcp's cancellation behaviour: rmcp 3.12.0 cancels its handler on a disconnect in both eras (PR-16-06 (e),
+§2.5), and `RmcpServer` never passes that on.
 
 Nothing relies on `notifications/cancelled`: Claude 2.1.332 sent none after SIGINT or SIGTERM (F5). A stop is known to
 the server because the harness closes the `AttemptGate` before it signals (§7.1 rule 2). Claude 2.1.332 repeated a
-running call 47 to 49 ms after SIGTERM (F3); the closed gate answers such a repeat with 401, or with
+running call at most 78 ms after SIGTERM (F3); the closed gate answers such a repeat with 401, or with
 `ERROR unavailable` if it had already passed the perimeter, whether it carries the same call id or a new one.
 
 Each delivery of a duplicate call (§6.8) has its own in-flight entry and its own `CancelSignal`. Closing a duplicate's
-connection, cancelling it or reaching its deadline ends only its join. The original call is never cancelled by it.
+connection, cancelling it or reaching its deadline ends only its join. The original call is never cancelled by it,
+with one exception: a `notifications/cancelled` whose `(token_key, requestId)` the original shares (ids restart per
+connection) cancels every live entry under it, the original included (decision 63; it fails closed).
 
 ### 8.2 What a cancel does, by call phase (enforced by the dispatcher, spec 12; required here)
 
@@ -2325,25 +2403,26 @@ Probe fixtures live in `crates/daromadar-mcp/testdata/probes/<client>-<version>/
 bearer value replaced by the fixed placeholder `dmcp_` followed by 43 `A` (spec 11 §9 scrub rule). This is a
 well-formed token under §4.1, and `hash_presented` maps it to SHA-256 of 32 zero bytes. The replay test's
 `FakeCredentials` registers that `TokenHash` with an unexpired binding, so recorded requests authenticate. Each
-`<client>-<version>/` directory also holds spec 11 §9's `meta.toml`. They are captured in build step P (brief §12) with a recording proxy in front of a stub server. Fast-tier
+`<client>-<version>/` directory also holds spec 11 §9's `meta.toml`. They are captured in build step P (brief §12) from
+the request log of the probe server (spec 11 §3.2) and scrubbed by `cargo xtask fixtures scrub`. Fast-tier
 replay tests send every `c2s` request to the `axum::Router` with `tower::ServiceExt::oneshot`, with no sockets, and
 compare structurally against the recorded expectations after normalising ids, nonces and timestamps.
 
 | id | probe | blocks |
 |---|---|---|
-| PR-16-01 | Claude 2.1.332 (default v2 runtime): HTTP exchange from start to one `tools/call`. Does it send `server/discover` first; the negotiated revision; `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` headers; `_meta` keys including any per-call tool-use id and `progressToken` [research: mcp Q1b, open questions] | §3, §7.4 step 5 |
-| PR-16-01b | Claude with `MCP_SDK_GENERATION=v1`: the `initialize` version sent (not documented [research: mcp open questions]) | §3.2 |
+| PR-16-01 | Claude 2.1.332 (default v2 runtime): HTTP exchange from start to one `tools/call`. Does it send `server/discover` first; the negotiated revision; `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` headers; `_meta` keys including any per-call tool-use id and `progressToken` [research: mcp Q1b, open questions]. Confirmed 2026-11-30: `server/discover` first, then `tools/list` and `tools/call`, all under 2026-07-28; headers and `_meta` keys as listed in §3.1 | §3, §7.4 step 5 |
+| PR-16-01b | Claude with `MCP_SDK_GENERATION=v1`: the `initialize` version sent (not documented [research: mcp open questions]). Confirmed 2026-11-30: 2025-11-25, without the header (§3.1) | §3.2 |
 | PR-16-02 | Codex 0.172.0 `exec`: `initialize` version (expected 2025-06-18 [research: mcp Q1b]), headers, `_meta` keys, whether a 401 triggers OAuth discovery (`auth` defaults to `oauth` [research: mcp Q2a]), whether `tool_timeout_sec=600` holds a 90 s call | §3.2, §4.5 |
 | PR-16-03 | agy 1.5.18: revision negotiated (not documented), `eager` tool naming and `call_mcp_tool`, `timeoutSeconds=600` holding a 200 s call, image content handling, annotations, progress [research: mcp open questions; agy Q5] | §4.4, §4.5, §6.5 |
-| PR-16-04 | Claude: a 90 s SSE call with the generated `timeout` succeeds; does a keep-alive comment or SSE header count as the first byte or as idle activity [research: mcp Q3f skeptic] | §3.5 |
-| PR-16-05 | Claude's reaction to `401` and to `403` (clean failure, no OAuth loop; Codex: PX-10, agy: PA-10, spec 11 §3.2). Runs as PM-2. One short prompt per status code, so 2 turns: the CLI's report of a failed server is in `system/init`, which needs a prompt (F1); stdin stays open for 15 s after init, so that a later retry is seen | §2.3 |
-| PR-16-06 | rmcp pinned version: items (a)–(e) of §2.5 | §2.5, §3, §8 |
-| PR-16-07 | Which view (text vs structuredContent) Claude gives the model (Codex: PX-10, agy: PA-10) | §6.1 |
-| PR-16-08 | Claude (Codex: PX-10, agy: PA-10) accepts every published schema, in particular `propertyNames`, `format`, `pattern`, `additionalProperties:false` | §5.3 |
+| PR-16-04 | Claude: a 90 s streamed call succeeds with the generated `timeout` [research: mcp Q3f skeptic]. Narrowed by the owner (2026-12-02); whether a keep-alive comment or the SSE headers count as the first byte or as idle activity is not measured (§3.5). Confirmed 2026-11-30, one run | §3.5 |
+| PR-16-05 | Claude's reaction to `401` and to `403` (clean failure, no OAuth loop; Codex: PX-10, agy: PA-10, spec 11 §3.2). Runs as PM-2. One short prompt per status code, so 2 turns: the CLI's report of a failed server is in `system/init`, which needs a prompt (F1); stdin stays open for 15 s after init, so that a later retry is seen. Confirmed 2026-12-01: one `initialize` after the refused `server/discover`, then nothing (§2.3) | §2.3 |
+| PR-16-06 | rmcp pinned version: items (a)–(e) of §2.5. Changed (rmcp 3.12.0, 2026-11-30): (c) needs our own header check; (b) and (e) change how `RmcpServer` is written (§2.5, §3.5, §8.1) | §2.5, §3, §8 |
+| PR-16-07 | Which view (text vs structuredContent) Claude gives the model (Codex: PX-10, agy: PA-10). Changed (2026-11-30): only the structured one when it is there, so Claude gets none (§6.1) | §6.1 |
+| PR-16-08 | Claude (Codex: PX-10, agy: PA-10) accepts every published schema, in particular `propertyNames`, `format`, `pattern`, `additionalProperties:false`. One short turn with every §5.4 schema offered as a probe tool (spec 11 decision 59). Seen 2026-12-03 (one run, claude 2.1.332): `system/init` listed all 31 schema tools, so none was refused at init; the model API was not reached (the plan's weekly limit, 429), so no call was made. Pending; it must be run and settled before M2 closes, and until it passes M2 publishes neither `propertyNames` nor `format` (§5.3, spec 11 decision 62) | §5.3 |
 | PR-16-09 | Codex delivers a 45 000-char result untruncated [research: mcp Q4b] | §6.4 |
 | PR-16-10 | `@playwright/mcp` pinned version: parameter names and result text sections for every mapped tool (fixture shared with spec 06) [research: sandbox Q9a, Q9c] | §9.4 |
-| PR-16-11 | Does Claude repeat an `idempotentHint: true` call on reconnect, and with what id [research: mcp Q5a]. Also: does it repeat a `destructiveHint: true`, `idempotentHint: false` call, on SIGTERM and on a dropped connection. 2 turns: SIGTERM during a slow destructive call, and the server drops the connection of one while it runs. Seen so far (F3, one capture): a read-only, idempotent call was repeated after SIGTERM with the same `claudecode/toolUseId` and a new JSON-RPC id | §5.2, §6.8, §7.4 step 5 |
-| PR-16-12 | Does Claude send `notifications/cancelled` when the turn is interrupted by SIGINT or SIGTERM (Codex: PX-10, agy: PA-10) | §8 |
+| PR-16-11 | Does Claude repeat an `idempotentHint: true` call on reconnect, and with what id [research: mcp Q5a]. Also: does it repeat a `destructiveHint: true`, `idempotentHint: false` call, on SIGTERM and on a dropped connection. 2 turns: SIGTERM during a slow destructive call, and the server drops the connection of one while it runs. Seen so far (one capture each): a read-only, idempotent call was repeated after SIGTERM on a new `server/discover`, with the same `claudecode/toolUseId` and a new JSON-RPC id (F3). A `destructiveHint: true`, `idempotentHint: false` call was not repeated, neither after SIGTERM (0.6 s until exit) nor after a dropped connection (1.4 s until exit; 2026-12-01); in both the client wrote an error `tool_result` of its own. This agrees with the vendor's documented use of `idempotentHint` [research: mcp Q5a], but one capture each does not show that such a call is never repeated, an idempotent call on a dropped connection was not measured, and every rule here still assumes that a repeat can come | §5.2, §6.8, §7.4 step 5 |
+| PR-16-12 | Does Claude send `notifications/cancelled` when the turn is interrupted by SIGINT or SIGTERM (Codex: PX-10, agy: PA-10). Confirmed as assumed (2026-11-30 and 2026-12-01): none after SIGINT (once), SIGTERM (twice) or a dropped connection (once), so nothing relies on it; the legacy era was not measured | §8 |
 
 A client version change (spec 05's version pin check) re-runs step P for that client before the new version is
 accepted.
@@ -2369,16 +2448,23 @@ Eras:
 - `legacy_initialize_echoes_2025_11_25`, `legacy_initialize_echoes_2025_06_18`, `legacy_initialize_other_version_gets_2025_11_25`,
   `legacy_capabilities_tools_only`, `legacy_instructions_text_golden`, `legacy_ping_empty_result`,
   `legacy_tools_list_without_initialize_works` (stateless), `legacy_missing_protocol_header_served`,
-  `legacy_unsupported_protocol_header_400`, `legacy_unknown_method_32601`
+  `legacy_unsupported_protocol_header_400` (values 2024-01-01, 2024-11-05 and 2025-03-26: each 400 with JSON-RPC
+  −32600, never rmcp's plain text), `legacy_unknown_method_32601`
 - `modern_server_discover_fields`, `modern_tools_list_result_type_ttl_cache_scope`, `modern_header_mismatch_32020`,
   `modern_mcp_name_mismatch_32020`, `modern_mcp_name_base64_decoded`, `modern_unsupported_version_32022`,
   `modern_unknown_method_404_32601`, `modern_ping_is_unknown`, `modern_call_result_has_result_type`
 - `tools_list_identical_across_tokens`, `tools_list_golden_bytes`, `tools_list_order_matches_descriptors`
 
 Calls and modes:
+- `claude_result_has_no_structured_content` (both eras, an `ok`, a PENDING_APPROVAL and an ERROR result, and a canary
+  call), `codex_and_agy_result_has_both_views`, `result_view_follows_binding_not_client_info`
 - `unknown_tool_32602_no_dispatch`, `invalid_arguments_is_tool_error_not_protocol_error`,
-  `fast_tool_answers_json`, `slow_tool_answers_sse`, `sse_keepalive_comments_sent` (tokio paused time),
-  `progress_sent_only_with_token`, `progress_interval_respected`, `duplicate_inflight_request_id_rejected`,
+  `fast_tool_answers_json`, `slow_tool_answers_sse` (a modern call with a progressToken, and a legacy call),
+  `sse_keepalive_comments_sent` (tokio paused time),
+  `progress_sent_only_with_token`, `progress_interval_respected`,
+  `modern_slow_call_without_token_answers_json`, `legacy_slow_call_without_token_streams`,
+  `reused_request_id_on_new_connection_is_dispatched` (two live requests share `(token, id)`; both reach the
+  dispatcher, a repeat joins its original by §6.8), `cancelled_notification_cancels_every_entry_with_that_id`,
   `server_deadline_read_returns_timed_out`,
   `server_deadline_effect_returns_indeterminate_and_completes_in_background`
 - vendor call id (§7.4 step 5): `claude_tool_use_id_becomes_vendor_call_id`,
@@ -2391,7 +2477,9 @@ Calls and modes:
 
 Cancellation:
 - `legacy_notifications_cancelled_fires_token_and_202`, `legacy_disconnect_does_not_cancel_and_result_stored`,
-  `modern_disconnect_cancels`, `expired_cache_entry_is_looked_up_again`, `modern_notifications_cancelled_also_cancels`,
+  `modern_disconnect_cancels` (an SSE call, and a JSON call whose response does not exist yet),
+  `rmcp_handler_cancel_never_reaches_cancel_signal` (a legacy disconnect before the first message: the dispatch runs
+  on), `expired_cache_entry_is_looked_up_again`, `modern_notifications_cancelled_also_cancels`,
   `cancel_during_inline_approval_keeps_pending_approval` (fake dispatcher records promise untouched and turn paused),
   `cancel_after_executing_marker_does_not_abort_effect`,
   `cancel_between_allowed_and_executing_mints_no_permit` (fake store: `request_cancel` commits after the `allowed`
@@ -2461,7 +2549,8 @@ Result shaping (daromadar-tools):
   `UNTRUSTED_OPEN_PREFIX`, `UNTRUSTED_CLOSE_PREFIX` and every entry of `STOP_STATUS_WORDS`, VAULT_SEALED included;
   spec 12 has the twin test for B0), `server_instructions_stop_sentence_lists_exactly_stop_status_words` (the words
   in the "If a tool result starts with …" sentence equal `STOP_STATUS_WORDS`, in order)
-- `structured_is_object_with_status_first`, `text_mirror_rendering_rules` (one case per rule in §6.2),
+- `structured_is_object_with_status_key`, `text_mirror_rendering_rules` (one case per rule in §6.2, fields in key
+  order),
   `is_error_flags_per_status` (§6.7 table), `outcome_class_per_status` (§6.7 table, in daromadar-runtime)
 - `untrusted_wrap_uses_16_byte_entropy_nonce`, `untrusted_wrap_escapes_closing_marker`,
   `forged_closing_marker_does_not_close`, `fresh_nonce_per_render`, `stored_result_has_no_markers`,
@@ -2658,7 +2747,8 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
     conservatively (not read-only, destructive, open-world). `memory_forget` is `destructiveHint: true` (it removes
     an item from recall, a non-additive update; spec 15 D17 expected this).
 15. No `outputSchema` in v1. structuredContent is always an object with `status` first, and the text block is a
-    deterministic rendering of the same data (not raw JSON), so file content stays exact for edits.
+    deterministic rendering of the same data (not raw JSON), so file content stays exact for edits. Since step P:
+    `status` is a key, not the first one, and Claude gets no structuredContent (decisions 62 and 66).
 16. `max_result_chars` 45 000 (hard cap 50 000), error texts ≤ 10 000. Spill to artifacts for designated fields.
     Lists are truncated, not spilled.
 17. Untrusted wrapping uses `<untrusted source nonce>` markers with a fresh 16-byte (128-bit) nonce per rendered
@@ -2728,7 +2818,8 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
     `memory_recall` items include `kind: "entity"`, `memory_forget` reports `outcome: "proposed"` for a tainted
     run's non-executed forget, and `memory_timeline` entries carry `closed_cause` (spec 15 §9.1, §9.2, §11).
 32. A JSON-RPC `-32600` "duplicate request id" for a second in-flight request with the same id on the same token, and
-    a per-attempt concurrency cap of 8 (`ERROR rate_limited`), enforced by the dispatcher (decision 53).
+    a per-attempt concurrency cap of 8 (`ERROR rate_limited`), enforced by the dispatcher (decision 53). The `-32600`
+    part is replaced by decision 63.
 33. `dev_effect_append` (Effect, Cedar `dev_effect`, F T F F) is catalog row 31 under cargo feature `dev-tools` and
     `[dev] tools = true`, for spec 11's M2 acceptance.
 34. Live-client integration tests are gated by `DAROMADAR_IT_LIVE_PROVIDERS` (spec 11/14), in a `live` module.
@@ -2814,6 +2905,55 @@ args `isError`, no `executing` row), SEC-NET-01 … SEC-NET-04, SEC-NET-11, SEC-
     slow destructive tool of PR-16-11 belongs to the probe server only and is listed in no other probe, so the four
     normal probe tools, and what PR-16-08 reads from them, stay as they are. PR-16-01b keeps its start without a prompt:
     Claude connects to the server before its first message, and the request log answers the question.
+61. PR-16-06 is `changed` (rmcp 3.12.0, 2026-11-30, one self-test run; the rmcp source read for the rest). `RmcpServer`
+    checks a legacy `MCP-Protocol-Version` itself and answers every value outside §3.2's list with 400 and −32600,
+    because rmcp answers unknown values in plain text and lets 2024-11-05 and 2025-03-26 through. rmcp cancels its
+    handler on a client disconnect in both eras, so `RmcpServer` never maps that token to a `CancelSignal`, the
+    dispatch runs in a task of its own, and our guard covers the pending service future as well as the body (§8.1).
+    A modern slow call without a progressToken answers in JSON (§3.5): rmcp streams only after a first message, and an
+    invented notification was not chosen. A legacy slow call without one goes to a second rmcp service with
+    `json_response = false`, which the run showed to stream at once. −32021, the base64 `Mcp-Name` and an unknown modern method were not sent;
+    the conformance suite covers them.
+62. Agent's choice (the lead, 2026-12-03), after PR-16-07 `changed` (claude 2.1.332, 2026-11-30, 7 of 7 successful
+    calls in era 2026-07-28): Claude showed its model only the `structuredContent`, so a principal whose provider is
+    `claude` gets none, and the result is encoded per era and principal (§6.1). Otherwise Claude's model would never
+    see a PENDING_APPROVAL line or the other fixed texts of §6.6 and would get file content JSON-escaped. The rejected
+    option was to keep the field and reword every stop sentence to its JSON form. No invariant changes: the untrusted
+    markers are in both views (INV-12), and pausing is enforced by the dispatcher. Not measured: `isError` results,
+    images and a PENDING_APPROVAL result; live scenario A1 with the real `claude` (spec 11 §3.4, step 3) is the first
+    run that returns one.
+63. Agent's fix (the lead, 2026-12-03), named "in-flight entry per request": JSON-RPC ids start again on a new client
+    connection under the same bearer (F3: the repeat had id 0 after 1). With the key `(token_key, request_id)` a repeat
+    or a new call on a new connection could meet an id that a running call still holds and get −32600 instead of the
+    §6.8 answer. Each HTTP request is now an in-flight entry of its own, `(token_key, request_id)` is only an index, a
+    `notifications/cancelled` cancels every live entry under it, and the dispatcher's dedupe by `vendor_call_id`
+    (§7.4 step 2b) decides about repeats. It fails closed: a cancel stops more rather than less, and no call runs
+    without the dispatcher's checks. The collision itself was not seen.
+64. PR-16-11 is `changed` (2026-11-30, Fable 5.1, and 2026-12-01, Sonnet 5.5): the repeat was seen only for the
+    read-only idempotent call; a destructive call was not repeated after SIGTERM or a dropped connection (one run
+    each). The design keeps assuming that any call can be repeated (spec 12 §6.2); nothing is loosened.
+65. Owner decision (2026-12-02). Question: may PR-16-04 be narrowed to "does a 90 s streamed tool call succeed with our
+    timeout setting"? Owner's choice: "Yes, narrow both (Recommended)". The keep-alive half is recorded as not measured;
+    under 2026-07-28 rmcp sends no comment before the first message, so it cannot be measured in production form.
+66. `serde_json` keeps object keys sorted (no `preserve_order`, spec 00 §12), so `structured` has the key `status` but
+    not first, and the text mirror renders in key order (§6.1, §6.2). Enabling `preserve_order` would add a dependency
+    (spec 00 §12) and was not chosen here. `items` joins §5.3's keyword list, where it was missing.
+67. PM-1, PM-2 (PR-16-05), PR-16-01, PR-16-01b and PR-16-12 are `confirmed` for Claude (2026-11-30 and 2026-12-01):
+    the facts are in §2.3, §3.1 and §13. Codex and agy are PX-10 and PA-10.
+68. Owner decision (2026-12-04, spec 11 decision 62): M2 starts while PC-9 and PR-16-08 are still `pending`, and both
+    must be run and settled before M2 closes (`not-run` needs a new owner decision; a `refuted` or `changed` result that
+    changes an M2 exit test goes back to the owner first, spec 11 G3). Owner's choice: "Start M2 now, verify later
+    (Recommended)". The run of 2026-12-03 answered neither: PC-9's turn met the plan's weekly limit before any call, and
+    PR-16-08's init listed all 31 schema tools but the model API was not reached. Until they pass, M2 takes the
+    cautious side. Tool results
+    stay at the default `max_result_chars` of 45 000, below the 49 000 characters of PC-9, and nothing uses the
+    50 000 cap (§6.4): Claude saves a longer result to a file the model cannot read, and nothing has shown yet that a
+    result just below that arrives intact. The schemas that M2 publishes use neither `propertyNames` nor `format`
+    (§5.3): the handler still checks both (§7.3 `parse`, §5.4.18), so leaving them out of the descriptor costs only
+    the hint to the model, while a schema that the API refused could fail the turn that offers it, which is the error
+    PR-16-08 looks for. `propertyNames` takes §5.4.18's fallback. §5.4 keeps the full schemas, because PR-16-08
+    offers exactly those (spec 11 §3.2; its copy is checked against §5.4). A `refuted` or `changed` result updates
+    this spec first.
 
 ## Changes from the Gemini draft
 

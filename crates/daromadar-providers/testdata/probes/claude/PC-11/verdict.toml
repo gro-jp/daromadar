@@ -1,0 +1,33 @@
+probe = "PC-11"
+status = "needs-human"
+summary = "not a logged-in profile (exit code 1, says logged out: true, has an error: false, authMethod none)"
+
+[[evidence]]
+label = "main exit"
+observed = "code 1"
+source = "main/exit.toml"
+
+[[evidence]]
+label = "keys"
+observed = "analyticsDisabled, apiProvider, authMethod, configDirectory, consoleProfileSignInOffered, loggedIn, loginExpiresAt, projectsDirectory"
+source = "main/stdout.jsonl"
+
+[[evidence]]
+label = "loginExpiresAt present"
+observed = "false"
+source = "main/stdout.jsonl"
+
+[[evidence]]
+label = "says logged out"
+observed = "true"
+source = "main/stdout.jsonl"
+
+[[evidence]]
+label = "has an error"
+observed = "false"
+source = "main/stdout.jsonl"
+
+[[evidence]]
+label = "authMethod"
+observed = "none"
+source = "main/stdout.jsonl"

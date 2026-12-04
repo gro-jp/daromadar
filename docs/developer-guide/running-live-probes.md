@@ -20,6 +20,21 @@ cargo xtask probes list            # every probe, and which milestones pending p
 cargo xtask probes list --check    # is every marker in the specs mapped to a probe?
 ```
 
+The milestones that wait for a probe are its `consumers`. A consumer `M2` means that M2 cannot start while the probe is
+`pending`. A consumer `M2:close` means that M2 may start, but cannot close until the probe has actually run: `pending`
+blocks the close, and so does `not-run` (leaving such a probe out needs an owner decision that removes the consumer).
+`probes list` prints `blocked: M2 cannot close while pending: …` (or `… while not run: …`) for it. This works for
+branch names too (`m6-codex:close`, `m3-nuqta-core:close`).
+
+The milestone close checklist enforces it (spec 11 §7.3 item 5):
+
+```bash
+cargo xtask invariants --milestone M2   # exits 1 and names each probe while one keeps M2 from closing
+```
+
+It fails while a probe whose consumers name the milestone or one of its branches (`m2-…` for M2) is `pending`, or one
+named with `:close` is `not-run`. The rest of `invariants` (the red-team rows) arrives with M2.
+
 A probe run does four things:
 
 1. It starts a small MCP server on 127.0.0.1 with a fresh token. The server offers four test tools (`probe_echo`,
@@ -53,10 +68,12 @@ turns count against your plan's limits.
 | group C (21 probes) | 20 |
 | group M (13 probes) | 6 |
 | `--only PC-4 --only PC-8 --only PC-9 --only PR-16-08 --only P-CL-20` | 5 |
+| `--only PC-4 --only PC-8 --only PC-9 --only PR-16-08` | 4 |
 
-`system/init` needs a prompt: in 14 of 14 sessions of the first run (2026-11-30) `claude` 2.1.332 printed nothing before
-it got its first message. So PC-3 and PC-12 are one short turn each and PM-2 is two (spec 11 decision 57). Only PR-16-01b
-still starts without a prompt and ends without `system/init`: the request log answers its question.
+`system/init` needs a prompt: in all 13 sessions of the first run (2026-11-30) that got a prompt, `claude` 2.1.332
+printed nothing before its first message, and the 5 started without one printed nothing for a minute. So PC-3 and PC-12
+are one short turn each and PM-2 is two (spec 11 decision 57). Only PR-16-01b still starts without a prompt and ends
+without `system/init`: the request log answers its question.
 
 Every turn is counted in `<data>/probes/turns.toml` under a milestone label (`--milestone`, default `P`). `<data>` is
 daromadar's data directory (step 1), so the count stays with the profile whose quota it counts: every worktree uses
@@ -129,6 +146,9 @@ does not look into the profile directory. Read the output and check:
 
 - the first word of each `argv:` line is the `claude` you expect. By default it is the first `claude` on your `PATH`;
   `--cli-bin <file>` names another one. A path that is missing or not executable is an error. Nothing else is tried.
+  Name the versioned file with `--cli-bin` (for example `~/.local/share/claude/versions/2.1.332`): `~/.local/bin/claude`
+  is a symlink that the installer moves to a new version, and once moved between two runs (spec 05 §4.3, P-CL-12).
+  daromadar itself runs the resolved file for the same reason.
 - `CLAUDE_CONFIG_DIR` is the dedicated profile.
 - the last line reads `20 turn(s) to reserve`.
 
@@ -160,8 +180,17 @@ cargo xtask probes run --milestone P --cli-bin <versioned claude 2.1.332 file> -
   --only PC-4 --only PC-8 --only PC-9 --only PR-16-08 --only P-CL-20 --dry-run
 ```
 
+Those five turns ran on 2026-12-03 and all met the plan's weekly limit after init (count 35 of 40). Only P-CL-20 was
+answered. The owner let M2 start anyway (spec 11 decision 62): PC-4, PC-8, PC-9 and PR-16-08 have the consumer
+`M2:close` and run again after the weekly reset, before M2 closes. They must actually run: `not-run` does not let M2
+close, and a `refuted` or `changed` result that changes an M2 exit test goes back to the owner first. The same command
+without `--only P-CL-20` reserves 4 turns, and its dry run should say `35 of 40 used: would fit`. If the count is not
+35, find out which turns were counted before you go on.
+
 If your plan's limit for the default model is used up, every turn ends in a limit error. `--model <model>` (for example
 `--model claude-sonnet-5-5`) names another one for all turns of the run. Run PC-6, PC-7 and P-CL-10 with the same model.
+The same helps when the default model refuses a prompt: on 2026-11-30 a vendor safety classifier stopped Fable 5.1 in 4
+of 10 turns (`system/model_refusal_fallback` in `stdout.jsonl`), and the fallback model's reply then answers nothing.
 
 PC-7 and P-CL-10 need a PC-6 run with a session id and a result. They take the newest one that ended well; a run that
 failed, was stopped or left an empty directory does not hide an earlier good one. If there is none, the command refuses
@@ -305,8 +334,24 @@ cargo xtask fixtures scrub target/probes/raw/mcp-claude \
 The request log holds `REDACTED` instead of the bearer. The scrubber writes the fixed placeholder bearer (`dmcp_` and
 43 `A`) on the requests that authenticated, so that a replay of the fixture authenticates too.
 
+For the rmcp self-test of PR-16-06 the directory is `crates/daromadar-mcp/testdata/probes/rmcp-<version>/`, with the
+self-test's `stdout.jsonl` and the server log. PC-5 has no capture of its own: its fixture holds the whole streams of
+other probes that carry `rate_limit_event`s, one of them a turn that met the weekly limit
+(`claude_rate_limit_before_answer.jsonl`). Copy each stream into one directory with a `meta.toml` that says where it
+came from, and scrub that directory, as for the request logs above.
+
 Read every scrubbed file before you commit it. The check finds known shapes of personal data; it cannot know everything.
-Never edit a captured file by hand: if something is left in it, fix the scrub rule and scrub again.
+Never edit a captured file by hand: if something is left in it, fix the scrub rule and scrub again, or leave the capture
+out. Two examples from step P (spec 11 decision 60):
+- a limit notice (`You've hit your … limit · resets Dec 7 at 11am (<your zone>)`) names your time zone, in the
+  `assistant` line and the `result`. Its local reset time, with the UTC times of the capture, gives your UTC offset too.
+  Since `scrub_version` 2 the scrubber writes `resets LOCAL-TIME (TIME-ZONE)`, and `fixtures check` fails on a notice
+  that still has either. Look at the notice anyway: a new wording may need a new rule.
+- `claude auth status --json` when logged in holds your plan tier, subscription type and an organisation name built
+  from your e-mail address. No rule removes these, so that capture stays out.
+
+After a rule change, `cargo xtask fixtures scrub` without arguments scrubs every committed fixture again and writes the
+new `scrub_version` into its `meta.toml`; `fixtures check` fails on a fixture with an older one.
 
 ## Step 6: write the result down
 
@@ -331,11 +376,16 @@ Things a verdict does not cover:
   evidence. For the profile's MCP server and a plugin there is no canary at all: write in `result` that these two were not
   proven (owner decision, spec 11 decision 53).
 - PC-3: the summary says whether `--safe-mode` drops the `--mcp-config` server. Whether it drops `--settings` hooks is not
-  tested.
+  tested; the owner narrowed the question to the server (2026-12-02), so this half stays unmeasured.
 - PC-8: the call is 75 s, answered in one JSON body. Without the per-server `timeout` the client would give up after
   60 s, so a `pass` shows that the `timeout` is honoured, and also that a call above the inline wait completes. A call
   of another length, or one answered as a stream, only shows the second part (the 25 s call of 2026-11-30 did that).
-- PC-13: only `--effort low` is run.
+- PC-13: only `--effort low` is run. The probe stays pending until M6, which is the first milestone that sets an effort
+  for Claude (owner decision 2026-12-02).
+- PR-16-04: a 90 s streamed call that succeeds answers the question as the owner narrowed it (2026-12-02). Whether a
+  keep-alive comment counts as the first byte is not measured.
+- P-CL-07 (a plan limit in the middle of a turn) and P-CL-12 (an update in the background) are `not-run`: neither can be
+  provoked. Look at them again when you first see such an event during a run.
 - PC-14: with `--json-schema` a tool-less turn lists the tool `StructuredOutput`, so a `fail` is expected. Claude never
   gets the flag (spec 05 §13).
 - PR-16-11: read the two variants in the evidence. `sigterm` is a SIGTERM during a destructive call, `dropped` a
@@ -346,7 +396,9 @@ Things a verdict does not cover:
   summary starts with the answer: `tools reported before the prompt: yes, via …` or `no`. It is always `needs-human`:
   read which came before the prompt and what each lists. The evidence names the keys of the `control_response`, never
   their values. The raw `stdout.jsonl` keeps the whole answer, which can name your account: read it before a fixture
-  is made from it.
+  is made from it. In the run of 2026-12-03 its `account` held the login's e-mail address, an organisation name built
+  from it and the subscription type. The scrubber replaces the address but keeps the subscription type, so that capture
+  stays out, like the logged-in `auth status` capture.
 - PR-16-08: the turn offers the 31 schema tools besides the four probe tools, and the prompt asks for one call that
   uses `propertyNames` (`env` of `workspace_exec`) and one that uses `format` (`artifact_id` of `artifact_read`). A
   `pass` needs every listed tool in `system/init`, both calls in the server log, a successful result and exit status 0.
@@ -369,7 +421,8 @@ Things a verdict does not cover:
   in the nightly slow tier on `ubuntu-24.04` (or start the nightly workflow by hand). A green run means that field 22
   of `/proc/<pid>/stat` is a number, `/proc/<pid>/exe` is the wrapper's interpreter, the boot id is a UUID, and `ps`
   with `TZ=UTC LC_ALL=C` prints the start in UTC as `Www Mmm dd hh:mm:ss yyyy` and the wrapper's name as its command.
-  A red run prints every record.
+  A red run prints every record. The run of 2026-12-03 was green, and spec 05 §3.2 holds the formats. A green run
+  keeps no raw text.
 - P-CL-13 measures only captures whose turn succeeded and whose CLI did not exit before stdin was closed. How many it left out is in the evidence.
 
 Then run the checks and open a pull request with the fixtures, the registry entries and any spec changes:

@@ -1,0 +1,28 @@
+order = 1
+variant = "sigterm"
+recipe = "claude_full_lockdown"
+cli_version = "2.1.332 (Claude Code)"
+turn_dir = "/HOME/Library/Application Support/daromadar/run/probe-PC-10-20261130T144554Z/2-1-00000000-0000-7000-8000-000000000014"
+timed_out = false
+notes = ["no system/init within 60 s", "prompt written without system/init (P-CL-01)", "probe_sleep call seen in the server log at 62763 ms", "exit after SIGTERM without a result"]
+spawned_at_ms = 1767225665406
+
+[exit]
+code = 143
+
+[timings]
+first_stdout_ms = 60982
+init_ms = 61054
+init_before_prompt = false
+prompt_written_ms = 60973
+stdin_closed_ms = 65374
+exited_ms = 65368
+exit_before_stdin_close = true
+
+[source]
+data_dir = "/HOME/Library/Application Support/daromadar"
+cli_sha256 = "3ceb285194091d45b150561ac5d58ab5a58cddcdc6d086f883039a652c037cfa"
+
+[[signals]]
+signal = "Term"
+at_ms = 64807

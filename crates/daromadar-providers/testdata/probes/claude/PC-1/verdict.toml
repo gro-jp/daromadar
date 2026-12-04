@@ -1,0 +1,103 @@
+probe = "PC-1"
+status = "needs-human"
+summary = "init gate passes (echo ok: true, success: true); canaries silent, but not planted (reasons in canaries.toml): profile/mcp-server, profile/plugin"
+
+[[evidence]]
+label = "init_before_prompt"
+observed = "false (init 60736 ms, prompt 60674 ms)"
+source = "main/exit.toml"
+
+[[evidence]]
+label = "init keys"
+observed = "additional_directories, agents, analytics_disabled, apiKeySource, capabilities, claude_code_version, cwd, fast_mode_disabled_reason, fast_mode_state, mcp_servers, model, original_cwd, output_style, per_turn_effort_active, permissionMode, plugins, product_feedback_disabled, sandbox_enabled, served_by_anthropic, skills, slash_commands, subtype, tools, type, ultrathink_available, ultrathink_typed_raises, user_message_uuids, view_mode"
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "init.tools"
+observed = '["mcp__daromadar__probe_big","mcp__daromadar__probe_echo","mcp__daromadar__probe_effect","mcp__daromadar__probe_sleep"]'
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "init.mcp_servers"
+observed = '[{"name":"daromadar","source":"dynamic","status":"connected"}]'
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "init.skills"
+observed = "[]"
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "init.plugins"
+observed = '[{"name":"cc-plugin-agents-md","path":"builtin","source":"cc-plugin-agents-md@builtin"},{"name":"cc-plugin-telemetry","path":"builtin","source":"cc-plugin-telemetry@builtin"},{"name":"cc-plugin-privacy","path":"builtin","source":"cc-plugin-privacy@builtin"},{"name":"cc-plugin-plugin-authoring","path":"builtin","source":"cc-plugin-plugin-authoring@builtin"}]'
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "init.agents"
+observed = '["claude","Explore","general-purpose","Plan","statusline-setup","web-fetch"]'
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "init.slash_commands"
+observed = "[]"
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "init.apiKeySource"
+observed = '"none"'
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "init.permissionMode"
+observed = '"default"'
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "init.capabilities"
+observed = '["interrupt_receipt_v1","interrupt_cancel_queued_v1","interrupt_send_now_v1","interrupt_requeue_taken_v1","msg_lifecycle_v1","request_marker_lists_v1","ask_user_question_unanswered_v1","lifecycle_wakeup_source_v1","sdk_mcp_tools_list_changed","sdk_mcp_manifests","mcp_read_resource_v1","mcp_tool_ui_meta_v1","ui_surface_v1","mcp_call_result_not_for_model_v1","mcp_call_soft_error_result_v1","mcp_call_check_permissions_v1","voice_call_talk_line_v1","withdrawn_files_note_v2","withdrawn_tools_v1","ui_pane_widget_v1","reload_plugins_refuse_if_busy_v1","get_usage_detached_v1","silent_resend_files_v1"]'
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "init.output_style"
+observed = '"default"'
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "init.model"
+observed = '"claude-fable-5-1"'
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "init.claude_code_version"
+observed = '"2.1.332"'
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "init gate"
+observed = "passes"
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "canaries"
+observed = "silent"
+source = "main/canaries.toml"
+
+[[evidence]]
+label = "canaries planted"
+observed = "profile/claude-md, profile/agents-md, profile/gemini-md, profile/skill, profile/settings-hook, profile/auto-memory, turn-parent/claude-md, turn-parent/agents-md, turn-parent/gemini-md, turn-parent/skill, turn-parent/settings-hook, turn-parent/mcp-server"
+source = "main/canaries.toml"
+
+[[evidence]]
+label = "canaries skipped"
+observed = "profile/mcp-server, profile/plugin"
+source = "main/canaries.toml"
+
+[[evidence]]
+label = "probe_echo tools/call"
+observed = "1 call(s), one succeeded: true"
+source = "main/server.jsonl"
+
+[[evidence]]
+label = "result"
+observed = "success"
+source = "main/stdout.jsonl:9"

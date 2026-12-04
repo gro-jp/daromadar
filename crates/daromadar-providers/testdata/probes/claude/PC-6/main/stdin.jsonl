@@ -1,0 +1,1 @@
+{"type":"user","message":{"role":"user","content":"Call probe_echo with text \"amber\", then call probe_echo with text \"birch\". Reply with both results."},"parent_tool_use_id":null,"uuid":"00000000-0000-7000-8000-000000000003"}

@@ -1,0 +1,23 @@
+probe = "P-CL-10"
+status = "pass"
+summary = "--resume works from a new cwd after the original turn dir was deleted"
+
+[[evidence]]
+label = "cwd differs from PC-6"
+observed = "true"
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "same session id as PC-6"
+observed = "true"
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "result"
+observed = "success"
+source = "main/stdout.jsonl:7"
+
+[[evidence]]
+label = "the reply holds the texts of PC-6's calls"
+observed = "true"
+source = "main/stdout.jsonl"

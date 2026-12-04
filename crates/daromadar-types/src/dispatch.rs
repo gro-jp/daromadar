@@ -400,7 +400,8 @@ pub struct ToolResult {
     pub status: ResultStatus,
     /// MCP `isError`.
     pub is_error: bool,
-    /// MCP `structuredContent`: always an object whose first key is `"status"`.
+    /// MCP `structuredContent`: always an object with the key `"status"`; keys are sorted
+    /// (spec 16 §6.1).
     pub structured: serde_json::Map<String, serde_json::Value>,
     /// The text mirror or fixed status text; always describes any images too.
     pub text: String,

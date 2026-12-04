@@ -25,7 +25,8 @@
 //!   `scrub_version` set to the current rule version; PNG and JPEG images are copied as they are.
 //!   The output directory must not exist yet or be empty: a fixture is replaced whole, never patched.
 //! - `fixtures scrub` without arguments re-scrubs every committed fixture in place (after a rule
-//!   change). Scrubbing is idempotent, so an already clean fixture is left byte for byte unchanged.
+//!   change), each as one whole with its subdirectories, as `--out` wrote it ([`fixture_units`]).
+//!   Scrubbing is idempotent, so an already clean fixture is left byte for byte unchanged.
 //! - `fixtures check` (run by `cargo xtask verify --full`) fails when any fixture file contains a
 //!   forbidden pattern (module [`check`]) or a fixture's `meta.toml` misses a key. It prints file, line
 //!   and rule, never the matched text.
@@ -48,7 +49,7 @@ use crate::output;
 use crate::verify::exec::EnvView;
 
 use self::check::{Finding, check_meta, check_text};
-use self::scrub::{SCRUB_VERSION, ScrubContext, scrub_fixture};
+use self::scrub::{HostMatcher, SCRUB_VERSION, ScrubContext, scrub_fixture_with};
 
 /// The fixture roots inside each crate directory (spec 11 §9).
 pub const FIXTURE_ROOTS: &[&str] = &["testdata/probes", "testdata/golden"];
@@ -212,10 +213,10 @@ fn is_hidden(path: &Path, base: &Path) -> bool {
 ///
 /// # Errors
 ///
-/// Fails when `meta.toml` is not valid UTF-8 TOML, a file is neither UTF-8 nor an image (such a
-/// file cannot be scrubbed, and copying it would copy every secret in it), or the host-name rule
-/// cannot be built for `ctx` ([`scrub::HostMatcher::new`]).
-fn scrub_files(files: &[FixtureFile], ctx: &ScrubContext) -> anyhow::Result<Vec<FixtureFile>> {
+/// Fails when `meta.toml` is not valid UTF-8 TOML, or a file is neither UTF-8 nor an image (such a
+/// file cannot be scrubbed, and copying it would copy every secret in it). The callers build rule 9's
+/// matcher first ([`HostMatcher::new`]), so a matcher that cannot be built scrubs nothing.
+fn scrub_files(files: &[FixtureFile], hosts: &HostMatcher) -> anyhow::Result<Vec<FixtureFile>> {
     let paths: BTreeMap<&str, &Path> = files
         .iter()
         .map(|f| (f.rel.as_str(), f.rel_path.as_path()))
@@ -243,7 +244,7 @@ fn scrub_files(files: &[FixtureFile], ctx: &ScrubContext) -> anyhow::Result<Vec<
             }
         }
     }
-    for (rel, text) in scrub_fixture(&texts, ctx)? {
+    for (rel, text) in scrub_fixture_with(&texts, hosts) {
         let rel_path = paths
             .get(rel.as_str())
             .map(|p| p.to_path_buf())
@@ -315,7 +316,7 @@ pub fn scrub_into(raw: &Path, out: &Path, ctx: &ScrubContext) -> anyhow::Result<
     if files.is_empty() {
         bail!("{} holds no files to scrub", raw.display());
     }
-    let scrubbed = scrub_files(&files, ctx)?;
+    let scrubbed = scrub_files(&files, &HostMatcher::new(ctx)?)?;
     let dests = destinations(out, &scrubbed)?;
     for (file, dest) in scrubbed.iter().zip(&dests) {
         if let Some(parent) = dest.parent() {
@@ -334,8 +335,13 @@ pub fn scrub_into(raw: &Path, out: &Path, ctx: &ScrubContext) -> anyhow::Result<
 /// Fails when a file cannot be read, scrubbed (see [`scrub_files`]) or written. Every file is
 /// scrubbed before the first one is rewritten.
 pub fn scrub_in_place(dir: &Path, ctx: &ScrubContext) -> anyhow::Result<usize> {
+    scrub_in_place_with(dir, &HostMatcher::new(ctx)?)
+}
+
+/// [`scrub_in_place`] with rule 9's matcher built once by the caller.
+fn scrub_in_place_with(dir: &Path, hosts: &HostMatcher) -> anyhow::Result<usize> {
     let files = read_tree(dir)?;
-    let scrubbed = scrub_files(&files, ctx)?;
+    let scrubbed = scrub_files(&files, hosts)?;
     if files.len() != scrubbed.len()
         || files
             .iter()
@@ -354,6 +360,38 @@ pub fn scrub_in_place(dir: &Path, ctx: &ScrubContext) -> anyhow::Result<usize> {
         }
     }
     Ok(rewritten)
+}
+
+/// The fixtures of `tree`: each fixture directory that is not below another one. `fixtures scrub --out` scrubs a raw
+/// capture as one whole, its subdirectories included (`main/`, `turn-files/`, the variants of a probe), so one state
+/// numbers its ids and one offset rebases its times. A subdirectory scrubbed again on its own would move its earliest
+/// time to the rebase epoch and break the deltas to its siblings.
+pub fn fixture_units(tree: &FixtureTree) -> Vec<&Path> {
+    let mut units: Vec<&Path> = Vec::new();
+    // `fixture_dirs` is sorted by component, so a directory comes before everything below it.
+    for dir in &tree.fixture_dirs {
+        if !units.iter().any(|unit| dir.starts_with(unit)) {
+            units.push(dir);
+        }
+    }
+    units
+}
+
+/// `fixtures scrub` without arguments: re-scrubs every fixture of the workspace at `root` in place, each as one whole
+/// ([`fixture_units`]). Returns the number of fixtures and of files rewritten.
+///
+/// # Errors
+///
+/// Fails when the tree cannot be read or a fixture cannot be scrubbed ([`scrub_in_place`]).
+pub fn rescrub_all(root: &Path, ctx: &ScrubContext) -> anyhow::Result<(usize, usize)> {
+    let hosts = HostMatcher::new(ctx)?;
+    let tree = discover(root)?;
+    let units = fixture_units(&tree);
+    let mut rewritten = 0;
+    for unit in &units {
+        rewritten += scrub_in_place_with(unit, &hosts)?;
+    }
+    Ok((units.len(), rewritten))
 }
 
 /// Every fixture directory and every loose root file under `crates/*/testdata/{probes,golden}/`.
@@ -537,15 +575,9 @@ pub fn run(args: FixturesArgs) -> anyhow::Result<()> {
             Ok(())
         }
         FixturesAction::Scrub { .. } => {
-            let ctx = local_context();
-            let tree = discover(&root)?;
-            let mut rewritten = 0;
-            for dir in &tree.fixture_dirs {
-                rewritten += scrub_in_place(dir, &ctx)?;
-            }
+            let (fixtures, rewritten) = rescrub_all(&root, &local_context())?;
             output::notice(&format!(
-                "fixtures scrub: {} fixture director(y/ies), {rewritten} file(s) rewritten",
-                tree.fixture_dirs.len()
+                "fixtures scrub: {fixtures} fixture(s), {rewritten} file(s) rewritten"
             ));
             Ok(())
         }
@@ -630,7 +662,7 @@ mod tests {
         );
         assert!(!out.join(".DS_Store").exists());
         let meta = fs::read_to_string(out.join(META_FILE)).unwrap();
-        assert!(meta.contains("scrub_version = 1"));
+        assert!(meta.contains(&format!("scrub_version = {SCRUB_VERSION}")));
         assert!(meta.starts_with("probe = \"PC-1\"\ncli = \"claude\""));
         for file in ["stdout.jsonl", "server/log.jsonl"] {
             let text = fs::read_to_string(out.join(file)).unwrap();
@@ -683,6 +715,44 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A fixture with variants (PC-10's `sigint/` and `sigterm/`) was rebased as a whole; scrubbing it again changes
+    /// nothing, also in the variant whose times are not the earliest, and the meta files of every level are stamped.
+    #[test]
+    fn rescrub_all_keeps_the_deltas_between_the_variants_of_a_fixture() {
+        let root = temp("units");
+        let fixture = root.join("crates/demo/testdata/probes/claude/PC-10");
+        let meta = META.replace("scrub_version = 0", "scrub_version = 1");
+        for (variant, at) in [("sigint", "00:00:00"), ("sigterm", "00:01:05")] {
+            let dir = fixture.join(variant);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(META_FILE), &meta).unwrap();
+            fs::write(
+                dir.join("stdout.jsonl"),
+                format!("{{\"timestamp\":\"2026-01-01T{at}.000Z\"}}\n"),
+            )
+            .unwrap();
+        }
+        fs::write(fixture.join(META_FILE), &meta).unwrap();
+        let tree = discover(&root).unwrap();
+        assert_eq!(fixture_units(&tree), [fixture.as_path()]);
+        assert_eq!(
+            rescrub_all(&root, &ScrubContext::default()).unwrap(),
+            (1, 3)
+        );
+        let late = fs::read_to_string(fixture.join("sigterm/stdout.jsonl")).unwrap();
+        assert_eq!(late, "{\"timestamp\":\"2026-01-01T00:01:05.000Z\"}\n");
+        let stamped = format!("scrub_version = {SCRUB_VERSION}");
+        for dir in [&fixture, &fixture.join("sigint"), &fixture.join("sigterm")] {
+            let text = fs::read_to_string(dir.join(META_FILE)).unwrap();
+            assert!(text.contains(&stamped), "{text}");
+        }
+        assert_eq!(
+            rescrub_all(&root, &ScrubContext::default()).unwrap(),
+            (1, 0)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn discover_and_check_a_fixture_tree() {
         let root = temp("tree");
@@ -695,7 +765,10 @@ mod tests {
         }
         fs::write(
             good.join(META_FILE),
-            META.replace("scrub_version = 0", "scrub_version = 1"),
+            META.replace(
+                "scrub_version = 0",
+                &format!("scrub_version = {SCRUB_VERSION}"),
+            ),
         )
         .unwrap();
         fs::write(good.join("stdout.jsonl"), "{\"ok\":true}\n").unwrap();
@@ -781,10 +854,10 @@ mod tests {
         let meta = "probe = \"PC-1\"   # entry\nscrub_version = 0\n";
         assert_eq!(
             stamp_scrub_version(meta).unwrap(),
-            "probe = \"PC-1\"   # entry\nscrub_version = 1\n"
+            format!("probe = \"PC-1\"   # entry\nscrub_version = {SCRUB_VERSION}\n")
         );
-        let current = "probe = \"PC-1\"\nscrub_version = 1 # current\n";
-        assert_eq!(stamp_scrub_version(current).unwrap(), current);
+        let current = format!("probe = \"PC-1\"\nscrub_version = {SCRUB_VERSION} # current\n");
+        assert_eq!(stamp_scrub_version(&current).unwrap(), current);
         assert!(stamp_scrub_version("probe = ").is_err());
     }
 
@@ -843,22 +916,35 @@ mod tests {
     }
 
     #[test]
-    fn run_scrub_and_check_on_the_repository() {
+    fn run_check_on_the_repository() {
         assert!(
             run(FixturesArgs {
                 action: FixturesAction::Check
             })
             .is_ok()
         );
-        assert!(
-            run(FixturesArgs {
-                action: FixturesAction::Scrub {
-                    raw_dir: None,
-                    out: None
-                }
-            })
-            .is_ok()
-        );
+    }
+
+    /// Slow tier (`cargo nextest run --workspace --lib --profile slow`): this re-scrubs every fixture of the
+    /// repository, so its time grows with the fixture count (about 130 to 170 ms alone with the step P fixtures,
+    /// over the fast tier's 100 ms per test, spec 11 §5.1).
+    mod slow {
+        use super::super::{FixturesAction, FixturesArgs, run};
+
+        /// Split from the check above (one flow per test, spec 11 §5.1). The fixtures are clean, so nothing is
+        /// rewritten.
+        #[test]
+        fn run_scrub_on_the_repository() {
+            assert!(
+                run(FixturesArgs {
+                    action: FixturesAction::Scrub {
+                        raw_dir: None,
+                        out: None
+                    }
+                })
+                .is_ok()
+            );
+        }
     }
 
     /// Nothing exists below `out`, or it is empty.

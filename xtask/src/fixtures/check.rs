@@ -8,7 +8,8 @@
 //! token, a value of a secret key ([`SECRET_KEYS`]) that is not a placeholder (in JSON, also when the
 //! key and its value sit on different lines of a pretty-printed document, inside escaped JSON, and on
 //! header lines `X-Api-Key: …`, with the scrubber's own patterns so the two cannot drift), a UUID that
-//! is not a scrubber placeholder, or (local runs only) the local `$USER` value.
+//! is not a scrubber placeholder, the reset time or time-zone name of a vendor limit notice that is not the
+//! scrubber's placeholder (rule 11, [`LIMIT_NOTICE_PATTERN`]), or (local runs only) the local `$USER` value.
 //! A fixture's `meta.toml` fails when a key of spec 11 §9 is missing or has the wrong type. Hidden files
 //! and files that are neither UTF-8 nor a PNG/JPEG image are reported by the caller
 //! (`super::check_tree`).
@@ -22,9 +23,10 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::scrub::{
-    HOME_IN_DIR_NAME, MCP_PLACEHOLDER, SCRUB_VERSION, SECRET_KEYS, UUID_PATTERN,
-    UUID_PLACEHOLDER_PATTERN, VENDOR_TOKEN_PATTERN, escaped_json_pair, is_example_invalid,
-    is_token_placeholder, json_pair, secret_header_pattern,
+    HOME_IN_DIR_NAME, LIMIT_NOTICE_PATTERN, MCP_PLACEHOLDER, NOTICE_TIME_PLACEHOLDER,
+    NOTICE_ZONE_PLACEHOLDER, SCRUB_VERSION, SECRET_KEYS, UUID_PATTERN, UUID_PLACEHOLDER_PATTERN,
+    VENDOR_TOKEN_PATTERN, escaped_json_pair, is_example_invalid, is_token_placeholder, json_pair,
+    secret_header_pattern,
 };
 
 /// The keys every `meta.toml` holds besides `probe` or `golden` (spec 11 §9), with their TOML types.
@@ -131,6 +133,21 @@ fn is_scrubbed_secret(value: &str) -> bool {
 }
 static UUID: LazyLock<Regex> = LazyLock::new(|| re(UUID_PATTERN));
 static UUID_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| re(UUID_PLACEHOLDER_PATTERN));
+static LIMIT_NOTICE: LazyLock<Regex> = LazyLock::new(|| re(LIMIT_NOTICE_PATTERN));
+
+/// Whether a match of [`LIMIT_NOTICE_PATTERN`] holds only the scrubber's placeholders: `LOCAL-TIME`, and
+/// `TIME-ZONE` when the notice names a zone. Returns the byte offset of the reset time in the line otherwise.
+fn unscrubbed_notice(c: &regex::Captures<'_>) -> Option<usize> {
+    let (prefix, whole) = (c.get(1)?, c.get(0)?);
+    let clean = match (c.get(2), c.get(3)) {
+        (Some(time), Some(zone)) => {
+            time.as_str().trim() == NOTICE_TIME_PLACEHOLDER
+                && zone.as_str() == NOTICE_ZONE_PLACEHOLDER
+        }
+        _ => whole.as_str()[prefix.len()..].trim() == NOTICE_TIME_PLACEHOLDER,
+    };
+    (!clean).then_some(prefix.end())
+}
 
 /// Checks one fixture file's text. `local_user` is the `$USER` value on local runs (`None` in CI).
 pub fn check_text(file: &str, text: &str, local_user: Option<&str>) -> Vec<Finding> {
@@ -196,6 +213,14 @@ pub fn check_text(file: &str, text: &str, local_user: Option<&str>) -> Vec<Findi
         for m in UUID.find_iter(line) {
             if !UUID_PLACEHOLDER.is_match(m.as_str()) {
                 hit(m.start(), "UUID that is not a scrub placeholder");
+            }
+        }
+        for c in LIMIT_NOTICE.captures_iter(line) {
+            if let Some(at) = unscrubbed_notice(&c) {
+                hit(
+                    at,
+                    "reset time or time zone of a limit notice (scrub to LOCAL-TIME, TIME-ZONE)",
+                );
             }
         }
         if let Some(user_re) = &user_re {
@@ -338,6 +363,18 @@ mod tests {
                 "id 0190c3a1-2b3c-7d4e-8f50-123456789abc",
                 "UUID that is not a scrub placeholder",
             ),
+            (
+                "Fable limit · resets Dec 7 at 11am (Europe/Berlin).",
+                "reset time or time zone of a limit notice",
+            ),
+            (
+                "Fable limit · resets LOCAL-TIME (Europe/Berlin).",
+                "reset time or time zone of a limit notice",
+            ),
+            (
+                "5-hour limit reached · resets 3pm",
+                "reset time or time zone of a limit notice",
+            ),
         ] {
             let found = rules(text);
             assert!(
@@ -355,7 +392,9 @@ mod tests {
              dmcp_*** Bearer short ghp_short myya29.x\n\
              {{\"token\":\"{MCP_PLACEHOLDER}\",\"password\":\"REDACTED-TOKEN-3\",\"cookie\":\"\",\
              \"authorization\":\"Bearer REDACTED-TOKEN-1\",\"x-api-key\":\"REDACTED\",\
-             \"input_tokens\":\"5\"}}\n"
+             \"input_tokens\":\"5\"}}\n\
+             limit · resets LOCAL-TIME (TIME-ZONE). limit reached · resets LOCAL-TIME\n\
+             the window resets daily (UTC)\n"
         );
         assert!(rules(&text).is_empty(), "{:?}", rules(&text));
     }
@@ -465,7 +504,7 @@ captured_on = "2026-12-01"
 recipe_sha256 = "00"
 synthetic = false
 source = ""
-scrub_version = 1
+scrub_version = 2
 "#;
 
     #[test]
@@ -508,7 +547,7 @@ scrub_version = 1
                 .rule
                 .contains("`synthetic` must be a bool")
         );
-        let stale = META.replace("scrub_version = 1", "scrub_version = 0");
+        let stale = META.replace("scrub_version = 2", "scrub_version = 1");
         assert!(check_meta("m", &stale)[0].rule.contains("re-run"));
         let synthetic = META.replace("synthetic = false", "synthetic = true");
         assert!(check_meta("m", &synthetic)[0].rule.contains("source"));

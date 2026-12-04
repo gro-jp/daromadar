@@ -17,6 +17,7 @@
 //! | 8 | e-mail addresses outside `example.invalid` | `user@example.invalid` |
 //! | 9 | the dev machine's host names | `HOST-<n>` |
 //! | 10 | RFC 3339 timestamps with a zone, and 10/13-digit epoch values of timestamp keys (JSON `"key": n`, and TOML `key = n` at the start of a line) | rebased so the earliest becomes `2026-01-01T00:00:00Z`, deltas kept |
+//! | 11 | the local reset time and the time-zone name of a vendor limit notice (`… limit · resets Dec 7 at 11am (Area/City)`, also `reset at …` and a notice without a zone): with the UTC stamps of the capture they would give the owner's UTC offset | `LOCAL-TIME` and `TIME-ZONE` |
 //!
 //! Model names, token counts, utilisation values, status strings and field names are kept: they are
 //! what the replay tests check. Every replacement is itself left alone by every rule, and the counters
@@ -37,7 +38,7 @@ use anyhow::Context as _;
 use regex::{Captures, Regex, RegexBuilder};
 
 /// Bumped whenever a rule changes; written into each fixture's `meta.toml` as `scrub_version`.
-pub const SCRUB_VERSION: i64 = 1;
+pub const SCRUB_VERSION: i64 = 2;
 
 /// The fixed MCP bearer placeholder: `dmcp_` followed by 43 `A` (well-formed for spec 16's
 /// `hash_presented`; it decodes to 32 zero bytes).
@@ -92,6 +93,23 @@ pub fn json_pair(keys: &str) -> String {
 pub fn escaped_json_pair(keys: &str) -> String {
     format!(r#"(\\"(?i:{keys})\\"\s*:\s*)\\"((?:[^"\\]|\\\\.)*)\\""#)
 }
+
+/// A vendor limit notice's reset time and time-zone name (rule 11), as Claude 2.1.332 prints it in the CLI's own
+/// `assistant` line and in the `result`: `You've hit your Fable limit · resets Dec 7 at 11am (Area/City). Switch to …`.
+/// The verb (`resets`, or `reset at`; not the noun `reset`) must follow the word `limit` within 40 characters, so a
+/// `resets` elsewhere is left alone. Group 1 is everything up to the reset time. With a zone, group 2 is the local
+/// reset time (it may hold commas, and a period only before a digit) and group 3 what the parentheses after it hold.
+/// Without one, the reset time is the rest of the match, up to `(`, `)`, `.`, `,`, `;`, a quote, a backslash or the
+/// end of the line. An escape of JSON (`\u00b7`) counts as one character. Neither time has an upper bound, so the
+/// placeholders, which match again, give the same text: the rule is idempotent. `fixtures check` uses the same
+/// pattern.
+pub const LIMIT_NOTICE_PATTERN: &str = r#"(?i)(\blimit\b(?:[^"\\\r\n]|\\u[0-9A-Fa-f]{4}){0,40}?\breset(?:s|\s+at)\s+)(?:((?:[^()"\\\r\n.]|\.[0-9]|\\u[0-9A-Fa-f]{4})+?)\s*\(((?:[^()"\\\r\n]|\\u[0-9A-Fa-f]{4})+)\)|(?:[^()"\\\r\n.,;]|\\u[0-9A-Fa-f]{4})+)"#;
+
+/// What rule 11 writes for the local reset time of a limit notice.
+pub const NOTICE_TIME_PLACEHOLDER: &str = "LOCAL-TIME";
+
+/// What rule 11 writes for the time-zone name of a limit notice.
+pub const NOTICE_ZONE_PLACEHOLDER: &str = "TIME-ZONE";
 
 /// A UUID in any case.
 pub const UUID_PATTERN: &str =
@@ -165,6 +183,7 @@ static TOKEN_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| re(r"REDACTED-TOKEN
 static ACCOUNT_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| re(r"ACCOUNT-([0-9]+)"));
 static HOST_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| re(r"HOST-([0-9]+)"));
 static UUID_COUNTER: LazyLock<Regex> = LazyLock::new(|| re(r"00000000-0000-7000-8000-([0-9]{12})"));
+static LIMIT_NOTICE: LazyLock<Regex> = LazyLock::new(|| re(LIMIT_NOTICE_PATTERN));
 
 /// What the scrubber knows about the machine the capture was made on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -288,7 +307,7 @@ fn is_numbered(value: &str, prefix: &str) -> bool {
 
 /// The scrubber's own placeholders, which rule 9 must never rewrite (case-insensitive like the host
 /// names; `REDACTED-TOKEN-<n>` before `REDACTED`).
-const PROTECTED_PLACEHOLDERS: &str = r"HOST-[0-9]+|REDACTED-TOKEN-[0-9]+|REDACTED|ACCOUNT-[0-9]+|00000000-0000-7000-8000-[0-9]{12}|dmcp_A{43}|user@example\.invalid|/HOME\b|(?-i:-HOME)\b|/TMP\b";
+const PROTECTED_PLACEHOLDERS: &str = r"HOST-[0-9]+|REDACTED-TOKEN-[0-9]+|REDACTED|ACCOUNT-[0-9]+|00000000-0000-7000-8000-[0-9]{12}|dmcp_A{43}|user@example\.invalid|/HOME\b|(?-i:-HOME)\b|/TMP\b|LOCAL-TIME\b|TIME-ZONE\b";
 
 /// The compiled-size limit of rule 9's regex, in bytes. Two host names of the longest form
 /// `hostname` prints (255 and 63 characters) compile to about 85 KB, so real names fit with room
@@ -398,14 +417,22 @@ pub fn scrub_fixture(
     files: &[(String, String)],
     ctx: &ScrubContext,
 ) -> anyhow::Result<Vec<(String, String)>> {
-    let hosts = HostMatcher::new(ctx)?;
+    Ok(scrub_fixture_with(files, &HostMatcher::new(ctx)?))
+}
+
+/// [`scrub_fixture`] with rule 9's matcher built once by the caller, for example once for every fixture of the
+/// workspace (`fixtures scrub` without arguments).
+pub fn scrub_fixture_with(
+    files: &[(String, String)],
+    hosts: &HostMatcher,
+) -> Vec<(String, String)> {
     let mut sorted: Vec<&(String, String)> = files.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut state = ScrubState::for_fixture(sorted.iter().map(|(_, text)| text.as_str()));
-    Ok(sorted
+    sorted
         .into_iter()
-        .map(|(path, text)| (path.clone(), scrub_with_hosts(text, &mut state, &hosts)))
-        .collect())
+        .map(|(path, text)| (path.clone(), scrub_with_hosts(text, &mut state, hosts)))
+        .collect()
 }
 
 /// Applies every rule to one text.
@@ -507,10 +534,27 @@ fn scrub_with_hosts(text: &str, state: &mut ScrubState, hosts: &HostMatcher) -> 
     // 9. Host names of the dev machine, never inside a placeholder.
     let text = hosts.apply(&text, state);
     // 10. Timestamps.
-    match state.shift_ns {
+    let text = match state.shift_ns {
         Some(shift) => rebase_timestamps(&text, shift),
         None => text,
-    }
+    };
+    // 11. The reset time and time zone of a limit notice.
+    scrub_limit_notices(&text)
+}
+
+/// Rule 11: replaces the local reset time and the time-zone name of every limit notice ([`LIMIT_NOTICE_PATTERN`]).
+/// The placeholders match the pattern again and give the same text, so the rule is idempotent.
+pub fn scrub_limit_notices(text: &str) -> String {
+    LIMIT_NOTICE
+        .replace_all(text, |c: &Captures<'_>| {
+            let zone = if c.get(3).is_some() {
+                format!(" ({NOTICE_ZONE_PLACEHOLDER})")
+            } else {
+                String::new()
+            };
+            format!("{}{NOTICE_TIME_PLACEHOLDER}{zone}", &c[1])
+        })
+        .into_owned()
 }
 
 /// Rule 0: the probe server logs `REDACTED` instead of every `Authorization` value (spec 11 §3.2),
@@ -995,7 +1039,7 @@ mod tests {
         let raw = concat!(
             r#"{"email":"someone@corp.example.com","x-api-key":"k-123","account_id":"acct_9","#,
             r#""cwd":"/Users/someone/w","tmp":"/tmp/run-1","id":"0190c3a1-2b3c-7d4e-8f50-123456789abc","#,
-            r#""dir":"/x/-Users-someone-w"}"#,
+            r#""dir":"/x/-Users-someone-w","result":"Fable limit · resets Dec 7 at 11am (Europe/Berlin)."}"#,
             "\n",
         );
         let ctx = ScrubContext {
@@ -1011,6 +1055,7 @@ mod tests {
             "/x/-HOME-w",
             "/TMP/",
             "00000000-0000-7000-8000-000000000001",
+            "resets LOCAL-TIME (TIME-ZONE).",
         ] {
             assert!(once.contains(kept), "{name}: {kept} lost in {once}");
         }
@@ -1034,11 +1079,49 @@ mod tests {
         fn host_rule_leaves_every_placeholder_alone() {
             for name in [
                 "user", "invalid", "example", "redacted", "token", "account", "home", "tmp",
-                "7000", "8000", "0000",
+                "7000", "8000", "0000", "local", "time", "zone",
             ] {
                 super::assert_host_rule_keeps_placeholders(name);
             }
         }
+    }
+
+    /// Rule 11: a limit notice keeps its words and its settings link (its only query, `from=cc_cli_limit_message`,
+    /// holds no account data); the local reset time and the zone go, in every form, also escaped. A `resets` that does
+    /// not follow the word `limit`, and the noun `reset`, are kept.
+    #[test]
+    fn limit_notice_reset_time_and_zone_are_replaced() {
+        let link = "https://claude.ai/settings/usage?from=cc_cli_limit_message";
+        let raw = format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"You've hit \
+             your Fable limit · resets Dec 7 at 11am (Europe/Berlin). Switch to another model, or manage usage \
+             credits at {link}, to continue.\"}}]}},\"error\":\"rate_limit\"}}\n\
+             {{\"result\":\"Fable limit \\u00b7 resets Wednesday, December 7 at 11.30 AM \
+             (America/Argentina/Buenos_Aires). Switch\"}}\n\
+             Claude usage limit reached. Your limit will reset at 3pm (GMT-05:00).\n\
+             5-hour limit reached ∙ resets 3pm\n\
+             The counter resets daily (UTC); a limit is kept.\n\
+             The limit's reset window (seven_day) is kept too.\n"
+        );
+        let out = scrub_one(&raw);
+        let expected = format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"You've hit \
+             your Fable limit · resets LOCAL-TIME (TIME-ZONE). Switch to another model, or manage usage \
+             credits at {link}, to continue.\"}}]}},\"error\":\"rate_limit\"}}\n\
+             {{\"result\":\"Fable limit \\u00b7 resets LOCAL-TIME (TIME-ZONE). Switch\"}}\n\
+             Claude usage limit reached. Your limit will reset at LOCAL-TIME (TIME-ZONE).\n\
+             5-hour limit reached ∙ resets LOCAL-TIME\n\
+             The counter resets daily (UTC); a limit is kept.\n\
+             The limit's reset window (seven_day) is kept too.\n"
+        );
+        assert_eq!(out, expected);
+        assert_eq!(scrub_one(&out), out);
+        assert!(crate::fixtures::check::check_text("f.jsonl", &out, None).is_empty());
+        let lines: Vec<usize> = crate::fixtures::check::check_text("f.jsonl", &raw, None)
+            .iter()
+            .map(|f| f.line)
+            .collect();
+        assert_eq!(lines, [1, 2, 3, 4]);
     }
 
     #[test]

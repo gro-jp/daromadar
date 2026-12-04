@@ -1,0 +1,48 @@
+probe = "PC-6"
+status = "pass"
+summary = "modelUsage is per-model objects of numeric token fields; inputTokens excludes cache (P-CL-14); per-message output_tokens are placeholders"
+
+[[evidence]]
+label = "probe_echo tools/call"
+observed = "2"
+source = "main/server.jsonl"
+
+[[evidence]]
+label = "assistant output_tokens per message"
+observed = "msg#1: 9→9→9, msg#2: 19"
+source = "main/stdout.jsonl"
+
+[[evidence]]
+label = "result"
+observed = "success"
+source = "main/stdout.jsonl:12"
+
+[[evidence]]
+label = "result.usage"
+observed = '{"cache_creation":{"ephemeral_1h_input_tokens":972,"ephemeral_5m_input_tokens":0},"cache_creation_input_tokens":972,"cache_read_input_tokens":2450,"fallback_credit":null,"inference_geo":"global","input_tokens":34,"iterations":[{"cache_creation":{"ephemeral_1h_input_tokens":278,"ephemeral_5m_input_tokens":0},"cache_creation_input_tokens":278,"cache_read_input_tokens":1572,"input_tokens":32,"output_tokens":19,"type":"message"}],"output_tokens":165,"output_tokens_details":{"thinking_tokens":30},"server_tool_use":{"web_fetch_requests":0,"web_search_requests":0},"service_tier":"standard","speed":"…'
+source = "main/stdout.jsonl:12"
+
+[[evidence]]
+label = "result.total_cost_usd"
+observed = "0.0286425"
+source = "main/stdout.jsonl:12"
+
+[[evidence]]
+label = "result.modelUsage"
+observed = '{"claude-fable-5-1":{"cacheCreationEphemeral1hInputTokens":972,"cacheCreationEphemeral5mInputTokens":0,"cacheCreationInputTokens":972,"cacheReadInputTokens":2450,"canonicalModel":"claude-fable-5-1","contextWindow":1000000,"costBasis":"list","costUSD":0.0286425,"inputTokens":34,"maxOutputTokens":64000,"outputTokens":165,"provider":"firstParty","thinkingTokens":30,"webSearchRequests":0}}'
+source = "main/stdout.jsonl:12"
+
+[[evidence]]
+label = "modelUsage field names"
+observed = "cacheCreationEphemeral1hInputTokens, cacheCreationEphemeral5mInputTokens, cacheCreationInputTokens, cacheReadInputTokens, canonicalModel, contextWindow, costBasis, costUSD, inputTokens, maxOutputTokens, outputTokens, provider, thinkingTokens, webSearchRequests"
+source = "main/stdout.jsonl:12"
+
+[[evidence]]
+label = "P-CL-14 relation"
+observed = "claude-fable-5-1: inputTokens 34 < cache read + creation 3422"
+source = "main/stdout.jsonl:12"
+
+[[evidence]]
+label = "per-message output_tokens"
+observed = "sum 28 of 2 message(s), total 165"
+source = "main/stdout.jsonl"
