@@ -925,18 +925,26 @@ mod tests {
         );
     }
 
-    /// Split from the check above (one flow per test, spec 11 §5.1). The fixtures are clean, so nothing is rewritten.
-    #[test]
-    fn run_scrub_on_the_repository() {
-        assert!(
-            run(FixturesArgs {
-                action: FixturesAction::Scrub {
-                    raw_dir: None,
-                    out: None
-                }
-            })
-            .is_ok()
-        );
+    /// Slow tier (`cargo nextest run --workspace --lib --profile slow`): this re-scrubs every fixture of the
+    /// repository, so its time grows with the fixture count (about 130 to 170 ms alone with the step P fixtures,
+    /// over the fast tier's 100 ms per test, spec 11 §5.1).
+    mod slow {
+        use super::super::{FixturesAction, FixturesArgs, run};
+
+        /// Split from the check above (one flow per test, spec 11 §5.1). The fixtures are clean, so nothing is
+        /// rewritten.
+        #[test]
+        fn run_scrub_on_the_repository() {
+            assert!(
+                run(FixturesArgs {
+                    action: FixturesAction::Scrub {
+                        raw_dir: None,
+                        out: None
+                    }
+                })
+                .is_ok()
+            );
+        }
     }
 
     /// Nothing exists below `out`, or it is empty.
