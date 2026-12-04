@@ -2064,7 +2064,8 @@ e-mail address outside `example.invalid`, `sk-`, `eyJ` (JWT prefix), a Google or
 `AIza`, `1//0`, `gh[pousr]_`, `github_pat_`), `Bearer ` followed by ≥ 16 token characters
 other than exactly the MCP placeholder `dmcp_` + 43 `A` or the scrubber's own placeholder `REDACTED-TOKEN-<n>` (what
 the bearer rule above writes), a secret key's JSON value that is not a placeholder, a UUID
-that is not a placeholder, a limit notice whose reset time or zone is not the placeholder, the local `$USER` value
+that is not a placeholder (spec 08 §5.5's synthetic golden-vector ids `01937a2e-0000-7000-8000-<12 digits>` count as
+placeholders: its expected hashes depend on them), a limit notice whose reset time or zone is not the placeholder, the local `$USER` value
 (local runs only), or a `meta.toml` missing any key above or with a `scrub_version` other than the current one (2). It
 also fails on any hidden file under `testdata/{probes,golden}/` (vendor profile captures such as `.claude.json` are
 dotfiles; only `.gitkeep` and the git-ignored `.DS_Store` are skipped) and on a file that is neither UTF-8 nor a
@@ -3228,7 +3229,11 @@ Integration tier:
     is `observed` (spec 07 and spec 08 bullets), so spec 08 §3.3 rule 6 holds for every payload. (3) The probe
     server's copy of the published schemas, `xtask/testdata/probes-schemas/spec-16-tool-schemas.json`, gains
     `dev_effect_append`'s `hold_ms` (spec 16 §5.4.31), so PR-16-08 offers the schemas spec 16 publishes.
-
+73. Found while landing M2's wave 0 (2026-12-04; no owner choice). §9's fixture check also covers
+    `testdata/golden/`, and spec 08 §5.5 fixes its vector inputs as `01937a2e-0000-7000-8000-00000000000N`; the
+    expected hashes depend on those ids, so the golden files cannot hold the scrubber's placeholder. `fixtures check`
+    accepts exactly that synthetic shape as a placeholder. A real UUID v7 matches it with a chance of about 2 in 10^10
+    (zero `rand_a`, a zero start of `rand_b` and twelve decimal digits), so the check keeps its strength.
 
 ## Changes from the Gemini draft
 

@@ -133,6 +133,11 @@ fn is_scrubbed_secret(value: &str) -> bool {
 }
 static UUID: LazyLock<Regex> = LazyLock::new(|| re(UUID_PATTERN));
 static UUID_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| re(UUID_PLACEHOLDER_PATTERN));
+/// The synthetic ids that spec 08 §5.5 fixes as inputs of its golden vectors (`chain_id`, `workspace_id`, `run_id`,
+/// `actor_id` = `01937a2e-0000-7000-8000-00000000000N`). The expected hashes depend on them, so the golden files cannot
+/// use the scrubber's placeholder; a real UUID v7 matches this shape with a chance of about 2 in 10^10 (spec 11 §9).
+static SPEC_VECTOR_UUID: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^01937a2e-0000-7000-8000-[0-9]{12}$"));
 static LIMIT_NOTICE: LazyLock<Regex> = LazyLock::new(|| re(LIMIT_NOTICE_PATTERN));
 
 /// Whether a match of [`LIMIT_NOTICE_PATTERN`] holds only the scrubber's placeholders: `LOCAL-TIME`, and
@@ -211,7 +216,7 @@ pub fn check_text(file: &str, text: &str, local_user: Option<&str>) -> Vec<Findi
             }
         }
         for m in UUID.find_iter(line) {
-            if !UUID_PLACEHOLDER.is_match(m.as_str()) {
+            if !UUID_PLACEHOLDER.is_match(m.as_str()) && !SPEC_VECTOR_UUID.is_match(m.as_str()) {
                 hit(m.start(), "UUID that is not a scrub placeholder");
             }
         }
@@ -380,6 +385,25 @@ mod tests {
             assert!(
                 found.iter().any(|r| r.starts_with(rule)),
                 "{text:?} → {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spec_08_vector_ids_pass_and_other_uuids_fail() {
+        assert!(rules("\"chain_id\": \"01937a2e-0000-7000-8000-000000000001\"\n").is_empty());
+        for other in [
+            "01937a2e-0000-7000-8000-00000000000a",
+            "01937a2e-1234-7000-8000-000000000001",
+            "01937a2f-0000-7000-8000-000000000001",
+            "0193b1c4-5e6f-7a8b-9c0d-1e2f3a4b5c6d",
+        ] {
+            let found = rules(&format!("{other}\n"));
+            assert!(
+                found
+                    .iter()
+                    .any(|r| r.starts_with("UUID that is not a scrub placeholder")),
+                "{other} → {found:?}"
             );
         }
     }
