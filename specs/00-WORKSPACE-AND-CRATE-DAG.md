@@ -1174,8 +1174,8 @@ Each owning spec defines its domain constants and tag tables with this API: spec
 §6.10 the control-row digests `daromadar.approval-decision.v1`, `daromadar.schedule.v1` and `daromadar.skill.v1`; spec
 13 §6.11 the authentication-row digests `daromadar.api-token.v1`, `daromadar.console-session.v1`,
 `daromadar.console-credential.v1` and the envelope `daromadar.auth-mac.v1` (implemented in §15.7); spec 05 the provider
-digests `daromadar.provider.argv.v1`, `daromadar.provider.config.v1`, `daromadar.provider.system-prompt.v1` and
-`daromadar.provider.terms.v1`. Every
+digests `daromadar.provider.argv.v1`, `daromadar.provider.baseline.v1`, `daromadar.provider.config.v1`,
+`daromadar.provider.system-prompt.v1` and `daromadar.provider.terms.v1` (spec 05 §4.4). Every
 domain uses `Encoder::new(domain)` (the label is tag 0), numbers its fields from tag 1, writes optional fields with
 `opt_field` (omitted when `None`), and encodes JSON only as `Value::Json` (`jv`). There is no second JSON or frame
 encoding in the workspace. Adding, removing or retyping a field creates a new domain suffix (`.v2`); old domains stay
@@ -2245,6 +2245,10 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   (cedar-policy 4.15.0, the newest release) always pulls in the `chrono` date crate, which daromadar's dependency rules
   ban and flag as unmaintained (RUSTSEC-2026-0543). The policy package in M2's third round cannot build until this is
   settled. How should it be handled?"; answer: "Allow it only inside Cedar (Recommended)".
+- §10.4 lists a fifth provider domain, `daromadar.provider.baseline.v1` (found while building M2, 2026-12-04; spec 05
+  decision 88; no owner choice): spec 08's `provider.version_certified` carries a `baseline_digest`, which had no
+  domain, so its encoding was unnamed. Spec 05 §4.4 defines it over the provider id and the stored `init_baseline`.
+  It is a new domain with its own label, so no existing digest changes and no two kinds of value share an encoding.
 
 ## Changes from the Gemini draft
 

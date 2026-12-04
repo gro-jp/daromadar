@@ -541,8 +541,22 @@ pub trait ProviderStateStore: Send + Sync {
     async fn apply(&self, provider: &ProviderId, event: StatusEvent, now_ms: EpochMs) -> Result<(), StoreError>;
     async fn load_profile(&self, provider: &ProviderId) -> Result<Option<ProviderProfileRow>, StoreError>;
     async fn save_profile(&self, row: &ProviderProfileRow) -> Result<(), StoreError>;
+    /// A certification (§4.10): `save_profile(row)`, `apply(&row.provider_id, event, now_ms)` and `fact` in ONE
+    /// transaction; any failure writes none of them.
+    async fn certify(&self, row: &ProviderProfileRow, event: StatusEvent, now_ms: EpochMs,
+                     fact: ProviderAuditFact) -> Result<(), StoreError>;
 }
 ```
+
+`certify` is the only write of a certification. In one transaction it saves `row` as `save_profile` does, with the
+events `save_profile` records; applies `event` to the provider's rows as `apply` does, with `provider.status_changed`
+when the state changes (§10.3); and records `fact`, the `ProviderAuditFact::VersionCertified` of this certification
+(§16), whose `owner_accepted`, `actor_id` and `via` no column holds. `row` carries the new `certified_version`,
+`certified_binary_sha256`, `certified_at_ms` and `init_baseline`, the self-test columns and a cleared
+`last_failed_canary_report`; `event` is §10.3's "self-test pass" of the canary (`SelfTestPassed { canary: true }`). A
+`fact` that is not a `VersionCertified` for `row`'s provider and certified pair is refused. A failure of any part (a
+row that breaks a spec 13 CHECK, a refused fact, the audit append) writes nothing: no profile row, no status change
+and no event. `save_profile` keeps its other uses (§14.4, §14.5).
 
 This is the only trait over `daromadar.provider_profiles` and `daromadar.provider_status`; spec 13's `ControlStore`
 does not define a second one. Both tables are per installation, not per workspace: there is one dedicated vendor
@@ -740,6 +754,8 @@ signal it.
 Digests. Each is `canon::digest` (spec 00 §10) with its own domain, which spec 00 §10.4 lists:
 - `argv_digest = digest("daromadar.provider.argv.v1", 1 List<Str> argv)`: the argv exactly as passed to
   `ProcessSpawner::spawn`, program path first. The environment is not included, because it may hold a secret.
+- `baseline_digest = digest("daromadar.provider.baseline.v1", 1 Str provider_id, 2 Json init_baseline)`: the
+  `init_baseline` that a certification stores (§4.10), carried in `provider.version_certified` (spec 08 §4.6).
 - `config_digest = digest("daromadar.provider.config.v1", 1 Str provider_id, 2 Json config_snapshot)` (§4.10's
   profile column).
 - `system_prompt_digest = digest("daromadar.provider.system-prompt.v1", 1 Str text)`: the exact system prompt text the
@@ -1088,9 +1104,10 @@ baseline has no value for the configured auth mode is not certified for it: §12
 runs, until a canary passed.
 
 A failed row that §5.5 rule 2 calls affirmative is a `LockdownViolation` as ever; the other rows of that rule fail the
-test with their class. Only after the whole canary passed does one transaction store `certified_version`,
-`certified_binary_sha256`, `init_baseline` and the state change out of `uncertified`; until then every turn still meets
-the old certification, so nothing routes to the new version.
+test with their class. Only after the whole canary passed does one transaction, the one `ProviderStateStore::certify`
+call (§3.3), store `certified_version`, `certified_binary_sha256`, `init_baseline`, the state change out of
+`uncertified` (the status event `SelfTestPassed { canary: true }`, §10.3) and `provider.version_certified`; until then
+every turn still meets the old certification, so nothing routes to the new version.
 
 Triggers: first enrollment (`providers login`), an `auth_mode` change, version or SHA-256 change, a lockdown violation,
 and `daromadar providers self-test <name>`. All but the last are read from stored state, so a crash loses none. A canary
@@ -1098,26 +1115,31 @@ is **due** for an enabled CLI provider while one of these holds:
 (a) the certified pair is absent or differs from the resolved (version, SHA-256) (§4.3);
 (b) `claude`: the baseline has no `apiKeySource` for the configured auth mode;
 (c) its `provider` row is `uncertified` with `last_error_class = lockdown_violation`;
-unless it was answered: `last_failed_canary_report` has the resolved pair and the configured `auth_mode`, and, for (c),
-its `at_ms` is not earlier than the row's `observed_at_ms` (a canary writes both with the same time when it fails). A report whose
-failure is `auth_required` or `keyring_locked` answers nothing: the login ended the test, so the canary is due again and
-waits for a login like any due canary. With `on_version_change = "disable"` nothing is due while the certified pair is
-present and differs from the resolved pair, whichever of (a) to (c) holds: only the owner's self-test certifies the new
-pair. An absent pair (first enrollment) stays due. A `Static` run answers nothing, and an automatic canary that was
-skipped, or any that was cut off, writes nothing. A due canary starts only when §12.2 would not skip the provider for its terms, its
-login or a sealed vault; until then it stays due. Other events keep the two status columns (§10.3). Due-ness is checked,
-after the binary was resolved (at boot also after the login status was read, §14), at boot after the startup reconciler (spec 12 §10.3), once the MCP listener serves (spec
-16 §2.4), every `providers.version_check_interval`, and at once after a violation, a login or an `auth_mode` change.
-Policy `on_version_change = "self_test" | "disable"`
-(routing.toml, default `self_test`): every self-test is audited as `provider.self_test` (`kind` = `static|canary`,
-`passed:bool`, `version`, `binary_sha256`, `failures[]` codes; spec 08 §4.6); on pass the new version becomes certified,
-which is audited as `provider.version_certified` in the same transaction as the `certified_*` / `init_baseline` update
-(notification `provider_certified`, severity `warning` when `differences[]` is not empty, else `info`); on fail the
-provider stays `uncertified` (notification `provider_lockdown_failed` for a violation, else `provider_degraded`; the text
-lists `differences[]`). A detected version or SHA-256 change is audited as
-spec 08's `provider.version_changed` (`old_version?`, `new_version`, `binary_sha256`). For claude and agy the gate in
-every turn compares `init` against `init_baseline`, so a passed canary is required before the new baseline is
-stored.
+(d) its `provider` row is `uncertified` with any other `last_error_class`, or none: for example after `config on`
+(§10.3), after a `ConfigDrift`, or for a provider that was never certified;
+unless it was answered: `last_failed_canary_report` has the resolved pair and the configured `auth_mode`, and, for (c)
+and (d), its `at_ms` is not earlier than the row's `observed_at_ms` (a canary writes both with the same time when it
+fails). So a provider that `config on` re-enabled without a violation outstanding gets its canary at the next `serve`
+start, where config is read (only there until `m6-router` builds the routing reload, §11), even when a canary failed
+before it was disabled, because `config on` writes the row with that start's time (§10.3); after a violation (c) applies
+as before. A report whose failure is `auth_required` or `keyring_locked` answers nothing: the login ended the test, so
+the canary is due again and waits for a login like any due canary. With `on_version_change = "disable"` nothing is due
+while the certified pair is present and differs from the resolved pair, whichever of (a) to (d) holds: only the owner's
+self-test certifies the new pair. An absent pair (first enrollment) stays due. A `Static` run answers nothing, and an
+automatic canary that was skipped, or any that was cut off, writes nothing. A due canary starts only when §12.2 would
+not skip the provider for its terms, its login or a sealed vault; until then it stays due. Other events keep the two
+status columns (§10.3). Due-ness is checked, after the binary was resolved (at boot also after the login status was
+read, §14), at boot after the startup reconciler (spec 12 §10.3), once the MCP listener serves (spec 16 §2.4), every
+`providers.version_check_interval`, and at once after a violation, a login or an `auth_mode` change. Policy
+`on_version_change = "self_test" | "disable"` (routing.toml, default `self_test`): every self-test is audited as
+`provider.self_test` (`kind` = `static|canary`, `passed:bool`, `version`, `binary_sha256`, `failures[]` codes; spec 08
+§4.6); on pass the new version becomes certified, which is audited as `provider.version_certified` in the same
+transaction as the `certified_*` / `init_baseline` update and the status change (the one `certify` call, §3.3;
+notification `provider_certified`, severity `warning` when `differences[]` is not empty, else `info`); on fail the
+provider stays `uncertified` (notification `provider_lockdown_failed` for a violation, else `provider_degraded`; the
+text lists `differences[]`). A detected version or SHA-256 change is audited as spec 08's `provider.version_changed`
+(`old_version?`, `new_version`, `binary_sha256`). For claude and agy the gate in every turn compares `init` against
+`init_baseline`, so a passed canary is required before the new baseline is stored.
 
 ### 4.11 Vendor session resume versus transcript replay
 
@@ -2194,14 +2216,17 @@ moment when none of those rows still blocks it.
 
 Only a passed self-test ends `Uncertified`, for a CLI provider a passed canary; no login or auth event does. While the
 `provider` row is `uncertified` with `last_error_class = lockdown_violation`, every event except another lockdown
-violation or a finished canary leaves its `last_error_class` and `observed_at_ms` unchanged (auth failures, `ConfigDrift`,
-`VersionUncertified`, a `Static` run and config off/on included), so the canary stays due (§4.10). A canary that
-fails without a violation leaves `last_error_class`, so the next one is still strict; one that fails with `AuthRequired`
-or `KeyringLocked` leaves both. `apply` and `MemProviderStateStore` both do this. The login state of a provider is
-`provider_profiles.login_status` (§4.10), whatever its row says: an auth failure of a CLI provider also sets it to
-`logged_out` (`keyring_locked` for `KeyringLocked`), and a login or a status refresh (§14.4; one also follows a turn
-that ends well while the field says otherwise) sets what the vendor reports. §12.2
-reads both, so an `Uncertified` provider that logged out needs a login and a passed self-test.
+violation or a finished canary leaves its `last_error_class` and `observed_at_ms` unchanged (auth failures,
+`ConfigDrift`, `VersionUncertified`, a `Static` run and config off/on included), so the canary stays due (§4.10).
+Another lockdown violation keeps the state and the class and moves only `observed_at_ms`, to the time it is recorded, so
+a canary that failed before that violation is due again (§4.10 (c)); the recovery path `abandon_turn` does the same
+(spec 13 §12). A canary that fails without a violation leaves `last_error_class`, so the next one is still strict; one
+that fails with `AuthRequired` or `KeyringLocked` leaves both. `apply` and `MemProviderStateStore` both do this.
+`config on` leaves the row `uncertified` until a self-test passes, and makes a canary due (§4.10 (d), or (c) after a
+violation). The login state of a provider is `provider_profiles.login_status` (§4.10), whatever its row says: an auth
+failure of a CLI provider also sets it to `logged_out` (`keyring_locked` for `KeyringLocked`), and a login or a status
+refresh (§14.4; one also follows a turn that ends well while the field says otherwise) sets what the vendor reports.
+§12.2 reads both, so an `Uncertified` provider that logged out needs a login and a passed self-test.
 
 `t?` missing → unknown-reset cooldown: `resets_at = now + min(base × 2^cooldown_step, cap)`, base
 `defaults.unknown_reset_cooldown` (default `"15m"`), cap `defaults.max_unknown_reset_cooldown` (default `"4h"`);
@@ -2209,7 +2234,9 @@ reads both, so an `Uncertified` provider that logged out needs a login and a pas
 transient errors: `backoff_until = now + 2 000 × 2^failures` ms, cap 300 000. This is the only transient retry and
 backoff policy: spec 12 retries a provider error only through §12.3 and has no retry keys of its own. Every
 transition writes an audit event `provider.status_changed` (sys scope; its `window` field carries the row's
-`quota_window`, including `provider`) and an outbox row (spec 08).
+`quota_window`, including `provider`) and an outbox row (spec 08). A transition is a change of the row's `state`; a
+write that changes only other columns (such as another violation's `observed_at_ms` above) is not one and writes
+neither.
 
 ### 10.4 Reserve utilization
 
@@ -3262,10 +3289,12 @@ tool-less init with a tool or an MCP server.
   automatic canary fails and lists it; `--accept-changes` certifies V2 with exactly the listed differences, and not
   with a further one, without a failed canary of V2, with V1's binary, or for a plugin; the `Static` phase of that run and
   a static-only run in between change nothing; a combined run whose `Static` phase fails runs no canary),
-  `canary_due_from_stored_state` (each of (a), (b), (c) after a crash, at boot and at the interval; answered only for the
+  `canary_due_from_stored_state` (each of (a) to (d) after a crash, at boot and at the interval; answered only for the
   same pair and `auth_mode`; logged out or terms not current: stays due and spawns nothing; failed with `AuthRequired` or
   `KeyringLocked`, then a login with the daemon down: due and started at boot, after a violation still strict;
-  `disable`: nothing due for a changed pair, also with (b) or (c) and after a skill was added; an absent pair is due),
+  `disable`: nothing due for a changed pair, also with (b), (c) or (d) and after a skill was added; an absent pair is
+  due; (d): a provider disabled after a failed canary without a violation and turned on again is due at the next boot;
+  (c): a second violation on a row already `uncertified` for one makes the canary due again after a failed one),
   `requested_canary_skipped_is_reported` (exhausted, MCP not serving: the returned id, `static`, not passed,
   `canary_skipped:<reason>`; `last_failed_canary_report` and the status unchanged, a due canary still due),
   `canary_auth_mode_change` (subscription to `api_key` and `oauth_token` and back: skipped as `Uncertified` until the
@@ -3279,6 +3308,12 @@ tool-less init with a tool or an MCP server.
   `provider.self_test{passed: true}` + `provider.version_certified` → certified; failing canary →
   `provider.self_test{passed: false}` and no `version_certified`; `on_version_change = "disable"`; a login change →
   one `provider.login_changed` with spec 08's `state` value per the §14.4 mapping.
+- Certification store write (a case of the provider-state contract, `assert_provider_state_store_contract!`, run on
+  `MemProviderStateStore` here and on PostgreSQL in `daromadar-store-pg`'s integration tier):
+  `certify_is_one_transaction` (an `uncertified` provider: `certify` writes the profile row with the certified pair and
+  baseline, the `provider` row's change to `available` with one `provider.status_changed`, and exactly one
+  `provider.version_certified`, the given fact; with a row that breaks a CHECK, or a fact that is not the row's
+  `VersionCertified`, it writes none of them and the status row, the profile row and the facts stay as they were).
 - Profile rows (`MemProviderStateStore::save_profile`, mirroring spec 13's `provider_profiles` CHECKs): a `codex`
   and a `claude` `api_key` profile with `credential_handle = NULL` save; the same rows with a handle are rejected; an
   `agy` or `api:<name>` `api_key` profile and a `claude` `oauth_token` profile with a NULL handle are rejected.
@@ -3795,6 +3830,24 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     prompt carries no scenario marker, so the scripted CLI answers it with the templated PC-1 init, `OK` and a success
     result with usage, and the due canary of each scripted scenario's first `serve` passes. The canary itself does
     not change.
+88. Certification and re-certification fixes found while building M2 (2026-12-04; no owner choice). (1) §3.3,
+    §4.10: §4.10 stores the certified pair, `init_baseline` and the state change out of `uncertified` in one
+    transaction, and spec 08 §4.6 writes `provider.version_certified` in it, but none of the four store methods could
+    do all of that, and the event's `owner_accepted`, `actor_id` and `via` are in no column. `ProviderStateStore`
+    gains a fifth method, `certify(row, event, now_ms, fact)`, which saves the row, applies the status event and
+    records the `VersionCertified` fact in one transaction, or writes none of them; `save_profile` keeps its other
+    uses. Spec 13 §13 and §14 list it, and the Tests gain `certify_is_one_transaction`. (2) §4.4: the event's
+    `baseline_digest` gets its own canon domain, `daromadar.provider.baseline.v1`, over the provider id and the stored
+    `init_baseline` (spec 00 §10.4). (3) §4.10, §10.3: `config on` moves a disabled row to `uncertified` until a
+    self-test, but no due condition covered such a row, and `providers self-test` arrives only with `m6-router`, so a
+    re-enabled provider stayed out of routing. Condition (d) makes a canary due for an `uncertified` row whose
+    `last_error_class` is not `lockdown_violation` (after `config on`, after a `ConfigDrift`, or never certified),
+    answered like (c) only by a failed canary not older than the row's `observed_at_ms`; this also backs §12.3's
+    "self-test scheduled" for `ConfigDrift`. (4) §10.3: another violation on a row already `uncertified` for one keeps
+    the state and class and moves only `observed_at_ms`, as `abandon_turn` does (spec 13 §12); that write is not a
+    transition, so it writes no `provider.status_changed` and no outbox row. None of this weakens a rule or an
+    invariant: (1) makes an existing atomicity rule implementable, (2) names an encoding, and (3) and (4) only add
+    re-certifications; a passed canary is still the only way out of `uncertified`.
 
 ## Changes from the Gemini draft
 

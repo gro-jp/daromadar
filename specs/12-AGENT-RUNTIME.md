@@ -1741,8 +1741,10 @@ same steps 1–3 for every open attempt:
    `provider.lockdown_violation` (`phase = unknown`, code `unknown`, because the report died with the process),
    `provider.status_changed` when the state changed, and the owner notification `provider_lockdown_failed` are written.
    The store appends these itself; they are not in the `Emit`. An attempt is abandoned once, so they are written once; a
-   provider that already is `uncertified` for a violation stays as it is. An attempt with a stop fact is a failed turn
-   for 11.5's re-owing. After the commit: the 6.1 revocation calls (`attempt_ended(turn_id)`).
+   provider that already is `uncertified` for a violation keeps its state and class, and only its `observed_at_ms`
+   moves to `now`, so a canary that failed before is due again (spec 05 §10.3, §4.10 (c)); that is not a state change,
+   so no `provider.status_changed` is written. An attempt with a stop fact is a failed turn for 11.5's re-owing. After
+   the commit: the 6.1 revocation calls (`attempt_ended(turn_id)`).
 2. `BudgetStore::settle_orphans(OrphanScope::Attempt { turn_id }, &budget_config, now)` for that abandoned attempt only (spec 07
    §12.3): it charges the attempt's open reservation at its reserved amount (brief §10). Auxiliary reservations of the
    run are not touched here.
@@ -3584,6 +3586,10 @@ and the `live` submodule `real_cli_paused_turn`.
   the periodic reconciler's egress-card expiry runs from `m5-egress`, which adds `expire_stale_egress_cards` and
   egress cards to the store (spec 13 §12 "By milestone"); at M2 no egress card can exist, so nothing is left pending.
   Its test `reconciler_expires_stale_egress_cards` was already placed at `m5-egress` (spec 11 §3.4).
+- D-97 10.1 step 1 (found while building M2, 2026-12-04; spec 05 decision 88; no owner choice): a provider already
+  `uncertified` for a violation was said to "stay as it is"; it keeps its state and class, and its `observed_at_ms`
+  moves to `now` without a `provider.status_changed`, as spec 05 §10.3 and spec 13's `abandon_turn` say, so a canary
+  that failed before the new violation is due again. This can only make a canary due again; it weakens nothing.
 
 ## Changes from the Gemini draft
 

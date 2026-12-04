@@ -346,7 +346,7 @@ and not a durability point (spec 04 §19 item 10).
 | `provider.status_changed` | sys/tx | `provider_status` row `(provider_id, quota_window)` | `provider_id`, `window` (`five_hour\|seven_day\|seven_day_model:<m>\|overage\|api\|unknown\|provider`; `provider` is the row for provider-wide states such as `auth_required`, `uncertified`, `disabled` and `backoff`, spec 05 §10.1, spec 13 `provider_status`), `from`, `to` (spec 05 `ProviderState`: `available\|warning\|exhausted\|backoff\|auth_required\|uncertified\|disabled`), `last_error_class?`, `utilization_permille?:u16`, `resets_at_ms?`, `backoff_until_ms?` |
 | `provider.version_changed` | sys/after | — | `provider_id`, `old_version?`, `new_version`, `binary_sha256` |
 | `provider.self_test` | sys/after | — | `provider_id`, `kind` (`static\|canary`), `passed:bool`, `version`, `binary_sha256`, `failures[]` (codes) |
-| `provider.version_certified` | sys/tx | `provider_profiles` (`certified_version`, `certified_binary_sha256`, `certified_at_ms`, `init_baseline`) | `provider_id`, `version`, `binary_sha256`, `baseline_digest`, `differences[]` (`{field, change, name}`, what the new baseline accepted; spec 05 §4.10), `owner_accepted:bool` (`--accept-changes` took effect), `actor_id?` (the owner who started the self-test; absent for an automatic one), `via` (`console\|cli\|api\|daemon`). Notification `provider_certified` |
+| `provider.version_certified` | sys/tx | `provider_profiles` (`certified_version`, `certified_binary_sha256`, `certified_at_ms`, `init_baseline`) and the `provider_status` change out of `uncertified`, in one `ProviderStateStore::certify` (spec 05 §3.3) | `provider_id`, `version`, `binary_sha256`, `baseline_digest` (spec 05 §4.4, domain `daromadar.provider.baseline.v1`), `differences[]` (`{field, change, name}`, what the new baseline accepted; spec 05 §4.10), `owner_accepted:bool` (`--accept-changes` took effect), `actor_id?` (the owner who started the self-test; absent for an automatic one), `via` (`console\|cli\|api\|daemon`). Notification `provider_certified` |
 
 ### 4.7 Egress (spec 06)
 
@@ -3147,6 +3147,11 @@ holds only `OutboxRecord` and `AnalyticsTable` and is inactive in `xtask/src/cra
   the interim rule stays fail closed.
 - §4.4's `budget.breaker_open` row names its counter field `observed`, not `value`, so that every payload keeps §3.3
   rule 6 (no field named `value`); spec 07 §15 follows (2026-12-04, found while building the M2 catalogue).
+- §4.6's `provider.version_certified` row names the `provider_status` change and `ProviderStateStore::certify`, the
+  one transaction that writes the profile columns, the status change and the event (spec 05 §3.3, decision 88), and
+  gives `baseline_digest` its canon domain `daromadar.provider.baseline.v1` (spec 05 §4.4). Found while building M2
+  (2026-12-04; no owner choice): no store method could write all three, and the domain was unnamed. It makes an
+  existing atomicity rule implementable and weakens nothing.
 
 
 ## Changes from the Gemini draft

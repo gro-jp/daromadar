@@ -636,6 +636,8 @@ a passed one clears. The
 transport is derived from `kind` (`*_cli` = CLI subprocess, `anthropic_messages` / `openai_chat` = in-process API);
 there is no separate `transport` column. The terms acknowledgement (spec 05 §14.4 step 3) writes `terms_ack_at_ms`,
 `terms_digest` and `terms_quote_set_version` together in `save_profile`'s transaction, with its audit event.
+A certification writes the certified pair, `certified_at_ms` and `init_baseline` together with the status change out
+of `uncertified` and `provider.version_certified` in `certify`'s transaction (spec 05 §3.3, §4.10).
 For `codex_cli`, `init_baseline` holds the certified feature list and the per-model catalog records (`models[]`,
 spec 05 §6.5), so a change in a model's catalog entry (for example its tool mode) is a baseline difference like a
 changed feature; the column stays opaque JSON to this spec.
@@ -2895,10 +2897,12 @@ pub trait TurnStore: Send + Sync {
     /// does. When the row's
     /// `stop_violation` is set (read under the run lock), the same transaction applies spec 05 §10.3's gate failure to
     /// the provider's `provider` row (`uncertified`, `last_error_class = lockdown_violation`; a row that already is so
-    /// is unchanged, `disabled` stays), which also makes the self-test due (spec 05 §4.10), and appends
+    /// keeps its state and class, and only its `observed_at_ms` moves to `now`, so a canary that failed before this
+    /// violation is due again; `disabled` stays), which also makes the self-test due (spec 05 §4.10), and appends
     /// `provider.lockdown_violation` (phase and codes `unknown`) and the owner notification
     /// `provider_lockdown_failed`. If the state changed, also `provider.status_changed`, the outbox row of spec 05
-    /// §10.3 and NOTIFY provider, with the locked-row code of `ProviderStateStore::apply`.
+    /// §10.3 and NOTIFY provider, with the locked-row code of `ProviderStateStore::apply`; a write that moves only
+    /// `observed_at_ms` is not a state change (spec 05 §10.3) and writes none of these three.
     /// An attempt already abandoned or finished: nothing written.
     async fn abandon_turn(&self, turn: TurnId, now: EpochMs, emit: Emit) -> StoreResult<AbandonReport>;
 }
@@ -3396,7 +3400,7 @@ skill approval / enablement from the caller's input).
 | `set_turn_paused` | turns | turns (`starting` or `running` → `paused`, `pause_reason` if unset, `paused_at_ms`) | run lock; first reason wins; idempotent |
 | `revoke_turn_token` | turns | turns.mcp_token_revoked_at_ms (also without a token hash), `stop_violation`, `stop_refusal` | run lock; idempotent; the flags are ORed, so a second call may add one; `finished` / `abandoned` → nothing written |
 | `end_turn` | turns, runs, tool_calls | turns (`finished`, outcome, usage, timings, vendor_session_id, end_kind, `step_result`, token revoked; `step_result` absent for an outcome other than `not_started` → `Constraint`), runs (`vendor_session` = canonical JSON of `run_vendor_session`, NULL when None, for every outcome except `not_started`; `turns_used` + 1 when the outcome is not `not_started`, nor `interrupted` with `prompt_sent = false`, and `NOT EXISTS (SELECT 1 FROM daromadar.turns WHERE run_id = $run AND turn_no = $n AND turn_id <> $turn AND state = 'finished' AND outcome <> 'not_started')`, so each turn_no counts once however many attempts crashed; `usage_incomplete`), tool_calls (receipts of the turn's calls owed, rule (d) by `outcome` or `end_kind`, else cleared for `delivered`; `receipt_turn_no = NULL` where it is this turn_no and the outcome is a failed one), outbox `llm_turns` | run lock (the `NOT EXISTS` runs under it; `MemControlStore` applies the same rule); attempt already `finished` → returns the stored record unchanged, including its `step_result`, writes nothing; input `AttemptEnd` (§12); `NotStarted` only from `starting`: `usage_source = 'unavailable'`, runs counters and `runs.vendor_session` unchanged, no `llm_turns` row |
-| `abandon_turn` | turns, tool_calls, approvals | turns (`abandoned`, token revoked), tool_calls (§7.1 recovery edges; receipts owed for every terminal call of the attempt, a `done` in-turn `ask_user` excepted; with a stop fact `receipt_turn_no = NULL` as in `end_turn`), approvals (pending of `requested` calls → cancelled), notifications (`call_indeterminate`), outbox `tool_calls`; with `stop_violation` set also provider_status (the `provider` row → `uncertified`), notifications (`provider_lockdown_failed`), audit `provider.lockdown_violation` and, on a state change, `provider.status_changed`, the spec 05 §10.3 outbox row and NOTIFY provider (the locked-row code of `ProviderStateStore::apply`) | run lock, then §9.1 order (`provider_status` last, all chains in ascending order); an attempt that is already `abandoned` or `finished` → nothing written |
+| `abandon_turn` | turns, tool_calls, approvals | turns (`abandoned`, token revoked), tool_calls (§7.1 recovery edges; receipts owed for every terminal call of the attempt, a `done` in-turn `ask_user` excepted; with a stop fact `receipt_turn_no = NULL` as in `end_turn`), approvals (pending of `requested` calls → cancelled), notifications (`call_indeterminate`), outbox `tool_calls`; with `stop_violation` set also provider_status (the `provider` row → `uncertified`; one that already is so with `lockdown_violation` only moves `observed_at_ms` to `now`), notifications (`provider_lockdown_failed`), audit `provider.lockdown_violation` and, on a state change, `provider.status_changed`, the spec 05 §10.3 outbox row and NOTIFY provider (the locked-row code of `ProviderStateStore::apply`) | run lock, then §9.1 order (`provider_status` last, all chains in ascending order); an attempt that is already `abandoned` or `finished` → nothing written |
 | `append_messages` | runs | runs.last_message_seq, messages | run lock gives gapless seq; NOTIFY message |
 | `put_turn_input` | messages (unique turn_input) | messages (`turn_input`), tool_calls.receipt_turn_no | run lock; conflict → `Existing`, receipts untouched, but after a `not_started` newest attempt the row's own receipts are marked again (§12) |
 | `put_summary` | messages (unique summary) | messages (`summary`) | run lock; conflict → `Existing` |
@@ -3417,7 +3421,8 @@ skill approval / enablement from the caller's input).
 | `BudgetStore::try_reserve` (spec 07) | runs, budget_reservations | budget_reservations (`open`) | run lock; idempotent on `reservation_id` |
 | `BudgetStore::reconcile` / `release` / `settle_orphans` | budget_reservations, runs | budget_reservations (closed state), runs (`tokens_used += charged`, `consecutive_unknown_usage` +1 or reset) | run lock; `settle_orphans(scope)`: `Attempt` → the open row with that `turn_id`; `Aux` → open rows with that `(run_id, aux_key)` and id not in `live`; `AllOpen` → every open row (startup only); each → `charged_unknown` (charged = reserved); run lock on each affected run, taken in `run_id` order |
 | `BudgetStore::record_tool_outcome` / `reset_error_breaker` | runs | runs.consecutive_tool_errors | run lock |
-| `ProviderStateStore::apply` / `save_profile` (spec 05) | provider_status / provider_profiles | `INSERT … ON CONFLICT DO UPDATE` of the whole row (callers read it with `load_profile` first, spec 05 §14.5); audit `provider.status_changed` (`apply`) and, when `save_profile` changes the three terms columns, `provider.terms_acknowledged` in the same transaction (§6.2); outbox | NOTIFY provider on state change |
+| `ProviderStateStore::apply` / `save_profile` (spec 05) | provider_status / provider_profiles | `INSERT … ON CONFLICT DO UPDATE` of the whole row (callers read it with `load_profile` first, spec 05 §14.5); audit `provider.status_changed` (`apply`, on a state change) and, when `save_profile` changes the three terms columns, `provider.terms_acknowledged` in the same transaction (§6.2); outbox | NOTIFY provider on state change |
+| `ProviderStateStore::certify` (spec 05 §3.3, §4.10) | provider_profiles, provider_status (the provider's rows, locked as in `apply`) | provider_profiles (the whole row, as `save_profile`: certified pair, `certified_at_ms`, `init_baseline`, self-test columns), provider_status (spec 05 §10.3's self-test pass, as `apply`), audit `provider.version_certified` from the caller's fact (its `owner_accepted`, `actor_id` and `via` are in no column), `provider.status_changed` on a state change and what `save_profile` appends; outbox | ONE transaction in §9.1 order (`provider_profiles`, `provider_status`, the `sys` chain last); all or nothing: a CHECK failure, a fact that is not the row's `VersionCertified` or a failed append writes no row, no status change and no event; NOTIFY provider on state change |
 | `create_schedule` | schedules (dedupe `origin_call_digest`), creating run | schedules (`overlap`, `end_at_ms`, `NewSchedule.control_mac`) | run lock on the creating run; live-name partial unique → `AlreadyExists` |
 | `admit_tick` | schedules `FOR UPDATE`, runs of the schedule (`runs_schedule`), schedule_ticks (PK, `schedule_ticks_pending`), runs (dedupe `runs_client_request`) | runs (via `create_run`, taint inheritance §10.3, initial messages), schedule_ticks (`pending` → `started` / `skipped`), schedules (`last_tick_ms`, `last_tick_outcome`, `last_fired_at_ms`, `last_run_id`: the `record_tick` bookkeeping, same transaction), audit from `emit` | one transaction; the schedules row lock serialises ticks of one schedule; replay of the same (schedule_id, tick_ms) returns the recorded result (dedupe on `runs_client_request` and the `schedule_ticks` PK) without applying `emit`; `Wait` writes nothing; no tick row → `NotFound` |
 | `enqueue_tick` | schedules (workspace of the schedule) | schedule_ticks (`INSERT … ON CONFLICT DO NOTHING`, state `pending`) | idempotent per (schedule_id, tick_ms): an existing row, pending or settled, is unchanged; the FK check's `FOR KEY SHARE` on the schedules row waits for a concurrent `admit_tick`'s `FOR UPDATE` |
@@ -3465,7 +3470,7 @@ Signatures are owned by the named specs; this table fixes the SQL each method us
 | `LexicalIndex` (15 §12.4) | `upsert` / `delete` / `delete_generation` / `count_open` | `memory_lexical_docs` by PK; `INSERT … ON CONFLICT (pk) DO UPDATE` |
 | | `search(q)` | SQL below |
 | `GrantStore`, `BudgetStore`, `PolicyVersionStore` (07) | see §13 | `grants`, `budget_reservations` + `runs`, `policy_versions` |
-| `ProviderStateStore` (05 §3.3) | `load_status` / `apply` / `load_profile` / `save_profile` | `provider_status`, `provider_profiles`; `apply` runs spec 05's §10.3 state machine in Rust on the locked row |
+| `ProviderStateStore` (05 §3.3) | `load_status` / `apply` / `load_profile` / `save_profile` / `certify` | `provider_status`, `provider_profiles`; `apply` runs spec 05's §10.3 state machine in Rust on the locked row; `certify` is `save_profile` and `apply` with `provider.version_certified` in one transaction (§13) |
 
 ```sql
 -- LexicalIndex::search (spec 15 §12.4): pre-analysed terms, 'simple' configuration only
@@ -3563,8 +3568,10 @@ Fast tier (`cargo nextest run --workspace --lib`, no database):
   revocation, both in either order, never cleared, also not by a later call with neither flag),
   `abandon_after_stop_violation_decertifies` (each state of the `provider` row: `uncertified` and one
   `provider.lockdown_violation` and one `provider_lockdown_failed` in the abandon transaction, all or nothing; a second
-  `abandon_turn` writes nothing; an already `uncertified` row gives no second `provider.status_changed` and no outbox row for it; with only
-  `stop_refusal`, or neither, none of it),
+  `abandon_turn` writes nothing; an already `uncertified` row keeps its state, has
+  `last_error_class = lockdown_violation` (unchanged when it had it) and `observed_at_ms = now`, and gives no
+  `provider.status_changed` and no outbox row for it; a `disabled` row is unchanged; with only `stop_refusal`, or
+  neither, none of it),
   `record_question_ends_call` (question, message, pause and `executing → done` in one transaction, or none of them; a
   replay returns `Existing` and writes nothing; a row that is not `executing` → `StaleState { entity: "call" }`),
   `record_question_closed_on_terminal_run`, `one_question_per_turn` (two calls of one turn, sequential and concurrent:
@@ -4160,6 +4167,18 @@ from a migrated template database as spec 11 §5.4 says):
   its trait in `m5-egress` or `m4-policy`, with both stores and the contract macro in one branch (spec 11 §4 W5).
   M2 builds fewer paths and none of them is looser; the migrations and the v1 trait are unchanged. Spec 12 §10.3's
   reconciler names the milestone of the egress expiry.
+- Fixes found while building M2 (2026-12-04; spec 05 decision 88; no owner choice). (1) §13, §14, §6.2: spec 05
+  §4.10 stores a certification and its status change in one transaction, and spec 08 §4.6 writes
+  `provider.version_certified` in it, but the four `ProviderStateStore` methods could not do that, and the event's
+  `owner_accepted`, `actor_id` and `via` are in no column. The new fifth method `certify(row, event, now_ms, fact)`
+  saves the profile row, applies the status event and appends the event from the caller's fact in one transaction,
+  or writes none of them; §13 gives its row and §14 lists it. (2) §12 `abandon_turn`, §13 and Tests: the trait said
+  that a `provider` row already `uncertified` for a violation "is unchanged", while spec 05 §10.3 lets a new
+  violation move `observed_at_ms`, so that a canary which failed before it is due again (spec 05 §4.10 (c)). Spec
+  05's rule stands: state and class stay, `observed_at_ms` moves to `now`, and since that is not a state change, no
+  `provider.status_changed`, no outbox row and no NOTIFY are written, as spec 05 §10.3 now states too.
+  `abandon_after_stop_violation_decertifies` checks it. No DDL changes. Neither fix weakens a rule: (1) makes an
+  existing atomicity rule implementable, and (2) can only make a canary due again.
 
 ## Changes from the Gemini draft
 
