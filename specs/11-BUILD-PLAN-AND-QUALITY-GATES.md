@@ -3165,8 +3165,9 @@ Integration tier:
     (6) `xtask/probes.toml`: PZ-15-2's consumer is `m4-memory`, which builds lexical search (§3.6), instead of
     `m4-vault-wiring`; decision 67 already said that M2 does not need it.
     The owning specs record their other parts: spec 08's bullet (the reported-once rule of §7.5 limited to
-    checkpoints that can never gain a basis, and `HeadTracker::acknowledge` at `m4-telemetry`), spec 09 decision 60
-    (`decision_not_offered`, the `backoff:` and `unseal:` lines of `runs show`, and `init`'s two M2 exits).
+    checkpoints that can never gain a basis, and `HeadTracker::acknowledge` at `m4-telemetry`), spec 14 decision 68
+    (INV-14 control (2) worded as spec 08 §7.5), spec 09 decision 60 (`decision_not_offered`, the `backoff:` and
+    `unseal:` lines of `runs show`, and `init`'s two M2 exits).
 
 ## Changes from the Gemini draft
 
