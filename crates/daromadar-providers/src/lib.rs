@@ -20,7 +20,7 @@
 //! | [`reports`] | [`SelfTestReport`], [`InitBaseline`] (§4.10) |
 //! | [`router`] | [`Router`], [`decide`] (§12) |
 //! | [`router_api`] | [`RouteRequest`], [`RouteNeeds`], [`RouteDecision`], [`SkipReason`], [`Harnesses`] (§12.1) |
-//! | [`routing`] | [`RoutingConfig`], its validation errors, the `routing.toml` [`TEMPLATE`] (§11) |
+//! | [`routing`] | [`RoutingConfig`], its validation errors, the `routing.toml` [`routing::TEMPLATE`] (§11) |
 //! | [`terms`] | [`TERMS_QUOTE_SETS`], [`terms_digest`] (§14.4, §15) |
 //! | [`error`] | [`StoreError`] |
 //! | `contract` | the provider state store contract macro (feature `test-util`) |
@@ -81,7 +81,7 @@ pub use reports::{
 };
 pub use router::{Router, decide};
 pub use router_api::{Harnesses, RouteDecision, RouteNeeds, RouteRequest, SkipReason, ToolNeed};
-pub use routing::{RoutingConfig, RoutingError, RoutingErrorKind, RoutingErrors, TEMPLATE};
+pub use routing::{RoutingConfig, RoutingError, RoutingErrorKind, RoutingErrors};
 pub use state::{
     MemProviderStateStore, ProviderProfileRow, ProviderStateStore, baseline_digest, certifies,
     config_digest,

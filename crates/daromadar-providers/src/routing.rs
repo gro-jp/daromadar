@@ -301,7 +301,7 @@ impl Position {
 pub struct RoutingError {
     /// The key path (`providers.claude.resume`); empty for a syntax error of the document.
     pub key: String,
-    /// Where the key or value is; `None` for a missing key of the document root.
+    /// Where the key or value is; `None` when neither is in the file (a missing `version`, no `[roles]`).
     pub at: Option<Position>,
     /// What is wrong.
     pub kind: RoutingErrorKind,
