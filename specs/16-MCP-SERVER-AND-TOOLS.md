@@ -2471,8 +2471,15 @@ lines to stdout, log only to stderr, map `notifications/cancelled` to aborting t
 
 Probe fixtures live in `crates/daromadar-mcp/testdata/probes/<client>-<version>/<scenario>.jsonl`. Each line is
 `{"dir":"c2s"|"s2c","t_ms":…,"method":"POST","path":"/mcp","headers":{…},"body":…}` with every `Authorization`
-bearer value replaced by the fixed placeholder `dmcp_` followed by 43 `A` (spec 11 §9 scrub rule). The probe server
-(spec 11 §3.2) writes these further fields, and the replay reads them:
+bearer value replaced by the fixed placeholder `dmcp_` followed by 43 `A` (spec 11 §9 scrub rule). This is a
+well-formed token under §4.1, and `hash_presented` maps it to SHA-256 of 32 zero bytes. The replay test's
+`FakeCredentials` registers that `TokenHash` with an unexpired binding, so recorded requests authenticate. Each
+`<client>-<version>/` directory also holds spec 11 §9's `meta.toml`. They are captured in build step P (brief §12) from
+the request log of the probe server (spec 11 §3.2) and scrubbed by `cargo xtask fixtures scrub`. Fast-tier
+replay tests send every `c2s` request to the `axum::Router` with `tower::ServiceExt::oneshot`, with no sockets, and
+compare structurally against the recorded expectations after normalising ids, nonces and timestamps.
+
+The probe server writes these further fields, and the replay reads them:
 - `seq`: a number per capture, increasing from 0 in log order; a response has its own number.
 - `request_seq` (`s2c` only): the `seq` of the request this response answers. Responses are matched to requests by
   it, never by line order, because concurrent requests interleave.
@@ -2486,13 +2493,7 @@ bearer value replaced by the fixed placeholder `dmcp_` followed by 43 `A` (spec 
 
 Header names are lowercase. The recorded `Host` header names the probe server's ephemeral port; the replay rewrites
 that port to the one the router under test was given, because the perimeter compares `Host` with its own bound port
-(§2.3). Nothing else in a request is rewritten. This is a
-well-formed token under §4.1, and `hash_presented` maps it to SHA-256 of 32 zero bytes. The replay test's
-`FakeCredentials` registers that `TokenHash` with an unexpired binding, so recorded requests authenticate. Each
-`<client>-<version>/` directory also holds spec 11 §9's `meta.toml`. They are captured in build step P (brief §12) from
-the request log of the probe server (spec 11 §3.2) and scrubbed by `cargo xtask fixtures scrub`. Fast-tier
-replay tests send every `c2s` request to the `axum::Router` with `tower::ServiceExt::oneshot`, with no sockets, and
-compare structurally against the recorded expectations after normalising ids, nonces and timestamps.
+(§2.3). Nothing else in a request is rewritten.
 
 | id | probe | blocks |
 |---|---|---|
