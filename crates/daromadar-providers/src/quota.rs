@@ -278,10 +278,18 @@ impl ProviderStatusRow {
         self.utilization.filter(|_| active)
     }
 
-    /// The spec 13 `provider_status` CHECK this row breaks, if any. Utilization must be a number in
-    /// 0..=1 (PostgreSQL's CHECK also refuses NaN).
+    /// The spec 13 `provider_status` CHECK this row breaks, if any. A `seven_day_model:` label must match
+    /// `[A-Za-z0-9._-]{1,64}` ([`QuotaWindow::SevenDayModel`] can be built without
+    /// [`QuotaWindow::seven_day_model`]); utilization must be a number in 0..=1 (PostgreSQL's CHECK also
+    /// refuses NaN).
     pub fn constraint_violation(&self) -> Option<&'static str> {
-        if self.utilization.is_some_and(|u| !(0.0..=1.0).contains(&u)) {
+        if let StatusWindow::Window(QuotaWindow::SevenDayModel(label)) = &self.quota_window
+            && !is_valid_model_label(label)
+        {
+            Some(
+                "quota_window ~ '^(five_hour|seven_day|seven_day_model:[A-Za-z0-9._-]{1,64}|overage|api|unknown|provider)$'",
+            )
+        } else if self.utilization.is_some_and(|u| !(0.0..=1.0).contains(&u)) {
             Some("utilization IS NULL OR (utilization >= 0 AND utilization <= 1)")
         } else if self.state == ProviderState::Exhausted && self.resets_at_ms.is_none() {
             Some("state <> 'exhausted' OR resets_at_ms IS NOT NULL")

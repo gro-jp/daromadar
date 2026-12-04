@@ -46,11 +46,13 @@ providers (`ToolExposure::InProcess`), `Router::hold` and routing reload arrive 
   `provider.login_changed` when the login state or the auth mode changes (`unknown` records nothing). The mem store
   keeps them for `facts()` and `drain_facts()`. `MemProviderStateStore::apply_sync` returns them instead, for spec
   13's `MemControlStore`, which decertifies a provider from `abandon_turn` under its own lock and appends the facts
-  in its own transaction.
+  in its own transaction. `apply_sync_with` takes that append as a closure and writes the rows only if it
+  succeeds, so a failed audit append leaves the provider rows as they were.
 - **The store mirrors the database.** `save_profile` refuses a row that breaks one of spec 13's `CHECK`s with SQLSTATE
   23514 and writes nothing (for example `api_key` on `claude` or `codex` with a vault handle, or `oauth_token` without
   one); `apply` refuses a status row of a provider without a profile with 23503, and a utilization outside 0..=1
-  with 23514. The contract macro runs the same cases against this store and against `daromadar-store-pg`.
+  or a `seven_day_model:` label outside `[A-Za-z0-9._-]{1,64}` with 23514. The contract macro runs the same cases
+  against this store and against `daromadar-store-pg`.
 - **Terms count only for the shipped text.** A provider's acknowledgement is current only while its stored
   `terms_digest` equals the digest of the quote set this build ships (`daromadar.provider.terms.v1` over the provider
   id, the set's version and the quotes in order). A changed quote set bumps its version, so the owner acknowledges

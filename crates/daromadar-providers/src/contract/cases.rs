@@ -681,7 +681,10 @@ pub async fn gate_failure_decertifies_with_one_fact(env: &dyn ProviderStateContr
 /// `AuthRequired`, config off and on, and a login, the `provider` row is still `uncertified` with
 /// `last_error_class = lockdown_violation` and the violation's `observed_at_ms` (so the canary stays due;
 /// while disabled, after config on), also through a new store reader; `login_status` follows the auth
-/// events; only a passed canary ends it.
+/// events; only a passed canary ends it. The other two halves of that test need code this crate does not
+/// have yet and are asserted where it lands, with this event sequence: "not routed until a canary
+/// passed" beside `decide()` (§12.2), and "after each event the canary is still due" beside the due
+/// check of §4.10.
 pub async fn uncertified_survives_auth_failure_and_login(env: &dyn ProviderStateContractEnv) {
     let store = env.store();
     let logged_in = ProviderProfileRow {
@@ -1072,6 +1075,36 @@ pub async fn invalid_utilization_writes_nothing(env: &dyn ProviderStateContractE
             )
             .await;
         assert_eq!(result, Err(StoreError::backend(CHECK_VIOLATION)), "{u}");
+    }
+    assert_eq!(store.load_status().await.must("load"), vec![]);
+    assert_eq!(env.facts().await, before);
+}
+
+/// Spec 13 §6.2 `provider_status.quota_window` CHECK: a `seven_day_model:` label outside
+/// `[A-Za-z0-9._-]{1,64}`, from a rate-limit observation or from quota error text, is refused with 23514;
+/// nothing is written and no fact recorded.
+pub async fn invalid_quota_window_writes_nothing(env: &dyn ProviderStateContractEnv) {
+    let store = env.store();
+    store.save_profile(&claude_profile(T)).await.must("profile");
+    let before = env.facts().await;
+    for label in [String::new(), "a b".to_owned(), "x".repeat(65)] {
+        let window = QuotaWindow::SevenDayModel(label.clone());
+        let events = [
+            rl(window.clone(), RlStatus::Rejected, None, Some(T + 1), T),
+            StatusEvent::QuotaErrorText {
+                window,
+                resets_at_ms: Some(T + 1),
+                cooldown: COOLDOWN,
+            },
+        ];
+        for event in events {
+            let result = store.apply(&claude(), event, T).await;
+            assert_eq!(
+                result,
+                Err(StoreError::backend(CHECK_VIOLATION)),
+                "{label:?}"
+            );
+        }
     }
     assert_eq!(store.load_status().await.must("load"), vec![]);
     assert_eq!(env.facts().await, before);

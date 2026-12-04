@@ -1,6 +1,6 @@
 //! Unit tests of the profile row and the mem store beyond the contract cases: `apply_sync` under a
-//! caller's lock (the decertification `abandon_turn` writes, spec 13 §12), the `config_digest` encoding
-//! and the `credential_handle` pattern.
+//! caller's lock (the decertification `abandon_turn` writes, spec 13 §12), `apply_sync_with` writing only
+//! after the caller's commit, the `config_digest` encoding and the `credential_handle` pattern.
 
 use std::sync::Mutex;
 
@@ -81,6 +81,67 @@ fn apply_sync_decertifies_under_a_callers_lock_with_one_fact() {
         MemProviderStateStore::new().apply_sync(&ProviderId::claude(), violation(), T),
         Err(StoreError::backend(FOREIGN_KEY_VIOLATION))
     );
+}
+
+#[test]
+fn apply_sync_with_writes_only_after_the_callers_commit() {
+    let store = MemProviderStateStore::new();
+    let logged_in = ProviderProfileRow {
+        login_status: LoginStatusKind::LoggedIn,
+        ..claude_profile(T)
+    };
+    block_on(store.save_profile(&logged_in)).unwrap();
+    store.drain_facts();
+    let claude = ProviderId::claude();
+    let auth = || StatusEvent::AuthFailure {
+        class: ProviderErrorClass::AuthRequired,
+    };
+    // The caller's commit (its audit append) fails: neither the status row nor the logout is written.
+    let mut seen = Vec::new();
+    let failed = store
+        .apply_sync_with(&claude, auth(), T + 1, |facts| {
+            seen = facts.to_vec();
+            Err("audit append failed")
+        })
+        .unwrap();
+    assert_eq!(failed, Err("audit append failed"));
+    assert_eq!(seen.len(), 2, "status_changed and login_changed: {seen:?}");
+    assert_eq!(block_on(store.load_status()).unwrap(), vec![]);
+    assert_eq!(
+        block_on(store.load_profile(&claude)).unwrap().unwrap(),
+        logged_in
+    );
+    assert_eq!(store.facts(), vec![]);
+    // The commit succeeds: the change is written and its facts come back, none recorded by the store.
+    let written = store
+        .apply_sync_with(&claude, auth(), T + 2, |facts| {
+            assert_eq!(facts, seen.as_slice());
+            Ok::<(), &str>(())
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(written, seen);
+    let rows = block_on(store.load_status()).unwrap();
+    assert_eq!(
+        (rows.len(), rows[0].state),
+        (1, ProviderState::AuthRequired)
+    );
+    assert_eq!(
+        block_on(store.load_profile(&claude))
+            .unwrap()
+            .unwrap()
+            .login_status,
+        LoginStatusKind::LoggedOut
+    );
+    assert_eq!(store.facts(), vec![]);
+    // A store error runs no commit.
+    let mut called = false;
+    let refused = MemProviderStateStore::new().apply_sync_with(&claude, violation(), T, |_| {
+        called = true;
+        Ok::<(), &str>(())
+    });
+    assert_eq!(refused, Err(StoreError::backend(FOREIGN_KEY_VIOLATION)));
+    assert!(!called);
 }
 
 #[test]

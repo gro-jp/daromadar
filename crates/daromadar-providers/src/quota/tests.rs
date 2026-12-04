@@ -593,4 +593,22 @@ fn status_row_constraints() {
     assert!(r.constraint_violation().is_some());
     r.state = ProviderState::Backoff;
     assert!(r.constraint_violation().is_some());
+    // spec 13's quota_window pattern, for a label built without QuotaWindow::seven_day_model
+    let window = |label: &str| {
+        ProviderStatusRow::available(
+            claude(),
+            StatusWindow::Window(QuotaWindow::SevenDayModel(label.into())),
+            NOW,
+        )
+    };
+    for good in ["overage_included", "a", "A.b-c_9", &"x".repeat(64)] {
+        assert_eq!(window(good).constraint_violation(), None, "{good}");
+    }
+    for bad in ["", "a b", "é", "a/b", &"x".repeat(65)] {
+        let violation = window(bad).constraint_violation();
+        assert!(
+            violation.is_some_and(|v| v.starts_with("quota_window")),
+            "{bad}"
+        );
+    }
 }

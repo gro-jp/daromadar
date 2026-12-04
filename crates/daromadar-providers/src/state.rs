@@ -264,8 +264,9 @@ pub fn config_digest(provider: &ProviderId, config_snapshot: &serde_json::Value)
 }
 
 /// The in-memory [`ProviderStateStore`]. Always compiled (spec 00 §3.4): spec 13's `MemControlStore`
-/// holds one and writes the `provider` row from `abandon_turn` through [`MemProviderStateStore::apply_sync`]
-/// under its own lock. One `std::sync::Mutex`, never held across an `.await`.
+/// holds one and writes the `provider` row from `abandon_turn` through
+/// [`MemProviderStateStore::apply_sync_with`] (or [`MemProviderStateStore::apply_sync`]) under its own
+/// lock. One `std::sync::Mutex`, never held across an `.await`.
 #[derive(Debug, Default)]
 pub struct MemProviderStateStore {
     inner: Mutex<MemState>,
@@ -292,13 +293,46 @@ impl MemProviderStateStore {
     /// [`ProviderStateStore::apply`] for a caller that holds its own lock (spec 13's `MemControlStore` in
     /// `abandon_turn`): applies `event` synchronously and returns the facts of the change instead of
     /// recording them, so the caller appends them in its own transaction.
+    ///
+    /// The rows are written before this returns, so the change is all or nothing only if every step of
+    /// the caller that can fail comes before this call and the returned facts are appended infallibly. A
+    /// caller with a fallible step left (an audit append, its own commit) uses
+    /// [`MemProviderStateStore::apply_sync_with`].
     pub fn apply_sync(
         &self,
         provider: &ProviderId,
         event: StatusEvent,
         now_ms: EpochMs,
     ) -> Result<Vec<ProviderAuditFact>, StoreError> {
-        apply_locked(&mut self.lock(), provider, &event, now_ms)
+        match self.apply_sync_with(provider, event, now_ms, |_| {
+            Ok::<(), std::convert::Infallible>(())
+        })? {
+            Ok(facts) => Ok(facts),
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`MemProviderStateStore::apply_sync`] with the caller's commit inside: computes the change under
+    /// the store's lock, runs `commit` with its facts (the caller appends them and commits its own
+    /// transaction), and writes the rows only if `commit` returns `Ok`, so spec 13's "all or nothing"
+    /// holds across both stores. `Err(e)` from the store (the foreign key or a `CHECK`) runs no `commit`;
+    /// `Ok(Err(e))` is `commit`'s error, with nothing written; `Ok(Ok(facts))` is the written change.
+    ///
+    /// `commit` runs while the store's lock is held: take the caller's own lock before this call, never
+    /// inside `commit`, and never call this store from `commit` (the lock is not reentrant).
+    pub fn apply_sync_with<E>(
+        &self,
+        provider: &ProviderId,
+        event: StatusEvent,
+        now_ms: EpochMs,
+        commit: impl FnOnce(&[ProviderAuditFact]) -> Result<(), E>,
+    ) -> Result<Result<Vec<ProviderAuditFact>, E>, StoreError> {
+        let mut state = self.lock();
+        let change = plan_apply(&state, provider, &event, now_ms)?;
+        if let Err(e) = commit(&change.facts) {
+            return Ok(Err(e));
+        }
+        Ok(Ok(change.write(&mut state)))
     }
 
     /// Every fact recorded so far by `apply` and `save_profile`, in order.
@@ -312,14 +346,34 @@ impl MemProviderStateStore {
     }
 }
 
-/// The state machine on the provider's rows, all or nothing. A status row needs the provider's profile
-/// row (the foreign key), so an event that would write one for a provider without a profile fails.
-fn apply_locked(
-    state: &mut MemState,
+/// One computed change of `apply`, not yet written: the status rows, the logged-out profile row (an auth
+/// failure of a CLI provider) and the facts.
+struct StatusChange {
+    rows: Vec<((ProviderId, StatusWindow), ProviderStatusRow)>,
+    profile: Option<ProviderProfileRow>,
+    facts: Vec<ProviderAuditFact>,
+}
+
+impl StatusChange {
+    /// Writes the change whole and returns its facts.
+    fn write(self, state: &mut MemState) -> Vec<ProviderAuditFact> {
+        if let Some(row) = self.profile {
+            state.profiles.insert(row.provider_id.clone(), row);
+        }
+        state.status.extend(self.rows);
+        self.facts
+    }
+}
+
+/// The state machine on the provider's rows, computed without writing; any error means nothing is
+/// written. A status row needs the provider's profile row (the foreign key), so an event that would
+/// write one for a provider without a profile fails.
+fn plan_apply(
+    state: &MemState,
     provider: &ProviderId,
     event: &StatusEvent,
     now_ms: EpochMs,
-) -> Result<Vec<ProviderAuditFact>, StoreError> {
+) -> Result<StatusChange, StoreError> {
     let windows: Vec<StatusWindow> = match event.target() {
         EventTarget::Window(w) => vec![StatusWindow::Window(w)],
         EventTarget::Provider => vec![StatusWindow::Provider],
@@ -360,7 +414,11 @@ fn apply_locked(
     }
     let Some(profile) = state.profiles.get(provider) else {
         return if writes.is_empty() {
-            Ok(facts)
+            Ok(StatusChange {
+                rows: writes,
+                profile: None,
+                facts,
+            })
         } else {
             Err(StoreError::backend(FOREIGN_KEY_VIOLATION))
         };
@@ -382,12 +440,14 @@ fn apply_locked(
         }
         _ => None,
     };
-    if let Some(row) = logout {
-        facts.extend(login_fact(Some(profile), &row));
-        state.profiles.insert(provider.clone(), row);
+    if let Some(row) = &logout {
+        facts.extend(login_fact(Some(profile), row));
     }
-    state.status.extend(writes);
-    Ok(facts)
+    Ok(StatusChange {
+        rows: writes,
+        profile: logout,
+        facts,
+    })
 }
 
 /// `provider.login_changed` for a write of `new` over `old`: when the login state or the auth mode
@@ -450,7 +510,7 @@ impl ProviderStateStore for MemProviderStateStore {
         now_ms: EpochMs,
     ) -> Result<(), StoreError> {
         let mut state = self.lock();
-        let facts = apply_locked(&mut state, provider, &event, now_ms)?;
+        let facts = plan_apply(&state, provider, &event, now_ms)?.write(&mut state);
         state.facts.extend(facts);
         Ok(())
     }

@@ -139,20 +139,6 @@ pub enum ProviderAuditFact {
 }
 
 impl ProviderAuditFact {
-    /// The spec 08 `event_type` this fact becomes.
-    pub const fn event_type(&self) -> &'static str {
-        match self {
-            ProviderAuditFact::LockdownViolation { .. } => "provider.lockdown_violation",
-            ProviderAuditFact::AuxLockdownViolation { .. } => "provider.aux_lockdown_violation",
-            ProviderAuditFact::StatusChanged { .. } => "provider.status_changed",
-            ProviderAuditFact::LoginChanged { .. } => "provider.login_changed",
-            ProviderAuditFact::VersionChanged { .. } => "provider.version_changed",
-            ProviderAuditFact::SelfTest { .. } => "provider.self_test",
-            ProviderAuditFact::VersionCertified { .. } => "provider.version_certified",
-            ProviderAuditFact::TermsAcknowledged { .. } => "provider.terms_acknowledged",
-        }
-    }
-
     /// `provider.lockdown_violation` from an attempt's report (`end_turn`).
     pub fn lockdown(
         turn_id: TurnId,
@@ -270,89 +256,6 @@ string_enum! {
 mod tests {
     use super::*;
     use daromadar_types::SeededIdGen;
-
-    #[test]
-    fn event_types_are_spec_08_strings() {
-        let ids = SeededIdGen::new(1);
-        let turn = TurnId::generate(&ids);
-        let p = ProviderId::claude();
-        let report = LockdownReport {
-            phase: LockdownPhase::MidStream,
-            prompt_sent: true,
-            violations: vec!["native_item:x".into()],
-        };
-        let facts = [
-            ProviderAuditFact::lockdown(turn, p.clone(), "2.1.332".into(), &report),
-            ProviderAuditFact::AuxLockdownViolation {
-                purpose: AuxPurpose::Canary,
-                call_turn_id: None,
-                run_id: None,
-                provider_id: p.clone(),
-                provider_version: "2.1.332".into(),
-                phase: LockdownPhase::InitGate,
-                prompt_sent: true,
-                violations: vec![],
-            },
-            ProviderAuditFact::StatusChanged {
-                provider_id: p.clone(),
-                window: StatusWindow::Provider,
-                from: ProviderState::Available,
-                to: ProviderState::Uncertified,
-                last_error_class: None,
-                utilization_permille: None,
-                resets_at_ms: None,
-                backoff_until_ms: None,
-            },
-            ProviderAuditFact::LoginChanged {
-                provider_id: p.clone(),
-                state: LoginEventState::LoggedOut,
-                auth_mode: AuthMode::Subscription,
-            },
-            ProviderAuditFact::VersionChanged {
-                provider_id: p.clone(),
-                old_version: None,
-                new_version: "2".into(),
-                binary_sha256: [0; 32],
-            },
-            ProviderAuditFact::SelfTest {
-                provider_id: p.clone(),
-                kind: SelfTestKind::Static,
-                passed: true,
-                version: "2".into(),
-                binary_sha256: [0; 32],
-                failures: vec![],
-            },
-            ProviderAuditFact::VersionCertified {
-                provider_id: p.clone(),
-                version: "2".into(),
-                binary_sha256: [0; 32],
-                baseline_digest: [1; 32],
-                differences: vec![],
-                owner_accepted: false,
-                actor_id: None,
-                via: CertificationVia::Daemon,
-            },
-            ProviderAuditFact::TermsAcknowledged {
-                provider_id: p,
-                terms_digest: [2; 32],
-                quote_set_version: 1,
-            },
-        ];
-        let types: Vec<&str> = facts.iter().map(ProviderAuditFact::event_type).collect();
-        assert_eq!(
-            types,
-            [
-                "provider.lockdown_violation",
-                "provider.aux_lockdown_violation",
-                "provider.status_changed",
-                "provider.login_changed",
-                "provider.version_changed",
-                "provider.self_test",
-                "provider.version_certified",
-                "provider.terms_acknowledged",
-            ]
-        );
-    }
 
     #[test]
     fn lockdown_facts_from_report_and_from_recovery() {

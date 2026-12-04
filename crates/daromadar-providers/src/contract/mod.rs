@@ -207,6 +207,7 @@ macro_rules! assert_provider_state_store_contract {
             unknown_reset_cooldown_doubles_and_resets_after_success,
             turn_ok_settles_every_row_of_the_provider,
             invalid_utilization_writes_nothing,
+            invalid_quota_window_writes_nothing,
             disabled_ignores_events_until_config_on,
         );
     };
