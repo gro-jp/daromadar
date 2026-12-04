@@ -11,7 +11,13 @@
 //! |---|---|---|
 //! | [`ToolDispatcher`] | `daromadar-runtime` | `daromadar-mcp`, `api:*` providers |
 //! | [`TurnCredentials`] | `daromadar-runtime` | `daromadar-mcp` perimeter (`AuthCache`) |
-//! | [`AttemptRevocations`] | `daromadar_mcp::McpAttemptWatch` | `daromadar-runtime`, after each attempt-ending commit |
+//! | [`AttemptRevocations`] | `daromadar_mcp::McpAttemptWatch` | `daromadar-runtime`, when a gate closes and after each attempt-ending commit |
+//! | [`CanaryTokens`] | `daromadar_mcp::McpCanaryTokens` | `daromadar-providers`, for the canary self-test (spec 16 §4.2a) |
+//!
+//! [`AttemptGate`] is a plain type, not a port: the runtime makes one per turn attempt, the
+//! provider harness opens and closes it, and the dispatcher checks it before it admits a call
+//! (spec 00 §15.2, spec 14 INV-06, INV-09). It is the only way a harness's stop reaches the
+//! dispatcher without a crate edge between them.
 //!
 //! Per-turn bearer tokens ([`McpToken`]) are `dmcp_` + base64url (no padding) of 32 entropy
 //! bytes, 48 ASCII characters in all (spec 16 §4.1). Only their SHA-256 ([`TokenHash`]) is
@@ -31,14 +37,14 @@
 //! ```
 
 use crate::{
-    ActorId, ApprovalId, Entropy, NotificationId, ProviderId, RunAttemptRef, RunId, TurnId,
-    WorkspaceId, canon, hex,
+    ActorId, ApprovalId, Entropy, NotificationId, ProviderId, RunAttemptRef, RunId, TraceContext,
+    TurnId, WorkspaceId, canon, hex,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use zeroize::Zeroizing;
 
 /// The dispatch pipeline (brief §6.1 steps 2–9) for an already-authenticated caller.
@@ -188,6 +194,115 @@ impl CancelSignal {
     }
 }
 
+/// Whether tool calls of one turn attempt are admitted: `Waiting` → `Open` → `Closed`, or
+/// `Waiting` → `Closed` (spec 00 §15.2, spec 16 §7.1).
+///
+/// Cloneable; every clone is the same gate. `Closed` wins over `Open` and is final. The gate is
+/// two [`CancellationToken`]s (`opened`, `closed`), so it needs no lock: [`open`](Self::open),
+/// [`close`](Self::close) and [`state`](Self::state) are synchronous and callable from any thread.
+/// It carries no timer; whoever waits on it bounds the wait.
+///
+/// Rules (spec 00 §15.2): the runtime makes one per attempt and keeps a clone in its attempt
+/// registry; only the provider harness opens it, when the init gate passed; the harness closes it
+/// before the first signal of any stop, and the runtime also closes it at run cancel, lease loss,
+/// shutdown and token expiry; the dispatcher checks it before each admitting step and right
+/// before the handler runs. It is memory only.
+///
+/// ```
+/// use daromadar_types::dispatch::{AttemptGate, GateState};
+/// let gate = AttemptGate::waiting();          // claude and agy: tools wait for the init gate
+/// let seen_by_dispatcher = gate.clone();
+/// gate.open();                                 // the harness: the init gate passed
+/// assert_eq!(seen_by_dispatcher.state(), GateState::Open);
+/// gate.close();                                // a stop begins
+/// gate.open();                                 // a late init never reopens it
+/// assert_eq!(seen_by_dispatcher.state(), GateState::Closed);
+/// assert_eq!(AttemptGate::already_open().state(), GateState::Open);   // codex, api:*
+/// ```
+#[derive(Clone, Debug)]
+pub struct AttemptGate {
+    opened: CancellationToken,
+    closed: CancellationToken,
+}
+
+/// The state of an [`AttemptGate`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GateState {
+    /// Calls wait (bounded by the caller) until the gate opens or closes.
+    Waiting,
+    /// Calls are admitted.
+    Open,
+    /// No call is admitted any more. Final.
+    Closed,
+}
+
+/// The gate of the turn attempt is closed; returned by [`AttemptGate::wait_open`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("the turn attempt's gate is closed")]
+pub struct GateClosed;
+
+impl AttemptGate {
+    /// A gate in state `Waiting`: for providers that report a tool inventory at init (claude, agy).
+    pub fn waiting() -> AttemptGate {
+        AttemptGate {
+            opened: CancellationToken::new(),
+            closed: CancellationToken::new(),
+        }
+    }
+
+    /// A gate in state `Open`: for providers without an init inventory (codex, `api:*`).
+    pub fn already_open() -> AttemptGate {
+        let gate = AttemptGate::waiting();
+        gate.opened.cancel();
+        gate
+    }
+
+    /// Opens the gate. Idempotent; has no effect once the gate is closed.
+    pub fn open(&self) {
+        // A close() racing with this call still decides: state() reads `closed` first.
+        if !self.closed.is_cancelled() {
+            self.opened.cancel();
+        }
+    }
+
+    /// Closes the gate, from `Waiting` or `Open`. Idempotent and final.
+    pub fn close(&self) {
+        self.closed.cancel();
+    }
+
+    /// The current state. Reads `closed` first, so `Closed` wins over `Open`.
+    pub fn state(&self) -> GateState {
+        if self.closed.is_cancelled() {
+            GateState::Closed
+        } else if self.opened.is_cancelled() {
+            GateState::Open
+        } else {
+            GateState::Waiting
+        }
+    }
+
+    /// `Ok` once the gate is open, `Err(GateClosed)` once it is closed; at once when either holds
+    /// already. No time limit of its own: the caller wraps it in its timeout
+    /// (`mcp.init_gate_wait`, spec 16 §10) and its cancel. Cancel safe.
+    pub async fn wait_open(&self) -> Result<(), GateClosed> {
+        // run_until_cancelled prefers the inner future when both tokens fire in one poll, so the
+        // answer comes from state(), which lets `closed` win.
+        let _ = self
+            .closed
+            .run_until_cancelled(self.opened.cancelled())
+            .await;
+        match self.state() {
+            GateState::Open => Ok(()),
+            GateState::Waiting | GateState::Closed => Err(GateClosed),
+        }
+    }
+
+    /// Returns once the gate is closed (never because it opened). Cancel safe.
+    pub async fn wait_closed(&self) {
+        self.closed.cancelled().await;
+    }
+}
+
 /// Progress reporting from a running handler.
 #[async_trait::async_trait]
 pub trait ProgressHook: Send + Sync {
@@ -264,6 +379,32 @@ impl fmt::Display for McpToken {
     }
 }
 
+/// spec 16 Tests `token_not_serialisable`: [`McpToken`] implements no `Serialize`, so it can never
+/// reach a JSON body, a log record or an audit payload by serialisation.
+///
+/// ```compile_fail
+/// use daromadar_types::Entropy;
+/// use daromadar_types::dispatch::McpToken;
+/// struct Zeros;
+/// impl Entropy for Zeros { fn fill(&self, buf: &mut [u8]) { buf.fill(0) } }
+/// let (token, _) = McpToken::generate(&Zeros);
+/// let _ = serde_json::to_string(&token);
+/// ```
+///
+/// The same lines compile with the exposed text instead of the token, so the block above fails
+/// only because `McpToken` is not `Serialize`:
+///
+/// ```
+/// use daromadar_types::Entropy;
+/// use daromadar_types::dispatch::McpToken;
+/// struct Zeros;
+/// impl Entropy for Zeros { fn fill(&self, buf: &mut [u8]) { buf.fill(0) } }
+/// let (token, _) = McpToken::generate(&Zeros);
+/// let _ = serde_json::to_string(token.expose());
+/// ```
+#[cfg(doctest)]
+pub fn token_not_serialisable() {}
+
 /// Format check, base64url decode and SHA-256 of a presented bearer value. `None` for anything
 /// that is not a well-formed `dmcp_` token (wrong length, prefix, alphabet, padding or
 /// non-canonical trailing bits).
@@ -288,6 +429,10 @@ pub struct AuthenticatedTurn {
     pub token_hash: TokenHash,
     /// When the token expires (store clock).
     pub expires_at_ms: i64,
+    /// The attempt's S2 span context from the runtime's attempt registry (spec 08 §12.2), the
+    /// parent of the request's S13 span. `None` when the lookup fell through to the store, and
+    /// always `None` until `m4-telemetry` builds spans.
+    pub trace: Option<TraceContext>,
 }
 
 /// The credential store could not be reached. Carries no detail by design.
@@ -317,6 +462,48 @@ pub trait AttemptRevocations: Send + Sync + 'static {
     /// The run `run_id` was cancelled (`request_cancel`).
     fn run_ended(&self, run_id: RunId);
 }
+
+/// Ephemeral bearers for the canary self-test (spec 16 §4.2a, spec 05 §4.10). Implemented by
+/// `daromadar_mcp::McpCanaryTokens`; the daemon hands it to the provider harnesses behind a
+/// wrapper that first registers the bearer with the scrubber.
+///
+/// A self-test turn has no run, attempt or `turns` row, so [`TurnCredentials`] cannot find it.
+/// The bearer lives in memory only, at most one per provider (a second `open` ends the first),
+/// until its [`CanaryGuard`] is dropped or `expires_at_ms` passes. Every `tools/call` under it is
+/// answered with the fixed self-test error and is never dispatched.
+pub trait CanaryTokens: Send + Sync + 'static {
+    /// Mints an ephemeral bearer for `provider`. `Err` when the MCP listener does not serve (yet,
+    /// or any more).
+    fn open(
+        &self,
+        provider: &ProviderId,
+        expires_at_ms: i64,
+    ) -> Result<CanaryEndpoint, CanaryUnavailable>;
+}
+
+/// What a harness needs to run the canary turn against the daromadar MCP server.
+#[derive(Debug)]
+pub struct CanaryEndpoint {
+    /// The MCP endpoint URL (`http://127.0.0.1:<port>/mcp`).
+    pub url: String,
+    /// The ephemeral bearer, made by [`McpToken::generate`].
+    pub bearer: McpToken,
+    /// The tool names a turn would see (the descriptor names), for the init gate's expectation.
+    pub expected_tools: Vec<String>,
+    /// The client timeout written into the per-turn client config, in milliseconds.
+    pub client_timeout_ms: u64,
+    /// Dropping it ends the bearer at once.
+    pub guard: CanaryGuard,
+}
+
+/// Ends a canary bearer when dropped (a [`DropGuard`] over the registry entry's token).
+#[derive(Debug)]
+pub struct CanaryGuard(pub DropGuard);
+
+/// The MCP listener does not serve, so no canary bearer can be opened. Carries no detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("the MCP listener does not serve")]
+pub struct CanaryUnavailable;
 
 string_enum! {
     /// The outcome class of a tool result, serialised snake_case into `structured["status"]`.
@@ -473,8 +660,10 @@ mod tests {
     use super::*;
     use crate::{IdGen, SeededEntropy, SeededIdGen};
     use std::future::Future;
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
+    use std::pin::{Pin, pin};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
 
     /// Polls a future once with a no-op waker (enough for futures that are already ready).
     fn poll_once<F: Future>(f: F) -> Poll<F::Output> {
@@ -501,21 +690,65 @@ mod tests {
         }
     }
 
+    /// Records every buffer length it is asked to fill and fills with a fixed pattern.
+    struct Recording {
+        lens: Mutex<Vec<usize>>,
+    }
+
+    impl Entropy for Recording {
+        fn fill(&self, buf: &mut [u8]) {
+            self.lens.lock().unwrap().push(buf.len());
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = u8::try_from(i).unwrap().wrapping_mul(7).wrapping_add(3);
+            }
+        }
+    }
+
     #[test]
-    fn token_format_and_hash() {
+    fn token_format_prefix_and_length() {
         let (token, hash) = McpToken::generate(&SeededEntropy::new(1));
         let text = token.expose();
         assert_eq!(text.len(), McpToken::LEN);
+        assert_eq!(McpToken::LEN, 48);
         assert!(text.starts_with("dmcp_"));
         assert!(
             text[5..]
                 .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
+            "base64url without padding"
         );
         assert_eq!(hash_presented(text), Some(hash));
-        let (other, other_hash) = McpToken::generate(&SeededEntropy::new(2));
-        assert_ne!(other.expose(), text);
-        assert_ne!(other_hash, hash);
+    }
+
+    #[test]
+    fn distinct_tokens_per_generate() {
+        let entropy = SeededEntropy::new(2);
+        let mut texts = std::collections::HashSet::new();
+        let mut hashes = std::collections::HashSet::new();
+        for _ in 0..16 {
+            let (token, hash) = McpToken::generate(&entropy);
+            assert!(texts.insert(token.expose().to_owned()));
+            assert!(hashes.insert(hash));
+        }
+    }
+
+    #[test]
+    fn generate_uses_injected_entropy_32_bytes() {
+        let entropy = Recording {
+            lens: Mutex::new(Vec::new()),
+        };
+        let (token, hash) = McpToken::generate(&entropy);
+        assert_eq!(*entropy.lens.lock().unwrap(), [32], "one fill of 32 bytes");
+        let raw: Vec<u8> = (0..32u8)
+            .map(|i| i.wrapping_mul(7).wrapping_add(3))
+            .collect();
+        let body = URL_SAFE_NO_PAD.decode(&token.expose()[5..]).unwrap();
+        assert_eq!(body, raw, "the token body is exactly the entropy bytes");
+        assert_eq!(
+            hash,
+            TokenHash(canon::sha256(&raw)),
+            "the hash covers the raw bytes"
+        );
     }
 
     #[test]
@@ -551,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn token_never_prints() {
+    fn token_debug_redacted() {
         let (token, hash) = McpToken::generate(&SeededEntropy::new(5));
         assert_eq!(format!("{token:?}"), "dmcp_***");
         assert_eq!(token.to_string(), "dmcp_***");
@@ -614,8 +847,19 @@ mod tests {
             binding: b.clone(),
             token_hash: TokenHash([1; 32]),
             expires_at_ms: 10,
+            trace: None,
         };
         assert_eq!(auth.clone(), auth);
+        let traced = AuthenticatedTurn {
+            trace: Some(
+                TraceContext::parse_traceparent(
+                    "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+                )
+                .unwrap(),
+            ),
+            ..auth.clone()
+        };
+        assert_ne!(traced, auth);
         assert_eq!(
             CredentialLookupError.to_string(),
             "the credential store is unavailable"
@@ -704,5 +948,225 @@ mod tests {
         assert!(d.is_slow());
         d.latency = ToolLatency::Fast;
         assert!(!d.is_slow());
+    }
+
+    /// A waker that counts its wakes.
+    #[derive(Default)]
+    struct Counter(AtomicUsize);
+
+    impl Wake for Counter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Counter {
+        fn wakes(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A future polled by hand with a counting waker (no runtime, no sleeps).
+    struct Polled<F: Future> {
+        fut: Pin<Box<F>>,
+        counter: Arc<Counter>,
+    }
+
+    impl<F: Future> Polled<F> {
+        fn new(fut: F) -> Self {
+            Self {
+                fut: Box::pin(fut),
+                counter: Arc::new(Counter::default()),
+            }
+        }
+
+        fn poll(&mut self) -> Poll<F::Output> {
+            let waker = Waker::from(Arc::clone(&self.counter));
+            self.fut.as_mut().poll(&mut Context::from_waker(&waker))
+        }
+
+        fn woken(&self) -> bool {
+            self.counter.wakes() > 0
+        }
+    }
+
+    #[test]
+    fn attempt_gate_initial_states() {
+        assert_eq!(AttemptGate::waiting().state(), GateState::Waiting);
+        assert_eq!(AttemptGate::already_open().state(), GateState::Open);
+        let gate = AttemptGate::waiting();
+        gate.open();
+        gate.open();
+        assert_eq!(gate.state(), GateState::Open, "open is idempotent");
+    }
+
+    #[test]
+    fn attempt_gate_closed_wins_over_open() {
+        let gate = AttemptGate::waiting();
+        gate.open();
+        gate.close();
+        assert_eq!(gate.state(), GateState::Closed, "open then close");
+        gate.open();
+        assert_eq!(gate.state(), GateState::Closed, "a late open never reopens");
+        gate.close();
+        assert_eq!(gate.state(), GateState::Closed, "close is idempotent");
+
+        let gate = AttemptGate::waiting();
+        gate.close();
+        gate.open();
+        assert_eq!(gate.state(), GateState::Closed, "close then open");
+
+        let gate = AttemptGate::already_open();
+        gate.close();
+        assert_eq!(gate.state(), GateState::Closed);
+        assert_eq!(GateClosed.to_string(), "the turn attempt's gate is closed");
+    }
+
+    #[test]
+    fn attempt_gate_clones_share_state() {
+        let gate = AttemptGate::waiting();
+        let harness = gate.clone();
+        let dispatcher = gate.clone();
+        harness.open();
+        assert_eq!(dispatcher.state(), GateState::Open);
+        assert_eq!(gate.state(), GateState::Open);
+        let late = dispatcher.clone();
+        gate.close();
+        for g in [&gate, &harness, &dispatcher, &late] {
+            assert_eq!(g.state(), GateState::Closed);
+        }
+        assert!(format!("{late:?}").contains("AttemptGate"));
+    }
+
+    #[test]
+    fn attempt_gate_wait_open_reports_close() {
+        // Ok at once when open; Err at once when closed.
+        let open = AttemptGate::already_open();
+        assert_eq!(Polled::new(open.wait_open()).poll(), Poll::Ready(Ok(())));
+        let closed = AttemptGate::waiting();
+        closed.close();
+        assert_eq!(
+            Polled::new(closed.wait_open()).poll(),
+            Poll::Ready(Err(GateClosed))
+        );
+        let closed_after_open = AttemptGate::already_open();
+        closed_after_open.close();
+        assert_eq!(
+            Polled::new(closed_after_open.wait_open()).poll(),
+            Poll::Ready(Err(GateClosed))
+        );
+
+        // Wakes on open() with Ok.
+        let gate = AttemptGate::waiting();
+        let mut waiter = Polled::new(gate.wait_open());
+        assert!(waiter.poll().is_pending());
+        gate.open();
+        assert!(waiter.woken(), "open() wakes the waiter");
+        assert_eq!(waiter.poll(), Poll::Ready(Ok(())));
+
+        // Wakes on close() with GateClosed.
+        let gate = AttemptGate::waiting();
+        let mut waiter = Polled::new(gate.wait_open());
+        assert!(waiter.poll().is_pending());
+        gate.close();
+        assert!(waiter.woken(), "close() wakes the waiter");
+        assert_eq!(waiter.poll(), Poll::Ready(Err(GateClosed)));
+
+        // open() and close() both happen before the waiter runs again: Closed wins.
+        let gate = AttemptGate::waiting();
+        let mut waiter = Polled::new(gate.wait_open());
+        assert!(waiter.poll().is_pending());
+        gate.open();
+        gate.close();
+        assert_eq!(waiter.poll(), Poll::Ready(Err(GateClosed)));
+
+        // ... also when neither had been polled before.
+        let gate = AttemptGate::waiting();
+        let mut waiter = Polled::new(gate.wait_open());
+        gate.open();
+        gate.close();
+        assert_eq!(waiter.poll(), Poll::Ready(Err(GateClosed)));
+    }
+
+    #[test]
+    fn attempt_gate_wait_closed_wakes_on_close_only() {
+        let gate = AttemptGate::waiting();
+        let mut waiter = Polled::new(gate.wait_closed());
+        assert!(waiter.poll().is_pending());
+        gate.open();
+        assert!(!waiter.woken(), "open() does not wake it");
+        assert!(waiter.poll().is_pending());
+        gate.close();
+        assert!(waiter.woken(), "close() wakes it");
+        assert_eq!(waiter.poll(), Poll::Ready(()));
+        // Already closed: ready at once.
+        assert_eq!(Polled::new(gate.wait_closed()).poll(), Poll::Ready(()));
+        let open = AttemptGate::already_open();
+        assert!(Polled::new(open.wait_closed()).poll().is_pending());
+    }
+
+    /// An in-memory canary registry: one live bearer per provider, ended by its guard.
+    struct FakeCanaries {
+        serving: bool,
+        live: Mutex<Vec<(ProviderId, TokenHash, CancellationToken)>>,
+    }
+
+    impl CanaryTokens for FakeCanaries {
+        fn open(
+            &self,
+            provider: &ProviderId,
+            _expires_at_ms: i64,
+        ) -> Result<CanaryEndpoint, CanaryUnavailable> {
+            if !self.serving {
+                return Err(CanaryUnavailable);
+            }
+            let (bearer, hash) = McpToken::generate(&SeededEntropy::new(9));
+            let token = CancellationToken::new();
+            let mut live = self.live.lock().unwrap();
+            live.retain(|(p, _, t)| {
+                let same = p == provider;
+                if same {
+                    t.cancel();
+                }
+                !same
+            });
+            live.push((provider.clone(), hash, token.clone()));
+            Ok(CanaryEndpoint {
+                url: "http://127.0.0.1:4100/mcp".into(),
+                bearer,
+                expected_tools: vec!["notify_user".into()],
+                client_timeout_ms: 600_000,
+                guard: CanaryGuard(token.drop_guard()),
+            })
+        }
+    }
+
+    #[test]
+    fn canary_port_shapes() {
+        let down = FakeCanaries {
+            serving: false,
+            live: Mutex::new(Vec::new()),
+        };
+        let err = down.open(&ProviderId::claude(), 10).unwrap_err();
+        assert_eq!(err.to_string(), "the MCP listener does not serve");
+
+        let canaries = FakeCanaries {
+            serving: true,
+            live: Mutex::new(Vec::new()),
+        };
+        let first = canaries.open(&ProviderId::claude(), 10).unwrap();
+        let first_token = canaries.live.lock().unwrap()[0].2.clone();
+        let debug = format!("{first:?}");
+        assert!(debug.contains("dmcp_***") && !debug.contains(first.bearer.expose()));
+        assert!(hash_presented(first.bearer.expose()).is_some());
+        // a second open ends the first
+        let second = canaries.open(&ProviderId::claude(), 10).unwrap();
+        assert!(first_token.is_cancelled());
+        let second_token = canaries.live.lock().unwrap()[0].2.clone();
+        assert!(!second_token.is_cancelled());
+        // dropping the guard ends the bearer at once
+        drop(second);
+        assert!(second_token.is_cancelled());
+        drop(first);
     }
 }
