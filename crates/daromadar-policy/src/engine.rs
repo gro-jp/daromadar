@@ -30,7 +30,22 @@ use crate::taint::{destination_trusted, needs_step_up, taint_step_up_reason};
 use crate::vocab::{DenyReason, Evaluation, Obligation, ObligationKind, PolicyHash, Verdict};
 
 /// The `policy_hash` of an evaluation made while no policy is active (all zero bytes; no bundle hashes to it).
+///
+/// It tells the two `Deny(PolicyUnavailable)` cases apart: an engine with no active policy records this hash,
+/// while the sealed hold records the active snapshot's hash. [`is_sealed_hold`] reads that rule.
 pub const NO_POLICY_HASH: PolicyHash = PolicyHash([0; 32]);
+
+/// The audit detail of a `Deny(PolicyUnavailable)` caused by the sealed hold (spec 07 §2, §5.1 step 1).
+pub const SEALED_HOLD_DETAIL: &str = "sealed_hold";
+
+/// Whether `ev` is the sealed hold's deny (spec 07 §5.1 step 1, §9.5): `Deny(PolicyUnavailable)` with the
+/// active snapshot's hash rather than [`NO_POLICY_HASH`]. The caller writes [`SEALED_HOLD_DETAIL`] into the
+/// audit record when it is true. It reads only the evaluation, so it never races with
+/// [`PolicyEngine::set_sealed_hold`] the way a second call to [`PolicyEngine::sealed_hold`] would.
+pub fn is_sealed_hold(ev: &Evaluation) -> bool {
+    matches!(ev.verdict, Verdict::Deny(DenyReason::PolicyUnavailable))
+        && ev.policy_hash != NO_POLICY_HASH
+}
 
 /// The error text of a fresh engine that no snapshot was activated on yet.
 pub const NOT_ACTIVATED: &str = "no policy has been activated";
@@ -115,6 +130,10 @@ impl PolicyEngine {
 
     /// Spec 07 §5.1 steps 1 to 7 (module docs). Grants come from `inp.grants`, loaded by the caller with
     /// `GrantStore::candidates` just before the call; only `inp.execution_recheck` lets a once grant match.
+    ///
+    /// Both step 1 denies are `Deny(PolicyUnavailable)`: with no active policy the `policy_hash` is
+    /// [`NO_POLICY_HASH`], under the sealed hold it is the active snapshot's hash; [`is_sealed_hold`] tells
+    /// them apart for the audit detail.
     pub fn evaluate(&self, inp: &EvalInput<'_>) -> Evaluation {
         let state = self.state.load_full();
         let snap = match &*state {

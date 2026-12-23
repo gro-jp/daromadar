@@ -65,7 +65,6 @@ fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::PolicyToml;
     use crate::schema::{SCHEMA_TEXT, schema_text};
 
     const CEDAR: &str = "@id(\"bal-local-read\")\npermit (principal, action == Daromadar::Action::\"interact\", resource);\n";
@@ -104,47 +103,33 @@ mod tests {
         assert_ne!(hash(schema_text(), CEDAR, &trust), h);
     }
 
-    // V1 against a pinned value: the encoding never changes silently (a change bumps COMPILER_VERSION or the
-    // format version).
+    // V1 against pinned values: the encoding never changes silently. The inputs are fixed literals (the schema
+    // text is a short stand-in, so a schema edit, which changes every hash through field 2 anyway, does not
+    // touch this vector), the default `PolicyConfig` and the constants of this module. A change to either digest
+    // means the compiler now encodes the same `policy.toml` differently: bump `COMPILER_VERSION` (or
+    // `POLICY_HASH_FORMAT` for a change of the field layout) in the same change, then update the digests here.
     #[test]
     fn v1_pinned_vector() {
-        let bytes = encode(SCHEMA_TEXT, CEDAR, &PolicyConfig::default()).unwrap();
+        let bytes = encode("schema", CEDAR, &PolicyConfig::default()).unwrap();
         let decoded = canon::decode(&bytes).unwrap();
         assert_eq!(decoded.domain, POLICY_HASH_DOMAIN);
         let tags: Vec<u8> = decoded.fields.iter().map(|(t, _)| *t).collect();
         assert_eq!(tags, [1, 2, 3, 4, 5]);
         assert_eq!(decoded.fields[0].1, 1u32.to_be_bytes());
-        assert_eq!(decoded.fields[1].1, SCHEMA_TEXT.as_bytes());
+        assert_eq!(decoded.fields[1].1, b"schema");
         assert_eq!(decoded.fields[2].1, CEDAR.as_bytes());
         assert_eq!(decoded.fields[4].1, COMPILER_VERSION.as_bytes());
         let cfg = PolicyConfig::default().canon_record().unwrap();
         assert_eq!(decoded.fields[3].1, cfg.as_bytes());
-    }
-
-    // until_m4_policy_refusals, last case: a non-default [lint] list loads and changes the hash.
-    #[test]
-    fn until_m4_policy_lint_list_changes_hash() {
-        let default = PolicyToml::parse("version = 1\n")
-            .unwrap()
-            .config()
-            .unwrap();
-        let lint = PolicyToml::parse("version = 1\n[lint]\nflag_binaries = [\"sudo\", \"curl\"]\n")
-            .unwrap()
-            .config()
-            .unwrap();
-        assert_ne!(
-            hash(schema_text(), CEDAR, &default),
-            hash(schema_text(), CEDAR, &lint)
-        );
-        // The order of the list in the file does not matter.
-        let reordered =
-            PolicyToml::parse("version = 1\n[lint]\nflag_binaries = [\"curl\", \"sudo\"]\n")
-                .unwrap()
-                .config()
-                .unwrap();
+        // The default configuration's encoding alone, so a failure points at it.
         assert_eq!(
-            hash(schema_text(), CEDAR, &lint),
-            hash(schema_text(), CEDAR, &reordered)
+            crate::hex::encode(&canon::sha256(cfg.as_bytes())),
+            "3d0e6aa57ddcdf3a7ad3ebf7405443356a962216513fa60b4e4959aba16ea8d3"
+        );
+        // The whole policy hash.
+        assert_eq!(
+            hash("schema", CEDAR, &PolicyConfig::default()).to_string(),
+            "6827365493995e7b957ca72eead1a0693b3ee16307cb5dc3bc9e50d3f0a5fbea"
         );
     }
 

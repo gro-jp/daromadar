@@ -604,6 +604,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(empty.rules.len(), 1);
+        // A non-default `[lint]` list loads and changes the policy hash; its order in the file does not.
+        let hash = |text: &str| {
+            let cfg = parse(text).unwrap().config().unwrap();
+            crate::hash::policy_hash(crate::schema::schema_text(), "", &cfg).unwrap()
+        };
+        let default = hash("version = 1\n");
+        let lint = hash("version = 1\n[lint]\nflag_binaries = [\"sudo\", \"curl\"]\n");
+        assert_ne!(default, lint);
+        assert_eq!(
+            lint,
+            hash("version = 1\n[lint]\nflag_binaries = [\"curl\", \"sudo\"]\n")
+        );
     }
 
     #[test]

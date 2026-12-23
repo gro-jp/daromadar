@@ -38,7 +38,7 @@ run"), stricter rules once a run has read untrusted content (taint), and token b
 | `config` | `PolicyToml` (the parsed `policy.toml`), `PolicyConfig` (budgets, trust origins, lint list) and its canonical encoding | §6.1, §6.2, §8.4 |
 | `bundle` | `CompiledBundle`, `load`, `PolicySnapshot`, `RuleMeta`, `PolicyLoadError` | §8.2, §8.3 |
 | `hash` | `policy_hash`, `COMPILER_VERSION` | §8.4 |
-| `engine` | `PolicyEngine` (`new`, `activate`, `mark_unavailable`, `evaluate`, the sealed hold), `PolicyState` | §5, §9.3, §9.5 |
+| `engine` | `PolicyEngine` (`new`, `activate`, `mark_unavailable`, `evaluate`, the sealed hold), `PolicyState`, `is_sealed_hold` | §5, §9.3, §9.5 |
 | `reeval` | `ReevalOutcome`, `PolicyEngine::reevaluate_for_execution` | §13.4 |
 | `taint` | the step-up set (`needs_step_up`) and `destination_trusted` | §10.3, §10.4 |
 | `entities`, `context` | the Cedar entities, context and request of one evaluation | §4.2, §4.3 |
@@ -59,9 +59,14 @@ run"), stricter rules once a run has read untrusted content (taint), and token b
 - **The step-up set at M2 holds only `dev_effect`** (spec 07 §10.3), the dev-only action of `dev_effect_append`. The
   other step-up rules and the trusted host set arrive with `m4-policy`.
 - **It fails closed.** A fresh engine is `Unavailable`; `mark_unavailable` (a boot load error) makes it so again; the
-  daemon never falls back to a stored version. A request whose binding does not fit its action, or whose path,
-  method or vault handle is not normalised, is `Deny(InvalidRequest)` with a fixed detail text, never with a value
-  from the request. The schema check of Cedar refuses everything else that does not fit.
+  daemon never falls back to a stored version. A request whose binding does not fit its action, whose path,
+  method or vault handle is not normalised, or a workspace file call whose tool is missing or belongs to the other
+  action (so the `op` fact a `paths` rule reads would be absent), is `Deny(InvalidRequest)` with a fixed detail
+  text, never with a value from the request. The schema check of Cedar refuses everything else that does not fit.
+- **The two `PolicyUnavailable` denies differ in their hash.** With no active policy the evaluation carries
+  `NO_POLICY_HASH` (all zeros); under the sealed hold it carries the active snapshot's hash. `is_sealed_hold`
+  reads that rule, so the caller can write the audit detail `sealed_hold` (`SEALED_HOLD_DETAIL`) from the
+  evaluation alone, without asking the engine again after the hold may have changed.
 - **Evaluation is deterministic.** It reads no clock (`now_ms` is an input) and the same input gives the same
   `Evaluation`.
 - **The re-check before an approved call runs** (spec 07 §13.4). `reevaluate_for_execution` gives `BindingChanged`

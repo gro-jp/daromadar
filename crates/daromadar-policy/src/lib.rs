@@ -10,7 +10,7 @@
 //! | [`config`] | `policy.toml` types ([`PolicyToml`](config::PolicyToml)), the M2 refusals, [`PolicyConfig`] and its canonical encoding (§6.1, §6.2, §8.4) |
 //! | [`bundle`] | [`CompiledBundle`], [`load`], [`PolicySnapshot`], [`PolicyLoadError`] (§8.2, §8.3) |
 //! | [`hash`](mod@hash) | the policy hash and [`COMPILER_VERSION`] (§8.4) |
-//! | [`engine`] | [`PolicyEngine`] (`evaluate`, the sealed hold), [`PolicyState`] (§5, §9.3, §9.5) |
+//! | [`engine`] | [`PolicyEngine`] (`evaluate`, the sealed hold), [`PolicyState`], [`is_sealed_hold`] (§5, §9.3, §9.5) |
 //! | [`reeval`] | [`ReevalOutcome`], `PolicyEngine::reevaluate_for_execution` (§13.4) |
 //! | [`taint`] | the step-up set and `destination_trusted` (§10.3, §10.4) |
 //! | [`entities`], [`context`] | Cedar entities, context and request of one evaluation (§4.2, §4.3) |
@@ -68,7 +68,7 @@ pub use budget::{
 };
 pub use bundle::{CompiledBundle, PolicyLoadError, PolicySnapshot, RuleMeta, load};
 pub use config::{LintConfig, PolicyConfig, TrustConfig};
-pub use engine::{NO_POLICY_HASH, PolicyEngine, PolicyState};
+pub use engine::{NO_POLICY_HASH, PolicyEngine, PolicyState, SEALED_HOLD_DETAIL, is_sealed_hold};
 pub use error::{ConsumeError, ParseEnumError, StoreError};
 pub use facts::PolicyAuditFact;
 pub use grants::{

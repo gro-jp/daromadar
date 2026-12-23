@@ -42,6 +42,7 @@ pub(crate) mod detail {
     pub(crate) const TYPES: &str = "the schema's entity types are unavailable";
     pub(crate) const HANDLE: &str = "the vault handle is not a valid handle";
     pub(crate) const PATH: &str = "the workspace path is not normalised under /workspace";
+    pub(crate) const OP: &str = "the workspace tool does not fit the action";
     pub(crate) const METHOD: &str = "the HTTP method is not an upper-case token";
     pub(crate) const INTERPRETER: &str = "the exec interpreter is not sh";
     pub(crate) const ENTITY: &str = "an entity does not conform to the schema";

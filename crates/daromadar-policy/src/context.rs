@@ -7,6 +7,7 @@
 
 use cedar_policy::{Context, RestrictedExpression};
 
+use crate::action::PolicyAction;
 use crate::entities::{MAX_URL_PATH_CHARS, detail, normalise_ip};
 use crate::request::{ConnSource, EvalInput, NormOrigin, ResourceBinding};
 
@@ -23,6 +24,20 @@ pub fn workspace_op(tool: &str) -> Option<&'static str> {
         "workspace_edit_file" => "edit_file",
         _ => return None,
     })
+}
+
+/// The `op` fact of a `workspace_read` or `workspace_write` call: the op of its tool, which must fit the
+/// action (`read_file`, `list_dir`, `glob` or `grep` for `workspace_read`; `write_file` or `edit_file` for
+/// `workspace_write`, spec 07 §4.2). A missing or other tool is a construction error (§4.3 rule 3): without
+/// the fact, a `paths` forbid's ancestor term (§6.4) could not match a recursive read.
+fn file_op(action: PolicyAction, tool: Option<&str>) -> Result<&'static str, &'static str> {
+    let op = tool.and_then(workspace_op).ok_or(detail::OP)?;
+    let fits = match action {
+        PolicyAction::WorkspaceRead => matches!(op, "read_file" | "list_dir" | "glob" | "grep"),
+        PolicyAction::WorkspaceWrite => matches!(op, "write_file" | "edit_file"),
+        _ => false,
+    };
+    if fits { Ok(op) } else { Err(detail::OP) }
 }
 
 fn string(s: &str) -> RestrictedExpression {
@@ -151,9 +166,7 @@ pub(crate) fn build_context(
         ResourceBinding::Exec { interpreter } => f.put("binary", string(interpreter)),
         ResourceBinding::File { path } => {
             f.put("path", string(path));
-            if let Some(op) = req.tool.as_deref().and_then(workspace_op) {
-                f.put("op", string(op));
-            }
+            f.put("op", string(file_op(req.action, req.tool.as_deref())?));
         }
         ResourceBinding::Schedule { op, .. } => f.put("op", string(op.as_str())),
         ResourceBinding::Connection {
@@ -206,6 +219,25 @@ mod tests {
         }
         assert_eq!(workspace_op("workspace_exec"), None);
         assert_eq!(workspace_op("artifact_read"), None);
+    }
+
+    #[test]
+    fn file_op_fits_the_action() {
+        use PolicyAction::{Interact, WorkspaceRead, WorkspaceWrite};
+        assert_eq!(file_op(WorkspaceRead, Some("workspace_glob")), Ok("glob"));
+        assert_eq!(
+            file_op(WorkspaceWrite, Some("workspace_edit_file")),
+            Ok("edit_file")
+        );
+        for (action, tool) in [
+            (WorkspaceRead, None),
+            (WorkspaceRead, Some("workspace_write_file")),
+            (WorkspaceWrite, Some("workspace_list_dir")),
+            (WorkspaceWrite, Some("http_request")),
+            (Interact, Some("workspace_read_file")),
+        ] {
+            assert_eq!(file_op(action, tool), Err(detail::OP), "{action} {tool:?}");
+        }
     }
 
     #[test]
