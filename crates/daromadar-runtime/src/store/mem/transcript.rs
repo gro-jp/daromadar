@@ -6,16 +6,19 @@
 //! Rules:
 //! - `seq` is gapless per run: a write takes the next numbers after `runs.last_message_seq` and raises it, under the
 //!   state lock (the run lock of spec 13 §9.2). [`message_row`] checks a new row as PostgreSQL does: its `CHECK`s by
-//!   name, then its unique keys (`AlreadyExists { entity: "messages" }`), then its foreign keys.
+//!   name, then its unique keys (`AlreadyExists { entity: "messages" }`), then its foreign keys. An empty
+//!   `append_messages` writes no row and still commits its `Emit`: spec 13 §13 appends the `Emit` of every method
+//!   that has one, and only a replay skips it.
 //! - `put_turn_input` stores one `turn_input` row per `(run, turn_no)`: the message must be of kind `turn_input` and,
-//!   if it names a turn, of `turn_no` (else the input rule `Constraint { name: "put_turn_input" }`). In the same
+//!   if it names a turn, of `turn_no` (else the input rule `Constraint { name: "put_turn_input" }`,
+//!   [`PUT_TURN_INPUT_RULE`]). In the same
 //!   transaction it reports the listed receipts: each listed call of the run that still owes its receipt
 //!   (`receipt_required AND receipt_turn_no IS NULL`) gets `receipt_turn_no = turn_no` and a new `change_seq` (spec
 //!   13 §13); other ids are left as they are. A replay returns the first row without its `Emit`; when the newest
 //!   attempt of `turn_no` ended `not_started`, it reports that row's own receipts again: those of its content's
 //!   [`TURN_INPUT_RECEIPTS_KEY`] list that still owe and carry no owner annotation later than the row (spec 13 §12).
 //! - `put_summary` stores one `summary` row per covered range; a replay returns it without its `Emit`. The message
-//!   must be of kind `summary` (else `Constraint { name: "put_summary" }`).
+//!   must be of kind `summary` (else `Constraint { name: "put_summary" }`, [`PUT_SUMMARY_RULE`]).
 //! - `redact_message` replaces the content with [`redacted_content`], sets `redacted_at_ms` and `redaction_reason`
 //!   and raises `redaction_no` by one; it can be repeated, and `content_digest` stays. It is the only path that
 //!   changes a stored row's content, so every content change takes `redaction_no + 1` (spec 13 §6.3's guard).
@@ -23,27 +26,19 @@
 use std::collections::BTreeSet;
 
 use daromadar_types::{CallId, EpochMs, RunId};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::control::Planned;
 use super::runs::bump;
 use super::tenancy::{chars_in, check, constraint, not_found};
 use super::{MemControlStore, MemState};
+use crate::store::conventions::{
+    PUT_SUMMARY_RULE, PUT_TURN_INPUT_RULE, TURN_INPUT_RECEIPTS_KEY, redacted_content,
+};
 use crate::store::{
     AttemptOutcome, AttemptState, Created, Emit, MessageKind, MessageRecord, MessageRef,
     NewMessage, RunRecord, StoreError, StoreResult,
 };
-
-/// The key of a `turn_input` row's content under which spec 12 §11.5 keeps the reported receipts, as a list of
-/// `{ "call_id": "<uuid>", "line": "<kind>" }` objects. `put_turn_input` reads it only to report a stored row's
-/// receipts again after a `not_started` attempt (module docs).
-pub const TURN_INPUT_RECEIPTS_KEY: &str = "receipts";
-
-/// The content a redacted row gets (spec 12 §12: "`[redacted: <reason>]`"), as the JSON object spec 13's
-/// `messages_content_check` requires: `{"text": "[redacted: <reason>]"}`.
-pub fn redacted_content(reason: &str) -> Value {
-    json!({ "text": format!("[redacted: {reason}]") })
-}
 
 /// The `messages` row `m` becomes at `seq` of `run`, checked as PostgreSQL checks the insert: first the `CHECK`s in
 /// constraint-name order, then the unique keys against the stored rows and the rows of the same write already
@@ -213,7 +208,8 @@ fn apply_receipts(
     reason = "inherent `TranscriptStore` methods; the trait impl that calls them lands with P13' (module docs)"
 )]
 impl MemControlStore {
-    /// `TranscriptStore::append_messages`: gapless `seq` after `runs.last_message_seq`, one transaction.
+    /// `TranscriptStore::append_messages`: gapless `seq` after `runs.last_message_seq`, one transaction; an empty
+    /// list writes no row and commits its `Emit` (module docs).
     pub(crate) async fn append_messages(
         &self,
         run: RunId,
@@ -223,9 +219,6 @@ impl MemControlStore {
         let ws = self.run_ws(run)?;
         self.transact(ws, move |st| {
             let r = st.runs.get(&run).ok_or_else(|| not_found("run"))?;
-            if m.is_empty() {
-                return Ok(Planned::nothing(Vec::new()));
-            }
             let mut rows: Vec<MessageRecord> = Vec::with_capacity(m.len());
             for msg in m {
                 let seq = bump(r.last_message_seq, 1 + rows.len() as u64)?;
@@ -262,7 +255,7 @@ impl MemControlStore {
                 return replay_turn_input(st, r, turn_no, found);
             }
             if m.kind != MessageKind::TurnInput || m.turn_no.is_some_and(|n| n != turn_no) {
-                return Err(constraint("put_turn_input"));
+                return Err(constraint(PUT_TURN_INPUT_RULE));
             }
             let m = NewMessage {
                 turn_no: Some(turn_no),
@@ -314,7 +307,7 @@ impl MemControlStore {
                 return Ok(Planned::nothing(Created::Existing(found.clone())));
             }
             if m.kind != MessageKind::Summary {
-                return Err(constraint("put_summary"));
+                return Err(constraint(PUT_SUMMARY_RULE));
             }
             let seq = bump(r.last_message_seq, 1)?;
             let row = message_row(st, r, &[], seq, m, Some(covers))?;
@@ -430,6 +423,7 @@ mod tests {
     use daromadar_types::{
         ArtifactId, MessageId, ProviderId, TaintSet, TrustLevel, TurnId, WorkspaceId,
     };
+    use serde_json::json;
 
     use super::*;
     use crate::store::fixtures;
@@ -591,6 +585,8 @@ mod tests {
                 .map(|_| ()),
             Err::<(), _>(StoreError::AlreadyExists { entity: "messages" })
         );
+        assert_eq!(chain_types(&store, 1).await.len(), 2);
+        // An empty batch is no replay: it writes no row and commits its Emit (spec 13 §13).
         assert!(
             store
                 .append_messages(run_id(1), vec![], Emit::audit([ws_event(run_id(1))]))
@@ -602,7 +598,14 @@ mod tests {
             store.run(ws(1), run_id(1)).await.unwrap().last_message_seq,
             4
         );
-        assert_eq!(chain_types(&store, 1).await.len(), 2);
+        assert_eq!(
+            chain_types(&store, 1).await,
+            [
+                "audit.chain_created",
+                "run.status_changed",
+                "run.status_changed"
+            ]
+        );
         let next = store
             .append_messages(
                 run_id(1),
@@ -1289,7 +1292,7 @@ mod tests {
     /// reason outside 1 to 1,000 characters and writes nothing then. The direct `UPDATE` half is the PostgreSQL guard
     /// trigger's (`guard_triggers`).
     #[tokio::test]
-    async fn redaction_always_increments_and_checks_its_reason() {
+    async fn redaction_without_increment_rejected() {
         let store = store().await;
         store
             .create_run(

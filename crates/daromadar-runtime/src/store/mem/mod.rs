@@ -38,8 +38,6 @@ mod tenancy;
 mod transcript;
 
 pub use control::MemControlStore;
-pub use tenancy::{DAEMON_DISPLAY_NAME, DAEMON_HANDLE, OWNER_HANDLE};
-pub use transcript::{TURN_INPUT_RECEIPTS_KEY, redacted_content};
 
 /// Every M2 table of the `daromadar` schema, in memory (spec 13 §6.1 to §6.7), plus the state of spec 07's mem
 /// stores. The audit tables are `MemAuditLog`'s and the provider tables `MemProviderStateStore`'s.

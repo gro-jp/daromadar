@@ -22,18 +22,13 @@ use daromadar_types::{ActorId, ApiTokenId, CredentialId, EpochMs, SessionId, Wor
 
 use super::control::{Planned, append_audit, map_audit_error};
 use super::{MemControlStore, MemState};
+use crate::store::conventions::{DAEMON_DISPLAY_NAME, DAEMON_HANDLE, OWNER_HANDLE};
 use crate::store::{
     ActorKind, ActorRecord, ActorRole, ApiTokenKind, ApiTokenRecord, BootstrapWorkspace,
     CredentialKind, CredentialRecord, Emit, LoginAttempt, NewApiToken, NewSession, SessionRecord,
     Sha256, StoreError, StoreResult, WorkspaceBundle, WorkspaceRecord,
 };
 
-/// `actors.handle` of the workspace owner (spec 13 §6.1: `owner` and `daemon` in v1).
-pub const OWNER_HANDLE: &str = "owner";
-/// `actors.handle` of the workspace's daemon actor.
-pub const DAEMON_HANDLE: &str = "daemon";
-/// `actors.display_name` of the daemon actor that `bootstrap_workspace` creates (the input names only the owner's).
-pub const DAEMON_DISPLAY_NAME: &str = "daemon";
 /// The prefix spec 13's `console_credentials_phc_check` requires (`phc LIKE '$argon2id$%'`).
 const PHC_PREFIX: &str = "$argon2id$";
 
@@ -687,13 +682,19 @@ pub(crate) mod testkit {
 
     use daromadar_audit::payloads::{ApiTokenIssued, RunStatusChanged};
     use daromadar_audit::{AuditLog, NewAuditEvent, StoredEntry};
+    use daromadar_otel::outbox::{AnalyticsTable, OutboxRecord};
     use daromadar_types::control_mac::FakeControlMacKey;
-    use daromadar_types::{ActorId, PolicyVersionId, RunId, TaintSet, TriggerOrigin, WorkspaceId};
+    use daromadar_types::{
+        ActorId, NotificationId, PolicyVersionId, RunId, TaintSet, TriggerOrigin, WorkspaceId,
+    };
     use uuid::Uuid;
 
     use super::*;
     use crate::store::contract::{CONTRACT_MAC_KEY, CONTRACT_START_MS};
-    use crate::store::{NewCredential, NewRun, TaintSource};
+    use crate::store::{
+        NewCredential, NewNotification, NewRun, NotificationKind, NotificationTrust, Severity,
+        TaintSource,
+    };
 
     /// `StoreError` has no `PartialEq`: results are compared by their `Debug` text.
     macro_rules! assert_same {
@@ -832,6 +833,64 @@ pub(crate) mod testkit {
             .into_iter()
             .map(|e| e.header.event_type)
             .collect()
+    }
+
+    /// An `Emit` with every part, for a write of workspace 1: a `ws` and a `sys` event, one notification to the
+    /// owner and one outbox row, their ids taken from `n`. A write commits all of it; a refused write or a replay
+    /// none of it (spec 13 Tests `audit_per_mutation`, `failed_cas_appends_no_audit_and_no_outbox`).
+    pub(crate) fn full_emit(n: u128) -> Emit {
+        Emit {
+            audit: vec![ws_event(run_id(1)), sys_event()],
+            outbox: vec![OutboxRecord {
+                event_id: uuid(0x4000 + n),
+                workspace_id: Some(ws(1)),
+                target: AnalyticsTable::LlmTurns,
+                entity_id: uuid(1),
+                row: serde_json::json!({}),
+            }],
+            notifications: vec![NewNotification {
+                notification_id: NotificationId::from_uuid(uuid(0x3000 + n)),
+                workspace_id: ws(1),
+                recipient_actor_id: owner(1),
+                run_id: None,
+                kind: NotificationKind::RunCompleted,
+                severity: Severity::Info,
+                trust: NotificationTrust::Daemon,
+                source_taint: TaintSet::EMPTY,
+                title: "Run completed".into(),
+                body: String::new(),
+                r#ref: serde_json::json!({}),
+                source_call_id: None,
+                now: T0,
+            }],
+        }
+    }
+
+    /// What the `Emit`s committed so far: the event types of each listed workspace's chain, then the number of
+    /// notification rows and of outbox rows.
+    pub(crate) type Emitted = (Vec<Vec<String>>, usize, usize);
+
+    /// The [`Emitted`] state of the chains of workspaces `chains`.
+    pub(crate) async fn emitted(store: &MemControlStore, chains: &[u128]) -> Emitted {
+        let mut types = Vec::new();
+        for n in chains {
+            types.push(chain_types(store, *n).await);
+        }
+        let st = store.state();
+        (types, st.notifications.len(), st.outbox.len())
+    }
+
+    /// `before` after a write of workspace 1 (the first listed chain) committed one [`full_emit`]: its `ws` and
+    /// `sys` events on that chain, its `sys` event on each other chain, one notification and one outbox row.
+    pub(crate) fn plus_full_emit(before: &Emitted) -> Emitted {
+        let mut after = before.clone();
+        for (i, types) in after.0.iter_mut().enumerate() {
+            if i == 0 {
+                types.push("run.status_changed".into());
+            }
+            types.push("api.token_issued".into());
+        }
+        (after.0, after.1 + 1, after.2 + 1)
     }
 
     /// A console session of workspace `w`'s owner, valid from `T0` (idle until `T0 + 100`, absolute `T0 + 1000`).
@@ -1201,21 +1260,24 @@ mod tests {
             Some(T0 + 5)
         );
         assert_eq!(chain_types(&store, 2).await.len(), 2, "one sys event");
+        // A refused write commits no part of its Emit.
+        let before = emitted(&store, &[1, 2]).await;
         let unknown = SessionId::from_uuid(uuid(99));
         assert_same!(
             store.touch_session(unknown, T0, T0).await,
             Err::<(), _>(not_found("session"))
         );
         assert_same!(
-            store.revoke_session(unknown, T0, Emit::none()).await,
+            store.revoke_session(unknown, T0, full_emit(1)).await,
             Err::<(), _>(not_found("session"))
         );
         assert_same!(
             store
-                .mark_session_reauth(unknown, T0, [0; 32], Emit::none())
+                .mark_session_reauth(unknown, T0, [0; 32], full_emit(2))
                 .await,
             Err::<(), _>(not_found("session"))
         );
+        assert_eq!(emitted(&store, &[1, 2]).await, before);
     }
 
     #[tokio::test]
@@ -1294,19 +1356,23 @@ mod tests {
                 exists("console_sessions"),
             ),
         ];
-        for (what, s, want) in cases {
+        // Each refused insert commits no part of its Emit; the accepted one commits all of it.
+        let before = emitted(&store, &[1, 2]).await;
+        for (n, (what, s, want)) in (1..).zip(cases) {
             assert_same!(
-                store.create_session(s, Emit::none()).await.map(|_| ()),
+                store.create_session(s, full_emit(n)).await.map(|_| ()),
                 want,
                 "{what}"
             );
         }
         assert_eq!(store.state().sessions.len(), 1);
+        assert_eq!(emitted(&store, &[1, 2]).await, before);
         let ok = NewSession {
             user_agent: Some("é".repeat(512)),
             ..session(43, 1)
         };
-        assert!(store.create_session(ok, Emit::none()).await.is_ok());
+        assert!(store.create_session(ok, full_emit(99)).await.is_ok());
+        assert_eq!(emitted(&store, &[1, 2]).await, plus_full_emit(&before));
     }
 
     #[tokio::test]
@@ -1439,10 +1505,13 @@ mod tests {
     #[tokio::test]
     async fn api_token_rows_follow_the_ddl() {
         let store = store().await;
+        let start = emitted(&store, &[1, 2]).await;
         store
-            .create_api_token(token(51, 1, ApiTokenKind::LocalCli), Emit::none())
+            .create_api_token(token(51, 1, ApiTokenKind::LocalCli), full_emit(0))
             .await
             .unwrap();
+        let before = emitted(&store, &[1, 2]).await;
+        assert_eq!(before, plus_full_emit(&start), "an insert commits its Emit");
         let device = || token(55, 1, ApiTokenKind::Device);
         let cases: Vec<(&str, NewApiToken, StoreResult<()>)> = vec![
             (
@@ -1514,14 +1583,19 @@ mod tests {
                 violates("api_tokens_check"),
             ),
         ];
-        for (what, t, want) in cases {
+        for (n, (what, t, want)) in (1..).zip(cases) {
             assert_same!(
-                store.create_api_token(t, Emit::none()).await.map(|_| ()),
+                store.create_api_token(t, full_emit(n)).await.map(|_| ()),
                 want,
                 "{what}"
             );
         }
         assert_eq!(store.state().api_tokens.len(), 1);
+        assert_eq!(
+            emitted(&store, &[1, 2]).await,
+            before,
+            "a refused insert commits no part of its Emit"
+        );
     }
 
     #[tokio::test]
@@ -1646,15 +1720,20 @@ mod tests {
             .unwrap();
         assert_eq!(cred.auth_mac, [0xc2; 32]);
 
+        // Each write commits exactly its Emit (spec 13 Tests `audit_per_mutation`).
+        let before = emitted(&store, &[1]).await;
         let s = store
-            .create_session(session(41, 1), Emit::none())
+            .create_session(session(41, 1), full_emit(1))
             .await
             .unwrap();
         assert_eq!((s.auth_mac, s.role), ([0xa5; 32], ActorRole::Owner));
+        let created = emitted(&store, &[1]).await;
+        assert_eq!(created, plus_full_emit(&before));
         store
-            .mark_session_reauth(s.session_id, T0 + 9, [0xa6; 32], Emit::none())
+            .mark_session_reauth(s.session_id, T0 + 9, [0xa6; 32], full_emit(2))
             .await
             .unwrap();
+        assert_eq!(emitted(&store, &[1]).await, plus_full_emit(&created));
         let s = store
             .session_by_token_hash(&s.token_hash, T0)
             .await

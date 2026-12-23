@@ -12,9 +12,12 @@
 //!   `queued` with its initial messages at seq 1..n. Until `m4-runtime` the one taint source is `TaintSource::None`
 //!   (spec 12 §3.3, D-92): a fresh run, taint 0, no inherited origins. A `NewRun` that names a parent run or a
 //!   schedule with it would be a derived run started untainted (INV-10), so it is refused with the input rule
-//!   `Constraint { name: "runs_taint_source" }`, nothing written.
-//! - The foreign key `runs_policy_version_id_fkey` is not checked here: spec 07's `MemPolicyVersionState` has no
-//!   lookup by id without side effects (its reads record MAC findings). The PostgreSQL store checks it.
+//!   `Constraint { name: "runs_taint_source" }` ([`RUNS_TAINT_SOURCE_RULE`]), nothing written.
+//! - The foreign key `runs_policy_version_id_fkey` is not checked here yet: spec 07's `MemPolicyVersionState` has
+//!   no lookup by id without side effects (its reads record MAC findings). So this store accepts a run whose policy
+//!   version has no row, which the PostgreSQL store refuses; a contract case records a version before its first
+//!   run (`store::contract::runs`), and the direct tests here do not. The check belongs after
+//!   `runs_workspace_id_fkey` once the policy crate offers such a lookup.
 //! - `set_run_status` is the CAS of spec 13 §13 in this order: an identical change (status, `wait`, `fail_kind`,
 //!   `blocked_reason`, `status_detail`) is a replay without `Emit`; a current status outside `c.from` →
 //!   `StaleState { entity: "run" }`; a move the `runs_guard` trigger refuses (out of a terminal status, back to
@@ -30,13 +33,11 @@ use super::control::Planned;
 use super::tenancy::{chars_in, check, constraint, not_found, pattern};
 use super::transcript::message_row;
 use super::{MemControlStore, MemState};
+use crate::store::conventions::RUNS_TAINT_SOURCE_RULE;
 use crate::store::{
     Created, Cursor, Emit, MessageRecord, NewMessage, NewRun, Page, PageReq, RunFilter, RunRecord,
     RunStatus, RunStatusChange, StoreError, StoreResult, TaintSource, TaintState,
 };
-
-/// The input rule that refuses a derived run without a taint source (see the module docs).
-pub(super) const TAINT_SOURCE_RULE: &str = "runs_taint_source";
 
 /// SQLSTATE `22003` (numeric value out of range): what PostgreSQL raises when a counter would overflow.
 pub(super) const OUT_OF_RANGE_SQLSTATE: &str = "22003";
@@ -167,7 +168,7 @@ fn new_run_rows(
     match r.taint_source {
         TaintSource::None => {
             if r.parent_run_id.is_some() || r.schedule_id.is_some() {
-                return Err(constraint(TAINT_SOURCE_RULE));
+                return Err(constraint(RUNS_TAINT_SOURCE_RULE));
             }
         }
     }
@@ -800,7 +801,7 @@ mod tests {
                     trigger_origin: TriggerOrigin::Followup,
                     ..base()
                 },
-                violates(TAINT_SOURCE_RULE),
+                violates(RUNS_TAINT_SOURCE_RULE),
             ),
             (
                 "schedule without a source",
@@ -809,7 +810,7 @@ mod tests {
                     trigger_origin: TriggerOrigin::Scheduled,
                     ..base()
                 },
-                violates(TAINT_SOURCE_RULE),
+                violates(RUNS_TAINT_SOURCE_RULE),
             ),
             (
                 "followup without parent",

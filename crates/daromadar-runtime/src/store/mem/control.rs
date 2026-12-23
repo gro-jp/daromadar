@@ -1,11 +1,12 @@
 //! `MemControlStore`, spec 13's in-memory `ControlStore` (spec 13 §12, spec 12 §18): its parts, its constructors and
 //! the one transaction every write method runs in.
 //!
-//! **Which package adds which trait impl.** The struct, its constructors and `MemControlStore::transact` are this
-//! module's. The `ControlStore` sub-traits are implemented on `MemControlStore` by the M2 packages that own their
-//! behaviour (spec 11 §3.4; the package entries of the M2 plan), each whole, with its contract cases:
+//! **Which package writes which methods.** The struct, its constructors and `MemControlStore::transact` are this
+//! module's. The M2 packages that own a `ControlStore` sub-trait's behaviour (spec 11 §3.4; the package entries of
+//! the M2 plan and the lead's decision in its landing log) write its methods as inherent `pub(crate)` methods of
+//! `MemControlStore` with the trait's signatures, in the modules below, and test them there directly:
 //!
-//! | trait impl | package | module |
+//! | methods | package | module |
 //! |---|---|---|
 //! | `TenancyStore`, `TranscriptStore`, `MaintenanceStore` | P09' | `mem/{tenancy, transcript, maintenance}` |
 //! | `RunStore` (its `request_cancel` and the failed and completed cascades of `set_run_status` are P13''s) | P09', P13' | `mem/{runs, cancel}` |
@@ -14,10 +15,13 @@
 //! | `LedgerStore`, and spec 07's `GrantStore`, `BudgetStore`, `PolicyVersionStore` by delegation to `MemState`'s policy states | P11' | `mem/{ledger, orphans, policy}` |
 //! | `ApprovalStore` | P13' | `mem/approvals` |
 //!
-//! `MemControlStore` is a `ControlStore` once every row of the table has landed; `MemControlStore::new_for_tests`,
-//! the `async fn(Arc<dyn ControlMacKey>) -> Arc<dyn ControlStore>` that `assert_control_store_contract!` takes (spec
-//! 13 Tests), is then a one-line wrapper of `MemControlStore::for_tests` (feature `test-util`), added by the package that completes it.
-//! Until then this module has no trait impl, so no method of a later package exists as a stub.
+//! P13' then adds the thin `impl XStore for MemControlStore` blocks that call these methods, which make
+//! `MemControlStore` a `ControlStore`, and `MemControlStore::new_for_tests`, the `async fn(Arc<dyn ControlMacKey>) ->
+//! Arc<dyn ControlStore>` that `assert_control_store_contract!` takes (spec 13 Tests): a one-line wrapper of
+//! `MemControlStore::for_tests` (feature `test-util`), with which it runs the macro. Until then this module has no
+//! trait impl, so no method of a later package exists as a stub, and no contract case runs on this store. A contract
+//! case is a `pub async fn` in its group's file of `store::contract` that reaches the store only through the traits;
+//! the direct tests in the modules above are the mem side of the spec 13 cases until their contract cases run.
 //!
 //! **Locks.** One transaction takes, in this order: the state mutex (`MemControlStore::state`), the audit log's
 //! mutex ([`MemAuditLog::begin_tx`]) and, inside `abandon_turn` only, the provider store's mutex
