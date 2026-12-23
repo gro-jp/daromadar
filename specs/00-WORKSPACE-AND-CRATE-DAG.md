@@ -245,7 +245,7 @@ There is no `ToolBridge` port.
 | R4 | Only `daromadar-memory` declares (normal) both `silsila-core` and `nuqta-core`. | declared deps |
 | R5 | Adapter crates (`*-pg`, `*-redb`, `nuqta-qdrant`, `zaamin-valkey`, `daromadar-store-pg`) are normal deps only of `daromadar-daemon`, `daromadar-cli`, or — inside the tijori family — `tijori-cli`. Dev edges to an adapter come only from crates of the same family or from those three. | declared deps |
 | R6 | Apart from the composition root `daromadar-daemon`, only `daromadar-tools` declares all four of `daromadar-egress`, `daromadar-sandbox`, `daromadar-memory`, `tijori-core` (brief §2). `daromadar-runtime` declares `daromadar-egress` and `daromadar-memory` only, never `daromadar-sandbox` or `tijori-core`; it implements no sandbox port and reaches the tijori scrubber types through `daromadar-tools` re-exports, and never names `SandboxLifecycle` (resolution A8). | declared deps |
-| R7 | Native build code: in any member's normal closure, a build edge to `cc`, `cmake`, `bindgen`, `pkg-config` or `vcpkg` is allowed only from a package in `NATIVE_ALLOW = ["ring"]` (§13). Catches `onig_sys`, `esaxx-rs/cpp`, `aws-lc-sys`, `ort-sys` [research: vector Q4f]. | resolved, per target, build edges |
+| R7 | Native build code: in any member's normal closure, a build edge to `cc`, `cmake`, `bindgen`, `pkg-config` or `vcpkg` is allowed only from a package in `NATIVE_ALLOW = ["psm", "ring", "stacker"]` (§13). Catches `onig_sys`, `esaxx-rs/cpp`, `aws-lc-sys`, `ort-sys` [research: vector Q4f]. | resolved, per target, build edges |
 | R8 | Test and dev features stay off shipped builds. `TEST_FEATURES = ["test-util", "testkit", "mock", "dev-tools", "scripted-cli"]` (the same list as spec 11 §7.4). (a) No `[dependencies]` or `[build-dependencies]` entry names a `TEST_FEATURES` member in its `features`. (b) A `[features]` entry that enables `dep/<f>` or `dep?/<f>` with `f` in `TEST_FEATURES` is itself named in `TEST_FEATURES`. (c) No `default` feature reaches a `TEST_FEATURES` member, directly or through other features. (d) Restricted features: `RESTRICTED_FEATURES = [("tijori-core", "reveal", ["tijori-cli"])]`. Only the listed crates may enable the feature, in a dependency's `features` list (any edge kind) or in a `[features]` entry (`tijori-core/reveal`, `tijori-core?/reveal`); and the feature is absent from `tijori-core`'s resolved features in the normal and dev closure of every `daromadar-*` crate (spec 04 §11.1, resolution B4, spec 14 SEC-VLT-09). (e) A `[features]` entry not named in `TEST_FEATURES` does not reach a `TEST_FEATURES` member through the crate's own features (directly or through other features). With (a) and (b), a workspace crate's test feature is then enabled only by dev edges or by other test features, including across crates: `clock-support = ["test-util"]` fails (e) in the crate that defines it, so another crate's `default` or normal edge cannot reach `test-util` by enabling `clock-support`, while a dev edge that enables `test-util` passes. Until the M2 release check (§3.4) runs, (a)–(e) are the only gate. Details and the release check: §3.4. | declared deps + manifest `[features]`; per-package feature resolution for (d) |
 | R9 | In the resolved closure of `daromadar-cli` and `daromadar-daemon`, `serde_json` does not have `arbitrary_precision` (it changes `Value` numbers and therefore `canon` digests, §10.5). | per-package feature resolution, per target |
 | R10 | Every member: `license` = `MIT OR Apache-2.0`; `version`, `rust-version`, `edition` and `license` come from the workspace (`version.workspace = true`, §4.1); manifest has `[lints] workspace = true`; crate root files (lib/bin targets from metadata `targets[].src_path`) contain `#![forbid(unsafe_code)]` before any item. `publish = false` on `daromadar-*` and `xtask`. | manifests + source text |
@@ -1365,7 +1365,7 @@ recorded here in the M0 review.
 | slotmap | not used | Zlib | — | spec 03 uses its own index arena (D-03-1) |
 | roaring | 0.12 | MIT OR Apache-2.0 | 1.90 | breaking vs 0.10 |
 | half | 2 | MIT OR Apache-2.0 | — | 2.7.1 |
-| petgraph | not used | MIT OR Apache-2.0 | — | spec 03 D-03-1; its feature `dot_parser` pulls GPL `dot-parser` (still banned in §6) |
+| petgraph | not used | MIT OR Apache-2.0 | — | spec 03 D-03-1; its feature `dot_parser` pulls GPL `dot-parser` (still banned in §6); present only as a build-time dependency of `lalrpop` under `cedar-policy-core` |
 | sqlx | 0.9 | MIT OR Apache-2.0 | 1.94 | 0.9.1; combined runtime+TLS features removed; use `runtime-tokio` + `tls-rustls-ring-native-roots` [research: deps Q1-sqlx] |
 | redis | 1 | BSD-3-Clause | — | 1.8.3, active; replaces `fred` (MIT, dormant) [research: deps Q2-fred-license]; **Probe:** tokio feature name |
 | redb | 5 | MIT OR Apache-2.0 | 1.90 | 5.0.0; `Option<&str>` encoding changed; chrono feature removed; `InMemoryBackend` for tests [research: deps Q3-redb] |
@@ -1442,8 +1442,13 @@ dependency), `saffron`, `fred`, `fastembed`, `ort`, `hf-hub`, `hnsw_rs`, `totp-r
   Ed25519 implementation. It does not use `ring` for signing. The seed comes from tijori's `derive_subkey`
   (brief §9); only the 32 seed bytes cross the crate boundary, never a key type.
 - **ring has C and assembly.** It is the single rustls crypto provider for the workspace and is compiled with `cc`
-  (a C compiler is required: Xcode Command Line Tools on macOS, gcc/clang on Linux). It is the only entry in
-  `NATIVE_ALLOW` (R7). No OpenSSL, no native-tls, no aws-lc-rs [research: deps Q2-openssl-paths].
+  (a C compiler is required: Xcode Command Line Tools on macOS, gcc/clang on Linux). It is in `NATIVE_ALLOW` (R7).
+  No OpenSSL, no native-tls, no aws-lc-rs [research: deps Q2-openssl-paths].
+- **psm and stacker** (rust-lang/stacker, MIT OR Apache-2.0) are the other two `NATIVE_ALLOW` entries. Every
+  `cedar-policy-core` release since 2.0 depends on `stacker`, which calls `psm`; `psm`'s build script assembles one
+  architecture file (`x86_64.s` or `aarch_aapcs64.s`) with `cc` and links no system library, and `stacker` builds C
+  only on Windows. Cedar uses `stacker::remaining_stack` to refuse a deeply nested policy or expression instead of
+  overflowing the stack.
 - **Provider installation:** every binary (`daromadar`, `tijori`) calls, first thing in `main`,
   `system::tls::install_ring_provider()` (from the crate's implementing milestone on; the M0 skeleton main of spec 11
   §3.1 and §4 here, which only answers `--version`, is exempt), which runs `rustls::crypto::ring::default_provider().install_default()`;
@@ -2251,6 +2256,17 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   It is a new domain with its own label, so no existing digest changes and no two kinds of value share an encoding.
 - `subtle`'s §12 row, left "line and features at scaffold", is settled by its first user (daromadar-mcp at M2,
   2026-12-04): line 2, version 2.6.1 (already in `Cargo.lock`), no features; its licence was checked before.
+- R7's `NATIVE_ALLOW` gains `psm` and `stacker` (2026-12-23). Every `cedar-policy-core` release since 2.0 has
+  `stacker` as a required dependency; `stacker` and `psm` build native code with `cc` (`psm` assembles one
+  architecture file and links no system library), so `cargo xtask dag` failed R7 as soon as `daromadar-policy` added
+  Cedar. The build already needs a C compiler for `ring`, and the stack guard lets Cedar refuse a deeply nested policy
+  instead of crashing. Every other native build stays banned. Owner decision 15 of 2026-12-23, question: "The Cedar
+  policy engine (every release since 2.0) depends on `stacker` and `psm`, two small Rust-project crates (MIT OR
+  Apache-2.0) that assemble a few lines of CPU assembly at build time so Cedar can refuse deeply nested policies
+  instead of crashing on a stack overflow. daromadar's dependency rule R7 allows native build code only from `ring`, so
+  the policy engine package (M2 round 3) is stopped. How should this be handled?"; answer: "Allow psm and stacker
+  (Recommended)". `petgraph` also enters the tree, but only as a build-time dependency of `lalrpop` under
+  `cedar-policy-core`; daromadar code still never uses it.
 
 ## Changes from the Gemini draft
 

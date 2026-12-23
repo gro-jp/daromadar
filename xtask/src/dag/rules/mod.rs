@@ -410,8 +410,9 @@ pub const TOKIO_IO_FEATURES: &[&str] = &["net", "process", "fs", "full"];
 /// Build helpers that compile native code (R7).
 pub const NATIVE_BUILD_CRATES: &[&str] = &["cc", "cmake", "bindgen", "pkg-config", "vcpkg"];
 
-/// The only packages allowed a build edge to a [`NATIVE_BUILD_CRATES`] crate (R7, spec 00 §13).
-pub const NATIVE_ALLOW: &[&str] = &["ring"];
+/// The only packages allowed a build edge to a [`NATIVE_BUILD_CRATES`] crate (R7, spec 00 §13): `ring` (C and
+/// assembly, the rustls provider) and `psm` and `stacker` (cedar-policy-core's stack guard; psm assembles only).
+pub const NATIVE_ALLOW: &[&str] = &["psm", "ring", "stacker"];
 
 /// Test and dev features that stay off shipped builds (R8; the same list as spec 11 §7.4).
 pub const TEST_FEATURES: &[&str] = &["test-util", "testkit", "mock", "dev-tools", "scripted-cli"];
