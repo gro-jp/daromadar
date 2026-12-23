@@ -515,6 +515,8 @@ impl MemControlStore {
                 if usage.source() == UsageSource::Unavailable {
                     run.usage_incomplete = true;
                 }
+                // NULL when None, as spec 13 §12 and §13 say; spec 12 §4.1 and §18 read "None leaves it
+                // unchanged". The gap is reported for the specs to settle.
                 run.vendor_session = match &end.run_vendor_session {
                     Some(v) => Some(
                         serde_json::to_value(v)

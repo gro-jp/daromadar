@@ -8,8 +8,8 @@
 //! decided under the run lock. The answer is a `messages` row of kind `answer` whose `seq` the question stores.
 //!
 //! The methods are inherent and crate-private, with the trait's signatures; the `impl NotificationStore for
-//! MemControlStore` that delegates to them lands with the contract cases. A question whose call does not belong to
-//! the attempt the input names is refused as `record_question_turn` (an input rule without a column constraint).
+//! MemControlStore` that delegates to them lands with the contract cases. A question's turn, and the attempt it
+//! pauses, are those of its call row.
 
 use daromadar_types::{EpochMs, NotificationId, RunId, TaintSet, TrustLevel, WorkspaceId};
 use serde_json::{Map, Value};
@@ -81,9 +81,10 @@ fn check_question(st: &MemState, q: &NewQuestion) -> StoreResult<()> {
     reason = "the NotificationStore impl that delegates to these lands with the contract cases (M2 plan, P06b decision)"
 )]
 impl MemControlStore {
-    /// `NotificationStore::record_question` (spec 12 §8.1, spec 13 §13). Under the run lock, first match wins: a
-    /// question of this source call → `Existing`; a terminal run → `Closed`; a question of the call's `(run_id,
-    /// turn_no)` → `TurnHasQuestion`; a call that is not `executing` → `StaleState { entity: "call" }`. Otherwise,
+    /// `NotificationStore::record_question` (spec 12 §8.1, spec 13 §13). Under the run lock, first match wins, in
+    /// spec 13 §13's order: a question of this source call → `Existing`; a question of the call's `(run_id,
+    /// turn_no)` → `TurnHasQuestion`; a call that is not `executing` → `StaleState { entity: "call" }`; a terminal
+    /// run → `Closed`. Otherwise,
     /// one transaction: the question (trust and `source_taint` from `runs.taint`, deadline from the store clock),
     /// its message, the pause of an in-turn call's open attempt (`user_question` unless a reason is stored) and the
     /// call's `executing → done` with `q.result`; a call that `exec:{id}` admitted leaves its turn alone and owes a
@@ -108,9 +109,6 @@ impl MemControlStore {
             if let Some(existing) = replay {
                 return Ok(Planned::nothing(QuestionInsert::Existing(existing.clone())));
             }
-            if run.status.is_terminal() {
-                return Err(StoreError::Closed);
-            }
             if let Some(other) = turn_question(st, q.run_id, call.turn_no) {
                 return Ok(Planned::nothing(QuestionInsert::TurnHasQuestion(
                     other.notification_id,
@@ -123,8 +121,8 @@ impl MemControlStore {
                     call.state.as_str(),
                 ));
             }
-            if q.turn_id != call.turn_id {
-                return Err(constraint("record_question_turn"));
+            if run.status.is_terminal() {
+                return Err(StoreError::Closed);
             }
             check_question(st, &q)?;
             let mut run = run.clone();
