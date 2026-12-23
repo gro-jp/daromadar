@@ -11,7 +11,7 @@ use daromadar_types::{ActorId, ApprovalId, MessageId, ProviderId, ReservationId,
 use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
-use crate::vocab::{DenyReason, Obligation};
+use crate::vocab::{BudgetKind, DenyReason, Obligation};
 
 /// `policy.toml [budgets]` (spec 07 §12.1). Unknown keys are a load error.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +89,45 @@ impl BudgetConfig {
             );
         }
         Ok(())
+    }
+
+    /// Tool-call time (evaluation step 2, spec 07 §5.1, §12.2): the first hard limit the counters have
+    /// reached, as `(kind, counter, limit)`, checked in this order: `tokens_used >= max_run_tokens`; until
+    /// `m4-policy`, `tokens_used + tokens_reserved_open >= t` for a soft threshold `t` (reported with the
+    /// lowest such `t` and the counter `tokens_used + tokens_reserved_open`), because each soft threshold acts
+    /// as a hard limit and step 4 never raises `SoftBudget`; `turn_count > max_turns_per_run`;
+    /// `consecutive_tool_errors >= max_consecutive_tool_errors`; `consecutive_unknown_usage >=
+    /// max_unknown_usage_turns`.
+    pub fn hard_exceeded(&self, v: &BudgetView) -> Option<(BudgetKind, u64, u64)> {
+        if v.tokens_used >= self.max_run_tokens {
+            return Some((BudgetKind::RunTokens, v.tokens_used, self.max_run_tokens));
+        }
+        let level = v.tokens_used.saturating_add(v.tokens_reserved_open);
+        if let Some(t) = self.lowest_soft_threshold().filter(|t| level >= *t) {
+            return Some((BudgetKind::RunTokens, level, t));
+        }
+        if v.turn_count > self.max_turns_per_run {
+            return Some((
+                BudgetKind::Turns,
+                u64::from(v.turn_count),
+                u64::from(self.max_turns_per_run),
+            ));
+        }
+        if v.consecutive_tool_errors >= self.max_consecutive_tool_errors {
+            return Some((
+                BudgetKind::ConsecutiveToolErrors,
+                u64::from(v.consecutive_tool_errors),
+                u64::from(self.max_consecutive_tool_errors),
+            ));
+        }
+        if v.consecutive_unknown_usage >= self.max_unknown_usage_turns {
+            return Some((
+                BudgetKind::UnknownUsage,
+                u64::from(v.consecutive_unknown_usage),
+                u64::from(self.max_unknown_usage_turns),
+            ));
+        }
+        None
     }
 
     /// The lowest soft threshold: the `limit` of the interim `budget.breaker_open {kind: run_tokens}`
@@ -411,6 +450,66 @@ mod tests {
         assert_eq!(partial.max_run_tokens, 1000);
         assert_eq!(partial.max_turns_per_run, 30);
         assert!(serde_json::from_str::<BudgetConfig>(r#"{"max_tokens":1}"#).is_err());
+    }
+
+    #[test]
+    fn hard_exceeded_boundaries_and_order() {
+        let cfg = BudgetConfig {
+            max_run_tokens: 1_000,
+            soft_run_tokens: vec![400, 700],
+            ..BudgetConfig::default()
+        };
+        assert_eq!(cfg.hard_exceeded(&view(399, 0)), None);
+        assert_eq!(cfg.hard_exceeded(&view(200, 199)), None);
+        assert_eq!(
+            cfg.hard_exceeded(&view(400, 0)),
+            Some((BudgetKind::RunTokens, 400, 400))
+        );
+        assert_eq!(
+            cfg.hard_exceeded(&view(300, 450)),
+            Some((BudgetKind::RunTokens, 750, 400))
+        );
+        assert_eq!(
+            cfg.hard_exceeded(&view(1_000, 0)),
+            Some((BudgetKind::RunTokens, 1_000, 1_000))
+        );
+        assert_eq!(
+            cfg.hard_exceeded(&view(u64::MAX, u64::MAX)),
+            Some((BudgetKind::RunTokens, u64::MAX, 1_000))
+        );
+        let with = |f: &dyn Fn(&mut BudgetView)| {
+            let mut v = view(0, 0);
+            f(&mut v);
+            cfg.hard_exceeded(&v)
+        };
+        assert_eq!(with(&|v| v.turn_count = 30), None);
+        assert_eq!(
+            with(&|v| v.turn_count = 31),
+            Some((BudgetKind::Turns, 31, 30))
+        );
+        assert_eq!(with(&|v| v.consecutive_tool_errors = 2), None);
+        assert_eq!(
+            with(&|v| v.consecutive_tool_errors = 3),
+            Some((BudgetKind::ConsecutiveToolErrors, 3, 3))
+        );
+        assert_eq!(with(&|v| v.consecutive_unknown_usage = 1), None);
+        assert_eq!(
+            with(&|v| v.consecutive_unknown_usage = 2),
+            Some((BudgetKind::UnknownUsage, 2, 2))
+        );
+        // Tokens are reported before the other counters.
+        assert_eq!(
+            with(&|v| {
+                v.tokens_used = 500;
+                v.turn_count = 99;
+            }),
+            Some((BudgetKind::RunTokens, 500, 400))
+        );
+        let no_soft = BudgetConfig {
+            soft_run_tokens: vec![],
+            ..cfg
+        };
+        assert_eq!(no_soft.hard_exceeded(&view(999, 500)), None);
     }
 
     #[test]

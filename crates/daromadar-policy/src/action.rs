@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 /// Cedar action names (exact strings in spec 07 §3). One per row of the brief's §5 table, plus
-/// `egress_connect`, plus the dev-only `dev_effect` under feature `dev-tools`.
+/// `egress_connect`, plus the dev-only `dev_effect` under feature `dev-tools`. `dev_effect` is also compiled in
+/// this crate's own unit tests, so that the fast tier (which runs without `--all-features`) covers it; a
+/// library build without the feature has no such variant (checked by the doctest below).
 ///
 /// The serde form and [`PolicyAction::cedar_name`] are the same snake_case string; it is also the
 /// `cedar_action` column of `daromadar.grants` (spec 07 §11.6).
@@ -13,6 +15,8 @@ use serde::{Deserialize, Serialize};
 /// assert_eq!(PolicyAction::HttpMutate.cedar_name(), "http_mutate");
 /// assert_eq!(PolicyAction::from_cedar_name("egress_connect"), Some(PolicyAction::EgressConnect));
 /// assert_eq!(PolicyAction::from_cedar_name("http_fetch"), None);
+/// assert_eq!(PolicyAction::from_cedar_name("dev_effect").is_some(), cfg!(feature = "dev-tools"));
+/// assert_eq!(PolicyAction::ALL.len(), if cfg!(feature = "dev-tools") { 17 } else { 16 });
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,13 +54,13 @@ pub enum PolicyAction {
     /// `egress_connect` (proxy and `HttpClient` connections, spec 07 §14).
     EgressConnect,
     /// `dev_effect`: the dev-only action of spec 11's `dev_effect_append` (spec 07 §3).
-    #[cfg(feature = "dev-tools")]
+    #[cfg(any(test, feature = "dev-tools"))]
     DevEffect,
 }
 
 impl PolicyAction {
     /// Every action of this build, in declaration order.
-    #[cfg(not(feature = "dev-tools"))]
+    #[cfg(not(any(test, feature = "dev-tools")))]
     pub const ALL: &'static [PolicyAction] = &[
         PolicyAction::MemoryRead,
         PolicyAction::MemoryWrite,
@@ -77,7 +81,7 @@ impl PolicyAction {
     ];
 
     /// Every action of this build, in declaration order.
-    #[cfg(feature = "dev-tools")]
+    #[cfg(any(test, feature = "dev-tools"))]
     pub const ALL: &'static [PolicyAction] = &[
         PolicyAction::MemoryRead,
         PolicyAction::MemoryWrite,
@@ -117,7 +121,7 @@ impl PolicyAction {
             PolicyAction::Interact => "interact",
             PolicyAction::ArtifactRead => "artifact_read",
             PolicyAction::EgressConnect => "egress_connect",
-            #[cfg(feature = "dev-tools")]
+            #[cfg(any(test, feature = "dev-tools"))]
             PolicyAction::DevEffect => "dev_effect",
         }
     }
@@ -175,15 +179,8 @@ mod tests {
             "egress_connect",
         ];
         assert_eq!(&names[..16], release);
-        #[cfg(not(feature = "dev-tools"))]
-        {
-            assert_eq!(names.len(), 16);
-            assert_eq!(PolicyAction::from_cedar_name("dev_effect"), None);
-        }
-        #[cfg(feature = "dev-tools")]
-        {
-            assert_eq!(names.len(), 17);
-            assert_eq!(names[16], "dev_effect");
-        }
+        // Unit tests always see the dev action (the doctest on the type checks the release build).
+        assert_eq!(names.len(), 17);
+        assert_eq!(names[16], "dev_effect");
     }
 }

@@ -1,11 +1,19 @@
 //! Policy vocabulary, grants, budgets and policy versions for daromadar (spec 07).
 //!
 //! `daromadar-policy` decides, for every tool call and every egress connection, whether the action is
-//! allowed, needs the owner's approval, or is denied. This part of the crate holds the shared vocabulary
-//! and the stores; the Cedar engine and the `policy.toml` compiler build on it:
+//! allowed, needs the owner's approval, or is denied. It holds the shared vocabulary, the stores and the
+//! Cedar engine; the `policy.toml` compiler builds on them:
 //!
 //! | module | contents (spec 07) |
 //! |---|---|
+//! | [`schema`] | [`SCHEMA_TEXT`](schema::SCHEMA_TEXT), [`schema_text`](schema::schema_text), [`load_schema`](schema::load_schema) (§3) |
+//! | [`config`] | `policy.toml` types ([`PolicyToml`](config::PolicyToml)), the M2 refusals, [`PolicyConfig`] and its canonical encoding (§6.1, §6.2, §8.4) |
+//! | [`bundle`] | [`CompiledBundle`], [`load`], [`PolicySnapshot`], [`PolicyLoadError`] (§8.2, §8.3) |
+//! | [`hash`](mod@hash) | the policy hash and [`COMPILER_VERSION`] (§8.4) |
+//! | [`engine`] | [`PolicyEngine`] (`evaluate`, the sealed hold), [`PolicyState`] (§5, §9.3, §9.5) |
+//! | [`reeval`] | [`ReevalOutcome`], `PolicyEngine::reevaluate_for_execution` (§13.4) |
+//! | [`taint`] | the step-up set and `destination_trusted` (§10.3, §10.4) |
+//! | [`entities`], [`context`] | Cedar entities, context and request of one evaluation (§4.2, §4.3) |
 //! | [`action`] | [`PolicyAction`], the Cedar action names (§2, §3) |
 //! | [`vocab`] | [`Verdict`], [`Obligation`], [`ObligationKind`], [`DenyReason`], [`BudgetKind`], [`RuleRef`], [`Evaluation`], [`PolicyHash`], [`Decision`], [`DecisionError`] (§2) |
 //! | [`request`] | [`PolicyRequest`], [`ResourceBinding`], [`NormOrigin`], [`RunPolicyState`], [`EvalInput`] (§4.1, §5.2) |
@@ -31,14 +39,23 @@ mod hex;
 pub mod action;
 pub mod approval;
 pub mod budget;
+pub mod bundle;
+pub mod config;
+pub mod context;
 #[cfg(any(test, feature = "test-util"))]
 pub mod contract;
+pub mod engine;
+pub mod entities;
 pub mod error;
 pub mod facts;
 pub mod grants;
+pub mod hash;
 pub mod matches;
 pub mod mem;
+pub mod reeval;
 pub mod request;
+pub mod schema;
+pub mod taint;
 pub mod versions;
 pub mod vocab;
 
@@ -49,18 +66,24 @@ pub use budget::{
     ReconcileOutcome, ReservationState, ReserveOutcome, ReserveRequest, ToolOutcomeClass,
     TurnBudgetVerdict,
 };
+pub use bundle::{CompiledBundle, PolicyLoadError, PolicySnapshot, RuleMeta, load};
+pub use config::{LintConfig, PolicyConfig, TrustConfig};
+pub use engine::{NO_POLICY_HASH, PolicyEngine, PolicyState};
 pub use error::{ConsumeError, ParseEnumError, StoreError};
 pub use facts::PolicyAuditFact;
 pub use grants::{
     Grant, GrantConfig, GrantConstraint, GrantFilter, GrantQuery, GrantScope, GrantScopeKind,
     GrantStore, grant_digest,
 };
+pub use hash::{COMPILER_VERSION, policy_hash};
 pub use matches::matches;
 pub use mem::{MemBudgetStore, MemGrantStore, MemPolicyVersionStore};
+pub use reeval::ReevalOutcome;
 pub use request::{
     ConnSource, EvalInput, HandleView, InvalidOrigin, MemoryOp, NormOrigin, PolicyRequest,
     ResourceBinding, RunPolicyState, ScheduleOp,
 };
+pub use taint::needs_step_up;
 pub use versions::{
     ActivationSource, NewPolicyVersion, PolicyVersionInfo, PolicyVersionStore, StoredPolicyVersion,
     version_digest,
