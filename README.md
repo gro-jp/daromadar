@@ -63,6 +63,7 @@ daromadar is **pre-alpha**. Today the repository holds:
 - a complete specification suite of 17 documents in [`specs/`](specs/) (00 to 16), which says what every part does and
   how each part is tested;
 - the review record of how that suite was checked and rewritten, in [`docs/review/`](docs/review/);
+- the working plans, the owner's decisions and the handoff notes for the build, in [`docs/plan/`](docs/plan/README.md);
 - the user, developer and contributor documentation in [`docs/`](docs/) and the root (this README,
   [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CLAUDE.md](CLAUDE.md));
 - the licence files;
@@ -108,7 +109,10 @@ Technical terms in the table (crate, taint, tribunal, redb, Valkey and others) a
 | M7 | The web console, and the operations commands (`doctor`, infrastructure setup, background service, backup and restore, uninstall). |
 | M8 | Optional Qdrant and Valkey adapters, vector quantization, the full security test suite, and documentation. |
 
-M0 and M1 are done. M2 is next; step P runs alongside it.
+M0 and M1 are done. Step P is done except four probes that run before M2 closes. M2 is in progress on the branch
+`m2-slice`: 17 of its 46 packages had been built by 2026-12-23. The working plan, the record of what has landed and the
+notes for picking the work up are in [`docs/plan/`](docs/plan/README.md); start with
+[`docs/plan/HANDOFF.md`](docs/plan/HANDOFF.md).
 
 ## Building from source
 
