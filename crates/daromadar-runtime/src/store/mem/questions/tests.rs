@@ -262,6 +262,32 @@ async fn record_question_closed_on_terminal_run() {
         );
         assert_eq!(snapshot(&store).await, before, "{status}");
     }
+
+    // Spec 13 §13's order: the turn's question and the call's state are checked before the run's status.
+    let Seeded { store, .. } = seeded();
+    let t = asking(&store, 70, 1, AttemptState::Running);
+    let first = ask(&store, 70).await;
+    put_call(&store, call_in(call_id(83), &t, CallState::Executing));
+    let t2 = asking(&store, 72, 2, AttemptState::Running);
+    put_call(&store, call_in(call_id(82), &t2, CallState::Requested));
+    edit_run(&store, run_id(RUN), |r| {
+        r.status = RunStatus::Failed;
+        r.finished_at_ms = Some(START);
+    });
+    let before = snapshot(&store).await;
+    let second = new_question(93, run_id(RUN), turn_id(70), call_id(83));
+    assert_eq!(
+        store.record_question(second, Emit::none()).await.unwrap(),
+        QuestionInsert::TurnHasQuestion(first.notification_id)
+    );
+    assert_same!(
+        store
+            .record_question(question(72), Emit::none())
+            .await
+            .map(|_| ()),
+        Err::<(), _>(StoreError::stale("call", &["executing"], "requested"))
+    );
+    assert_eq!(snapshot(&store).await, before);
 }
 
 #[tokio::test]
@@ -453,11 +479,6 @@ async fn record_question_checks_its_rows() {
             "taken message id",
             with(|q| q.message_id = message_id(7)),
             Err(StoreError::AlreadyExists { entity: "messages" }),
-        ),
-        (
-            "another attempt",
-            with(|q| q.turn_id = turn_id(70)),
-            constraint("record_question_turn"),
         ),
     ];
     let before = snapshot(&store).await;
