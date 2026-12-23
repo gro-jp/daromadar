@@ -4,11 +4,12 @@
 //! The runtime calls the router once per turn attempt (spec 12 §4.2 step 3) and maps the decision:
 //! `Use` starts the attempt, `WaitUntil` parks the run on `quota:{n}` (`waiting_quota`), `WaitForUnseal`
 //! parks it on `unseal:{n}`, `WaitForLogin` on a login (`waiting_user`), and `NoEligibleProvider` fails
-//! the run with the skip list. Until `m6-router` `routing.toml` holds only `claude` (§11), so a re-route
-//! after an exclusion or a skip ends `NoEligibleProvider`, after a quota end it waits for the reset, and
-//! after an auth failure it waits for a login (§12.3). `Router::hold` and `Router::reload` arrive with
-//! `m6-router` (§12.4, §11); until then nothing holds a provider and the configuration is the one read at
-//! boot.
+//! the run with the skip list. A store failure is no decision: `Router::route` returns it as `Err`, and
+//! spec 12 §9 retries the step on `Unavailable` and `Backend`. Until `m6-router` `routing.toml` holds only
+//! `claude` (§11), so a re-route after an exclusion or a skip ends `NoEligibleProvider`, after a quota end
+//! it waits for the reset, and after an auth failure it waits for a login (§12.3). `Router::hold` and
+//! `Router::reload` arrive with `m6-router` (§12.4, §11); until then nothing holds a provider and the
+//! configuration is the one read at boot.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -67,24 +68,11 @@ impl Router {
 
     /// Loads the status rows and profiles through the [`ProviderStateStore`], then runs [`decide`] (§12.1).
     ///
-    /// A store failure routes nowhere: the decision is `NoEligibleProvider` with an empty skip list. The
-    /// runtime must not call this method in `run_turn` step 3. Spec 12 §4.2 step 3 turns
-    /// `NoEligibleProvider` into `Abort`, so a short database outage would fail the run for good, while
-    /// spec 12 §9 retries a step on `Store(Unavailable | Backend)`. §12.1 gives `route` no way to report a
-    /// store failure; this gap is reported and still open. Until it is settled, a caller that must tell a
-    /// store failure from a routing answer uses [`Router::try_route`].
-    pub async fn route(&self, req: RouteRequest) -> RouteDecision {
-        self.try_route(&req)
-            .await
-            .unwrap_or_else(|_| RouteDecision::NoEligibleProvider {
-                skipped: Vec::new(),
-            })
-    }
-
-    /// [`Router::route`] that returns a store failure instead of turning it into `NoEligibleProvider`, so
-    /// the runtime can treat it like its other store errors (`Unavailable` and `Backend` retry the step,
-    /// spec 12 §9). Spec 05 §12.1 does not list this method yet (the gap reported on [`Router::route`]).
-    pub async fn try_route(&self, req: &RouteRequest) -> Result<RouteDecision, StoreError> {
+    /// A store failure is returned as `Err`, never turned into a decision (spec 05 decision 89): spec 12
+    /// §4.2 step 3 ends a run for good on `NoEligibleProvider`, while spec 12 §9 retries the step on
+    /// `Store(Unavailable | Backend)`, so a short database outage must reach the runtime as an error. The
+    /// first failing read ends the call; nothing is decided from a partial read.
+    pub async fn route(&self, req: RouteRequest) -> Result<RouteDecision, StoreError> {
         let cfg = self.config();
         let status = self.store.load_status().await?;
         let mut profiles = Vec::new();
@@ -106,7 +94,7 @@ impl Router {
             &profiles,
             &status,
             &BTreeSet::new(),
-            req,
+            &req,
         ))
     }
 
@@ -234,12 +222,11 @@ impl Candidate<'_> {
         if self.req.exclude.contains(self.id) {
             return Some(SkipReason::Excluded);
         }
+        // §12.2 computes the effective state (§10.1, lazy expiry) before the `Disabled` line, which reads it:
+        // a provider whose stored state is still `disabled` is skipped even when `routing.toml` says
+        // `enabled = true`, until §10.3's `config on` has moved the row to `uncertified` (spec 05 decision
+        // 89). A chain entry the configuration does not define is treated as switched off too.
         let st = effective_state(self.status, self.id, now);
-        // A chain entry the configuration does not define is treated as switched off. So is a provider whose
-        // stored state is still `disabled` (the `config on` of §10.3 has not been applied yet). §12.2 skips
-        // `Disabled` only when `!cfg[p].enabled`. Read literally, it would route to a row that §10.3 keeps
-        // out until a self-test passes ("Uncertified until self-test"). The state clause is reported as a
-        // gap in §12.2 for the spec pull request.
         let Some(cfg) = self
             .cfg
             .filter(|c| c.enabled && st != ProviderState::Disabled)

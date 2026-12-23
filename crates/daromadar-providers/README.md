@@ -19,7 +19,7 @@ Runs one model turn at a time through the official command-line tools of the own
 | `state` | `ProviderProfileRow` (one field per `provider_profiles` column), `ProviderStateStore` (with `certify`, the one write of a certification), `MemProviderStateStore`, `config_digest`, `baseline_digest`, `certifies` | §3.3, §4.4, §4.10 |
 | `facts` | `ProviderAuditFact`: what the harness and the store cause, as data, for the runtime to turn into audit events | §16 |
 | `reports` | `SelfTestReport`, `BaselineDifference`, `InitBaseline` (the claude baseline; codex and agy arrive with M6) | §4.10 |
-| `router` | `Router` (`route`, and `try_route`, which returns a store failure instead of routing nowhere), `decide` (the pure §12.2 algorithm) | §12 |
+| `router` | `Router` (`route`, which returns a store failure as an error, never as a decision), `decide` (the pure §12.2 algorithm) | §12 |
 | `router_api` | `RouteRequest`, `RouteNeeds`, `RouteDecision`, `SkipReason`, `Harnesses` | §12.1 |
 | `routing` | `RoutingConfig::parse` (every §11 rule of the claude-only file; all problems with key path, line and column), `TEMPLATE` (the file `init` writes, `config/routing.example.toml`), `resume_enabled`, `ProviderConfig::snapshot` | §11 |
 | `terms` | `TERMS_QUOTE_SETS` (the Claude quote set of §15.1, version 1), `terms_digest`, `terms_acknowledged` | §4.4, §14.4, §15 |
@@ -48,18 +48,18 @@ providers (`ToolExposure::InProcess`), `Router::hold` and routing reload arrive 
   every turn replays the transcript. After the M2b upgrade the same file resumes without an edit.
 - **`decide` is a pure function.** It takes the configuration, the harness capabilities, the profile rows, the status
   rows, the held set and the request, with `now` from the request. It walks the role's chain and skips a provider
-  for the first reason that applies, in the order of §12.2: excluded, disabled (also while its stored state is still
-  `disabled`, a rule §12.2 does not state yet; reported as a spec gap), held, terms not acknowledged for the
-  shipped quote set, unattended not allowed, a missing capability, not certified (the status row, a certified pair
-  that is absent or differs from the resolved binary, or a baseline without an `apiKeySource` for the configured
-  auth mode), keyring locked, logged out, vault sealed, exhausted, backing off, or over the reserve. With nothing
-  eligible it waits for the earliest reset (`WaitUntil`, never at or before now), then for the vault, then for a
-  login, and otherwise fails the run (`NoEligibleProvider`).
+  for the first reason that applies, in the order of §12.2: excluded, disabled (`enabled = false`, or a stored state
+  that is still `disabled` because §10.3's `config on` has not moved the row to `uncertified` yet), held, terms not
+  acknowledged for the shipped quote set, unattended not allowed, a missing capability, not certified (the status
+  row, a certified pair that is absent or differs from the resolved binary, or a baseline without an
+  `apiKeySource` for the configured auth mode), keyring locked, logged out, vault sealed, exhausted, backing off,
+  or over the reserve. With nothing eligible it waits for the earliest reset (`WaitUntil`, never at or before now),
+  then for the vault, then for a login, and otherwise fails the run (`NoEligibleProvider`).
 - **`Router::route` reads the store once per call.** It loads the status rows and the profiles of the configured
-  providers through `ProviderStateStore`, then runs `decide`. A store failure routes nowhere (`NoEligibleProvider`
-  with an empty skip list); `Router::try_route` returns the failure instead. The runtime needs the second form,
-  because spec 12 retries a step after a store failure but aborts the run on `NoEligibleProvider`. Spec 05 §12.1
-  names only `route`, so which method `run_turn` calls is an open interface question, reported to the lead.
+  providers through `ProviderStateStore`, then runs `decide`. It returns `Result<RouteDecision, StoreError>`: a
+  store failure is returned as `Err` and never turned into a decision (spec 05 decision 89). Spec 12 retries the
+  step after a store failure (`Unavailable`, `Backend`) but ends the run on `NoEligibleProvider`, so a short
+  database outage must not look like a routing answer.
 
 ## How the state behaves
 

@@ -8,8 +8,9 @@
 //! impl Router {
 //!     pub fn new(cfg: RoutingConfig, store: Arc<dyn ProviderStateStore>, harnesses: Arc<Harnesses>,
 //!                clock: Arc<dyn Clock>) -> Router;
-//!     /// Loads status rows and profiles through the store, then runs the pure §12.2 function.
-//!     pub async fn route(&self, req: RouteRequest) -> RouteDecision;
+//!     /// Loads status rows and profiles through the store, then runs the pure §12.2 function. A store
+//!     /// failure is returned as Err, never turned into a decision (spec 12 §9 retries the step).
+//!     pub async fn route(&self, req: RouteRequest) -> Result<RouteDecision, StoreError>;
 //! }
 //! pub fn decide(cfg: &RoutingConfig, caps: &BTreeMap<ProviderId, ProviderCapabilities>,
 //!               profiles: &[ProviderProfileRow], status: &[ProviderStatusRow], held: &BTreeSet<ProviderId>,
