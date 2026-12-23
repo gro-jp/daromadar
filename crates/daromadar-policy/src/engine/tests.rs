@@ -1027,6 +1027,7 @@ fn unavailable_engine_denies_everything() {
     );
     assert_eq!(ev.verdict, Verdict::Deny(DenyReason::PolicyUnavailable));
     assert_eq!(ev.policy_hash, NO_POLICY_HASH);
+    assert!(!is_sealed_hold(&ev));
     assert!(ev.destination_trusted);
     // A load error after a snapshot was active makes it unavailable again (no fallback).
     let e = engine(&permit("p", "interact"));
@@ -1042,6 +1043,19 @@ fn unavailable_engine_denies_everything() {
         &[],
     );
     assert_eq!(ev.verdict, Verdict::Deny(DenyReason::PolicyUnavailable));
+    assert!(!is_sealed_hold(&ev));
+    // The hold set on an unavailable engine still reads as no policy: there is no snapshot to hold.
+    e.set_sealed_hold(true);
+    let ev = eval(
+        &e,
+        &request(PolicyAction::Interact, workspace(None)),
+        &clean(),
+        &none(),
+        &[],
+    );
+    assert_eq!(ev.policy_hash, NO_POLICY_HASH);
+    assert!(!is_sealed_hold(&ev));
+    e.set_sealed_hold(false);
     let untrusted = eval(&e, &mutate(), &clean(), &none(), &[]);
     assert!(!untrusted.destination_trusted);
 }
@@ -1060,10 +1074,23 @@ fn sealed_hold_denies_and_clears() {
     let ev = eval(&e, &req, &clean(), &none(), &[]);
     assert_eq!(ev.verdict, Verdict::Deny(DenyReason::PolicyUnavailable));
     assert_eq!(ev.policy_hash, hash);
+    assert_ne!(hash, NO_POLICY_HASH);
+    // The evaluation alone names the case (audit detail `sealed_hold`), whatever the flag is by now.
     e.set_sealed_hold(false);
+    assert!(is_sealed_hold(&ev));
+    assert_eq!(SEALED_HOLD_DETAIL, "sealed_hold");
     let ev = eval(&e, &req, &clean(), &none(), &[]);
     assert_eq!(ev.verdict, Verdict::Allow);
     assert_eq!(ev.policy_hash, hash);
+    assert!(!is_sealed_hold(&ev));
+    // Other denies made on the active snapshot are not the hold.
+    let forbidden = engine(&forbid("f", "interact"));
+    let ev = eval(&forbidden, &req, &clean(), &none(), &[]);
+    assert!(matches!(
+        ev.verdict,
+        Verdict::Deny(DenyReason::Forbidden { .. })
+    ));
+    assert!(!is_sealed_hold(&ev));
 }
 
 #[test]
@@ -1201,6 +1228,78 @@ fn construction_errors_are_invalid_request() {
     bad_conn_method.tool = None;
     let ev = eval(&e, &bad_conn_method, &clean(), &none(), &[]);
     assert_eq!(invalid(&ev), crate::entities::detail::METHOD);
+    // A workspace file call whose tool is missing, not a file tool, or of the other action has no `op` fact,
+    // so a `paths` forbid's ancestor term could not match it: InvalidRequest, never an evaluation without it.
+    let file = || ResourceBinding::File {
+        path: "/workspace".into(),
+    };
+    for (action, tool) in [
+        (PolicyAction::WorkspaceRead, None),
+        (PolicyAction::WorkspaceRead, Some("")),
+        (PolicyAction::WorkspaceRead, Some("workspace_exec")),
+        (PolicyAction::WorkspaceRead, Some("workspace_write_file")),
+        (PolicyAction::WorkspaceRead, Some("workspace_edit_file")),
+        (PolicyAction::WorkspaceWrite, None),
+        (PolicyAction::WorkspaceWrite, Some("workspace_grep")),
+        (PolicyAction::WorkspaceWrite, Some("workspace_read_file")),
+    ] {
+        let mut req = request(action, file());
+        req.tool = tool.map(str::to_owned);
+        let ev = eval(&e, &req, &clean(), &none(), &[]);
+        assert_eq!(
+            invalid(&ev),
+            crate::entities::detail::OP,
+            "{action} {tool:?}"
+        );
+        assert!(ev.determining.is_empty());
+    }
+    for (action, tool) in [
+        (PolicyAction::WorkspaceRead, "workspace_read_file"),
+        (PolicyAction::WorkspaceRead, "workspace_list_dir"),
+        (PolicyAction::WorkspaceRead, "workspace_glob"),
+        (PolicyAction::WorkspaceRead, "workspace_grep"),
+        (PolicyAction::WorkspaceWrite, "workspace_write_file"),
+        (PolicyAction::WorkspaceWrite, "workspace_edit_file"),
+    ] {
+        let mut req = request(action, file());
+        req.tool = Some(tool.to_owned());
+        let ev = eval(&e, &req, &clean(), &none(), &[]);
+        assert_eq!(ev.verdict, Verdict::Allow, "{action} {tool}");
+    }
+}
+
+// A forbid on `/workspace/s/**` with its §6.4 ancestor term beside a plain read permit: a recursive read at
+// `/workspace` is forbidden; the same read without its tool is InvalidRequest, never the permit's Allow.
+#[test]
+fn recursive_read_without_tool_never_skips_a_paths_forbid() {
+    let e = engine(&rules(&[
+        "@id(\"read\")\npermit (principal, action == Daromadar::Action::\"workspace_read\", resource);",
+        "@id(\"secret\")\nforbid (principal, action == Daromadar::Action::\"workspace_read\", resource) when { \
+         context has path && (context.path == \"/workspace/s\" || context.path like \"/workspace/s/*\" || \
+         (context has op && [\"list_dir\", \"glob\", \"grep\"].contains(context.op) && \
+         [\"/workspace\"].contains(context.path))) };",
+    ]));
+    let mut req = request(
+        PolicyAction::WorkspaceRead,
+        ResourceBinding::File {
+            path: "/workspace".into(),
+        },
+    );
+    let ev = eval(&e, &req, &clean(), &none(), &[]);
+    assert_eq!(
+        ev.verdict,
+        Verdict::Deny(DenyReason::Forbidden {
+            rule_ids: vec!["secret".into()]
+        })
+    );
+    req.tool = Some("workspace_read_file".into());
+    assert_eq!(
+        eval(&e, &req, &clean(), &none(), &[]).verdict,
+        Verdict::Allow
+    );
+    req.tool = None;
+    let ev = eval(&e, &req, &clean(), &none(), &[]);
+    assert_eq!(invalid(&ev), crate::entities::detail::OP);
 }
 
 // ---- §4.2 / §4.3: every context fact and entity reaches Cedar ----
