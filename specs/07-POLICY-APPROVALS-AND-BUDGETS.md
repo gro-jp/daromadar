@@ -377,7 +377,9 @@ commands (§6.2).
 1. **Policy availability.** If the engine state is `Unavailable` → `Deny(PolicyUnavailable)`. If the sealed hold is
    set (§9.5) → `Deny(PolicyUnavailable)` with detail `sealed_hold` (never Allow).
 2. **Hard budget.** If any hard limit is reached (§12.2: run tokens used, turns, consecutive tool errors,
-   unknown-usage turns) → `Deny(HardBudget)`. Grants are not consulted. The audit integrity hold (resolution B6,
+   unknown-usage turns) → `Deny(HardBudget)`. Grants are not consulted. Until `m4-policy` (spec 11 §3.4) each
+   `soft_run_tokens` threshold `t` is a hard limit here too: `tokens_used + tokens_reserved_open ≥ t` →
+   `Deny(HardBudget{RunTokens})`, and step 4 never raises `SoftBudget` (§12.2). The audit integrity hold (resolution B6,
    spec 08 §6.4) is not a step of this algorithm: spec 12 §6.2 step 4c and §7.5 step 0 refuse `Effect` calls during
    the hold before `evaluate` is called (§13.6).
 3. **Cedar.** Build entities, request and context (§4.3); `Authorizer::is_authorized(&request, &policy_set,
@@ -563,6 +565,14 @@ max_unknown_usage_turns = 2
 and the canonical encoding of `PolicyConfig` (§8.4). `policy check` and activation emit the non-fatal warning
 `TRUST_SHARED_HOST` for any `tool_origins` entry that also appears in the built-in registry default list of
 `origins` above (these hosts serve third-party content that can carry an injection).
+
+By milestone (spec 11 §3.4; owner decision 10, "Accept the bundle (Recommended)", whose M2 policy scope is the
+`balanced` compiler without `strict`, overrides, raw Cedar files or lint). Until `m4-policy` builds them, `load`
+refuses each of these with `PolicyLoadError::UntilM4Policy` (§8.3), whose message names `m4-policy`, so `serve`
+exits 78 (spec 09 §9.2) in a dev build as in a release build: `preset = "strict"`, a rule with a non-empty
+`overrides` (§6.5), and a non-empty `cedar_files` (§8.1). A `[lint]` table parses into `PolicyConfig` and the policy
+hash as usual and has no effect at M2, because no M2 tool carries the `program` label that §6.6 reads; the M2
+template and the built-in `balanced` keep their default list.
 
 ### 6.2 Rule schema
 
@@ -1058,6 +1068,8 @@ pub enum PolicyLoadError {
     #[error("schema validation failed: {} error(s)", .0.len())] Validation(Vec<String>),
     #[error("budgets: {0}")] Budgets(String),        // e.g. soft threshold ≥ max, zero limits
     #[error("trust origin {0:?} is not a normalised origin")] TrustOrigin(String),
+    /// Interim (§6.1 "By milestone"): "preset = strict", "overrides" or "cedar_files"; removed by `m4-policy`.
+    #[error("{0} arrives with m4-policy")] UntilM4Policy(&'static str),
 }
 ```
 
@@ -1071,6 +1083,12 @@ full generated `cedar_text`, the canonical encoding of `PolicyConfig` (budgets, 
 configuration), and the compiler version string. Raw files, the `netblocks` table and `extra_blocked_cidrs` are
 already inside `cedar_text`. Equal inputs give equal hashes on every machine (test V1).
 
+The compiler version string is the constant `daromadar_policy::COMPILER_VERSION = "daromadar-policy-compiler/1"`. It
+is not the crate version: the release job stamps that at build time (spec 00 §4.1), so it would change every hash at
+every release. The number is bumped by hand, in the same change, whenever the compiler would produce a different
+`cedar_text` or `PolicyConfig` encoding from the same `policy.toml`, so a changed compilation never reuses an old
+hash. The built-in `balanced` hash (§9.5) includes it.
+
 ## 9. Policy versions and hot reload
 
 ### 9.1 Version store
@@ -1081,7 +1099,8 @@ pub struct NewPolicyVersion { pub hash: PolicyHash, pub source_toml: String, pub
                               pub preset: String,            // policy.toml `preset` value
                               pub source: ActivationSource,
                               pub builtin: bool }            // the §9.5 built-in bundle (no control MAC)
-pub struct PolicyVersionInfo { pub version_no: u32, pub hash: PolicyHash, pub created_at_ms: i64, pub active: bool,
+pub struct PolicyVersionInfo { pub policy_version_id: PolicyVersionId,   // the row's key (spec 13); `evaluation` uses it
+                              pub version_no: u32, pub hash: PolicyHash, pub created_at_ms: i64, pub active: bool,
                               pub mac: MacStatus }               // §9.5; Valid only when the control MAC verified
 /// Values of spec 08's `policy.activated.source`.
 pub enum ActivationSource { Startup, Cli, Console, Api, Sighup }
@@ -1129,7 +1148,10 @@ pub async fn reload(engine: &PolicyEngine, store: &dyn PolicyVersionStore, src: 
 
 Triggers and their `source`: `daromadar policy reload` (CLI → local API, `cli`), the console's reload button
 (`console`), `POST /api/v1/policy/reload` (`api`), and SIGHUP to `daromadar serve` (`sighup`); spec 09 owns the
-commands and endpoints. The successful boot load (§9.3) runs steps 2–3 with `source = startup`; when the vault is
+commands and endpoints. These triggers arrive with `m4-policy` (spec 11 §3.6). Until then the daemon reads
+`policy.toml` at boot only (`source = startup`), and SIGHUP follows spec 09 §10's interim row: a changed,
+valid file stops `serve` with exit 78 instead of being activated, so no run continues on a policy that differs
+from the file. The successful boot load (§9.3) runs steps 2–3 with `source = startup`; when the vault is
 sealed at boot, that activation is deferred to the unseal (§9.5) (and the sealed hold of §9.5 applies) and still
 uses `source = startup`. There is no file
 watcher in v1. File reading is done by `daromadar-daemon`; the policy crate receives text.
@@ -1155,7 +1177,7 @@ The CLI and API surface is owned by spec 09; the commands that rely on this crat
 | `daromadar policy check --file <path>` (offline) | `compile` + `load`, no activation; prints load errors, warnings (e.g. `BinariesNeverMatch`, `PathsNotExclusive`, `TRUST_SHARED_HOST`) or the hash |
 | `daromadar policy check <tool> --args …` | `evaluate` against the active snapshot with a synthetic run; prints the full `Evaluation` |
 | `daromadar policy show --compiled` | prints the active `cedar_text` |
-| `daromadar policy reload [--dry-run] [--yes]` (also `config reload` and SIGHUP) | §9.2; refused with `VaultSealed` while sealed (§9.5) |
+| `daromadar policy reload [--dry-run] [--yes]` (also `config reload` and SIGHUP) | §9.2; refused with `VaultSealed` while sealed (§9.5); from `m4-policy` (until then SIGHUP follows spec 09 §10's interim row) |
 | `daromadar policy explain <call_id>` | loads the stored `Evaluation` of that call and the `StoredPolicyVersion` of its hash; prints the determining rules' text |
 | `daromadar policy suggest` | `friction::suggestions` (§15) |
 | `daromadar grants list` / `daromadar grants revoke <id>` | `GrantStore::list` / `GrantStore::revoke` (§11.5) |
@@ -1207,6 +1229,24 @@ Use rules:
 
 A NULL-MAC `policy_versions` row is accepted as the built-in bundle only when its `policy_hash` and `cedar_text`
 equal those of `builtin_balanced` compiled in this process; `policy explain` labels it "built-in (vault sealed)".
+
+**Before the vault exists (until `m4-vault-wiring`, spec 11 §3.4).** A release build has no vault, so it is sealed for
+good: the daemon wires `SealedControlMacKey`, whose `mac` returns `None` and whose `verify` returns `KeyUnavailable`.
+`serve` then refuses to start (exit 78, spec 09 §9.2; the message names `policy.toml` and `m4-vault-wiring`) when
+`policy.toml` compiles to another `PolicyHash` than the built-in `balanced`, instead of setting the sealed hold and
+parking every run on an `unseal:*` wait that nothing could wake (spec 12 D-92). Refusing to start admits nothing,
+which is stricter than the hold. With the built-in file it runs sealed as this section describes: grants are absent,
+no Allow decision can be made (`approve --once` exits 8), and `balanced` asks for no tool that a release build has.
+Dev builds (feature `dev-tools` only) use `DevControlMacKey` over `<data>/dev/control-mac.key` (32 bytes, 0600,
+created by `init` step 6 in a dev-tools build, spec 10 §6, and checked at every start like the other secret files,
+spec 09 §10 step 2), a type that release builds never contain (`cargo xtask verify --release`, spec 11 §7.4),
+so the approval path can be exercised there. `m4-vault-wiring` replaces the refusal by the sealed hold and its
+`waiting_unseal` parking. Which key a dev build uses from `m4-vault-wiring` on is an open question of this spec,
+settled before that worktree starts.
+
+**Dev data directory (permanent).** A binary built without `dev-tools` refuses to start when `<data>/dev/` exists
+(exit 78; spec 11 §3.4 dev build guard, spec 10 §7.3). The rule does not end with `m4-vault-wiring`: dev builds keep
+`<data>/dev/effects.log` (spec 11 §3.4) after it.
 
 **Host-root rotation.** `K_ctl` is stable across a plain `rekey` and changes only with `rekey(RekeyOptions {
 rotate_host_root: true, .. })` (spec 04 §4.6, §19 item 12). Without a re-sign step every control row would verify
@@ -1315,6 +1355,11 @@ even to a trusted destination; `egress_connect` from the browser container is no
 "proxy CONNECT" is read as workspace-container connections, resolution B12); a workspace connection to one of the
 run's `workspace_origins` or to a `[trust].origins` entry is not stepped up (§10.4 classes 5 and 3w, resolution
 B11), while those registry origins never make a tool-level GET or navigation trusted.
+
+By milestone (spec 11 §3.4): at M2 `needs_step_up` holds the `DevEffect` arm, so a tainted dev-build run's
+`dev_effect` call carries `TaintStepUp` exactly as above (test S3), and an `AllowOnce` grant created after
+`tainted_at_ms` is the only grant that discharges it (§11.2 rule 8). The other arms name actions that no M2 tool
+has; they, the trusted host set (§10.4) and `destination_trusted` arrive with `m4-policy`.
 
 ### 10.4 Trusted host set and `destination_trusted`
 
@@ -1488,7 +1533,31 @@ command in its container without asking again for this obligation.
 ### 11.4 Creating grants
 
 ```rust
-pub fn grants_for_decision(approval: &ApprovalRecord, decision: &Decision, by: ActorId, now_ms: i64,
+/// The approval as this crate reads it. Spec 13's `ApprovalRecord` lives in `daromadar-runtime`, which this crate
+/// cannot depend on (spec 00 row 20, a cycle); the runtime builds this view from the record and the run. Not spec
+/// 09's wire `ApprovalView`, which is a console DTO.
+pub struct ApprovalView {
+    pub approval_id: ApprovalId,
+    pub workspace_id: WorkspaceId,
+    pub actor_id: ActorId,                     // the run's actor (Grant.actor_id)
+    pub run_id: RunId,
+    pub kind: ApprovalKind,                    // Tool | Egress | Budget (§13.1)
+    pub call_id: Option<CallId>,               // kind Tool only
+    pub call_digest: Option<[u8; 32]>,         // kind Tool only
+    pub action: PolicyAction,
+    pub binding: Option<ResourceBinding>,      // the call's binding when the card was made (kind Tool; Egress: Connection)
+    pub egress_origin: Option<String>,         // kind Egress only
+    pub budget_threshold: Option<u64>,         // kind Budget only
+    pub obligations: Vec<Obligation>,          // approvals.obligations
+    pub taint_at_request: TaintSet,            // for TaintStepUp grants' taint_snapshot
+    pub policy_hash: PolicyHash,               // of approvals.policy_version_id
+    pub state: ApprovalState,
+    pub deadline_ms: i64,
+}
+/// `approvals.state` one to one (spec 13); owned here so that the view needs no runtime type.
+pub enum ApprovalState { Pending, Approved, Rejected, Expired, Cancelled }
+
+pub fn grants_for_decision(approval: &ApprovalView, decision: &Decision, by: ActorId, now_ms: i64,
                            cfg: &GrantConfig, ids: &dyn IdGen) -> Result<Vec<Grant>, DecisionError>;
 
 pub enum DecisionError { NotOffered { decision: &'static str }, AlreadyDecided, Expired, DigestMismatch }
@@ -1670,6 +1739,25 @@ At turn start: `next_turn_no > max_turns_per_run`, or `tokens_used + tokens_rese
 max_run_tokens`, or the unknown-usage limit → `Deny`; a crossed, undischarged soft threshold → `NeedsApproval` (spec 12
 parks the run on an approval of kind `budget`, §13.1).
 
+Until `m4-policy` (spec 11 §3.4, which builds budget approvals) each soft threshold acts as a hard limit, in both
+places this section checks budgets, which is stricter than the rule above:
+- tool-call time (§5.1 step 2): `tokens_used + tokens_reserved_open ≥ t` for a threshold `t` →
+  `Deny(HardBudget{RunTokens})`; the model gets §13.6's `budget` text;
+- turn start: `check_turn_start` returns `Deny`, never `NeedsApproval`, so spec 12 §4.2 step 2 returns
+  `Abort(BudgetExhausted)`; the run ends `failed(budget_exhausted)`, or `completed` when a turn already gave the answer
+  (spec 12 `unstarted_end`).
+
+No budget approval is ever opened, so nothing asks in a release build and spec 12's crash row C19 cannot occur.
+`budget.breaker_open {kind: run_tokens, observed, limit}` is recorded once per run, by the `BudgetStore` call whose
+update first makes `tokens_used ≥ t` for the lowest threshold `t` of `cfg.soft_run_tokens`: `reconcile`, or
+`settle_orphans` when it charges a reservation as `charged_unknown` (both receive `cfg`, §12.3). It is written in
+that call's transaction, with `observed` = the new `tokens_used` and `limit` = `t`, by the same transition rule as
+`hard_reached` (§15); a higher threshold records nothing more. A tool call denied at §5.1 step 2 while only
+`tokens_used + tokens_reserved_open ≥ t` holds records no event of its own. Calls denied this way count
+as `PolicyDenied` for the breaker of §12.6; if it trips, `runs resume` resets it and the next turn start ends the run.
+In a release build of M2 this stops every run at the `balanced` threshold of 200,000 charged tokens, because
+`policy.toml` cannot be changed until `m4-vault-wiring` (§9.5).
+
 `turn_count` counts each `turn_no` exactly once, whichever attempt finishes it. Spec 13's `end_turn` advances
 `turns_used` by 1 when the outcome is not `not_started`, nor `interrupted` before the prompt was sent, and no other
 attempt of the same `(run_id, turn_no)` has already been counted (under the run lock: no other `finished` attempt of
@@ -1722,7 +1810,9 @@ pub trait BudgetStore: Send + Sync {
     /// startup reconciler before the zaamin worker starts and before any `try_reserve` of this process (one `serve`
     /// per database, spec 09 startup step 6, so none is live). Each matched row → `charged_unknown`
     /// (charged = reserved); each run with at least one settled row gets `consecutive_unknown_usage` +1 once per call.
-    async fn settle_orphans(&self, scope: OrphanScope, now_ms: i64) -> Result<Vec<BudgetView>, StoreError>;
+    /// `cfg` supplies the limits for the breaker-open facts of the charge (§12.2, §15).
+    async fn settle_orphans(&self, scope: OrphanScope, cfg: &BudgetConfig, now_ms: i64)
+        -> Result<Vec<BudgetView>, StoreError>;
     /// `cfg` supplies `max_consecutive_tool_errors` for the breaker-open fact (§12.6).
     async fn record_tool_outcome(&self, run_id: RunId, o: ToolOutcomeClass, cfg: &BudgetConfig)
         -> Result<BudgetView, StoreError>;
@@ -1818,7 +1908,7 @@ for answers to matching duplicates and gate refusals (spec 12 §6.2, spec 16 §6
 When the counter reaches the limit, every further tool call in the run is `Deny(HardBudget{ConsecutiveToolErrors})`
 with the `budget` reason string of §13.6; spec 12 moves the run to `waiting_user` at the end of the turn. The
 `record_tool_outcome` call that moves the counter from below the limit to the limit records `budget.breaker_open
-{kind: consecutive_tool_errors, value, limit}` (§15); further increments record nothing. The owner resets it with
+{kind: consecutive_tool_errors, observed, limit}` (§15); further increments record nothing. The owner resets it with
 `reset_error_breaker` (run resume), which records `budget.breaker_reset {kind: consecutive_tool_errors}`. Parallel tool calls evaluated before the counter update can overshoot the limit by
 the number of calls in flight; this is accepted and tested (B6).
 
@@ -1862,13 +1952,16 @@ pub struct ApprovalSummary {
     pub trigger_origin: TriggerOrigin,
     pub expires_at_ms: i64,
 }
-pub fn summarize(eval: &Evaluation, req: &PolicyRequest, args: &NormalisedArgs, run: &RunPolicyState,
+/// The handler's raw card text, copied by the runtime from spec 16 §7.3's `daromadar_tools::ApprovalSummary`
+/// (`title`, `details`), because this crate cannot depend on `daromadar-tools`. None for egress and budget approvals.
+pub struct HandlerSummary { pub title: String, pub details: Vec<(String, String)> }
+pub fn summarize(eval: &Evaluation, req: &PolicyRequest, handler: Option<&HandlerSummary>, run: &RunPolicyState,
                  cfg: &ApprovalConfig, now_ms: i64, scrub: &dyn Fn(&str) -> String) -> ApprovalSummary;
 ```
 
 For `tool` approvals, `label` is the `title` and `args_summary` the `details` lines of the handler's
-`ToolHandler::summary` output (spec 16 §7.3; that type, `daromadar_tools::ApprovalSummary`, is the handler's raw
-text, not this card). All argument text passes through `scrub` before truncation and hashing; the runtime supplies a
+`ToolHandler::summary` output, passed as `HandlerSummary` (spec 16 §7.3; that type, `daromadar_tools::ApprovalSummary`,
+is the handler's raw text, not this card). All argument text passes through `scrub` before truncation and hashing; the runtime supplies a
 closure over spec 04's `tijori_core::Scrubber` (re-exported by daromadar-tools), because daromadar-policy depends on
 daromadar-types only (spec 00 row 20). HTTP bodies are shown
 as size + SHA-256 prefix + the first 500 scrubbed characters. Text that originated from untrusted content is marked
@@ -1927,7 +2020,7 @@ after a daemon restart. The check is NOT a journaled step whose result is replay
 executes the call, so a grant revoked, a policy tightened or a page navigated while the daemon was down is seen.
 
 ```rust
-pub fn reevaluate_for_execution(&self, inp: &EvalInput<'_>, approval: &ApprovalRecord) -> ReevalOutcome;
+pub fn reevaluate_for_execution(&self, inp: &EvalInput<'_>, approval: &ApprovalView) -> ReevalOutcome;   // §11.4
 pub enum ReevalOutcome {
     Proceed { consume: Vec<GrantId> },          // once-grants to consume in the claiming transaction
     Blocked { reason: DenyReason },             // e.g. a new forbid, hard budget
@@ -1994,12 +2087,14 @@ gives `BindingChanged`.
 
 Spec 16 §6.6 owns every tool result text (DENIED, PENDING_APPROVAL, PAUSED, …), its `isError` flag, its structured
 fields, the `reason_code` set and the `{reason}` sentences. This crate provides
-`deny_text(&DenyReason, &PolicySnapshot) -> (reason_code, reason)`, which renders spec 16's table for policy
-sources exactly (no argument values, no secrets, ≤ 300 chars; an id longer than the cap is cut and ends `…`):
+`deny_text(&DenyReason, Option<&PolicySnapshot>) -> (reason_code, reason)`, which renders spec 16's table for policy
+sources exactly (no argument values, no secrets, ≤ 300 chars; an id longer than the cap is cut and ends `…`). The
+snapshot is `None` when no policy is loaded (`PolicyUnavailable`, §9.3). A guardrail is recognised by its rule id's
+reserved `guard-` prefix (§6.2, §7.1), not by a snapshot lookup, so the text is the same with or without one:
 
 | `DenyReason` | `reason_code` | `{reason}` (spec 16 §6.6) |
 |---|---|---|
-| `Forbidden{rule_ids}` with a rule of origin `Guardrail` | `guardrail` | `It is blocked by the guardrail {name}.` (`{name}` = first guardrail id, sorted) |
+| `Forbidden{rule_ids}` with a rule id starting `guard-` (origin `Guardrail`) | `guardrail` | `It is blocked by the guardrail {name}.` (`{name}` = first guardrail id, sorted) |
 | `Forbidden{rule_ids}` otherwise | `policy_forbid` | `Policy rule {rule_id} forbids it.` (first id, sorted; the full list is in the audit record) |
 | `NoPermit` | `no_permit` | `No policy rule permits it.` |
 | `EvaluationError`, `InvalidRequest` | `policy_error` | `The policy could not be evaluated for this call.` |
@@ -2123,8 +2218,8 @@ redirect following exists only for `ModelDownload`, whose every hop must stay in
   | once-grant consumed (§13.4 step 5) | `grant.consumed` | `grant_id`, `call_id`; same transaction as `tool_call.executing` |
   | policy version activated (§9.2) | `policy.activated` | recorded by `PolicyVersionStore::record_and_activate` in its transaction; payload in §9.2 step 2 |
   | reservation created (`BudgetStore::try_reserve`, §12.3) | `budget.reserved` | `reservation_id`, `turn_id`, `turn_no` (read by the store from the turn row), `attempt`, `provider_id`, `tokens`, `aux_key?` (present iff the turn fields are absent); only when a row is inserted. For an auxiliary reservation (`turn_id = None`) the three turn fields are absent and `aux_key` is present |
-  | reservation closed (`reconcile`, `release`, `settle_orphans`) | `budget.reconciled` | one per reservation moved out of `open`: `reservation_id`, `state` (`reconciled`\|`released`\|`charged_unknown`), `charged_tokens`, `cache_read_input_tokens?`, `usage_source` (`unavailable` for `released` and `charged_unknown`), `soft_crossed?`, `hard_reached` |
-  | hard limit reached | `budget.breaker_open` | `kind` (`run_tokens`\|`turns`\|`consecutive_tool_errors`\|`unknown_usage`, the `BudgetKind` names), `value`, `limit`; run in the header. Recorded once, in the transaction whose counter update first meets the limit: `record_tool_outcome` (`consecutive_tool_errors`), `reconcile` / `settle_orphans` (`run_tokens` when `hard_reached` becomes true, `unknown_usage`). `turn_count` is advanced by spec 13's `end_turn`, not by `BudgetStore`, so spec 12 supplies the `turns` event in that call's `Emit` |
+  | reservation closed (`reconcile`, `release`, `settle_orphans`) | `budget.reconciled` | one per reservation moved out of `open`: `reservation_id`, `state` (`reconciled`\|`released`\|`charged_unknown`), `charged_tokens`, `cache_read_input_tokens?`, `usage_source` (`unavailable` for `released` and `charged_unknown`), `soft_crossed?`, `hard_reached` (a `released` reservation charges nothing and moves no counter, so it always has no `soft_crossed` and `hard_reached = false`; `release` takes no `BudgetConfig`) |
+  | hard limit reached | `budget.breaker_open` | `kind` (`run_tokens`\|`turns`\|`consecutive_tool_errors`\|`unknown_usage`, the `BudgetKind` names), `observed` (the counter when the limit was met), `limit`; run in the header. Recorded once, in the transaction whose counter update first meets the limit: `record_tool_outcome` (`consecutive_tool_errors`), `reconcile` / `settle_orphans` (`run_tokens` when `hard_reached` becomes true, and until `m4-policy` when `tokens_used` first meets the lowest soft threshold with `limit` = that threshold, §12.2; `unknown_usage`). `turn_count` is advanced by spec 13's `end_turn`, not by `BudgetStore`, so spec 12 supplies the `turns` event in that call's `Emit` |
   | breaker reset (§12.6) | `budget.breaker_reset` | `kind`; recorded by `reset_error_breaker` |
 
   Store implementations record these facts as data, because this crate does not depend on `daromadar-audit`:
@@ -2141,11 +2236,14 @@ redirect following exists only for `ModelDownload`, whose every hop must stay in
       BudgetReconciled { reservation_id: ReservationId, run_id: RunId, state: ReservationState, charged_tokens: u64,
                          cache_read_input_tokens: Option<u64>, usage_source: UsageSource,
                          soft_crossed: Option<u64>, hard_reached: bool },                         // budget.reconciled
-      BreakerOpen { run_id: RunId, kind: BudgetKind, value: u64, limit: u64 },                    // budget.breaker_open
+      BreakerOpen { run_id: RunId, kind: BudgetKind, observed: u64, limit: u64 },                    // budget.breaker_open
       BreakerReset { run_id: RunId, kind: BudgetKind },                                           // budget.breaker_reset
-      PolicyActivated { version_no: u32, hash: PolicyHash, previous_hash: Option<PolicyHash>,
+      PolicyActivated { policy_version_id: PolicyVersionId, version_no: u32, hash: PolicyHash,
+                        previous_hash: Option<PolicyHash>, toml_digest: [u8; 32],   // SHA-256 of source_toml
+                        previous_version_id: Option<PolicyVersionId>,
                         preset: String, source: ActivationSource, warnings: u32 },                // policy.activated
-      ControlMacInvalid { table: ControlTable, row_id: uuid::Uuid },                             // control.mac_invalid
+      ControlMacInvalid { table: ControlTable, row_id: uuid::Uuid,
+                          status: MacStatus /* Invalid | Missing only */ },                       // control.mac_invalid
   }
   ```
 
@@ -2177,6 +2275,16 @@ already exists, or if it has no narrowing condition (for example any `workspace_
 
 ## Tests
 
+Placement (spec 11 §3.4): tests of a feature that a later milestone builds run with that milestone, as L2, V2, V3 and
+B2 say for their cases. Among them, with `m4-policy`: the `strict` half of S2, C3, C2's override cases and E1 row 18
+(overrides), L1 and the raw-file case of E4 (raw `.cedar` files), V3's `preset = "strict"` boot case (its case with an
+extra forbid runs from M2; §6.1 "By milestone"), and T3 to T5b (the trusted host set and the step-up arms other than
+`DevEffect`, §10.3); S3's `dev_effect` step-up case runs from M2. E4 itself and E1 row 2 run from M2, because they
+test §5.1 step 3, which M2 builds: they get the erroring forbid from a crate-internal `#[cfg(test)]` constructor that
+builds a policy set from Cedar text, since `policy.toml` cannot express it; only E4's case that loads the same forbid
+from a `cedar_files` entry waits for `m4-policy`. `until_m4_policy_refusals` runs at M2 until `m4-policy` removes
+it: a `policy.toml` with `preset = "strict"`, with a rule that has `overrides`, and with a non-empty `cedar_files`
+each fail `load` with `UntilM4Policy` naming the feature, and a non-default `[lint]` list loads and changes the hash.
 Fast tier (`cargo nextest run -p daromadar-policy --lib`; no I/O; fixtures inline or under `testdata/`):
 
 - S1 `SCHEMA_TEXT` parses with zero warnings; every `PolicyAction::cedar_name` is declared; every action's resource
@@ -2207,12 +2315,14 @@ Fast tier (`cargo nextest run -p daromadar-policy --lib`; no I/O; fixtures inlin
 - L1 raw `.cedar`: missing `@id`, duplicate `@id`, `@ask` on forbid, unknown annotation, template, parse error, and a
   schema-invalid attribute access each fail `load` — and the engine stays `Unavailable` (all evaluations
   `Deny(PolicyUnavailable)`). Schema validation errors fail closed.
-- L2 a failed hot reload keeps the previous snapshot active; a successful one swaps it; an evaluation holding the old
+- L2 (at `m4-policy`, with `reload`) a failed hot reload keeps the previous
+  snapshot active; a successful one swaps it; an evaluation holding the old
   `Arc` completes with the old hash.
 - V1 policy hash is stable for equal inputs and changes when any rule, raw file, budget value, trust origin or
   `extra_blocked_cidrs` entry changes.
 - V2 `MemPolicyVersionStore` + `reload`: a new hash records one `PolicyActivated` fact with the given `source`
-  (`startup`, `cli`, `console`, `api`, `sighup`) and the previous hash; re-activating an older stored hash records one;
+  (`startup` from M2; `cli`, `console`, `api`, `sighup` at `m4-policy`)
+  and the previous hash; re-activating an older stored hash records one;
   reloading the hash that is already active records none; `--dry-run` records none; `preset = "none"` is reported as
   `custom`.
 - V3 sealed vault (§9.5), with a test `ControlMacKey` that can be sealed: boot sealed with files equal to the
@@ -2223,7 +2333,10 @@ Fast tier (`cargo nextest run -p daromadar-policy --lib`; no I/O; fixtures inlin
   with a broken file → `Unavailable`; `reload` while sealed → `VaultSealed`, nothing recorded, previous snapshot kept;
   unseal → the file policy is recorded with a MAC and activated with `source = startup`; seal again → the file
   policy stays active; a stored row whose `cedar_text` was altered → `MacStatus::Invalid`, `explain` says
-  "unverified", one `ControlMacInvalid` fact. `version_digest` is stable and changes with every covered column.
+  "unverified", one `ControlMacInvalid` fact. `version_digest` is stable and changes with
+  every covered column. Placement: the two sealed `reload` cases run at `m4-policy` (with
+  `reload`); "unseal clears the hold", the unseal activation and "seal again" run at
+  `m4-vault-wiring` (with unseal); the boot, broken-file, MAC and digest cases run from M2.
 - V4 host-root rotation (§9.5; the daemon-level case is spec 14 SEC-POL-06), with a test `ControlMacKey` whose key
   can be replaced and `MemGrantStore` / `MemPolicyVersionStore`: a valid grant and policy row re-MAC'd with the
   previous key's verification and the new key's MAC verify `Valid` under the new key and the grant still
@@ -2233,9 +2346,10 @@ Fast tier (`cargo nextest run -p daromadar-policy --lib`; no I/O; fixtures inlin
 - E2 forbid beats everything: for each guardrail, a request satisfying it with every grant kind present and a
   matching plain permit and user allow rule → `Deny(Forbidden)`.
 - E3 Deny reasons: forbid-caused Deny lists the forbid ids (pins Probe on `reason()`); no-permit Deny lists none.
-- E4 evaluation error: a raw-file forbid that passes strict validation but errors at runtime (Long overflow:
+- E4 evaluation error: a forbid that passes strict validation but errors at runtime (Long overflow:
   `context.run_tokens_used + 9223372036854775807 > 0` with `run_tokens_used ≥ 1`) → `Deny(EvaluationError)` even
-  though a plain permit matches.
+  though a plain permit matches. From M2 the forbid comes from the `#[cfg(test)]` constructor (placement above); from
+  `m4-policy` a second case loads it from a raw `.cedar` file.
 - E5 mixed permits: P+A, A+B with partial grants, A+B with both grants (rows 6–9) on several actions.
 - E6 every determining permit is reported in `Evaluation.determining`, sorted.
 - E7 `unattended`: `true` for `scheduled` and `followup`, `false` for `interactive` and `api`; a rule
@@ -2305,7 +2419,15 @@ Fast tier (`cargo nextest run -p daromadar-policy --lib`; no I/O; fixtures inlin
   `tool_origins` (or `--trust null`) is rejected (`TrustOrigin`).
 - B1 hard limits at tool-call time and turn start (tokens, turns, errors, unknown usage), boundary values (limit − 1,
   limit, limit + 1).
-- B2 soft thresholds: crossing raises SoftBudget once; a run grant at threshold t discharges t but not the next one.
+- B2 (at `m4-policy`, with budget approvals) soft thresholds: crossing raises
+  SoftBudget once; a run grant at threshold t discharges t but not the next one.
+- `soft_threshold_acts_as_hard_until_m4_policy` (M2 until `m4-policy`, §12.2): B1's boundary cases at a soft threshold
+  t (t − 1 allowed, t and t + 1 denied) give `Deny(HardBudget{RunTokens})` at tool-call time and `Deny` at turn start,
+  never `SoftBudget` or `NeedsApproval`; a call denied this way counts as `PolicyDenied`. Its store half is a case of
+  `assert_budget_store_contract!`, `soft_threshold_breaker_open_once`: the `reconcile` that first makes
+  `tokens_used ≥ t` records `budget.breaker_open {kind: run_tokens, observed: tokens_used, limit: t}` once; the same
+  through `settle_orphans` (a `charged_unknown` reservation); a `reconcile` that jumps past two thresholds records one
+  event with the lower one; later reconciles, a higher threshold and idempotent repeats record none.
 - B3 charging over `daromadar_types::usage::Usage`: reported, derived, unavailable fields; `uncached = input −
   cache_read − cache_write` saturating; reasoning not added on top of output; cache reads excluded; an unavailable
   cache field counts as 0; source = weakest of input/output.
@@ -2327,7 +2449,7 @@ Fast tier (`cargo nextest run -p daromadar-policy --lib`; no I/O; fixtures inlin
 - B6 error breaker: the §12.6 status table row by row (spec 16 statuses → class, including `policy_unavailable`,
   `skill_scope`, `binding_changed` and `audit_integrity`, and `guardrail` for the handler guardrails); Success resets,
   ToolError/PolicyDenied increment, OwnerDenied/Pending do not; parallel overshoot bounded by calls in flight; reset
-  by owner. `BreakerOpen{consecutive_tool_errors, value, limit}` is recorded once on reaching the limit and not on
+  by owner. `BreakerOpen{consecutive_tool_errors, observed, limit}` is recorded once on reaching the limit and not on
   later increments; `reset_error_breaker` records `BreakerReset{consecutive_tool_errors}`; after a reset the breaker
   can open (and record) again.
 - B7 cache-read cap flag.
@@ -2504,7 +2626,7 @@ executed) are spec 12's.
   `policy.evaluated`, no `tool_call.verdict`): its `evaluation` object rides on `tool_call.allowed`, `denied`,
   `pending_approval`, `executing` and `failed`. Approval closing is `approval.expired` / `approval.cancelled`;
   activation is `policy.activated` with an `ActivationSource` passed to `reload`; reservations emit
-  `budget.reserved` and `budget.reconciled`; hard limits emit `budget.breaker_open {kind, value, limit}` once per
+  `budget.reserved` and `budget.reconciled`; hard limits emit `budget.breaker_open {kind, observed, limit}` once per
   crossing and resets emit `budget.breaker_reset`. Because this crate does not depend on `daromadar-audit`, its stores
   record these as `PolicyAuditFact` values that `daromadar-store-pg` converts in the same transaction;
   `record_tool_outcome` takes `&BudgetConfig` so the store can detect the breaker crossing. Reloading the hash that is
@@ -2523,6 +2645,61 @@ executed) are spec 12's.
 - No new crates.
 - The spec runs past the brief's 1,100-line target because the full generated Cedar for the guardrails and both
   presets is included verbatim and is also the snapshot fixture for test S2.
+- First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)") and 10 ("Accept
+  the bundle (Recommended)", which takes the four interim behaviours and the M2 policy scope "yes, without `reload`":
+  the `balanced` compiler, budgets and `policy_versions` at M2, without reload, `strict`, overrides, raw Cedar files or
+  lint). Until
+  their milestones: (1) `reload` and its triggers (CLI, API, console, SIGHUP) arrive with `m4-policy`; the daemon reads
+  `policy.toml` at boot only and a SIGHUP that finds a changed valid file stops `serve` (spec 09 §10), so no run
+  continues on a policy that differs from the file (§9.2, §9.4). (2) A release build has no vault until
+  `m4-vault-wiring`, so `serve` refuses to start when `policy.toml` compiles to another hash than the built-in
+  `balanced`, instead of the sealed hold; until then dev builds use `DevControlMacKey`, which release builds never
+  contain, and a release `serve` refuses a `<data>/dev/` directory for good (§9.5, spec 14 INV-21 and decision 65; the
+  key dev builds use afterwards is an open question). (3) Each soft threshold acts as a hard limit at tool-call time and
+  at turn start until `m4-policy` builds budget approvals (§5.1 step 2, §12.2); `budget.breaker_open {kind: run_tokens}`
+  with `limit` = the threshold is recorded by the `reconcile` or `settle_orphans` call that first makes `tokens_used`
+  meet it, so `settle_orphans` now receives `cfg` like `reconcile` (§12.3), and `assert_budget_store_contract!` gains
+  `soft_threshold_breaker_open_once`. (4) Tests: L2, V2's sources other than `startup` and V3's sealed-reload cases move
+  to `m4-policy`, V3's unseal cases to `m4-vault-wiring`, B2 to `m4-policy`;
+  `soft_threshold_acts_as_hard_until_m4_policy` is new. Each interim rule is at least as strict as the final one: a stop
+  admits nothing, a refusal to start admits nothing, and a denial asks nothing (INV-20, INV-21).
+- Interface fixes found while planning M2 (2026-12-04; spec 11 decision 65; no owner choice). (1) §11.4, §13.4:
+  `grants_for_decision` and `reevaluate_for_execution` took spec 13's `ApprovalRecord`, a `daromadar-runtime` type
+  this crate cannot name without a crate cycle (spec 00 row 20); they take a policy-owned `ApprovalView` (with
+  `ApprovalState`) that the runtime builds from the record. (2) §13.2: `summarize` takes the handler's card text as a
+  policy-owned `HandlerSummary` (the runtime copies it from `daromadar_tools::ApprovalSummary`) instead of the
+  undefined `NormalisedArgs`. (3) §9.1, §15: `PolicyVersionInfo` carries `policy_version_id`, which the `evaluation`
+  object needs; `PolicyAuditFact::PolicyActivated` gains `policy_version_id`, `toml_digest` and `previous_version_id`,
+  and `ControlMacInvalid` gains `status`, so the facts carry every field of spec 08's `policy.activated` and
+  `control.mac_invalid` payloads. (4) §13.6: `deny_text` takes `Option<&PolicySnapshot>`, because a denial for
+  `PolicyUnavailable` has no snapshot, and recognises guardrails by the reserved `guard-` prefix. (5) §8.4: the
+  compiler version in the policy hash is the constant `daromadar-policy-compiler/1`, bumped by hand, not the crate
+  version that the release job stamps. None changes a verdict, a grant shape or a text; spec 14 is untouched.
+- Fixes from a second check of the M2 spec changes (2026-12-04; spec 11 decision 68; no owner choice). (1) §9.5: the
+  dev control-MAC key is 32 bytes, created by `init` step 6 in a dev-tools build (spec 10 §6) and checked at every
+  start like the other secret files (spec 09 §10 step 2); before, no step created it and no check covered it. (2)
+  §6.1, §8.3: owner decision 10's M2 policy scope leaves out `strict`, overrides, raw Cedar files and lint, but this
+  spec did not say what an M2 build does with them in `policy.toml`; a dev build would have compiled them. Until
+  `m4-policy` the first three are a load error naming `m4-policy` (exit 78), and `[lint]` loads without effect; their
+  tests run with `m4-policy` (Tests, placement, which also places T3 to T5b with the trusted host set). (3) §10.3:
+  spec 11 §3.4 deferred taint step-up to `m4-policy`, while test S3 asserts it for `dev_effect`, and a deferral would
+  have let a tainted dev-build run's `dev_effect` through a plain permit. `needs_step_up`'s `DevEffect` arm is built
+  at M2, so the rule is the final one for the only M2 action in the step-up set; the other arms and the trusted host
+  set stay at `m4-policy`. Each item refuses or asks where an M2 build could otherwise have acted, so nothing is
+  looser.
+- Fixes from a third check of the M2 spec changes (2026-12-04; spec 11 decision 69; no owner choice). Test E4 had
+  moved to `m4-policy` with raw `.cedar` files, but it tests §5.1 step 3 (an evaluation error gives
+  `Deny(EvaluationError)`), which M2 builds and on which INV-05's "fails closed" rests, so the move was a test move
+  that no owner decision names. E4 runs from M2 again, and so does E1 row 2: both get the erroring forbid from a
+  crate-internal `#[cfg(test)]` constructor that builds a policy set from Cedar text, because `policy.toml` cannot
+  express it. Only E4's case that loads the forbid from a `cedar_files` entry waits for `m4-policy` (Tests,
+  placement). This adds a test at M2 and moves none.
+- `budget.breaker_open`'s counter field is named `observed`, not `value` (2026-12-04, found while building the audit
+  catalogue for M2): spec 08 §3.3 rule 6 forbids the field name `value` in any audit payload, and §15's row, the
+  `BreakerOpen` fact and the soft-threshold texts used it. The rename keeps rule 6 whole. A `released` reservation's
+  `budget.reconciled` always has no `soft_crossed` and `hard_reached = false`: a release charges nothing and moves no
+  counter, and `release` takes no `BudgetConfig` (§12.3).
+
 
 ## Changes from the Gemini draft
 
@@ -2556,6 +2733,11 @@ executed) are spec 12's.
   unseal (B7 kept).
 
 ## Open questions
+
+- Which control-MAC key a dev build (feature `dev-tools`) uses from `m4-vault-wiring` on (§9.5): (a) the vault's
+  `K_ctl`, like a release build, with `DevControlMacKey` and `<data>/dev/control-mac.key` removed; or (b)
+  `DevControlMacKey` kept for dev builds. Until `m4-vault-wiring` dev builds use `DevControlMacKey`. Settled before
+  `m4-vault-wiring` starts; nothing at M2 depends on it.
 
 - Whether browser sub-resource egress should be limited further for tainted runs (for example to the eTLD+1 of the
   top-level page) — this needs a registrable-domain rule without the Public Suffix List (brief §9) and is left to

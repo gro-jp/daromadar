@@ -518,6 +518,16 @@ only crate allowed to depend on every adapter, brief §2), and the CLI calls it.
 Rows 6–7 (spec 13 §3.4 step 6) run on every pass, also when no migration was pending, and are idempotent. They are
 the only source of `daromadar_app` privileges in every schema.
 
+At M2 (spec 11 §3.4) the pass runs rows 1, 5, 6 (schema `zaamin` only) and 7. The `nuqta` and `silsila` adapters
+are wired by `m4-memory` and the `tijori` one by `m4-vault-wiring`. Until then the daemon builds its `StoresConfig`
+with `zaamin` and `daromadar` only, whatever `memory.point_log`, `memory.graph_store` and `vault.store` say: these
+keys parse and validate with their defaults (§9.2) but nothing reads them, and the M2 template leaves them out. So
+`run_pass` skips rows 2 to 4, and `status` and `plan` list only those two schemas, which keeps `serve` from exiting
+78 under `db.migrate_on_start = "check"` for schemas that M2 neither migrates nor links. Each key takes effect with
+its adapter: the first pass of that milestone's binary migrates the schemas its value selects. A value set before
+then is that first choice, not a change: spec 15 §8.6 refuses a `graph_store` that differs from the recorded one, and
+nothing is recorded before `m4-memory`.
+
 ### 5.3 Invariants checked by doctor (`db.roles`)
 
 - `daromadar_app` and `daromadar_owner` are not superuser and have no `CREATEDB`, `CREATEROLE`, `REPLICATION`,
@@ -535,7 +545,7 @@ pub const MIGRATE_LOCK_KEY: i64 = 0x6461_726f_6d61_6472;
 pub struct SchemaStatus { pub schema: &'static str, pub applied: Option<i64>, pub embedded_latest: i64 }
 pub enum MigratePlan { UpToDate, Apply(Vec<&'static str>), SchemaTooNew { schema: &'static str, db: i64, binary: i64 } }
 pub struct PassReport { pub applied: Vec<(&'static str, Vec<i64>)>, pub pre_migration_dump: Option<PathBuf>, pub grants_applied: Vec<&'static str> }
-pub async fn status(app_pool: &sqlx::PgPool, stores: &StoresConfig) -> Result<Vec<SchemaStatus>, MigrateError>;
+pub async fn status(app_pool: &daromadar_store_pg::PgPool, stores: &StoresConfig) -> Result<Vec<SchemaStatus>, MigrateError>;
 pub fn plan(status: &[SchemaStatus]) -> MigratePlan;
 pub async fn run_pass(owner: &OwnerConnector, stores: &StoresConfig, backup: &BackupConfig) -> Result<PassReport, MigrateError>;
 #[derive(Debug, thiserror::Error)]
@@ -548,6 +558,13 @@ pub enum MigrateError {
   #[error("migration lock not acquired within 60 s")] LockTimeout,
 }
 ```
+
+The daemon never names `sqlx` (spec 00 §3.3): the pool type `PgPool` and `connect_pool` (one pool for the app role,
+shared by every pg adapter), the connection settings (`PgConfig`, built from `[db]`), the outer lock of §5.2 step 1
+(`OuterMigrationLock`), the §5.1 bootstrap (`run_bootstrap`) and the generic engine grants of row 6
+(`apply_engine_grants`) are `daromadar-store-pg` exports (spec 13 §3.3); `OwnerConnector` wraps the owner's
+`PgConfig`. The `SchemaStatus` above is this module's per-schema row; spec 13's single-schema type is
+`SchemaVersion`.
 
 `status` reads each used schema's `<schema>._migrations` as the app role (every grant routine leaves `SELECT` on it)
 and compares with the adapter's embedded migration list. A schema whose migrator reports "database ahead" (spec 13
@@ -589,6 +606,17 @@ disk. `--password-file` / `--vault-passphrase-file` (0600 files) replace the pro
 rotation; non-interactive vendor-terms acknowledgement, spec 09 §9.6). Spec 09 §9.3 lists this command with the union
 of these flags.
 
+By milestone (spec 11 §3.4; decision of 2026-12-04 below): M2 builds the step engine with steps 1 (also creating
+`<data>/checkpoints/audit/`), 2 (the M2 templates: `policy.toml` = the built-in `balanced`, a claude-only
+`routing.toml` without a `resume` key for claude, spec 05 §11; no mirror offer, because `audit.checkpoint_mirror_dir`
+is refused until `m4-telemetry`), 4, 5, 6 (without the console password, which arrives with `m7-console`; in a
+dev-tools build with `<data>/dev/` and its control-MAC key), 10 and an
+interim step 11 for `claude` (spec 05 §14.5: the profile directories, the terms acknowledgement offline, and the
+vendor login command printed for the owner to run). Steps 7 and 9 arrive with `m4-vault-wiring`, step 8 (the first
+signed checkpoint, after step 7) with `m4-telemetry`, step 11 in full with `m6-router` (`providers login`), and steps
+3, 12, 13 and 14 with `m7-ops` (spec 11 §3.4: the remaining steps). Their flags exit 2 naming the milestone until
+then; spec 09 §9.3 lists every flag's M2 behaviour.
+
 Every step detects whether it is already done and skips it, so `init` can be re-run after a failure. Prompts use
 `rpassword` [research: deps Q7-support-crates]; secrets typed by the user are held in `zeroize` buffers and never
 logged. Failure exit codes are spec 09 §9.2's; the failed step number and the remediation are always printed.
@@ -598,9 +626,9 @@ logged. Failure exit codes are spec 09 §9.2's; the failed step number and the r
 | 1 | detect platform; resolve dirs (§9.1); create config, data, logs, `data/{providers,artifacts,models,checkpoints,run}`, `config/secrets` with mode 0700 | dirs exist with mode 0700 | exit 1; an existing dir or secret file with a looser mode is tightened (`init` is a repair path, `serve` refuses, §7.3) and reported |
 | 2 | write `daromadar.toml`, `policy.toml` (preset `--preset`, default `balanced`, spec 07), `routing.toml` (spec 05) from embedded templates, 0600. When `daromadar.toml` is created: offer `audit.checkpoint_mirror_dir` (spec 08 §19; a directory on another volume than `<data>`, e.g. removable or synced storage; `--checkpoint-mirror-dir`; empty answer = unset, doctor `audit.mirror` then warns) and, with `--age-recipient`, set `backup.age_recipient` to the same recipient (§10.2) | file exists (never overwritten; a newer template is written next to it as `<name>.new`) | exit 1 |
 | 3 | `--infra compose`: run `infra render` (§4) and print the `docker compose up` command; wait until `db.url` answers (`--non-interactive`: up to 120 s) | `<config>/infra/compose.yaml` exists and `db.url` answers | not answering after the wait → exit 11 (NEEDS_HUMAN) with the command to run; container runtime not answering → exit 12 |
-| 4 | bootstrap (§5.1) using `--db-admin-url` (compose: `pgadmin` + `infra/secrets/pg-superuser.pass`); write `secrets/pg-owner.pass`, `secrets/pg-app.pass` (0600) first. Without an admin URL: print `daromadar db bootstrap-sql` usage and stop | owner and app can connect; `server_version_num ≥ 160000` | no admin URL → exit 11 (NEEDS_HUMAN); unreachable → exit 12; version < 16 → exit 12 with message (spec 09 §9.2) |
+| 4 | bootstrap (§5.1) using `--db-admin-url` (compose: `pgadmin` + `infra/secrets/pg-superuser.pass`); write `secrets/pg-owner.pass`, `secrets/pg-app.pass` (0600) first. Without an admin URL: write the two password files if absent, print the §5.1 `psql` script itself (the text `daromadar db bootstrap-sql` prints once `m7-ops` builds that command) with the line that runs it as a superuser, and stop | owner and app can connect; `server_version_num ≥ 160000` | no admin URL → exit 11 (NEEDS_HUMAN); unreachable → exit 12; version < 16 → exit 12 with message (spec 09 §9.2) |
 | 5 | migration and grant pass (§5.2) | `migrate::plan` = `UpToDate` and the grant pass succeeded | exit 6 if the daemon holds the lock; `SchemaTooNew` → exit 78; otherwise exit 1 |
-| 6 | first, if it is missing, create `<data>/auth-mac.key`: 32 bytes from `Entropy`, mode 0600, written atomically (`<file>.tmp` 0600, `fsync`, rename); its content is K_auth, the key that MACs the authentication rows (`auth_mac` of `api_tokens`, `console_sessions`, `console_credentials`; spec 13 owns the columns, spec 09 §3.1 the MAC input and verification). The key is outside the database so that a database writer without `<data>/` (spec 14 ADV-04a) cannot mint or edit a token, session or credential. Then `ControlStore::bootstrap_workspace` (spec 13: workspace `default`, owner and daemon actors, console credential MAC'd under K_auth, audit chain genesis); the console owner password is prompted twice (≥ 12 characters) and hashed as spec 09 §3.2 defines. init records no policy version: a non-built-in row needs the control MAC, which does not exist before step 7. The daemon's boot load records it (spec 07 §9.2, §9.5) | `auth-mac.key` exists (32 bytes, 0600); owner actor + credential row exist | exit 1 |
+| 6 | first, if it is missing, create `<data>/auth-mac.key`: 32 bytes from `Entropy`, mode 0600, written atomically (`<file>.tmp` 0600, `fsync`, rename); its content is K_auth, the key that MACs the authentication rows (`auth_mac` of `api_tokens`, `console_sessions`, `console_credentials`; spec 13 owns the columns, spec 09 §3.1 the MAC input and verification). The key is outside the database so that a database writer without `<data>/` (spec 14 ADV-04a) cannot mint or edit a token, session or credential. Then `ControlStore::bootstrap_workspace` (spec 13: workspace `default`, owner and daemon actors, console credential MAC'd under K_auth, audit chain genesis); the console owner password is prompted twice (≥ 12 characters) and hashed as spec 09 §3.2 defines. init records no policy version: a non-built-in row needs the control MAC, which does not exist before step 7. The daemon's boot load records it (spec 07 §9.2, §9.5). In a binary built with `dev-tools` (spec 11 §3.4) the step also creates `<data>/dev/` (0700) and, if it is missing, `<data>/dev/control-mac.key`: 32 bytes from `Entropy`, 0600, written atomically in the same way; its content is the key of `DevControlMacKey` (spec 07 §9.5). A release build never creates `<data>/dev/` | `auth-mac.key` exists (32 bytes, 0600); owner actor + credential row exist; in a dev build also `<data>/dev/control-mac.key` (32 bytes, 0600) | exit 1 |
 | 7 | create the vault (spec 04): random master key, `passphrase` slot (Argon2id, production parameters); passphrase prompted twice, ≥ 12 characters, must differ from the console password; optional `age` slot (`--age-recipient`, cargo feature) and `keychain` slot (`--keychain-slot`, opt-in); write the first vault checkpoint to `<data>/checkpoints/` | `tijori.vaults` row for the workspace | exit 1 |
 | 8 | first signed audit checkpoint (spec 08; needs the unsealed vault from step 7) | a checkpoint for the chain exists | exit 1 |
 | 9 | seal the vault (drop the master key) | — | — |
@@ -614,7 +642,8 @@ Exit codes of `init` are spec 09 §9.2's: 0; 11 SQL or a command printed for the
 infrastructure or container runtime not answering, or PostgreSQL < 16; 6 a migration is pending while the daemon
 runs; 78 `SchemaTooNew`; with `--non-interactive` doctor's 9 / 14; 1 any other step failure.
 
-Vendor login commands run by step 11 (spec 05 owns details): Claude through the official binary with
+Vendor login commands run by step 11 (spec 05 owns details; until `m6-router` step 11 prints the Claude command for
+the owner to run instead, spec 05 §14.5): Claude through the official binary with
 `CLAUDE_CONFIG_DIR=<profile>` (or the `claude setup-token` mode, whose token becomes a vault secret [brief §7;
 research: claude Q7e]); Codex with `CODEX_HOME=<data>/providers/codex/home codex login --device-auth -c
 cli_auth_credentials_store="file"` (spec 05 §14.2) [research: codex Q3c, Q8b]; agy through its own sign-in with the
@@ -765,7 +794,9 @@ WantedBy=default.target
 | condition | daemon action | exit code |
 |---|---|---|
 | config parse/validation error, unknown key, `config_version` too new | log, exit | 78 (EX_CONFIG; not restarted by systemd) |
-| `<data>`, `<data>/checkpoints`, `<config>/secrets`, `<config>/infra/secrets`, `local-api.token`, `auth-mac.key` or any secret file of §4 is missing (`auth-mac.key`), group- or other-accessible, or not owned by the user (doctor `dirs.perms` fail; spec 14) | log the path and `daromadar doctor --fix` (missing `auth-mac.key`: `daromadar init`), exit | 78 |
+| until `m4-vault-wiring`: a release build whose `policy.toml` compiles to another hash than the built-in `balanced` (spec 07 §9.5) | log the file and `m4-vault-wiring`, exit | 78 |
+| a release build (without `dev-tools`) finds a `[dev]` table, `DAROMADAR_CRASHPOINT` or an existing `<data>/dev/` (spec 11 §3.4 dev build guard; a dev build uses its own data directory and database) | log the key or directory and the rule, exit | 78 |
+| `<data>`, `<data>/checkpoints`, `<config>/secrets`, `<config>/infra/secrets`, `local-api.token`, `auth-mac.key` or any secret file of §4 is missing (`auth-mac.key`), group- or other-accessible, or not owned by the user (doctor `dirs.perms` fail; spec 14); in a dev build the same for `<data>/dev/` and `<data>/dev/control-mac.key` (missing, or not exactly 32 bytes, also refuses) | log the path, the `chmod` (or `chown`) fix and `daromadar doctor --fix` (labelled "planned (available from milestone M7)" until `m7-ops`; missing `auth-mac.key` or dev control-MAC key: `daromadar init`), exit | 78 |
 | lowering `RLIMIT_CORE` to 0 fails (§7) | log, exit | 78 |
 | `SchemaTooNew` (database newer than binary) | log, exit | 78 |
 | PostgreSQL unreachable at start | retry with backoff for `db.startup_wait`, then exit | 75 (EX_TEMPFAIL; restarted) |
@@ -773,9 +804,10 @@ WantedBy=default.target
 | migrations pending, `"auto"` | load owner credentials (missing → `OwnerCredentialsMissing`, exit 78); run the §5.2 pass (pre-migration dump, outer lock, migrations, grants); continue | — (owner credentials missing or a failed migration or grant pass: 78, not restarted; `LockTimeout`, i.e. a `db migrate` holds the outer lock: 75, restarted by the units, and systemd's `StartLimitBurst` ends a loop; spec 09 §9.2, §10 step 7) |
 | schema up to date | run the grant pass only if `"auto"`; otherwise nothing (the app role cannot run it) | — |
 | optional service down | start degraded, report in `/api/v1` health (spec 09) | — |
-| vault sealed (default after start) | start; secret-needing runs park `waiting_unseal` [brief §1]; if `policy.toml` compiles to a different hash than built-in balanced, every run parks `waiting_unseal` until unseal (spec 07 §9.5 sealed hold) | — |
-| SIGTERM / SIGINT | spec 09 §10 owns the sequence; in order: stop accepting runs and starting attempts, approved executions and auxiliary model calls; wait for in-flight turns up to `daemon.shutdown_grace`; close the gate of every turn left and terminate its vendor subprocess (SIGTERM, SIGKILL after 5 s; those turns re-run as new attempts after restart); stop the MCP server and the zaamin worker (which stops claiming and releases its leases); write final audit checkpoints (spec 08 §7.3); flush the outbox consumer's in-flight batch; `TelemetryGuard::shutdown(5 s)` (`force_flush` then `shutdown_with_timeout` inside `spawn_blocking` [research: clickstack Q4d], spec 08 §11); the unit stop timeout covers the whole sequence (§7) | 0 |
-| SIGHUP, or `daromadar config reload` (spec 09) | reload `policy.toml` and `routing.toml` (new `policy_versions` row, spec 07; routing per spec 05); `daromadar.toml` changes need a restart | — |
+| vault sealed (default after start) | start; secret-needing runs park `waiting_unseal` [brief §1]; if `policy.toml` compiles to a different hash than built-in balanced, every run parks `waiting_unseal` until unseal (spec 07 §9.5 sealed hold; from `m4-vault-wiring`, before which a release build refuses to start, row above) | — |
+| SIGTERM / SIGINT | spec 09 §10 owns the sequence; in order: stop accepting runs and starting attempts, approved executions and auxiliary model calls; wait for in-flight turns up to `daemon.shutdown_grace`; close the gate of every turn left and terminate its vendor subprocess (SIGTERM, SIGKILL after 5 s; those turns re-run as new attempts after restart); stop the MCP server and the zaamin worker (which stops claiming and releases its leases); write final audit checkpoints (spec 08 §7.3); flush the outbox consumer's in-flight batch; `TelemetryGuard::shutdown(5 s)` (`force_flush` then `shutdown_with_timeout` inside `spawn_blocking` [research: clickstack Q4d], spec 08 §11; until `m4-telemetry` the guard holds no provider and returns at once, spec 08 §11 "By milestone"); the unit stop timeout covers the whole sequence (§7) | 0 |
+| SIGHUP, or `daromadar config reload` (spec 09) | reload `policy.toml` and `routing.toml` (new `policy_versions` row, spec 07; routing per spec 05); `daromadar.toml` changes need a restart. Policy reload from `m4-policy`, routing reload and `config reload` from `m6-router` | — |
+| SIGHUP until then (spec 09 §10's interim row) | reopen logs and read both files again: unchanged → go on; broken → log, keep the boot version; changed and valid → stop at once (no admission, gates closed, shutdown checkpoint) | 78 for a changed valid file, so the unit does not restart it with the old policy; `daromadar serve` loads the new file when started again |
 
 ## 8. `daromadar doctor`
 
@@ -810,8 +842,9 @@ Summaries never contain secrets, passwords, tokens or prompt text (brief §3).
 | id | what | pass | warn | fail | startup role |
 |---|---|---|---|---|---|
 | `platform` | OS, arch, macOS ≥ 14 / systemd present | supported | — | unsupported | Required |
+| `build.dev` | the binary was built with feature `dev-tools` (spec 00 §3.4) | release build | dev build ("development build"; it must use its own data directory and database, §7.3) | — | DoctorOnly; until `doctor` exists (`m7-ops`) `serve` logs the same warning at every start and `GET /api/v1/health` carries `"dev_build": true` (spec 09 §7.2) |
 | `dirs.perms` | config, data, logs, `<config>/secrets`, `<config>/infra/secrets`, `<data>/checkpoints` exist, owned by the user, mode 0700; `local-api.token`, `auth-mac.key` and every secret file of §4 0600 | ok | — | missing, not owned by the user, or group/other-accessible (spec 14; `--fix` repairs the mode) | Required |
-| `auth.rows` | every live `daromadar.api_tokens`, `daromadar.console_sessions` and `daromadar.console_credentials` row verifies its `auth_mac` under K_auth (`<data>/auth-mac.key`, §6 step 6); live = not revoked and not expired | all verify | — | any row fails (forged or edited by a database writer, or K_auth replaced, e.g. after a restore from another host: run `daromadar init --reset-password --rotate-token`); the summary gives counts per table, never token or hash values | Required |
+| `auth.rows` | every live `daromadar.api_tokens`, `daromadar.console_sessions` and `daromadar.console_credentials` row verifies its `auth_mac` under K_auth (`<data>/auth-mac.key`, §6 step 6); live = not revoked and not expired | all verify | — | any row fails (forged or edited by a database writer, or K_auth replaced, e.g. after a restore from another host: run `daromadar init --reset-password --rotate-token`; until `m7-console` builds those flags the text labels them "planned (available from milestone M7)" and says to put back the `<data>/auth-mac.key` that wrote the rows if it was replaced); the summary gives counts per table, never token or hash values | Required |
 | `config` | parse + validate `daromadar.toml`, `policy.toml`, `routing.toml` | ok | `.new` template pending | invalid | Required |
 | `db.reachable` | connect as `daromadar_app` within `db.connect_timeout` | ok | — | error | Required |
 | `db.version` | `server_version_num` | ≥ 180000 | 160000–179999 | < 160000 | Required |
@@ -858,6 +891,15 @@ Summaries never contain secrets, passwords, tokens or prompt text (brief §3).
 `daromadar serve` runs every check whose role is `Required` or `Degrades` before it reports ready (systemd `READY=1`).
 A `Required` failure exits (codes in §7.3). A `Degrades` failure disables the dependent feature and is reported by the
 health endpoint until a periodic re-check (every 60 s) passes.
+
+By milestone (spec 11 §3.4). A check runs at start from the milestone that builds what it checks; `doctor` itself
+arrives with `m7-ops`. At M2 `serve` runs the `Required` checks `platform`, `dirs.perms`, `config`, `db.reachable`,
+`db.version`, `db.roles`, `db.encoding`, `db.schema.zaamin`, `db.schema.daromadar` and `auth.rows`, then the
+`claude` steps of spec 09 §10 step 10 (binary resolution, `claude auth status`, and the canary when one is due),
+which cover `providers.claude.binary`. `egress.bind` arrives with `m5-egress`, and the `Degrades` checks with the
+milestones of their subjects: `audit.checkpoint` with `m4-telemetry`, beside spec 08 §8.4's quick check; `db.notify`,
+`clock.db_skew` and `disk.free` with `m7-ops`, which builds the health page and `doctor` that report them. None of
+the deferred `Degrades` checks guards an invariant: each only reports a degraded feature.
 
 ## 9. Configuration reference (`daromadar.toml`)
 
@@ -912,6 +954,12 @@ follows the same rule).
 Tables defined only in their owning spec and not repeated below (each also `deny_unknown_fields`): `[audit]`
 (spec 08 §19); `[api]`, `[console.password_hash]` (spec 09 §11); `[questions]`, `[context]`, `[schedule]`,
 `[tribunal]`, `[runtime]` (spec 12 §19); `[dev]` (specs 11 and 16).
+
+Keys refused at load until their milestone (spec 11 §3.4; a value set in the file is a configuration error naming the
+milestone, exit 78 for `serve`; the M2 template leaves them out, and the defaults below apply once they are
+accepted): `mcp.sse_keep_alive` and `mcp.progress_interval` until M2b (`m2b-mcp`, spec 16 §3.5);
+`audit.checkpoint_mirror_dir` with a non-empty value until `m4-telemetry` (spec 08 §19). `routing.toml` has its own
+interim errors (spec 05 §11).
 
 ```toml
 config_version = 1                      # daemon refuses higher values (exit 78)
@@ -1449,7 +1497,8 @@ Fast tier (`daromadar-daemon`, `daromadar-cli`, `xtask`; no network, no database
   `egress.bind` left `"auto"` is rejected (spec 06 §15); relative path resolution for `*_file` keys.
 - `[zaamin]` → `WorkerConfig`: every default maps to spec 01's struct defaults (durations to ms, `payload_max` to
   bytes); `retention = "0"` → `None`; `renew_every = "20s"` with `lease = "30s"` → exit 78; `zaamin.shutdown_grace`
-  ≥ `daemon.shutdown_grace` → exit 78; a duration that overflows `u64` ms → exit 78.
+  ≥ `daemon.shutdown_grace` → exit 78; `mcp.shutdown_grace` ≥ `daemon.shutdown_grace` → exit 78 (spec 16 §10); a
+  duration that overflows `u64` ms → exit 78.
 - `[memory.embedder] model_id` default equals spec 02 §20.2's default model id (`BAAI/bge-small-en-v1.5`),
   and every listed option is a model id in spec 02's manifest (fixture shared with spec 02).
 - `discover_socket`: each precedence level with a fake `FsProbe`; `tcp://` DOCKER_HOST rejected; none found.
@@ -1460,15 +1509,21 @@ Fast tier (`daromadar-daemon`, `daromadar-cli`, `xtask`; no network, no database
   the `bootstrap-sql` psql script (no password in it; the two `\set` lines read the password files); statement set equals spec
   13 §4.2 (fixture shared with spec 13's tests).
 - `migrate::plan`: up to date, behind (ordered schemas, skipped absent PG engines per `memory.point_log`,
-  `memory.graph_store`, `vault.store`), ahead → `SchemaTooNew`.
+  `memory.graph_store`, `vault.store`), ahead → `SchemaTooNew`. Until `m4-memory` and `m4-vault-wiring` (§5.2):
+  `stores_config_m2_lists_zaamin_and_daromadar_only` builds the daemon's `StoresConfig` from a `daromadar.toml`
+  without the three keys, with all three set to `pg` and with all three set to `redb`, and each time `status` (fake
+  `_migrations` reads) and `plan` name only `zaamin` and `daromadar`, and `run_pass` with fake migrators calls rows
+  1, 5, 6 (`zaamin` only) and 7.
 - `run_pass` with fake migrators and a recording connection: order of §5.2 step 3 (migrations 1–5, then the generic
   engine rule for `zaamin` and each migrated engine schema, then `apply_grants`); no engine-specific grant routine is
   called (resolution A14); grant routines run when nothing is pending; outer lock taken before any per-schema call and released
   on error; lock not acquired within 60 s → `LockTimeout`; pre-migration dump only when something is pending on a
   non-empty database, and skipped with a warning when `backup.age_recipient` is empty.
 - lifecycle table §7.3: each condition maps to the stated exit code (fake checks), including a 0644 `local-api.token`
-  → 78, a missing or 0644 `auth-mac.key` → 78, a fake `auth.rows` failure → 78, pending migrations with `"check"` → 78, a failing fake `setrlimit` → 78, and under `"auto"` a failing fake
-  migrator or missing `pg-owner.pass` → 78 and a fake `LockTimeout` → 75 (spec 09 §9.2).
+  → 78, a missing or 0644 `auth-mac.key` → 78, in a dev build a missing, 0644 or 16-byte `<data>/dev/control-mac.key`
+  and a 0755 `<data>/dev/` → 78, a fake `auth.rows` failure → 78, pending migrations with `"check"` → 78, a failing
+  fake `setrlimit` → 78, and under `"auto"` a failing fake migrator or missing `pg-owner.pass` → 78 and a fake
+  `LockTimeout` → 75 (spec 09 §9.2).
 - shutdown order with recording fakes: stop accepting → wait for turns (bounded by `daemon.shutdown_grace`; MCP
   serving and the zaamin worker running meanwhile, no new attempt, `exec:{id}` claim or auxiliary call) → gates closed →
   subprocess SIGTERM/SIGKILL → MCP server and zaamin stopped, leases released → final checkpoints → outbox flush →
@@ -1488,12 +1543,16 @@ Fast tier (`daromadar-daemon`, `daromadar-cli`, `xtask`; no network, no database
   journal, and passes when none exists; `vault.state` warns when the sealed policy hold is set; `StartupRole` handling (Required
   fail → exit, Degrades → feature disabled); summaries contain no configured secret (scrubber assertion with planted
   values).
-- init step engine with in-memory stores: idempotent re-run skips completed steps; failure at step N leaves steps < N
+- init step engine with in-memory stores (each case from the milestone of its step, §6; at M2
+  `--checkpoint-mirror-dir` exits 2 naming `m4-telemetry`, and step 11 is spec 05 §14.5's interim step,
+  whose cases spec 05 lists): idempotent re-run skips completed steps; failure at step N leaves steps < N
   intact and exits with the code in §6 (11 for compose not answering and for a missing admin URL, 12 for PostgreSQL
   15, 78 for `SchemaTooNew`); passphrase equal to console password rejected; minimum lengths; `--age-recipient` sets
   `backup.age_recipient`; `--checkpoint-mirror-dir` sets `audit.checkpoint_mirror_dir`; step 6 creates
   `<data>/auth-mac.key` (32 bytes from the fake `Entropy`, 0600, via temp file + rename) before the credential row is
-  written, keeps an existing key on re-run, and the credential and `local_cli` token rows verify under it; init
+  written, keeps an existing key on re-run, and the credential and `local_cli` token rows verify under it; with
+  `dev-tools` it also creates `<data>/dev/` (0700) and `<data>/dev/control-mac.key` (32 bytes, 0600, via temp file +
+  rename) and keeps an existing key on re-run, and without `dev-tools` it creates no `<data>/dev/`; init
   writes no `policy_versions` row; step 11 creates the spec 05 §4.1 profile root and vendor directory (0700) and writes
   no file inside them; the Codex login and status commands carry `-c cli_auth_credentials_store="file"` and
   `CODEX_HOME=<data>/providers/codex/home` (fake spawner).
@@ -1751,6 +1810,52 @@ Integration tier (env-gated; `DAROMADAR_IT_REQUIRED=1` turns missing services in
   `db rotate-passwords`, `service install|uninstall|start|stop|status [--component]`, `backup create|verify|list|prune`,
   `restore`, `uninstall`, `config upgrade`) must appear in spec 09's command list with these flags; `cargo xtask
   lint-deploy` and `cargo xtask images pin` belong in spec 11's xtask list and ops milestone.
+- First cut of M2 (2026-12-04; spec 11 decision 64). Owner decisions 8 ("Recommended cut (Recommended)"), 9 ("Follow
+  spec 08: unsigned (Recommended)") and 10 ("Accept the bundle (Recommended)"; the bundle's items that touch this
+  spec: `DevControlMacKey` in dev builds only, the interim behaviours, and Claude enrollment through `init`). (1) §6:
+  M2 builds the step
+  engine with steps 1 (also `<data>/checkpoints/audit/`), 2 (the M2 templates, no mirror offer), 4, 5, 6, 10 and an
+  interim step 11 for `claude` that records the terms offline and prints the vendor login command instead of running
+  `providers login` (spec 05 §14.5); the other steps arrive with their milestones, step 8 (the first signed checkpoint)
+  with `m4-telemetry` after `m4-vault-wiring`'s step 7. (2) §7.3: a release build refuses to start on a non-built-in
+  `policy.toml` until `m4-vault-wiring` (spec 07 §9.5), and for good on the dev build guard's inputs, `<data>/dev/`
+  included, because a dev build must use its own data directory and database; the unsafe-permissions message labels
+  `daromadar doctor --fix` as planned until M7; a SIGHUP that finds a changed valid file stops the daemon with exit 78
+  instead of reloading it (spec 09 §10). (3) §9.2: `mcp.sse_keep_alive` and `mcp.progress_interval` are refused at load
+  until M2b, and a non-empty `audit.checkpoint_mirror_dir` until `m4-telemetry`. Every interim row refuses or stops
+  where the final one would act, so none is looser.
+- Interface fixes found while planning M2 (2026-12-04; spec 11 decision 65; no owner choice). (1) §5.4: the
+  migration module takes `daromadar_store_pg::PgPool` and uses `daromadar-store-pg`'s exports for the outer lock, the
+  bootstrap and the engine grants, so the daemon never names `sqlx` (spec 00 §3.3, spec 13 §3.3). (2) §5.2: at M2 the
+  pass migrates and grants `zaamin` and `daromadar` only, because no other engine adapter is wired yet. (3) §8.2: the
+  checks `serve` runs at start at M2 are named; every `Required` check whose subject M2 builds runs, `db.roles`
+  included, and the `Degrades` checks arrive with their subjects. (4) §8.1: `build.dev` reports a dev build; until
+  `doctor` exists the start-up warning and `GET /api/v1/health`'s `dev_build` carry the notice (spec 09 §7.2).
+  (5) Tests: `mcp.shutdown_grace ≥ daemon.shutdown_grace` exits 78, as the template comment already required
+  (spec 16 §10). No startup check that guards an invariant is dropped; the deferred ones only report a degraded
+  feature, and `egress.bind` has nothing to check before `m5-egress` binds the proxy.
+- Fixes from a second check of the M2 spec changes (2026-12-04; spec 11 decision 68; no owner choice). (1) §5.2:
+  item (2) above said that the conditions of rows 2 to 4 are false at M2 because the template sets none of their keys
+  to `pg`, but `memory.point_log`, `memory.graph_store` and `vault.store` default to `pg` (§9.2), so leaving them out
+  made the conditions true, and `status` and `plan` would have listed schemas M2 never migrates (exit 78 under
+  `"check"`). Until `m4-memory` and `m4-vault-wiring` the daemon's `StoresConfig` lists only `zaamin` and
+  `daromadar`, whatever the keys say; the keys keep their defaults and take effect with their adapters, so an M2
+  installation needs no edit and makes no early choice of store. A test covers it (Tests, `migrate::plan`).
+  (2) §6 step 6, §7.3: no step created `<data>/dev/` or the dev control-MAC key that spec 07 §9.5 says `init`
+  creates, and no start-up check covered them, although that key confers Allow decisions in a dev build. In a
+  dev-tools build step 6 now creates both atomically (0700 and 0600, 32 bytes), and §7.3's permission row refuses a
+  missing, short or group-accessible key and a group-accessible `<data>/dev/` (spec 09 §10 step 2). A release build
+  never creates `<data>/dev/`. Each change adds a refusal; nothing becomes looser.
+  (3) §6 step 4, §8.1 `auth.rows`: both messages named commands that do not work at M2 (`db bootstrap-sql` arrives
+  with `m7-ops`; `init --reset-password` and `--rotate-token` exit 2 until `m7-console`), and `auth.rows` is a
+  `Required` start check at M2. Step 4 now prints the bootstrap script itself, which needs no new command, and the
+  `auth.rows` text labels the two flags as planned and gives the remedy that works at M2. The checks themselves do
+  not change.
+- Fixes from a fourth check of the M2 spec changes (2026-12-04; spec 11 decision 70; no owner choice). §7.3's
+  SIGTERM row calls `TelemetryGuard::shutdown`, but until `m4-telemetry` `daromadar-otel::setup` builds only the local
+  log layers (spec 08 §11 "By milestone"), so the guard holds no provider and returns at once. The row says so; the
+  order of the sequence and its exit code do not change. The log file and its size-based writer (§12) are in use from
+  M2.
 
 ## Changes from the Gemini draft
 

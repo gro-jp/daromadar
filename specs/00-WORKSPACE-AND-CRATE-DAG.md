@@ -127,7 +127,7 @@ use; general-purpose crates (`serde`, `serde_json`, `thiserror`, `tracing`, `asy
 | 14 | `tijori-pg` | adapter | `VaultStore` on PostgreSQL | `tijori-core` | `sqlx` |
 | 15 | `tijori-redb` | adapter | `VaultStore` on redb | `tijori-core` | `redb` |
 | 16 | `tijori-cli` | binary | standalone `tijori` CLI over redb or pg; binary target `[[bin]] name = "tijori" path = "src/main.rs"` (`autobins = false`, §4; `CARGO_BIN_EXE_tijori`); `system::OsKeychain`; enables `tijori-core` features `age`, `fs` and `reveal` (the only crate allowed to enable `reveal`, R8(d)); logic (clap `Cli`, command handlers, `system` module) in `src/lib.rs`, `src/main.rs` thin | `tijori-core`, `tijori-redb`, `tijori-pg` | `clap`, `rpassword`, `keyring`, `rustls`, `tokio`, `toml` |
-| 17 | `daromadar-types` | pure | ids (brief §4 list plus every further id newtype other specs name, e.g. `SandboxId`, `NotificationId`, `ScheduleId`, `ReservationId`), `TraceContext`, `Clock`/`IdGen`/`Entropy` (traits; the `system` module has `SystemClock`, `UuidV7Gen` and `env::ProcessEnv` but no `OsEntropy`, which needs `getrandom` and lives in `daromadar-daemon`'s `system` module, row 31, §11.2), `TrustLevel`, `TaintSet` (§15.1), `ToolClass`, `TriggerOrigin`, `ProviderId`, `canon` (§10), `ErrorKind`, `paths` (§11.6), `config` value parsers (spec 10), `dispatch` (§15.2), `usage` (§15.3), `netblocks` (§15.4), `control_mac` (§15.5: `ControlTable`, `MacStatus`, the one trait `ControlMacKey`), `RunAttemptRef` in `ids` (§15.6) | — | `sha2`, `base64` (`hash_presented`), `tokio-util` (`CancellationToken` only: `CancelSignal`, `AttemptGate`), `zeroize` (`McpToken`) |
+| 17 | `daromadar-types` | pure | ids (brief §4 list plus every further id newtype other specs name, e.g. `SandboxId`, `NotificationId`, `ScheduleId`, `ReservationId`), `TraceContext`, `Clock`/`IdGen`/`Entropy` (traits; the `system` module has `SystemClock`, `UuidV7Gen` and `env::ProcessEnv` but no `OsEntropy`, which needs `getrandom` and lives in `daromadar-daemon`'s `system` module, row 31, §11.2), `TrustLevel`, `TaintSet` (§15.1), `ToolClass`, `TriggerOrigin`, `ProviderId`, `canon` (§10), `ErrorKind`, `paths` (§11.6), `config` value parsers (spec 10), `dispatch` (§15.2), `usage` (§15.3), `netblocks` (§15.4), `control_mac` (§15.5: `ControlTable`, `MacStatus`, the one trait `ControlMacKey`), `RunAttemptRef` in `ids` (§15.6), `auth_mac` (§15.7: `AuthTable`, the three authentication-row digests of spec 13 §6.11, `auth_mac_input`) | — | `sha2`, `base64` (`hash_presented`), `tokio-util` (`CancellationToken` only: `CancelSignal`, `AttemptGate`), `zeroize` (`McpToken`) |
 | 18 | `daromadar-audit` | pure | audit event model, hash chain, Ed25519 checkpoints, verifier, `AuditLog` + mem impl | `daromadar-types` | `sha2`, `ed25519-dalek` (Ed25519, spec 08 §1; same crate as tijori-core), `zeroize`, `hex`, `base64`, `parking_lot`; no `ring` |
 | 19 | `daromadar-otel` | lib | tracing/OTLP setup, `Telemetry` trait, GenAI attribute constants, ClickHouse DDL, outbox exporter, analytics queries | `daromadar-types` | `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-otlp`, `opentelemetry-appender-tracing`, `tracing-subscriber`, `tracing-opentelemetry`, `reqwest` |
 | 20 | `daromadar-policy` | pure | Cedar schema + evaluator, presets → Cedar, obligations, grants, taint step-up, budgets; `GrantStore`, `BudgetStore`, `PolicyVersionStore` traits + mem impls; verifies control MACs through `Arc<dyn ControlMacKey>` (§15.5) | `daromadar-types` | `cedar-policy`, `arc-swap`, `sha2`, `toml`, `url`, `async-trait` (spec 07 §1; no `hmac`, no `tokio`) |
@@ -135,14 +135,14 @@ use; general-purpose crates (`serde`, `serde_json`, `thiserror`, `tracing`, `asy
 | 22 | `daromadar-egress` | lib | forward proxy (HTTP + CONNECT), DNS + IP policy over `daromadar_types::netblocks`, per-container proxy credentials, `HttpClient` with vault header injection; ports `ConnectAuthorizer` (implemented in runtime `egress_auth`), `SecretHeaderProvider` (implemented here by `VaultHeaderProvider`, spec 06 §7.3) and `EgressSink` (implemented by `daromadar-daemon`, spec 06 §6.8) | `daromadar-types`, `tijori-core` | `hyper`, `hyper-util`, `http`, `reqwest`, `rustls`, `tokio` (net), `url` |
 | 23 | `daromadar-sandbox` | lib | `SandboxDriver`, OCI driver, Seatbelt dev driver, container specs, hand-written Playwright-MCP stdio client bridge, `SandboxManager`, `SandboxLocks` (in-process FIFO lock map, module `locks`; not a trait, not zaamin locks), the ports `SandboxLifecycle` and `SandboxTrustStore` (spec 06 §12.1, §12.2), `MockSandboxDriver` (feature `mock`) | `daromadar-types`, `daromadar-egress`, `tijori-core` | `bollard`, `tokio` (process via system module; sync, time for `SandboxLocks`); no `rmcp`, no `globset` (spec 06 decisions 17, 21) |
 | 24 | `daromadar-relay` | binary | fixed-destination TCP forwarder inside the relay container; logic in `src/lib.rs`, socket setup in its `system` module, `src/main.rs` thin | — | none (std only) |
-| 25 | `daromadar-tools` | lib | tool catalog (schemas, annotations, `ToolClass`, Cedar action), `ToolRegistry` + `PermitMint` (spec 14 INV-05), handlers, result shaper; `ScheduleService`, `InteractionService`, `ArtifactStore` service traits; re-exports `daromadar_types::dispatch` and the tijori scrubber types the runtime needs (R6) | `daromadar-types`, `daromadar-memory`, `daromadar-egress`, `daromadar-sandbox`, `tijori-core` | `image` (png, jpeg; spec 16 §6.5), `jiff`, `url`, `zeroize` |
+| 25 | `daromadar-tools` | lib | tool catalog (schemas, annotations, `ToolClass`, Cedar action), `ToolRegistry` + `PermitMint` (spec 14 INV-05), handlers, result shaper; `ScheduleService`, `InteractionService`, `ArtifactStore` service traits; re-exports `daromadar_types::dispatch` and the tijori scrubber types the runtime needs (R6); `ToolCtx` and `ToolServices` gain their memory, egress, sandbox and vault fields, and the matching re-exports, with the milestone that builds each (spec 16 §7.3, §9) | `daromadar-types`, `daromadar-memory`, `daromadar-egress`, `daromadar-sandbox`, `tijori-core` | `image` (png, jpeg; spec 16 §6.5), `jiff`, `url`, `zeroize`, `tokio` (sync, time), `uuid` |
 | 26 | `daromadar-mcp` | lib | MCP server on loopback Streamable HTTP; perimeter auth (`AuthCache` over an injected `Arc<dyn TurnCredentials>`), protocol eras, `McpAttemptWatch` (implements `AttemptRevocations`: drops cache entries and cancels in-flight calls with `TokenRevoked`), in-flight call registry, maps calls to `Arc<dyn ToolDispatcher>`; serves `tools/list` from a `Vec<ToolDescriptor>` handed over by the daemon | `daromadar-types` | `rmcp` (server), `axum`, `tower`, `tokio` (net), `tokio-util`, `subtle`, `sha2`, `base64`, `zeroize` |
-| 27 | `daromadar-providers` | lib | `ProviderHarness`, Claude/Codex/Antigravity CLI adapters, raw-API adapters over an injected `ModelHttpClient`, router, quotas; `ProviderStateStore` trait | `daromadar-types` | `tokio` (process, via system module), `rustix` (process), `sha2`, `url`, `toml` |
-| 28 | `daromadar-runtime` | lib | `agent_run` workflows, turns, call ledger, approvals, context assembly, transcript, skills, tribunal, schedules, `ControlStore` + mem impl; implements `ToolDispatcher` (the brief §6.1 pipeline), `TurnCredentials` (per-attempt token lookup over `ControlStore`, spec 16 §4.2), `ConnectAuthorizer` (module `egress_auth`; also the `http_request` connect check, spec 06 decision 27), `ScheduleService`, `InteractionService`; defines the `RunLifecycle` port (spec 12 §17.3, implemented by the daemon over `SandboxManager`); calls `AttemptRevocations` when an attempt's gate closes and after every attempt-ending or run-cancelling commit; the `CrashPoints` seam (§3.4) | `daromadar-types`, `daromadar-audit`, `daromadar-otel`, `daromadar-policy`, `daromadar-memory`, `daromadar-tools`, `daromadar-providers`, `daromadar-egress`, `zaamin-core` (never `daromadar-sandbox` or `tijori-core`: R6) | `toml`, `sha2`, `base64` |
-| 29 | `daromadar-store-pg` | adapter | PostgreSQL `ControlStore`, `AuditLog`, `NoteStore`, `LexicalIndex`, `IndexJobStore`, `GrantStore`, `BudgetStore`, `PolicyVersionStore`, `ProviderStateStore`, telemetry outbox; `daromadar` schema migrations | `daromadar-types`, `daromadar-runtime`, `daromadar-audit`, `daromadar-memory`, `daromadar-otel`, `daromadar-policy`, `daromadar-providers` | `sqlx` |
+| 27 | `daromadar-providers` | lib | `ProviderHarness`, Claude/Codex/Antigravity CLI adapters, raw-API adapters over an injected `ModelHttpClient`, router, quotas; `ProviderStateStore` trait | `daromadar-types` | `tokio` (process, via system module; rt, io-util, time, sync, macros; io-std and signal only under feature `scripted-cli`), `futures`, `rustix` (process), `sha2`, `url`, `toml` |
+| 28 | `daromadar-runtime` | lib | `agent_run` workflows, turns, call ledger, approvals, context assembly, transcript, skills, tribunal, schedules, `ControlStore` + mem impl; implements `ToolDispatcher` (the brief §6.1 pipeline), `TurnCredentials` (per-attempt token lookup over `ControlStore`, spec 16 §4.2), `ConnectAuthorizer` (module `egress_auth`; also the `http_request` connect check, spec 06 decision 27), `ScheduleService`, `InteractionService`; defines the `RunLifecycle` port (spec 12 §17.3, implemented by the daemon over `SandboxManager`); calls `AttemptRevocations` when an attempt's gate closes and after every attempt-ending or run-cancelling commit; the `CrashPoints` seam (§3.4) | `daromadar-types`, `daromadar-audit`, `daromadar-otel`, `daromadar-policy`, `daromadar-memory`, `daromadar-tools`, `daromadar-providers`, `daromadar-egress`, `zaamin-core` (never `daromadar-sandbox` or `tijori-core`: R6) | `tokio` (rt, sync, time, macros; spec 12 §1), `toml`, `sha2`, `base64` |
+| 29 | `daromadar-store-pg` | adapter | PostgreSQL `ControlStore`, `AuditLog`, `NoteStore`, `LexicalIndex`, `IndexJobStore`, `GrantStore`, `BudgetStore`, `PolicyVersionStore`, `ProviderStateStore`, telemetry outbox; `daromadar` schema migrations | `daromadar-types`, `daromadar-runtime`, `daromadar-audit`, `daromadar-memory`, `daromadar-otel`, `daromadar-policy`, `daromadar-providers` | `sqlx`, `tokio` (time: the outer migration lock's poll, spec 13 §3.3) |
 | 30 | `daromadar-console` | lib | Axum + Maud + HTMX 2 + SSE console and `/api/v1`; its own service traits (spec 09 §6, implemented by `daromadar-daemon`); `wire` module (DTOs + SSE decoder) shared with the CLI; fakes in module `test_util` under feature `test-util` (spec 09 §1) | `daromadar-types` | `axum`, `maud` (`axum` feature), `tower`, `tower-http`, `tokio` (net, sync, time), `sha2`, `base64`, `zeroize` |
 | 31 | `daromadar-daemon` | root | composition root for `daromadar serve`: config, wiring (the only `ToolRegistry::new` call, R12), self-tests, supervision, signals; `system::OsKeychain`; `system::OsEntropy` (the production `daromadar_types::Entropy`, §11.2); `system` sets `RLIMIT_CORE` to 0 at `serve` start (spec 10 §7); egress → `ModelHttpClient` adapter (calls `HttpClient::execute_streaming` with `EgressPurpose::Provider`, building spec 06's `RunHolder` from `ModelHttpRequest.run: Option<RunAttemptRef>`, §15.6); implements `EgressSink` (over `OutboxWriter` + `AuditLog`, spec 06 §6.8) and `ControlMacKey` (HMAC-SHA256 under tijori `derive_subkey("daromadar.control-mac/v1")`, §15.5); `RunLifecycle` over `SandboxManager`'s `SandboxLifecycle`; `SandboxTrustStore` over spec 13's `VolumeTrustStore` and `RunStore` (spec 06 §12.2; mapping and tests moved from spec 12 §17.4); `offline` module for the CLI's offline commands; enables `tijori-core/fs`; default-off feature `age` = `["tijori-core/age"]` (backup/restore encryption, resolution B10); never `tijori-core/reveal` (R8(d)) | every crate except `daromadar-cli`, `daromadar-relay`, `tijori-cli`, `xtask` | `tokio` (full), `rustls`, `keyring`, `toml`, `rustix` (`process`; `setrlimit`), `hmac`, `sha2` (control MAC), `getrandom` (`system::OsEntropy` only) |
-| 32 | `daromadar-cli` | binary | the `daromadar` binary (clap): binary target `[[bin]] name = "daromadar" path = "src/main.rs"` (`autobins = false`, §4; `CARGO_BIN_EXE_daromadar`); local-API client; `serve` and every offline command (including `audit verify` and `policy check --file`) delegate to `daromadar_daemon::offline` (spec 09 §1); binary target `daromadar-scripted-cli` (`required-features = ["scripted-cli"]`, spec 11 §3.4); default feature `age` = `["daromadar-daemon/age"]` (B4, B10) | `daromadar-daemon`, `daromadar-types`, `daromadar-console` (`wire` DTOs only), `daromadar-providers` (optional, enabled only by feature `scripted-cli`, for `daromadar_providers::scripted`), any adapter crate (R5 allowlist; spec 09 uses none directly) | `clap`, `reqwest`, `rpassword`, `rustls`, `tokio`, `jiff` |
+| 32 | `daromadar-cli` | binary | the `daromadar` binary (clap): binary target `[[bin]] name = "daromadar" path = "src/main.rs"` (`autobins = false`, §4; `CARGO_BIN_EXE_daromadar`); local-API client; `serve` and every offline command (including `audit verify` and `policy check --file`) delegate to `daromadar_daemon::offline` (spec 09 §1); binary target `daromadar-scripted-cli` (`required-features = ["scripted-cli"]`, spec 11 §3.4); default feature `age` = `["daromadar-daemon/age"]` (B4, B10) | `daromadar-daemon`, `daromadar-types`, `daromadar-console` (`wire` DTOs only), `daromadar-providers` (optional, enabled only by feature `scripted-cli`, for `daromadar_providers::scripted`), any adapter crate (R5 allowlist; spec 09 uses none directly) | `clap`, `reqwest`, `rpassword`, `rustls`, `tokio`, `jiff`; dev-dependency `rustix` (process: the integration tests send signals to the daemon they start, spec 11 §3.4) |
 | 33 | `xtask` | binary | repository tooling (§9); subcommands and their tests in `src/lib.rs`, `src/main.rs` thin; `models` module provisions the integration model cache (§9.1 `it-setup`) by spawning `curl --proto '=https' --proto-redir '=https' -fL --max-filesize <size>` on `https://huggingface.co/{model_id}/resolve/{revision}/{path}`, writing `<path>.partial`, checking size and SHA-256, then renaming, in spec 02 §20.3's `FsModelCache` layout; no Rust HTTP client | `nuqta-embed` (`default-features = false`; reads the `ModelManifest` consts and `MODEL_ORIGINS` only) | `cargo_metadata` (tooling only), `toml`, `sha2`, and the tooling-only `clap`, `anyhow`, `regex`, `semver`, `toml_edit` (comment-preserving manifest edits) and `walkdir` (§12 rows marked "xtask only"); probe server only (`probes server` and `probes run`, spec 11 §3.2): `rmcp` (the workspace line's `server` + `transport-streamable-http-server` features), `tokio` (`rt`, `net`, `macros`, `time`, `signal`, `sync`) and `axum` |
 
 Where shared vocabulary lives (decision, so that specs 05/07/08/12/13/16 import from one place):
@@ -153,7 +153,8 @@ Where shared vocabulary lives (decision, so that specs 05/07/08/12/13/16 import 
   spec 16 §4.2 owns it); the normalised usage type `daromadar_types::usage` (§15.3); the blocked-address table
   `daromadar_types::netblocks` (§15.4); the control-row MAC port `daromadar_types::control_mac` (§15.5; `ControlMacKey`,
   used by `daromadar-policy`, `daromadar-runtime` and `daromadar-store-pg`, implemented by `daromadar-daemon`); the
-  turn-attempt reference `RunAttemptRef` (§15.6, used by spec 05's `ModelHttpRequest.run`).
+  turn-attempt reference `RunAttemptRef` (§15.6, used by spec 05's `ModelHttpRequest.run`); the authentication-row
+  digests `daromadar_types::auth_mac` (§15.7, used by the daemon's `AuthStore` adapter and the store tests).
   `daromadar-types` is the only workspace crate that `daromadar-providers`, `daromadar-mcp`, `daromadar-tools` and
   `daromadar-runtime` may all depend on, so the dispatcher trait must live here.
 - `daromadar-policy`: `Verdict`, `Obligation`, `ObligationKind`, `Decision`, and the `GrantStore` / `BudgetStore` /
@@ -171,7 +172,8 @@ Where shared vocabulary lives (decision, so that specs 05/07/08/12/13/16 import 
   implementation (spec 16 §4.2), `ControlStore`, `RunLifecycle`, `CrashPoints`.
 
 Cycles are broken with ports (traits owned by the lower crate, implemented higher up):
-- `daromadar-tools` defines `ScheduleService`, `InteractionService` and `ArtifactStore` (implemented in runtime).
+- `daromadar-tools` defines `ScheduleService` and `InteractionService` (implemented in runtime) and `ArtifactStore`
+  (implemented by `daromadar-daemon` over the artifacts directory and spec 13's `ArtifactRecordStore`, spec 16 §9.8).
 - `daromadar-egress` defines `ConnectAuthorizer` (implemented in runtime module `egress_auth`, which calls
   `daromadar-policy`; it is also the connect check of the `http_request` tool, so there is no `HopAuthorizer`, spec 06
   decision 27), `SecretHeaderProvider` (implemented inside `daromadar-egress` by `VaultHeaderProvider` over
@@ -325,7 +327,12 @@ wrapper, so a second, independent tool rejects a stray direct edge (full table i
 | `cargo_metadata` | `xtask` | crate map |
 
 The daemon and CLI never name `sqlx` directly: `daromadar-store-pg` exposes `connect_pool(&PgConfig) -> PgPool`
-(a re-export of `sqlx::PgPool`), and the daemon passes clones of that one pool to every pg adapter's constructor.
+(a re-export of `sqlx::PgPool`), and the daemon passes clones of that one pool to every pg adapter's constructor. The
+same crate exports `PgConfig`, `OuterMigrationLock`, `run_bootstrap` and `apply_engine_grants` for the migration pass
+and `init` (spec 13 §3.3, spec 10 §5.4). Their tests do not name `sqlx` either: the row-inspection and tamper helper
+that `daromadar-cli`'s integration tests use is `daromadar-store-pg`'s `test_util` module (feature `test-util`),
+re-exported by `daromadar-daemon` under its own feature `test-util`, so the CLI reaches it through a crate already in
+its normal set (spec 13 Tests).
 
 ### 3.4 Test and dev features (R8) and the release check
 
@@ -333,10 +340,10 @@ Feature names in `TEST_FEATURES` and where they are defined:
 
 | feature | crate(s) | what it adds | owner |
 |---|---|---|---|
-| `test-util` | `daromadar-*` crates only: `daromadar-types`, `daromadar-tools`, `daromadar-console`, others as needed | `SimulatedClock`, seeded `IdGen`/`Entropy`, `daromadar_tools::test_util` registry builder, `daromadar_console::test_util` (`FakeServices`, `FakeAuthStore`, `FakeFeed`) | this spec, spec 16, spec 09 §1 |
+| `test-util` | `daromadar-*` crates only: `daromadar-types`, `daromadar-tools`, `daromadar-console`, others as needed | `SimulatedClock`, seeded `IdGen`/`Entropy`, `daromadar_tools::test_util` registry builder, `daromadar_console::test_util` (`FakeServices`, `FakeAuthStore`, `FakeFeed`); the contract macros of the `daromadar-*` crates (`assert_control_store_contract!`, `assert_audit_log_contract!`, spec 07's and spec 05's), `MemAuditLog::tamper`, `RecordingTelemetry`, `MemControlStore::force_call_state`, `daromadar-store-pg`'s row-inspection and tamper helper and `daromadar-daemon`'s re-export of it. The mem impls themselves (`MemControlStore`, `MemAuditLog`, `MemGrantStore` and the others) are always compiled, because other crates' fast tests use them; only these helpers are behind the feature. Each item is also compiled under `cfg(test)` in its own crate | this spec, spec 16, spec 09 §1, spec 13 §12, spec 08 §10 |
 | `testkit` | engine cores: `zaamin-core`, `nuqta-core`, `nuqta-embed`, `silsila-core`, `tijori-core` (resolution A10) | contract macros, fault-injecting stores, simulators, fixture generators, seeded clocks/ids/entropy, tijori's cheap KDF policy (`KdfPolicy::TestOnly`) | specs 01, 02, 03, 04 |
 | `mock` | `daromadar-sandbox` | `MockSandboxDriver` for other crates' tests | spec 06 |
-| `dev-tools` | `daromadar-daemon` (forwards to `daromadar-tools/dev-tools`, `daromadar-policy/dev-tools`) | the `dev_effect_append` Effect tool (the only test-only tool; listed only with `[dev] tools = true`, spec 16 §5.2), Cedar action `dev_effect` (schema entry only under this feature), `AbortingCrashPoints` | specs 11, 12, 16, 07 |
+| `dev-tools` | `daromadar-daemon` (forwards to `daromadar-tools/dev-tools`, `daromadar-policy/dev-tools` and `daromadar-runtime/dev-tools`); `daromadar-cli` (`dev-tools = ["daromadar-daemon/dev-tools"]`, so a dev build is `cargo build -p daromadar-cli --features dev-tools`) | the `dev_effect_append` Effect tool (the only test-only tool; listed only with `[dev] tools = true`, spec 16 §5.2), Cedar action `dev_effect` (schema entry only under this feature), the runtime's `DevLog` arm of the conversion from `daromadar_tools::ResourceBinding` to the policy `ResourceBinding` (spec 07 §4.1, spec 16 §7.3), `AbortingCrashPoints` | specs 11, 12, 16, 07 |
 | `scripted-cli` | `daromadar-providers` (module `scripted`: the fake vendor CLI logic) and `daromadar-cli` (enables `dep:daromadar-providers` + `daromadar-providers/scripted-cli`; binary target `daromadar-scripted-cli`, `src/bin/daromadar-scripted-cli.rs`, `required-features = ["scripted-cli"]`) | the scripted Claude-compatible CLI that the integration scenarios and spec 12's crash matrix spawn | spec 11 §3.4 |
 
 There is no `test-provider` feature, no in-process `api:scripted` provider and no `CountingEffect` tool: fast-tier
@@ -525,7 +532,7 @@ tokenizers          = { version = "<pin at scaffold>", default-features = false,
 # nuqta-embed's StaticEmbedder re-implements the inference with its own safetensors reader (spec 02 §20.4).
 
 # ---- policy ----
-cedar-policy = { version = "<pin at scaffold>" }   # default features (ipaddr, decimal, datetime); never partial-eval/tpe/protobufs
+cedar-policy = { version = "<pin at scaffold>" }   # default features (ipaddr, decimal, datetime); datetime pulls chrono through cedar-policy-core and cannot be turned off in 4.15.0; never partial-eval/tpe/protobufs
 
 # ---- http / web / tls ----
 rustls      = { version = "<pin at scaffold>", default-features = false, features = ["ring", "std", "tls12", "logging"] }  # Probe: line + features
@@ -854,7 +861,7 @@ deny = [
   { crate = "ring", deny-multiple-versions = true, reason = "exactly one ring" },
   { crate = "rustls", deny-multiple-versions = true, reason = "one rustls, one installed CryptoProvider" },
   # ---- replaced or unmaintained ----
-  { crate = "chrono",     use-instead = "jiff", reason = "RUSTSEC-2026-0543 unmaintained [research: deps Q6-chrono]" },
+  { crate = "chrono",     use-instead = "jiff", wrappers = ["cedar-policy-core"], reason = "RUSTSEC-2026-0543 unmaintained [research: deps Q6-chrono]; only cedar-policy-core may use it (its default datetime feature, always on in cedar-policy 4.15.0)" },
   { crate = "chrono-tz",  use-instead = "jiff", reason = "chrono-bound" },
   { crate = "fred",       use-instead = "redis", reason = "MIT, no release or commit since 2025-02-27 [research: deps Q2-fred-license]" },
   { crate = "saffron",    reason = "licence field non-standard, depends on chrono [research: deps Q7-support-crates]" },
@@ -914,6 +921,7 @@ unsound = "all"
 yanked = "deny"
 # Every entry needs an id, a reason and an expiry (review) date (key name per the installed cargo-deny).
 ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono (unmaintained) reaches the tree only through cedar-policy-core's default datetime feature, which cedar-policy 4.15.0 always enables; the bans wrapper keeps every other path out; review by 2027-06-01 or when a cedar release makes chrono optional" },
   { id = "RUSTSEC-2024-0436", reason = "paste (unmaintained, archived, no patched version; proc-macro only) is a normal dependency of gemm 0.19 (candle-core) and tokenizers 0.23, both under nuqta-embed features candle/model2vec; review by 2027-06-01 or when candle/tokenizers move to pastey" },
 ]
 ```
@@ -1163,7 +1171,11 @@ Each owning spec defines its domain constants and tag tables with this API: spec
 `daromadar.audit.checkpoint.v1` (and its other audit domains); spec 16 `daromadar.call.digest.v1` with one
 `daromadar.binding.<variant>.v1` record domain per `ResourceBinding` variant; spec 07 `daromadar.grant.v1`,
 `daromadar.policy-version.v1` (row digest) and `daromadar.control-mac.v1` (the MAC envelope of §15.5); spec 13
-§6.10 the control-row digests `daromadar.approval-decision.v1`, `daromadar.schedule.v1` and `daromadar.skill.v1`. Every
+§6.10 the control-row digests `daromadar.approval-decision.v1`, `daromadar.schedule.v1` and `daromadar.skill.v1`; spec
+13 §6.11 the authentication-row digests `daromadar.api-token.v1`, `daromadar.console-session.v1`,
+`daromadar.console-credential.v1` and the envelope `daromadar.auth-mac.v1` (implemented in §15.7); spec 05 the provider
+digests `daromadar.provider.argv.v1`, `daromadar.provider.config.v1`, `daromadar.provider.system-prompt.v1` and
+`daromadar.provider.terms.v1`. Every
 domain uses `Encoder::new(domain)` (the label is tag 0), numbers its fields from tag 1, writes optional fields with
 `opt_field` (omitted when `None`), and encodes JSON only as `Value::Json` (`jv`). There is no second JSON or frame
 encoding in the workspace. Adding, removing or retyping a field creates a new domain suffix (`.v2`); old domains stay
@@ -1339,7 +1351,7 @@ recorded here in the M0 review.
 |---|---|---|---|---|
 | tokio | 1 (≥ 1.54.1) | MIT | 1.85 | RUSTSEC-2026-0384 hit 1.54.0 only; RUSTSEC-2026-0386 fixed ≥ 1.53.3 [research: deps Q6-advisories] |
 | async-trait | 0.1 | MIT OR Apache-2.0 | — | 0.1.92 [research: deps summary] |
-| futures | 0.3 | MIT OR Apache-2.0 | — | 0.3.34 |
+| futures | 0.3 | MIT OR Apache-2.0 | — | 0.3.34; also `daromadar-providers`' `ByteStream` type (spec 05 §3.3), instead of a separate `futures-core` line |
 | serde / serde_json | 1.0 / 1.0 | MIT OR Apache-2.0 | — | 1.0.229 / 1.0.154 |
 | toml | 1 | MIT OR Apache-2.0 | — | 1.2.3; 0.9 moved serde behind a default feature [research: deps Q1-other-majors] |
 | thiserror | 2 | MIT OR Apache-2.0 | — | 2.0.21 |
@@ -1370,7 +1382,7 @@ recorded here in the M0 review.
 | subtle (direct: daromadar-mcp, spec 16) | **Probe** | BSD-3-Clause | — | licence from [research: deps Q2-license-sweep]; line and features at scaffold |
 | ring (rustls provider) | 0.17 (≥ 0.17.12) | Apache-2.0 AND ISC | — | 0.17.14 licence [research: deps Q2-license-sweep]; RUSTSEC-2025-0009 floor reported, not skeptic-checked [research: deps Q6-advisories]; no workspace crate calls ring's signature API |
 | rustls | **Probe** | Apache-2.0 OR ISC OR MIT | — | licence from research; line and feature names at scaffold |
-| cedar-policy | 4.15 | Apache-2.0 | 1.89 | 4.15.0; partial-eval/tpe experimental, not used; `protobufs` needs protoc [research: deps Q4-cedar] |
+| cedar-policy | 4.15 | Apache-2.0 | 1.89 | 4.15.0; partial-eval/tpe experimental, not used; `protobufs` needs protoc; pulls chrono 0.4 through cedar-policy-core `datetime` (§6 wrapper) [research: deps Q4-cedar] |
 | bollard | 0.21 | Apache-2.0 | — | 0.21.1; defaults http + pipe, no TLS; supports Podman [research: sandbox Q2b] |
 | axum | 0.8 | MIT | — | 0.8.9; needs tower ^0.5.2, tower-http ^0.6.8 [research: deps Q1-http] |
 | tower | 0.5 | MIT | — | 0.5.3 |
@@ -1404,7 +1416,7 @@ recorded here in the M0 review.
 | base64 | 0.23 | MIT OR Apache-2.0 | 1.71 | 0.23.1; daromadar-types (`hash_presented`), daromadar-audit, daromadar-mcp, daromadar-runtime; not tijori-core (spec 04) — settled 2026-11-30 from the M0 lockfile |
 | tokio-util | 0.7 | MIT | 1.85 | 0.7.20; `CancellationToken` in daromadar-types and daromadar-mcp (spec 16 §7.1); `default-features = false`: its `default` is empty and it enables only tokio `sync` (no `net`/`fs`, R3) — settled 2026-11-30 from the M0 lockfile |
 | image | **Probe** | **Probe** | — | not in research; `default-features = false`, features `png`, `jpeg` (spec 16 §6.5); check the licences of its codec dependencies and that none builds C (R7) |
-| rustix | **Probe** | **Probe** | — | not in research; feature `process` for process-group signals (spec 05 §1) and `setrlimit(RLIMIT_CORE)` in `daromadar-daemon` (spec 10 §7); safe API only |
+| rustix | **Probe** | **Probe** | — | not in research; feature `process` for process-group signals (spec 05 §1), `setrlimit(RLIMIT_CORE)` in `daromadar-daemon` (spec 10 §7) and, as a dev-dependency of `daromadar-cli`, the signals its integration tests send to the daemon under test (spec 11 §3.4); safe API only; settled when the first crate adds it |
 | hex | **Probe** | **Probe** | — | not in research; daromadar-audit lowercase hex digests (spec 08) |
 | parking_lot | **Probe** | **Probe** | — | not in research; daromadar-audit `MemAuditLog` (spec 08 §6); `std::sync::Mutex` is the fallback if it adds nothing |
 | opentelemetry-appender-tracing | **Probe** (expected 0.33 family) | **Probe** | — | not in research; daromadar-otel log bridge (spec 08 §1); upgrade with the OTel family [research: clickstack Q4a] |
@@ -1412,8 +1424,8 @@ recorded here in the M0 review.
 | cargo-llvm-cov (tool) | 0.9 | Apache-2.0 OR MIT | 1.87 | 0.9.2; `cargo llvm-cov nextest` |
 | cargo-nextest (tool) | 0.9 | Apache-2.0 OR MIT | 1.91 | 0.9.152 |
 
-Not used, with reason: `chrono`, `chrono-tz`, `cron` (hard chrono dependency), `saffron`, `fred`, `fastembed`, `ort`,
-`hf-hub`, `hnsw_rs`, `totp-rs`, `dirs`/`directories`, `tokio-test` (tokio `test-util` covers it), `sqlx` macros
+Not used, with reason: `chrono` (except inside `cedar-policy-core`, see §6), `chrono-tz`, `cron` (hard chrono
+dependency), `saffron`, `fred`, `fastembed`, `ort`, `hf-hub`, `hnsw_rs`, `totp-rs`, `dirs`/`directories`, `tokio-test` (tokio `test-util` covers it), `sqlx` macros
 [research: deps Q1-other-majors, Q7-support-crates; vector Q1a, Q3a, Q4g]; `model2vec-rs`, `petgraph`, `slotmap`,
 `safetensors` (spec 02 has its own reader), `bitflags` (`TaintSet` is a hand-rolled newtype, §15.1) and `globset`
 (`workspace_glob` runs `rg --files --glob` inside the workspace container, spec 16; spec 06 decision 17).
@@ -1569,7 +1581,13 @@ impl McpToken {
 }
 pub fn hash_presented(presented: &str) -> Option<TokenHash>;           // format check + base64url decode + SHA-256
 
-pub struct AuthenticatedTurn { pub binding: TurnBinding, pub token_hash: TokenHash, pub expires_at_ms: i64 }
+pub struct AuthenticatedTurn {
+    pub binding: TurnBinding, pub token_hash: TokenHash, pub expires_at_ms: i64,
+    /// The attempt's S2 span context (spec 08 §12.2), from the runtime's AttemptRegistry. None when the lookup
+    /// fell through to the store (after a restart) and always None until `m4-telemetry` builds spans; daromadar-mcp
+    /// then opens S13 without a parent.
+    pub trace: Option<TraceContext>,
+}
 pub struct CredentialLookupError;                                       // store unreachable; carries no detail
 
 #[async_trait::async_trait]
@@ -1594,9 +1612,16 @@ pub trait AttemptRevocations: Send + Sync + 'static {
     fn run_ended(&self, run_id: RunId);
 }
 
-pub struct CancelSignal {
-    pub token: tokio_util::sync::CancellationToken,
-    pub reason: Arc<std::sync::OnceLock<CancelReason>>,
+/// Cloneable; every clone is the same signal. The fields are private; the methods are the only access.
+#[derive(Clone, Debug, Default)]
+pub struct CancelSignal { token: tokio_util::sync::CancellationToken, reason: Arc<std::sync::OnceLock<CancelReason>> }
+impl CancelSignal {
+    pub fn new() -> CancelSignal;                       // not cancelled
+    pub fn cancel(&self, reason: CancelReason);         // the first reason wins; later calls only re-cancel
+    pub fn reason(&self) -> Option<CancelReason>;       // Some once cancelled
+    pub fn is_cancelled(&self) -> bool;
+    pub async fn cancelled(&self);                      // completes once cancelled; cancel safe
+    pub fn token(&self) -> &tokio_util::sync::CancellationToken;   // for tokio::select! with other futures
 }
 pub enum CancelReason { ClientCancelled, ClientDisconnected, TokenRevoked, ServerDeadline, Shutdown }
 
@@ -1777,6 +1802,36 @@ pub struct RunAttemptRef { pub run_id: RunId, pub turn_id: TurnId, pub attempt: 
   provider, origins, run: run.map(|r| (workspace_id, RunHolder { run_id: r.run_id, turn_id: r.turn_id, attempt:
   r.attempt })) }`, taking `workspace_id` from `ModelHttpRequest.workspace_id`.
 - It is not a replacement for spec 12's `AttemptRef` (which also carries `workspace_id`) or for `TurnBinding` (§15.2).
+
+### 15.7 Authentication-row digests (`daromadar_types::auth_mac`)
+
+Spec 13 §6.11 owns the digests and the MAC envelope of the authentication rows (`api_tokens`, `console_sessions`,
+`console_credentials`; spec 14 INV-22). This module is their one implementation, so the daemon's `AuthStore` adapter
+(spec 09 §6), the control-store contract cases and the PostgreSQL tests compute the same bytes.
+
+```rust
+pub enum AuthTable { ApiTokens, ConsoleSessions, ConsoleCredentials }
+// as_str(): "api_tokens", "console_sessions", "console_credentials" (the Str of envelope tag 1)
+
+/// One struct per table, one field per row of spec 13 §6.11's table, in its tag order (`?` fields are Option).
+pub struct ApiTokenFields<'a> { /* token_id, workspace_id, actor_id, role, kind, token_hash, scopes, created_at_ms, expires_at_ms? */ }
+pub struct ConsoleSessionFields<'a> { /* session_id, workspace_id, actor_id, role, token_hash, created_at_ms, expires_at_ms, reauth_at_ms? */ }
+pub struct ConsoleCredentialFields<'a> { /* credential_id, workspace_id, actor_id, role, login_name, phc, updated_at_ms */ }
+
+pub fn api_token_digest(f: &ApiTokenFields<'_>) -> [u8; 32];                   // domain daromadar.api-token.v1
+pub fn console_session_digest(f: &ConsoleSessionFields<'_>) -> [u8; 32];       // domain daromadar.console-session.v1
+pub fn console_credential_digest(f: &ConsoleCredentialFields<'_>) -> [u8; 32]; // daromadar.console-credential.v1;
+                                                                               // field 6 is SHA-256 of `phc`
+/// The canon bytes the HMAC covers: domain "daromadar.auth-mac.v1", 1 Str table, 2 Digest row_digest.
+pub fn auth_mac_input(table: AuthTable, row_digest: &[u8; 32]) -> Vec<u8>;
+```
+
+- No HMAC is computed here: `daromadar-types` has no `hmac` dependency and never holds `K_auth`. The daemon computes
+  `HMAC-SHA256(K_auth, auth_mac_input(..))` and compares in constant time (spec 09 §3.1), as it does for
+  `ControlMacKey` (§15.5).
+- Test vectors: `crates/daromadar-types/testdata/auth_mac/*.hex`, checked by `auth_row_digest_vectors` (spec 13
+  Tests), one fixed row per domain (the session with and without `reauth_at_ms`) plus the envelope.
+- The four domains are listed in §10.4.
 
 ## Tests
 
@@ -2163,6 +2218,33 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
   with an error, and sqlx always uses its own ring provider. §13 says so. The rule is unchanged: every binary installs
   the ring provider first thing in `main`, so the panic is reached only by code that builds a client before it, and a
   test that builds a reqwest client calls the helper first. No dependency or feature changes.
+- Interface fixes found while planning M2 (2026-12-04; spec 11 decision 65; no owner choice). (1) §15.7: the
+  authentication-row digests of spec 13 §6.11 had no home; `daromadar_types::auth_mac` holds them and their vectors,
+  so the daemon (which verifies, spec 09 §6) and every test share one implementation; §10.4 lists the four domains and
+  spec 05's four provider digest domains. (2) §3.3: `daromadar-store-pg` exports the migration-pass functions too, and
+  its row-inspection and tamper helper reaches the CLI's tests through `daromadar-daemon`'s `test-util` re-export, so
+  no crate outside the adapters names `sqlx`. (3) §3.4: `test-util` covers the contract macros, `MemAuditLog::tamper`,
+  `RecordingTelemetry`, `MemControlStore::force_call_state` and the store-pg helper, while the mem impls are always
+  compiled; `dev-tools` is forwarded to `daromadar-runtime` (the `DevLog` binding arm) and defined on `daromadar-cli`,
+  which forwards it to the daemon. (4) §2: rows 25, 27, 28 and 29 name the `tokio` features their specs already use
+  (row 27 uses `futures` instead of `futures-core`, and spec 05's `Router` holds its config in an
+  `RwLock<Arc<RoutingConfig>>`, because `arc-swap` is not in that row); row 25 names `uuid`; row 32 gains the
+  dev-dependency `rustix` for the signals its integration tests send; `ArtifactStore` is implemented by the daemon,
+  as spec 16 §9.8 and spec 13 §12 already said; row 25 says that `ToolCtx` and `ToolServices` gain their memory,
+  egress, sandbox and vault fields with the milestones that build them. (5) §15.2: `CancelSignal` is written as the code
+  has it (private fields, methods); `AuthenticatedTurn` gains `trace: Option<TraceContext>`, the parent of spec 08's
+  S13 span. Every added dependency is a crate already in §12, and none is added to a core, core-ish or pure crate, so
+  R2 and R3 hold; no rule R1 to R12 changes.
+- cedar-policy and `chrono` (2026-12-04; spec 11 decisions 68 and 71): cedar-policy 4.15.0 enables cedar-policy-core's
+  default `datetime` feature, which pulls in `chrono` 0.4 (RUSTSEC-2026-0543, unmaintained), and no 4.x release avoids
+  it (found 2026-12-04 while settling PZ-07-1: `cedar-policy-core` has `default = ["ipaddr", "decimal", "datetime"]`,
+  and `cedar-policy` and `cedar-policy-formatter` depend on it without `default-features = false`). `chrono` is allowed
+  only as a dependency of `cedar-policy-core` (a `wrappers` entry on its §6 ban) and the advisory is ignored with a
+  reason and a review date of 2027-06-01; every other path to `chrono` stays banned, and daromadar code never names it.
+  Owner decision 14 of 2026-12-04, question: "The Cedar policy engine that daromadar's policy layer is built on
+  (cedar-policy 4.15.0, the newest release) always pulls in the `chrono` date crate, which daromadar's dependency rules
+  ban and flag as unmaintained (RUSTSEC-2026-0543). The policy package in M2's third round cannot build until this is
+  settled. How should it be handled?"; answer: "Allow it only inside Cedar (Recommended)".
 
 ## Changes from the Gemini draft
 
