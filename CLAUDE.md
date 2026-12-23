@@ -17,8 +17,11 @@ Licence: `MIT OR Apache-2.0`.
 
 **Status: pre-alpha.** The specification suite (00–16) is complete and reviewed. Milestones M0 (scaffold and gates) and
 M1 (zaamin) are done: `daromadar-types`, `zaamin-core`, `zaamin-pg` and `xtask` hold working code, the other crates are
-skeletons. M2 (first end-to-end slice) is next; see [spec 11 §2](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md). In
-user-facing docs, label every `daromadar` command "planned (available from milestone Mx)" until it works.
+skeletons. M2 (first end-to-end slice) is in progress on the integration branch `m2-slice` ([spec 11
+§2](specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)). Before you continue the build, read
+[docs/plan/HANDOFF.md](docs/plan/HANDOFF.md): it says where the work stands, what to do next and how to resume on
+another machine; the M2 plan is [docs/plan/m2/PLAN-v3.md](docs/plan/m2/PLAN-v3.md). In user-facing docs, label
+every `daromadar` command "planned (available from milestone Mx)" until it works.
 
 Provenance: the first draft of the specs came from a design chat with another AI model. It was fact-checked against
 primary sources (`docs/review/research/`), reviewed by two independent AI reviewers (`docs/review/consult/`), and
@@ -215,6 +218,7 @@ The tree below is the layout from spec 00 §1; M0 created it, and later mileston
 |---|---|
 | `specs/` | specs 00–16 (do not edit without a recorded decision in the owning spec) |
 | `docs/review/` | `REVIEW-2026-11-29.md`, `research/<track>.md` (verified facts), `consult/` (reviewer answers) |
+| `docs/plan/` | `HANDOFF.md` (state and next steps), `owner-decisions.md`, the M2 plan and landing log in `m2/`, the wave workflow scripts and gate helper scripts |
 | `crates/<crate>/` | `src/lib.rs` or `src/main.rs`, optional `src/system/`, `migrations/` (pg adapters only), `testdata/`, `tests/integration/main.rs`, `tests/support/mod.rs` |
 | `xtask/` | repository tooling; `probes.toml`, `redteam.toml`, `coverage-ratchet.toml`, `src/crates.rs` (gate list) |
 | `config/` | example `daromadar.toml`, policy presets, `routing.toml`, bundled skills |
