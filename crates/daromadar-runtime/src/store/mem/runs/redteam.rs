@@ -1,6 +1,8 @@
-//! Red-team row of spec 14 §10 that the mem run store proves in the fast tier (spec 11 §5.1, §10): SEC-TNT-02.
-//! The PostgreSQL store runs the same case through the control-store contract (its `runs_guard` trigger refuses a
-//! shrinking update besides).
+//! Red-team row of spec 14 §10 that the mem run store proves in the fast tier (spec 11 §5.1, §10): SEC-TNT-02,
+//! called directly on the inherent methods. Spec 14 places the row in the control-store contract: its contract case
+//! is `store::contract::runs::sec_tnt_02_smaller_taint_set_leaves_stored_set_unchanged`, which runs on both stores
+//! once `assert_control_store_contract!` runs on them (P13' for this store, P29' for PostgreSQL, whose `runs_guard`
+//! trigger refuses a shrinking update besides).
 
 use daromadar_types::TaintSet;
 use serde_json::json;
