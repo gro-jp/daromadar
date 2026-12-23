@@ -1,0 +1,48 @@
+probe = "PC-7"
+status = "pass"
+summary = "modelUsage after --resume = PC-6 totals + this turn: cumulative across processes; total_cost_usd did not decrease: consistent with cumulative"
+
+[[evidence]]
+label = "same session id as PC-6"
+observed = "true"
+source = "main/stdout.jsonl"
+
+[[evidence]]
+label = "result"
+observed = "success"
+source = "main/stdout.jsonl:9"
+
+[[evidence]]
+label = "claude-fable-5-1.cacheCreationInputTokens"
+observed = "PC-6 972 → PC-7 1169"
+source = "main/stdout.jsonl:9"
+
+[[evidence]]
+label = "claude-fable-5-1.cacheReadInputTokens"
+observed = "PC-6 2450 → PC-7 6246"
+source = "main/stdout.jsonl:9"
+
+[[evidence]]
+label = "claude-fable-5-1.inputTokens"
+observed = "PC-6 34 → PC-7 68"
+source = "main/stdout.jsonl:9"
+
+[[evidence]]
+label = "claude-fable-5-1.outputTokens"
+observed = "PC-6 165 → PC-7 253"
+source = "main/stdout.jsonl:9"
+
+[[evidence]]
+label = "total_cost_usd"
+observed = "PC-6 0.0286425 → PC-7 0.0382715"
+source = "main/stdout.jsonl:9"
+
+[[evidence]]
+label = "the reply holds the texts of PC-6's calls"
+observed = "true"
+source = "main/stdout.jsonl:9"
+
+[[evidence]]
+label = "input-side relation"
+observed = "PC-6 InputCounts { input: 34, cache_read: 2450, cache_creation: 972 }, PC-7 InputCounts { input: 68, cache_read: 6246, cache_creation: 1169 }, PC-7's own messages Some(InputCounts { input: 34, cache_read: 3796, cache_creation: 197 })"
+source = "main/stdout.jsonl:9"

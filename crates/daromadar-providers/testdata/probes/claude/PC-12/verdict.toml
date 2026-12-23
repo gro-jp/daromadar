@@ -1,0 +1,18 @@
+probe = "PC-12"
+status = "pass"
+summary = "--no-chrome accepted with the full recipe (init arrived, the turn succeeded)"
+
+[[evidence]]
+label = "init.tools"
+observed = '["mcp__daromadar__probe_big","mcp__daromadar__probe_echo","mcp__daromadar__probe_effect","mcp__daromadar__probe_sleep"]'
+source = "main/stdout.jsonl:3"
+
+[[evidence]]
+label = "main exit"
+observed = "code 0"
+source = "main/exit.toml"
+
+[[evidence]]
+label = "result"
+observed = "success"
+source = "main/stdout.jsonl:7"

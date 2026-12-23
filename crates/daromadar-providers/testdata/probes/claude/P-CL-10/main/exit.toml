@@ -1,0 +1,27 @@
+order = 0
+variant = "main"
+recipe = "claude_full_lockdown"
+cli_version = "2.1.332 (Claude Code)"
+turn_dir = "/HOME/Library/Application Support/daromadar/run/probe-P-CL-10-20261130T145113Z/1-1-00000000-0000-7000-8000-000000000001"
+timed_out = false
+notes = ["resuming PC-6's session of run 20261130T144111Z", "deleted PC-6's turn directory first", "no system/init within 60 s", "prompt written without system/init (P-CL-01)"]
+spawned_at_ms = 1767225600000
+signals = []
+
+[exit]
+code = 0
+
+[timings]
+first_stdout_ms = 60945
+init_ms = 61016
+init_before_prompt = false
+prompt_written_ms = 60935
+result_ms = 62193
+result_before_stdin_close = true
+stdin_closed_ms = 62193
+exited_ms = 62685
+exit_before_stdin_close = false
+
+[source]
+data_dir = "/HOME/Library/Application Support/daromadar"
+cli_sha256 = "3ceb285194091d45b150561ac5d58ab5a58cddcdc6d086f883039a652c037cfa"

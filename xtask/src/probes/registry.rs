@@ -34,6 +34,80 @@ pub(crate) fn is_milestone_label(label: &str) -> bool {
     }
 }
 
+/// The suffix of a consumer that blocks only a milestone's close: `M2:close` lets M2 start while the
+/// probe is pending, but M2 cannot close until it is settled (spec 11 §3.2, decision 62). A branch
+/// label never holds a `:`, so the suffix cannot be read as part of one.
+pub const CLOSE_SUFFIX: &str = ":close";
+
+/// What a consumer keeps from happening while its probe is `pending`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blocks {
+    /// A bare milestone label (`M2`): the milestone cannot start.
+    Start,
+    /// A label with [`CLOSE_SUFFIX`] (`M2:close`): the milestone may start but cannot close.
+    Close,
+}
+
+/// The milestone label of a consumer and what it blocks; `None` when the label part is not a
+/// milestone label (`is_milestone_label`).
+pub fn parse_consumer(consumer: &str) -> Option<(&str, Blocks)> {
+    let (label, blocks) = consumer
+        .strip_suffix(CLOSE_SUFFIX)
+        .map_or((consumer, Blocks::Start), |label| (label, Blocks::Close));
+    is_milestone_label(label).then_some((label, blocks))
+}
+
+/// A milestone that closes through the checklist of spec 11 §7.3: `P` or `M0` … `M8` (a branch such
+/// as `m6-codex` closes with its milestone).
+pub fn is_milestone(label: &str) -> bool {
+    is_milestone_label(label) && !label.starts_with('m')
+}
+
+/// Whether the consumer label `label` closes with `milestone`: the milestone itself, or one of its
+/// branches (`m2-slice` for `M2`), because a milestone closes only after its branches merged.
+fn closes_with(label: &str, milestone: &str) -> bool {
+    if label == milestone {
+        return true;
+    }
+    let Some(digit) = milestone.strip_prefix('M') else {
+        return false;
+    };
+    label
+        .strip_prefix('m')
+        .and_then(|rest| rest.strip_prefix(digit))
+        .is_some_and(|rest| rest.starts_with('-'))
+}
+
+/// A probe that keeps a milestone from closing ([`Registry::close_blockers`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseBlocker<'r> {
+    /// The probe id.
+    pub probe: &'r str,
+    /// The consumer that names the milestone or one of its branches.
+    pub consumer: &'r str,
+    /// The probe's status: `pending`, or `not-run` for a `:close` consumer.
+    pub status: Status,
+}
+
+impl fmt::Display for CloseBlocker<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} (consumer `{}`) is {}",
+            self.probe,
+            self.consumer,
+            self.status.as_str()
+        )?;
+        if self.status == Status::NotRun {
+            f.write_str(
+                ": a `:close` probe must be run before the close; leaving it out needs an owner \
+                 decision that removes the consumer",
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// The parsed `xtask/probes.toml`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,7 +157,8 @@ pub struct Probe {
     pub turns: u32,
     /// `pending | confirmed | refuted | changed | not-run`.
     pub status: Status,
-    /// Milestones (or milestone branches) that cannot start while this probe is `pending`.
+    /// Milestones (or milestone branches) that cannot start while this probe is `pending`; one written
+    /// `<label>:close` may start but cannot close ([`parse_consumer`]).
     #[serde(default)]
     pub consumers: Vec<String>,
     /// One line, filled after the run.
@@ -162,7 +237,7 @@ pub enum Problem {
         /// The group.
         group: String,
     },
-    /// A consumer is not a milestone label.
+    /// A consumer is not a milestone label, with or without [`CLOSE_SUFFIX`].
     BadConsumer {
         /// The entry.
         probe: String,
@@ -243,7 +318,7 @@ impl fmt::Display for Problem {
             }
             Self::BadConsumer { probe, consumer } => write!(
                 f,
-                "probe `{probe}`: consumer `{consumer}` is not a milestone label (M0..M8, P, mN-<branch>)"
+                "probe `{probe}`: consumer `{consumer}` is not a milestone label (M0..M8, P, mN-<branch>, each optionally with `{CLOSE_SUFFIX}`)"
             ),
             Self::PendingWithoutConsumers { probe } => write!(
                 f,
@@ -377,7 +452,7 @@ impl Registry {
                 });
             }
             for consumer in &probe.consumers {
-                if !is_milestone_label(consumer) {
+                if parse_consumer(consumer).is_none() {
                     problems.push(Problem::BadConsumer {
                         probe: probe.id.clone(),
                         consumer: consumer.clone(),
@@ -492,8 +567,9 @@ impl Registry {
         problems
     }
 
-    /// Milestones blocked by `pending` probes: milestone label → the pending entries naming it in
-    /// `consumers` (spec 11 §3.2: a milestone cannot start while one of its probes is pending).
+    /// Milestones blocked by `pending` probes: consumer → the pending entries naming it in `consumers`
+    /// (spec 11 §3.2: a milestone cannot start while a probe naming it is pending, and cannot close
+    /// while one naming `<milestone>:close` is). `M2` sorts before `M2:close`.
     pub fn blocked_milestones(&self) -> BTreeMap<&str, Vec<&str>> {
         let mut blocked: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for probe in self.probes.iter().filter(|p| p.status == Status::Pending) {
@@ -504,11 +580,56 @@ impl Registry {
         blocked
     }
 
-    /// The pending probes that block `milestone` (empty when it may start).
-    pub fn blockers_of(&self, milestone: &str) -> Vec<&str> {
+    /// The pending probes that name `consumer`: for a milestone label the ones that block its start
+    /// (empty when it may start), for `<label>:close` the ones that block only its close.
+    pub fn blockers_of(&self, consumer: &str) -> Vec<&str> {
         self.blocked_milestones()
-            .remove(milestone)
+            .remove(consumer)
             .unwrap_or_default()
+    }
+
+    /// `:close` consumers whose probe is `not-run`: consumer → those entries. Such a probe still keeps
+    /// the milestone from closing, because a `:close` probe must be run ([`Registry::close_blockers`]).
+    pub fn unrun_close_probes(&self) -> BTreeMap<&str, Vec<&str>> {
+        let mut unrun: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for probe in self.probes.iter().filter(|p| p.status == Status::NotRun) {
+            for consumer in &probe.consumers {
+                if matches!(parse_consumer(consumer), Some((_, Blocks::Close))) {
+                    unrun.entry(consumer).or_default().push(&probe.id);
+                }
+            }
+        }
+        unrun
+    }
+
+    /// The probes that keep `milestone` (`P`, `M0` … `M8`) from closing, in file order (spec 11 §7.3
+    /// item 5, decision 62). A probe blocks the close when a consumer names the milestone or one of its
+    /// branches ([`closes_with`]) and the probe is `pending`, whether the consumer blocks the start or
+    /// only the close; a `:close` consumer also blocks while the probe is `not-run`, because such a
+    /// probe must actually be run (the owner, 2026-12-04). `confirmed`, `refuted` and `changed` never
+    /// block: a `refuted` or `changed` result has updated its owning spec.
+    pub fn close_blockers(&self, milestone: &str) -> Vec<CloseBlocker<'_>> {
+        let mut blockers = Vec::new();
+        for probe in &self.probes {
+            for consumer in &probe.consumers {
+                let Some((label, blocks)) = parse_consumer(consumer) else {
+                    continue;
+                };
+                let blocking = match probe.status {
+                    Status::Pending => true,
+                    Status::NotRun => blocks == Blocks::Close,
+                    Status::Confirmed | Status::Refuted | Status::Changed => false,
+                };
+                if blocking && closes_with(label, milestone) {
+                    blockers.push(CloseBlocker {
+                        probe: &probe.id,
+                        consumer,
+                        status: probe.status,
+                    });
+                }
+            }
+        }
+        blockers
     }
 }
 
@@ -843,6 +964,117 @@ probe = "PZ-02-1"
         for bad in ["M9", "M", "m6", "m6-", "m6-Codex", "p", "M10", ""] {
             assert!(!is_milestone_label(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn consumer_labels_block_the_start_or_only_the_close() {
+        assert_eq!(parse_consumer("M2"), Some(("M2", Blocks::Start)));
+        assert_eq!(parse_consumer("M2:close"), Some(("M2", Blocks::Close)));
+        assert_eq!(parse_consumer("P:close"), Some(("P", Blocks::Close)));
+        assert_eq!(
+            parse_consumer("m6-codex:close"),
+            Some(("m6-codex", Blocks::Close))
+        );
+        // Without the `:` it is an ordinary branch name.
+        assert_eq!(
+            parse_consumer("m6-codex-close"),
+            Some(("m6-codex-close", Blocks::Start))
+        );
+        for bad in [
+            "M9:close",
+            ":close",
+            "M2:Close",
+            "M2:close:close",
+            "M2 close",
+            "M2:",
+        ] {
+            assert_eq!(parse_consumer(bad), None, "{bad}");
+        }
+        let mut r = registry();
+        r.probes[0].consumers = vec!["M9:close".to_string()];
+        assert!(r.validate().contains(&Problem::BadConsumer {
+            probe: "PC-7".to_string(),
+            consumer: "M9:close".to_string()
+        }));
+    }
+
+    #[test]
+    fn a_close_consumer_lets_the_milestone_start_but_not_close() {
+        let mut r = registry();
+        r.probes[0].consumers = vec!["M2:close".to_string()]; // PC-7, pending
+        assert!(r.validate().is_empty(), "{:?}", r.validate());
+        assert_eq!(r.blockers_of("M2"), ["PR-16-01"]);
+        assert_eq!(r.blockers_of("M2:close"), ["PC-7"]);
+        let keys: Vec<&str> = r.blocked_milestones().into_keys().collect();
+        assert_eq!(keys, ["M2", "M2:close", "m6-agy", "m6-codex"]);
+        r.probes[0].status = Status::Confirmed;
+        assert!(r.blockers_of("M2:close").is_empty());
+    }
+
+    #[test]
+    fn milestones_that_close_by_the_checklist() {
+        for ok in ["P", "M0", "M2", "M8"] {
+            assert!(is_milestone(ok), "{ok}");
+        }
+        for bad in ["m2-slice", "M2:close", "M9", "m2", "", "p"] {
+            assert!(!is_milestone(bad), "{bad}");
+        }
+        assert!(closes_with("M2", "M2"));
+        assert!(closes_with("m2-slice", "M2"));
+        assert!(!closes_with("m3-nuqta-core", "M2"));
+        assert!(!closes_with("M3", "M2"));
+        assert!(!closes_with("m2-slice", "P"));
+        assert!(!closes_with("M2", "m2-slice"));
+    }
+
+    /// A close is blocked by every pending probe that names the milestone or one of its branches, as a
+    /// start or a close consumer, and by a `:close` probe that is `not-run` (spec 11 §7.3 item 5).
+    #[test]
+    fn pending_or_unrun_close_probes_block_the_close() {
+        let mut r = registry();
+        // PC-7 pending M2 (start), PR-16-01 pending M2 and m6-codex: both block M2's close.
+        let ids = |r: &Registry, m: &str| -> Vec<String> {
+            r.close_blockers(m)
+                .iter()
+                .map(|b| format!("{}:{}:{}", b.probe, b.consumer, b.status.as_str()))
+                .collect()
+        };
+        assert_eq!(ids(&r, "M2"), ["PC-7:M2:pending", "PR-16-01:M2:pending"]);
+        // m6-codex and m6-agy are branches of M6.
+        assert_eq!(
+            ids(&r, "M6"),
+            ["PR-16-01:m6-codex:pending", "PR-16-01b:m6-agy:pending"]
+        );
+        assert!(r.close_blockers("M5").is_empty());
+
+        // A `:close` consumer blocks while pending and while not-run; a start consumer only while pending.
+        r.probes[0].consumers = vec!["M2:close".to_string()];
+        r.probes[2].consumers = vec!["m2-slice:close".to_string()];
+        r.probes[3].consumers = vec!["M2".to_string()];
+        r.probes[3].status = Status::NotRun;
+        assert_eq!(
+            ids(&r, "M2"),
+            ["PC-7:M2:close:pending", "PR-16-01:m2-slice:close:pending"]
+        );
+        r.probes[0].status = Status::NotRun;
+        let blockers = r.close_blockers("M2");
+        assert_eq!(blockers[0].status, Status::NotRun);
+        assert!(
+            blockers[0].to_string().contains("must be run"),
+            "{}",
+            blockers[0]
+        );
+        assert_eq!(
+            r.unrun_close_probes().into_iter().collect::<Vec<_>>(),
+            [("M2:close", vec!["PC-7"])]
+        );
+        // Settled results unblock it.
+        for status in [Status::Confirmed, Status::Refuted, Status::Changed] {
+            r.probes[0].status = status;
+            r.probes[2].status = status;
+            assert!(r.close_blockers("M2").is_empty(), "{status:?}");
+        }
+        assert!(r.unrun_close_probes().is_empty());
     }
 
     #[test]

@@ -991,10 +991,11 @@ mod tests {
             "recipe_sha256 = ",
             "synthetic = false",
             "source = \"\"",
-            "scrub_version = 1",
         ] {
             assert!(meta.contains(key), "{key} in {meta}");
         }
+        let version = format!("scrub_version = {}", crate::fixtures::scrub::SCRUB_VERSION);
+        assert!(meta.contains(&version), "{version} in {meta}");
         assert!(
             fs::read_to_string(sigint.join(files::EXIT))
                 .unwrap()

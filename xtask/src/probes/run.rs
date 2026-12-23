@@ -146,7 +146,7 @@ use super::recipes::{
     self, CLAUDE_ENV_ADDITIONS, ClaudeRecipeInput, DEFAULT_CLIENT_TIMEOUT_MS, HostEnv, McpExposure,
     NEVER_SET, Os, PROBE_SYSTEM_PROMPT, ProbeFlags, Session,
 };
-use super::registry::{Probe, Registry, is_milestone_label};
+use super::registry::{Probe, Registry, is_milestone_label, parse_consumer};
 use super::server::log::{Direction, LogEntry, REDACTED};
 use super::server::{ProbeToken, ServerControls, ServerHandle};
 use crate::output;
@@ -3578,19 +3578,20 @@ impl Invocation {
 }
 
 /// Refuses a milestone label that is not one: `P`, `M0`–`M8`, or a branch name that some registry
-/// entry lists under `consumers`. Every label has a count of its own, so a mistyped or made-up label
-/// would start again at 0 and bypass the cap (spec 11 §3.2: only the owner raises it, with
-/// `--max-turns`).
+/// entry lists under `consumers` (bare or as `<branch>:close`). Every label has a count of its own, so
+/// a mistyped or made-up label would start again at 0 and bypass the cap (spec 11 §3.2: only the
+/// owner raises it, with `--max-turns`).
 ///
 /// # Errors
 ///
 /// Fails with the label.
 pub fn check_milestone(registry: &Registry, label: &str) -> anyhow::Result<()> {
     let known_branch = || {
-        registry
-            .probes
-            .iter()
-            .any(|p| p.consumers.iter().any(|c| c == label))
+        registry.probes.iter().any(|p| {
+            p.consumers
+                .iter()
+                .any(|c| parse_consumer(c).is_some_and(|(named, _)| named == label))
+        })
     };
     if !is_milestone_label(label) || (label.starts_with('m') && !known_branch()) {
         bail!(
@@ -3982,10 +3983,19 @@ mod tests {
             "m9-made-up",
             "m1-anything",
             "main",
+            "M2:close",
         ] {
             let err = check_milestone(&r, bad).unwrap_err().to_string();
             assert!(err.contains("milestone label"), "{bad}: {err}");
         }
+        // A branch that a registry entry names only for its close is a label too.
+        let r = Registry::parse(
+            "[groups]\nC = \"c\"\n[[probe]]\nid = \"PC-8\"\ngroup = \"C\"\nstatus = \"pending\"\n\
+             consumers = [\"m2-slice:close\"]\n",
+        )
+        .unwrap();
+        check_milestone(&r, "m2-slice").unwrap();
+        assert!(check_milestone(&r, "m2-slice:close").is_err());
     }
 
     #[test]

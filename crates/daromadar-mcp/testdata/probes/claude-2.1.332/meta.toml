@@ -1,0 +1,16 @@
+# Claude 2.1.332 request sequences from the probe server log (spec 16 §13), one file per scenario:
+# echo.jsonl          PC-1 main, 2026-11-30 (PM-1, PR-16-01, PR-16-07)
+# v1-initialize.jsonl PR-16-01b main, 2026-11-30 (MCP_SDK_GENERATION=v1, no prompt, ended by SIGTERM)
+# sse-90s.jsonl       PR-16-04 main, 2026-11-30 (a 90 s probe_sleep over SSE)
+# sigint.jsonl        PC-10 sigint, 2026-11-30 (PR-16-12)
+# sigterm-repeat.jsonl PC-10 sigterm, 2026-11-30 (F3: the repeat with id 0 after 1; PR-16-11, PR-16-12)
+# unauthorized-401.jsonl, forbidden-403.jsonl  PM-2 wrong-token and forbidden, 2026-12-01 (Sonnet 5.5)
+# destructive-sigterm.jsonl, destructive-dropped.jsonl  PR-16-11 sigterm and dropped, 2026-12-01 (Sonnet 5.5)
+probe = "PM-1"
+cli = "claude"
+cli_version = "2.1.332"
+captured_on = "2026-12-01"
+recipe_sha256 = "941773e8ebc4dc04a709236a3ab1c35bdfa862833d72ac821047dbae82dc4b19"
+synthetic = false
+source = ""
+scrub_version = 2

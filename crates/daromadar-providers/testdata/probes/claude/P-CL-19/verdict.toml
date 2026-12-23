@@ -1,0 +1,78 @@
+probe = "P-CL-19"
+status = "needs-human"
+summary = "missing-session: result, no init, result error_during_execution (is_error), code 1; logged-out: init before result, result success (is_error), code 1"
+
+[[evidence]]
+label = "missing-session order"
+observed = "result, no init"
+source = "missing-session/stdout.jsonl"
+
+[[evidence]]
+label = "missing-session init before the prompt"
+observed = "no init"
+source = "missing-session/exit.toml"
+
+[[evidence]]
+label = "missing-session result"
+observed = "error_during_execution (is_error)"
+source = "missing-session/stdout.jsonl:1"
+
+[[evidence]]
+label = "missing-session errors text"
+observed = '["No conversation found with session ID: <uuid>"]'
+source = "missing-session/stdout.jsonl:1"
+
+[[evidence]]
+label = "missing-session exit"
+observed = "code 1"
+source = "missing-session/exit.toml"
+
+[[evidence]]
+label = "missing-session stderr"
+observed = "No conversation found with session ID: <uuid>"
+source = "missing-session/stderr.log"
+
+[[evidence]]
+label = "missing-session prompt written"
+observed = "false"
+source = "missing-session/exit.toml"
+
+[[evidence]]
+label = "logged-out order"
+observed = "init before result"
+source = "logged-out/stdout.jsonl"
+
+[[evidence]]
+label = "logged-out init before the prompt"
+observed = "false"
+source = "logged-out/exit.toml"
+
+[[evidence]]
+label = "logged-out init.apiKeySource"
+observed = "none"
+source = "logged-out/stdout.jsonl:3"
+
+[[evidence]]
+label = "logged-out result"
+observed = "success (is_error)"
+source = "logged-out/stdout.jsonl:6"
+
+[[evidence]]
+label = "logged-out result text"
+observed = "Not logged in · Please run /login"
+source = "logged-out/stdout.jsonl:6"
+
+[[evidence]]
+label = "logged-out assistant error"
+observed = "authentication_failed"
+source = "logged-out/stdout.jsonl:5"
+
+[[evidence]]
+label = "logged-out exit"
+observed = "code 1"
+source = "logged-out/exit.toml"
+
+[[evidence]]
+label = "logged-out prompt written"
+observed = "true"
+source = "logged-out/exit.toml"

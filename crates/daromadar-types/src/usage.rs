@@ -350,28 +350,45 @@ mod tests {
         assert_eq!(UsageSource::NAMES, ["reported", "derived", "unavailable"]);
     }
 
-    /// Per-provider table (spec 08 §13.3): claude excludes cache, codex includes cache and
-    /// reasoning, agy's answer is a probe, `api:*` summed records are `Derived`.
+    /// Per-provider table (spec 08 §13.3): claude excludes cache and its output includes its
+    /// `thinkingTokens`, codex includes cache and reasoning, agy's answer is a probe, `api:*`
+    /// summed records are `Derived`.
     #[test]
     fn normalise_per_provider() {
-        // claude: inputTokens excludes cache; no reasoning field
+        // claude: the `modelUsage` of probe PC-6 (claude 2.1.332, 2026-11-30, spec 05 §9.2):
+        // inputTokens 34 excludes the cache counts, outputTokens 165 includes thinkingTokens 30
         let claude = normalise(
             &RawUsage {
                 cost_usd_micros: Some(1_234),
-                ..raw(Some(12), Some(3_000), Some(500), Some(40), None)
+                ..raw(Some(34), Some(2_450), Some(972), Some(165), Some(30))
             },
             InputExcludesCache,
             OutputIncludesReasoning,
             UsageSource::Reported,
         );
-        assert_eq!(claude.input_tokens, UsageField::reported(3_512));
-        assert_eq!(claude.cache_read_input_tokens, UsageField::reported(3_000));
-        assert_eq!(claude.cache_write_input_tokens, UsageField::reported(500));
-        assert_eq!(claude.output_tokens, UsageField::reported(40));
-        assert_eq!(claude.reasoning_output_tokens, UsageField::UNAVAILABLE);
+        assert_eq!(claude.input_tokens, UsageField::reported(3_456));
+        assert_eq!(claude.cache_read_input_tokens, UsageField::reported(2_450));
+        assert_eq!(claude.cache_write_input_tokens, UsageField::reported(972));
+        assert_eq!(claude.output_tokens, UsageField::reported(165));
+        assert_eq!(claude.reasoning_output_tokens, UsageField::reported(30));
         assert_eq!(claude.cost_estimate_usd_micros, UsageField::reported(1_234));
-        assert_eq!(claude.uncached_input_tokens(), Some(12));
+        assert_eq!(claude.uncached_input_tokens(), Some(34));
         assert_eq!(claude.source(), UsageSource::Reported);
+        // a claude result whose models report no thinkingTokens: reasoning stays unavailable
+        let claude_without_thinking = normalise(
+            &raw(Some(34), Some(2_450), Some(972), Some(165), None),
+            InputExcludesCache,
+            OutputIncludesReasoning,
+            UsageSource::Reported,
+        );
+        assert_eq!(
+            claude_without_thinking.reasoning_output_tokens,
+            UsageField::UNAVAILABLE
+        );
+        assert_eq!(
+            claude_without_thinking.output_tokens,
+            UsageField::reported(165)
+        );
 
         // codex: input includes cached, output includes reasoning
         let codex = normalise(
@@ -510,6 +527,32 @@ mod tests {
             delta(&RawUsage::default(), &prev),
             Some(RawUsage::default())
         );
+    }
+
+    /// Claude's token counts are cumulative across `--resume` (probe PC-7, claude 2.1.332,
+    /// 2026-11-30; spec 05 §9.2 `CumulativeSession`): the delta of PC-7's `modelUsage` against
+    /// PC-6's equals the turn's own `model_usage_since_last_result`.
+    #[test]
+    fn claude_resume_delta_is_the_turn() {
+        let pc6 = raw(Some(34), Some(2_450), Some(972), Some(165), Some(30));
+        let pc7 = raw(Some(68), Some(6_246), Some(1_169), Some(253), Some(30));
+        let turn = delta(&pc7, &pc6);
+        assert_eq!(
+            turn,
+            Some(raw(Some(34), Some(3_796), Some(197), Some(88), Some(0)))
+        );
+        let u = normalise(
+            &turn.unwrap(),
+            InputExcludesCache,
+            OutputIncludesReasoning,
+            UsageSource::Derived,
+        );
+        assert_eq!(u.input_tokens, UsageField::derived(4_027));
+        assert_eq!(u.output_tokens, UsageField::derived(88));
+        assert_eq!(u.reasoning_output_tokens, UsageField::derived(0));
+        assert_eq!(u.source(), UsageSource::Derived);
+        // a counter that went down is no delta (spec 05 §9.2 rule 2 takes the current value)
+        assert_eq!(delta(&pc6, &pc7), None);
     }
 
     #[test]

@@ -1437,7 +1437,12 @@ Not used, with reason: `chrono`, `chrono-tz`, `cron` (hard chrono dependency), `
   §3.1 and §4 here, which only answers `--version`, is exempt), which runs `rustls::crypto::ring::default_provider().install_default()`;
   an `Err` (another provider already installed) is a fatal startup error. Tests that build a TLS client call the same
   helper. **Probe:** reqwest with `rustls-no-provider` fails at client build when no provider is installed (expected),
-  and sqlx `tls-rustls-ring-*` works with the process-default ring provider.
+  and sqlx `tls-rustls-ring-*` works with the process-default ring provider — settled `changed` 2026-12-04 (PZ-00-7):
+  reqwest 0.13.5 does not return an error but panics when it builds a client (`Client::new`, `ClientBuilder::build`,
+  also the blocking client) while no provider is installed, so the helper runs before the first client is built, in
+  `main` and in every test that builds one; sqlx 0.9.1's `tls-rustls-ring-native-roots` builds its TLS configuration
+  with its own `rustls::crypto::ring::default_provider()` (`ClientConfig::builder_with_provider`) and never reads the
+  process default, so it works whether or not the helper ran.
 - **OTLP exporter:** `opentelemetry-otlp`'s `reqwest-blocking-client` feature is `["reqwest/blocking",
   "opentelemetry-http/reqwest-blocking"]`, and `opentelemetry-http` 0.33.1 depends directly on `reqwest ^0.13.1`
   (optional, no default features; checked on crates.io in the round-2 review). So both `opentelemetry-otlp` and
@@ -2153,6 +2158,11 @@ Integration tier (`cargo xtask verify --full` on the dev machine, real toolchain
 - `CanaryTokens` (spec 16 decision 59, spec 05 decision 64) is a port in `daromadar_types::dispatch`:
   `daromadar-providers` needs a self-test bearer from `daromadar-mcp`, and neither may depend on the other. No new crate
   edge or dependency.
+- PZ-00-7 is `changed` (2026-12-04, from the source of reqwest 0.13.5 and sqlx-core 0.9.1; spec 11 decision 63):
+  without an installed provider, reqwest's `rustls-no-provider` panics at client construction instead of failing
+  with an error, and sqlx always uses its own ring provider. §13 says so. The rule is unchanged: every binary installs
+  the ring provider first thing in `main`, so the panic is reached only by code that builds a client before it, and a
+  test that builds a reqwest client calls the helper first. No dependency or feature changes.
 
 ## Changes from the Gemini draft
 
