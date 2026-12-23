@@ -9,25 +9,30 @@
 //! here (`grant_facts`, `budget_facts`, `policy_version_facts`) and are not appended to the audit chains.
 //!
 //! What the delegation adds to spec 07's mem rules is what spec 13's tables add in PostgreSQL:
-//! - a grant insert while the key is sealed is `KeyUnavailable` before anything else (the MAC is computed before
-//!   the insert); then the `grants_guard` insert branch (the granting actor is the workspace's enabled owner, the
-//!   source approval is an `approved` approval of the workspace; `Backend { 23514 }`) and the foreign keys of the
-//!   actor, the run and the once call (`Backend { 23503 }`);
+//! - a grant insert while the key is sealed is `KeyUnavailable` before anything else, and a grant too large for the
+//!   canonical encoding is `Backend { 54000 }` next (the digest and MAC are computed before the statement). Then, in
+//!   the order PostgreSQL applies one `INSERT` of the batch: for each row the `grants_guard` insert branch (the
+//!   granting actor is the workspace's enabled owner, the source approval is an `approved` approval of the
+//!   workspace; `Backend { 23514 }`), its `CHECK`s (`23514`) and the primary key (`23505`); then, at the end of the
+//!   statement, the foreign keys of the actor, the run and the once call of every row (`Backend { 23503 }`). One gap
+//!   remains: an id already stored on a revoked row is found by the insert itself, after the foreign keys, because
+//!   spec 07's grant state has no read by id that sees revoked rows without side effects;
+//! - a `tool_calls` stamp names a stored policy version ([`policy_version_exists`], read without verifying MACs);
 //! - a reservation of a turn names an attempt of its run (`budget_reservations` foreign key, `Backend { 23503 }`);
 //! - the run counters are the `runs` columns: before each budget call every run of [`MemState::runs`] is registered
 //!   with the budget state and its turn count brought up to `runs.turns_used` (which `end_turn` advances), and after
 //!   it the budget state's counters are written back to `runs` (`tokens_used`, `turns_used`,
 //!   `consecutive_tool_errors`, `consecutive_unknown_usage`), so both views agree under the lock.
 
-use daromadar_policy::mem::MemBudgetState;
+use daromadar_policy::mem::{MemBudgetState, MemGrantState};
 use daromadar_policy::{
     ApprovalState, BudgetConfig, BudgetView, ChargedUsage, ConsumeError, Grant, GrantFilter,
     GrantQuery, GrantScope, NewPolicyVersion, OrphanScope, PolicyAuditFact, PolicyHash,
     PolicyVersionInfo, ReconcileOutcome, ReserveOutcome, ReserveRequest,
-    StoreError as PolicyStoreError, StoredPolicyVersion, ToolOutcomeClass,
+    StoreError as PolicyStoreError, StoredPolicyVersion, ToolOutcomeClass, grant_digest,
 };
-use daromadar_types::control_mac::ControlTable;
-use daromadar_types::{ActorId, CallId, GrantId, ReservationId, RunId};
+use daromadar_types::control_mac::{ControlMacKey, ControlTable, MacStatus};
+use daromadar_types::{ActorId, CallId, GrantId, PolicyVersionId, ReservationId, RunId};
 
 use super::MemState;
 use super::control::MemControlStore;
@@ -39,6 +44,10 @@ mod tests;
 const CHECK_VIOLATION: &str = "23514";
 /// SQLSTATE of a foreign-key violation.
 const FK_VIOLATION: &str = "23503";
+/// SQLSTATE of a unique violation (the primary key).
+const UNIQUE_VIOLATION: &str = "23505";
+/// SQLSTATE of "program limit exceeded": a grant too large for the canonical encoding of its digest.
+const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
 
 fn backend(sqlstate: &str) -> PolicyStoreError {
     PolicyStoreError::Backend {
@@ -46,9 +55,39 @@ fn backend(sqlstate: &str) -> PolicyStoreError {
     }
 }
 
-/// The `grants_guard` insert branch and the foreign keys of spec 13 §6.4 for `grants`, in PostgreSQL's order (the
-/// `BEFORE INSERT` trigger, then the foreign keys).
-fn check_grant_rows(st: &MemState, grants: &[Grant]) -> Result<(), PolicyStoreError> {
+/// A control-MAC key that is never available: spec 07's reads verify nothing with it, so they record no finding.
+struct Unverified;
+
+impl ControlMacKey for Unverified {
+    fn mac(&self, _: ControlTable, _: &[u8; 32]) -> Option<[u8; 32]> {
+        None
+    }
+
+    fn verify(&self, _: ControlTable, _: &[u8; 32], _: Option<&[u8; 32]>) -> MacStatus {
+        MacStatus::KeyUnavailable
+    }
+}
+
+/// Whether `policy_versions` holds the row `id`, for a foreign key that references it. A foreign-key check reads the
+/// table and verifies no MAC (spec 13 §6.10), so the rows are read with [`Unverified`] and no finding is recorded.
+pub(super) fn policy_version_exists(st: &mut MemState, id: PolicyVersionId) -> bool {
+    st.policy_versions
+        .list(u32::MAX, &Unverified)
+        .is_ok_and(|rows| rows.iter().any(|v| v.policy_version_id == id))
+}
+
+/// The insert rules of spec 13 §6.4 for `grants` that run after the MAC check (module docs for the order): the
+/// digests, then per row the `grants_guard` insert branch, the `CHECK`s and the primary key (spec 07's insert rules,
+/// run on a scratch state that writes nothing), then the foreign keys of every row.
+fn check_grant_rows(
+    st: &MemState,
+    grants: &[Grant],
+    mac: &dyn ControlMacKey,
+) -> Result<(), PolicyStoreError> {
+    for g in grants {
+        grant_digest(g).map_err(|_| backend(PROGRAM_LIMIT_EXCEEDED))?;
+    }
+    let mut scratch = MemGrantState::new();
     for g in grants {
         let ws = g.workspace_id;
         let owner = st
@@ -61,6 +100,13 @@ fn check_grant_rows(st: &MemState, grants: &[Grant]) -> Result<(), PolicyStoreEr
             .is_some_and(|a| a.workspace_id == ws && a.state == ApprovalState::Approved);
         if !owner || !approved {
             return Err(backend(CHECK_VIOLATION));
+        }
+        // The CHECKs, and the primary key against the earlier rows of the batch.
+        scratch.insert(std::slice::from_ref(g), mac)?;
+        // The primary key against a stored row: `is_live` at the earliest instant is "stored and not revoked"; a
+        // revoked row with this id is found by the insert itself (module docs).
+        if st.grants.is_live(g.id, i64::MIN) {
+            return Err(backend(UNIQUE_VIOLATION));
         }
     }
     for g in grants {
@@ -142,7 +188,7 @@ impl MemControlStore {
             return Err(PolicyStoreError::KeyUnavailable);
         }
         let mut st = self.state();
-        check_grant_rows(&st, grants)?;
+        check_grant_rows(&st, grants, self.mac())?;
         st.grants.insert(grants, self.mac())
     }
 

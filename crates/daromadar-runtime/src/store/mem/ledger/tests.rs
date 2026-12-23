@@ -3,8 +3,11 @@
 //! (`request_cancel`, `abandon_turn`, approvals) run with the package that completes `ControlStore`.
 
 use daromadar_audit::payloads::RunStatusChanged;
-use daromadar_audit::{AuditTarget, NewAuditEvent};
-use daromadar_types::{ArtifactId, CallId, TaintSet, ToolClass, TrustLevel, TurnId};
+use daromadar_audit::{AuditLog, AuditTarget, NewAuditEvent};
+use daromadar_policy::contract::PolicyVersionTamper;
+use daromadar_types::{
+    ArtifactId, CallId, PolicyVersionId, TaintSet, ToolClass, TrustLevel, TurnId,
+};
 use serde_json::json;
 
 use super::support::*;
@@ -15,7 +18,7 @@ use crate::ledger::{
 use crate::store::enums::{
     AnnotationVerdict, AttemptState, ExecutingFrom, PauseReason, VerdictKind,
 };
-use crate::store::inputs::{CallTransition, NewCall, OwnerAnnotation, VolumeTaint};
+use crate::store::inputs::{CallTransition, NewCall, OwnerAnnotation, PolicyStamp, VolumeTaint};
 use crate::store::mem::MemState;
 use crate::store::records::{ArtifactRecord, CallInsert, RunChange, TurnRecord};
 use crate::store::{ArtifactSensitivity, Emit, RunId, RunStatus, StoreError, WorkspaceId};
@@ -670,7 +673,7 @@ fn close_moves_accepted_after_token_revoked() {
     env.edit_turn(turn, |t| t.mcp_token_revoked_at_ms = Some(1));
     let head = env.head();
     let refused = [
-        env.try_step(admit_req.call_id, CallState::Requested, allowed()),
+        env.try_step(admit_req.call_id, CallState::Requested, env.allowed()),
         env.try_step(
             admit_all.call_id,
             CallState::Allowed,
@@ -772,7 +775,7 @@ fn admissions_refused_for_cancelled_or_terminal_run() {
         });
         let head = env.head();
         let got = [
-            env.try_step(requested.call_id, CallState::Requested, allowed()),
+            env.try_step(requested.call_id, CallState::Requested, env.allowed()),
             env.try_step(
                 allowed_row.call_id,
                 CallState::Allowed,
@@ -1003,13 +1006,26 @@ fn executing_recheck_basis_stale() {
         i += 2;
         let run_g = env.run_grant(i, run, call.call_id);
         let once_g = env.once_grant(i + 1, run, call.call_id);
-        let step = env.executing(run, &[run_g.id, once_g.id], &[]);
-        change(&env, run, &[run_g, once_g]);
+        let consumed_by_change = what == "once grant consumed";
+        // The step consumes the once grant, except where the change already did.
+        let consume = if consumed_by_change {
+            Vec::new()
+        } else {
+            vec![once_g.id]
+        };
+        let step = env.executing(run, &[run_g.id, once_g.id], &consume);
+        change(&env, run, &[run_g, once_g.clone()]);
         let head = env.head();
         let got = env.try_step(call.call_id, CallState::Approved, step);
         assert!(is_stale(&got, "recheck_basis"), "{what}: {got:?}");
         assert_eq!(env.head(), head, "{what}: no audit");
         assert_eq!(env.row(call.call_id).state, CallState::Approved, "{what}");
+        let uses = all_grants(&env)
+            .into_iter()
+            .find(|g| g.id == once_g.id)
+            .and_then(|g| g.uses_remaining);
+        let want = if consumed_by_change { 0 } else { 1 };
+        assert_eq!(uses, Some(want), "{what}: no consumption");
         env.edit_run(run, |r| {
             r.taint = TaintSet::EMPTY;
             r.tainted_at_ms = None;
@@ -1225,7 +1241,7 @@ fn transition_rows_follow_spec_13_checks() {
         .call_in(81, run, turn, ToolClass::Effect, CallState::Requested)
         .call_id;
     let allowed_at = env.now();
-    env.step(id, CallState::Requested, allowed());
+    env.step(id, CallState::Requested, env.allowed());
     env.clock.advance_ms(5);
     let row = env.step(
         id,
@@ -1236,7 +1252,7 @@ fn transition_rows_follow_spec_13_checks() {
             text: None,
             execution_ms: None,
             receipt: true,
-            recheck: Some(stamp(VerdictKind::Deny)),
+            recheck: Some(env.stamp(VerdictKind::Deny)),
         },
     );
     assert_eq!(row.result_trust, Some(TrustLevel::Untrusted));
@@ -1250,8 +1266,60 @@ fn transition_rows_follow_spec_13_checks() {
     ));
 }
 
+/// `tool_calls_policy_version_id_fkey` (spec 13 §6.4): a stamp names a stored policy version. The check reads
+/// `policy_versions` without verifying MACs, as a foreign key does, so it records no `control.mac_invalid`.
 #[test]
-fn audit_per_mutation_and_failed_cas_appends_nothing() {
+fn stamp_names_a_stored_policy_version() {
+    let env = Env::new();
+    let run = env.add_run(50);
+    let turn = env.add_turn(run, 60, 1, 1);
+    let id = env
+        .call_in(70, run, turn, ToolClass::Effect, CallState::Requested)
+        .call_id;
+    let unknown = CallTransition::Allowed {
+        stamp: Some(PolicyStamp {
+            policy_version_id: PolicyVersionId::from_uuid(uuid::Uuid::from_u128(4)),
+            ..env.stamp(VerdictKind::Allow)
+        }),
+    };
+    let head = env.head();
+    let got = env.try_step(id, CallState::Requested, unknown);
+    assert!(
+        is_constraint(&got, "tool_calls_policy_version_id_fkey"),
+        "{got:?}"
+    );
+    assert_eq!(env.head(), head, "nothing written");
+    assert_eq!(env.row(id).state, CallState::Requested);
+    // The CHECKs come first: a policy deny without a reason, stamped with the unknown version, is the CHECK.
+    let both = CallTransition::Denied {
+        source: DenySource::Policy,
+        reason: None,
+        text: "DENIED".into(),
+        stamp: Some(PolicyStamp {
+            policy_version_id: PolicyVersionId::from_uuid(uuid::Uuid::from_u128(4)),
+            ..env.stamp(VerdictKind::Deny)
+        }),
+        receipt: true,
+    };
+    let got = env.try_step(id, CallState::Requested, both);
+    assert!(is_constraint(&got, "tool_calls_check5"), "{got:?}");
+    // A stored version whose MAC no longer verifies is still a row of the table.
+    let tamper = PolicyVersionTamper::ControlMac(Some([7; 32]));
+    assert!(env.store.tamper_policy_version(env.policy, &tamper));
+    let facts = env.store.policy_version_facts().len();
+    let row = env.step(id, CallState::Requested, env.allowed());
+    assert_eq!(row.policy_version_id, Some(env.policy));
+    assert_eq!(
+        env.store.policy_version_facts().len(),
+        facts,
+        "no control.mac_invalid"
+    );
+}
+
+/// Spec 13 Tests `emit_appends_gapless_chain_with_prev_hash`, for `insert_call` and `transition_call`: each commit
+/// appends its `Emit.audit` in order, gapless, each entry chained to the one before from the genesis on.
+#[test]
+fn emit_appends_gapless_chain_with_prev_hash() {
     let env = Env::new();
     let run = env.add_run(50);
     let turn = env.add_turn(run, 60, 1, 1);
@@ -1259,17 +1327,120 @@ fn audit_per_mutation_and_failed_cas_appends_nothing() {
     let head = env.head();
     let emit = Emit::audit([requested(&c), status_event()]);
     block_on(env.store.insert_call(c, emit)).unwrap();
+    block_on(env.store.transition_call(
+        call_id(70),
+        CallState::Requested,
+        env.allowed(),
+        env.now(),
+        Emit::audit([status_event()]),
+    ))
+    .unwrap();
     assert_eq!(
         env.types_from(head + 1),
-        ["tool_call.requested", "run.status_changed"]
+        [
+            "tool_call.requested",
+            "run.status_changed",
+            "run.status_changed"
+        ]
     );
-    // Gapless seq, each prev_hash the previous entry hash.
-    let all = env.entries(1);
-    for w in all.windows(2) {
-        assert_eq!(w[1].header.seq, w[0].header.seq + 1);
-        assert_eq!(w[1].header.prev_hash, w[0].header.entry_hash);
+    let chain = block_on(env.store.audit_log().chain(ws())).unwrap();
+    let mut prev = chain.genesis_hash;
+    for (i, e) in env.entries(1).iter().enumerate() {
+        assert_eq!(e.header.seq, u64::try_from(i).unwrap() + 1);
+        assert_eq!(e.header.prev_hash, prev);
+        prev = e.header.entry_hash;
     }
-    // A refused CAS writes no event, no notification and no outbox row.
+    assert_eq!(
+        block_on(env.store.audit_log().head(ws())).unwrap().hash,
+        prev
+    );
+}
+
+/// Spec 13 Tests `audit_per_mutation`: every write method of the ledger appends exactly the events its `Emit`
+/// carries, and nothing else.
+#[test]
+fn audit_per_mutation() {
+    let env = Env::new();
+    let run = env.add_run(50);
+    let turn = env.add_turn(run, 60, 1, 1);
+    let c = env.new_call(70, run, turn, None, ToolClass::Effect);
+    let head = env.head();
+    block_on(
+        env.store
+            .insert_call(c.clone(), Emit::audit([requested(&c)])),
+    )
+    .unwrap();
+    assert_eq!(env.types_from(head + 1), ["tool_call.requested"]);
+    let head = env.head();
+    block_on(env.store.transition_call(
+        c.call_id,
+        CallState::Requested,
+        env.allowed(),
+        env.now(),
+        Emit::audit([status_event(), status_event()]),
+    ))
+    .unwrap();
+    assert_eq!(env.head(), head + 2, "transition_call");
+    env.step(c.call_id, CallState::Allowed, env.executing(run, &[], &[]));
+    env.step(
+        c.call_id,
+        CallState::Executing,
+        CallTransition::Indeterminate,
+    );
+    let head = env.head();
+    let note = OwnerAnnotation {
+        verdict: AnnotationVerdict::Happened,
+        note: None,
+    };
+    block_on(env.store.annotate_call(
+        ws(),
+        c.call_id,
+        note,
+        owner(),
+        env.now(),
+        Emit::audit([status_event()]),
+    ))
+    .unwrap();
+    assert_eq!(env.head(), head + 1, "annotate_call");
+    let head = env.head();
+    block_on(env.store.redact_call(
+        c.call_id,
+        "personal_data".into(),
+        env.now(),
+        Emit::audit([status_event()]),
+    ))
+    .unwrap();
+    assert_eq!(env.head(), head + 1, "redact_call");
+    let orphan = env.call_in(71, run, turn, ToolClass::Read, CallState::Executing);
+    env.edit_run(run, |r| r.status = RunStatus::Failed);
+    let head = env.head();
+    let event = failed_event(
+        orphan.call_id,
+        daromadar_audit::payloads::CallFailKind::Interrupted,
+    );
+    block_on(env.store.repair_orphan_executing(
+        run,
+        &[orphan.call_id],
+        env.now(),
+        Emit::audit([event]),
+    ))
+    .unwrap();
+    assert_eq!(
+        env.types_from(head + 1),
+        ["tool_call.failed"],
+        "repair_orphan_executing"
+    );
+}
+
+/// Spec 13 Tests `failed_cas_appends_no_audit_and_no_outbox`, for `transition_call`: a refused CAS applies none of
+/// its `Emit`, and the same `Emit` on a move that commits applies all of it.
+#[test]
+fn failed_cas_appends_no_audit_and_no_outbox() {
+    let env = Env::new();
+    let run = env.add_run(50);
+    let turn = env.add_turn(run, 60, 1, 1);
+    env.insert(env.new_call(70, run, turn, None, ToolClass::IdempotentWrite));
+    // A refused CAS writes no event and no outbox row.
     let mut emit = Emit::audit([denied_event(call_id(70))]);
     emit.outbox.push(daromadar_otel::outbox::OutboxRecord {
         event_id: uuid::Uuid::from_u128(80),

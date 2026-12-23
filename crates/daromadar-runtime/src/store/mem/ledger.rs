@@ -14,7 +14,8 @@
 //! - `transition_call`: table 5.2 ([`can_transition`]) for the row's class (`IllegalTransition`); for `Allowed` and
 //!   `Executing` the run fence and, in turn, the attempt fence; the CAS on `from` (a row already in the target state
 //!   with the same data is a replay: `Ok`, no `Emit`); for `Executing` the [`RecheckBasis`] (`recheck_basis`) and the
-//!   once grants to consume (`once_grant`); the new row's `CHECK`s and foreign keys. An `Effect` marker whose audit
+//!   once grants to consume (`once_grant`); the new row's `CHECK`s, then the foreign keys of the columns the step
+//!   changes (the stamp's policy version, the result artifact; [`check_call_fkeys`]). An `Effect` marker whose audit
 //!   append detects a foreign chain head is not committed (`audit_chain`): the detection is appended alone, in its
 //!   own transaction (spec 13 §9.1, spec 08 §6.4).
 //!
@@ -25,12 +26,14 @@ use std::collections::BTreeMap;
 
 use daromadar_policy::{ConsumeError, Grant, GrantFilter, GrantScope};
 use daromadar_types::{
-    ActorId, CallId, EpochMs, GrantId, RunId, TaintSet, ToolClass, TrustLevel, TurnId, WorkspaceId,
+    ActorId, ArtifactId, CallId, EpochMs, GrantId, PolicyVersionId, RunId, TaintSet, ToolClass,
+    TrustLevel, TurnId, WorkspaceId,
 };
 use serde_json::Value;
 
 use super::MemState;
 use super::control::{MemControlStore, append_audit, check_outbox, notification_row};
+use super::policy::policy_version_exists;
 use crate::ledger::{CallFailKind, CallState, can_transition};
 use crate::store::Emit;
 use crate::store::enums::{ActorKind, ExecutingFrom};
@@ -584,6 +587,7 @@ fn plan_transition(
             row.state.as_str(),
         ));
     }
+    let before = (row.policy_version_id, row.result_artifact_id);
     let mut next = row;
     next.state = to;
     let mut taint: Option<TaintSet> = None;
@@ -645,12 +649,6 @@ fn plan_transition(
             execution_ms,
             receipt,
         } => {
-            if artifact.is_some_and(|a| !st.artifacts.get(&a).is_some_and(|x| x.workspace_id == ws))
-            {
-                return Err(StoreError::Constraint {
-                    name: "tool_calls_workspace_id_result_artifact_id_fkey".to_owned(),
-                });
-            }
             next.result = result;
             next.result_artifact_id = artifact;
             next.result_trust = Some(result_trust);
@@ -696,6 +694,7 @@ fn plan_transition(
         (t, at)
     });
     let mut plan = update_plan(st, next, emit)?;
+    check_call_fkeys(st, before, &plan.value)?;
     let inner = plan.write.take();
     plan.write = inner.map(|write| -> Write {
         Box::new(move |st: &mut MemState| {
@@ -738,6 +737,36 @@ pub(crate) fn update_plan(
         st.calls.insert(next.call_id, next);
         Ok(())
     }))
+}
+
+/// The foreign keys of spec 13 §6.4 that a transition can break, checked after the `CHECK`s as PostgreSQL checks them
+/// at the end of the statement, and only for a column the update changes (`before` holds the stored policy version
+/// and result artifact): the stamp's policy version (`tool_calls_policy_version_id_fkey`), then the result artifact
+/// of the workspace (`tool_calls_workspace_id_result_artifact_id_fkey`).
+fn check_call_fkeys(
+    st: &mut MemState,
+    before: (Option<PolicyVersionId>, Option<ArtifactId>),
+    next: &CallRecord,
+) -> StoreResult<()> {
+    let constraint = |name: &str| StoreError::Constraint {
+        name: name.to_owned(),
+    };
+    if let Some(id) = next.policy_version_id.filter(|id| before.0 != Some(*id))
+        && !policy_version_exists(st, id)
+    {
+        return Err(constraint("tool_calls_policy_version_id_fkey"));
+    }
+    if let Some(a) = next.result_artifact_id.filter(|a| before.1 != Some(*a))
+        && !st
+            .artifacts
+            .get(&a)
+            .is_some_and(|x| x.workspace_id == next.workspace_id)
+    {
+        return Err(constraint(
+            "tool_calls_workspace_id_result_artifact_id_fkey",
+        ));
+    }
+    Ok(())
 }
 
 /// A policy stamp on the row (spec 13 §12): verdict, obligations, determining policy ids and policy version are

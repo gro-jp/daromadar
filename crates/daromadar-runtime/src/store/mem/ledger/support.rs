@@ -10,8 +10,8 @@ use daromadar_audit::payloads::{
 };
 use daromadar_audit::{AuditLog, HexDigest, NewAuditEvent, StoredEntry};
 use daromadar_policy::{
-    ApprovalKind, ApprovalState, Grant, GrantConstraint, GrantScope, ObligationKind, PolicyAction,
-    PolicyHash,
+    ActivationSource, ApprovalKind, ApprovalState, Grant, GrantConstraint, GrantScope,
+    NewPolicyVersion, ObligationKind, PolicyAction, PolicyHash,
 };
 use daromadar_providers::MemProviderStateStore;
 use daromadar_types::control_mac::FakeControlMacKey;
@@ -62,11 +62,14 @@ pub(crate) fn grant_id(n: u128) -> GrantId {
     GrantId::from_uuid(uuid(n))
 }
 
-/// A store with the workspace, its two actors and its audit chain, and the clock it runs on.
+/// A store with the workspace, its two actors, its audit chain and an active policy version, and the clock it runs
+/// on.
 pub(crate) struct Env {
     pub(crate) store: Arc<MemControlStore>,
     pub(crate) key: Arc<FakeControlMacKey>,
     pub(crate) clock: Arc<SimulatedClock>,
+    /// The stored policy version that runs, approvals and stamps name (`policy_versions` foreign keys).
+    pub(crate) policy: PolicyVersionId,
 }
 
 impl Env {
@@ -101,7 +104,15 @@ impl Env {
         tx.set_daemon_actor(ws(), daemon());
         tx.ensure_chain(ws()).unwrap();
         tx.commit();
-        Env { store, key, clock }
+        let policy = block_on(store.policy_record_and_activate(policy_version(false, "env", 4)))
+            .unwrap()
+            .policy_version_id;
+        Env {
+            store,
+            key,
+            clock,
+            policy,
+        }
     }
 
     pub(crate) fn now(&self) -> EpochMs {
@@ -121,6 +132,7 @@ impl Env {
         row.trusted_origins = Vec::new();
         row.last_message_seq = 0;
         row.last_change_seq = 0;
+        row.policy_version_id = self.policy;
         self.store.state().runs.insert(run, row);
         run
     }
@@ -197,9 +209,9 @@ impl Env {
         let id = row.call_id;
         match state {
             CallState::Requested => row,
-            CallState::Allowed => self.step(id, CallState::Requested, allowed()),
+            CallState::Allowed => self.step(id, CallState::Requested, self.allowed()),
             CallState::Executing => {
-                self.step(id, CallState::Requested, allowed());
+                self.step(id, CallState::Requested, self.allowed());
                 self.step(id, CallState::Allowed, self.executing(run, &[], &[]))
             }
             other => {
@@ -308,7 +320,7 @@ impl Env {
             budget_threshold: None,
             obligations: json!([{"kind": "rule_ask", "rule_id": "dev-effect-ask"}]),
             card: json!({}),
-            policy_version_id: PolicyVersionId::from_uuid(uuid(4)),
+            policy_version_id: self.policy,
             promise_name: Some(format!("approval:{id}")),
             state: ApprovalState::Approved,
             decision: Some(DecisionKind::AllowOnce),
@@ -350,6 +362,39 @@ impl Env {
         block_on(self.store.grants_insert(std::slice::from_ref(&g))).unwrap();
         g
     }
+
+    /// The plain-Allow step of the dispatcher, with its stamp.
+    pub(crate) fn allowed(&self) -> CallTransition {
+        CallTransition::Allowed {
+            stamp: Some(self.stamp(VerdictKind::Allow)),
+        }
+    }
+
+    /// A stamp of `verdict` that names the environment's policy version.
+    pub(crate) fn stamp(&self, verdict: VerdictKind) -> PolicyStamp {
+        PolicyStamp {
+            verdict,
+            obligations: json!([]),
+            determining_policy_ids: vec!["bal-default".into()],
+            policy_version_id: self.policy,
+        }
+    }
+}
+
+/// A policy version of the `balanced` preset loaded by the owner at startup, with Cedar `text` and hash bytes `hash`.
+pub(crate) fn policy_version(builtin: bool, text: &str, hash: u8) -> NewPolicyVersion {
+    NewPolicyVersion {
+        hash: PolicyHash([hash; 32]),
+        source_toml: "preset = \"balanced\"\n".into(),
+        cedar_files: Vec::new(),
+        cedar_text: text.into(),
+        warnings: Vec::new(),
+        loaded_by: owner(),
+        at_ms: 1,
+        preset: "balanced".into(),
+        source: ActivationSource::Startup,
+        builtin,
+    }
 }
 
 /// A RuleAsk grant of the workspace's owner for `http_mutate`; a once grant covers the call digest `[9; 32]`.
@@ -378,22 +423,6 @@ pub(crate) fn grant(n: u128, scope: GrantScope, approval: ApprovalId) -> Grant {
         expires_at_ms: None,
         revoked_at_ms: None,
         policy_hash_at_creation: PolicyHash([3; 32]),
-    }
-}
-
-/// The plain-Allow step of the dispatcher, with its stamp.
-pub(crate) fn allowed() -> CallTransition {
-    CallTransition::Allowed {
-        stamp: Some(stamp(VerdictKind::Allow)),
-    }
-}
-
-pub(crate) fn stamp(verdict: VerdictKind) -> PolicyStamp {
-    PolicyStamp {
-        verdict,
-        obligations: json!([]),
-        determining_policy_ids: vec!["bal-default".into()],
-        policy_version_id: PolicyVersionId::from_uuid(uuid(4)),
     }
 }
 
@@ -434,7 +463,7 @@ pub(crate) fn denied(source: DenySource, receipt: bool) -> CallTransition {
 pub(crate) fn step_to(env: &Env, run: RunId, to: CallState) -> CallTransition {
     match to {
         CallState::Denied => denied(DenySource::AttemptAbandoned, true),
-        CallState::Allowed => allowed(),
+        CallState::Allowed => env.allowed(),
         CallState::Executing => env.executing(run, &[], &[]),
         CallState::Done => done(true),
         CallState::Failed => failed(CallFailKind::Interrupted, true),
