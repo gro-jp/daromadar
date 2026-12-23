@@ -624,7 +624,20 @@ fn no_wait_until_at_or_before_now() {
                     match &d {
                         RouteDecision::WaitUntil { at_ms, skipped } => {
                             assert!(*at_ms > NOW, "{d:?}");
-                            assert!(!skipped.is_empty());
+                            // Every timed skip is later than now by construction, so the earliest of
+                            // them all is the wait; an untimed skip never sets it.
+                            let earliest = skipped
+                                .iter()
+                                .filter_map(|(_, r)| match r {
+                                    SkipReason::Exhausted { resets_at_ms } => Some(*resets_at_ms),
+                                    SkipReason::Backoff { until_ms } => Some(*until_ms),
+                                    SkipReason::ReserveReached { wake_at_ms, .. } => {
+                                        Some(*wake_at_ms)
+                                    }
+                                    _ => None,
+                                })
+                                .min();
+                            assert_eq!(Some(*at_ms), earliest, "{d:?}");
                         }
                         RouteDecision::Use { .. } => {
                             assert_eq!(blocked_until(&c.status, &claude(), NOW), None, "{d:?}");
