@@ -80,3 +80,10 @@ Step P turn ledger: 30 of 40 used.
     allows native build code only from `ring`, so the policy engine package (M2 round 3) is stopped. How should this
     be handled?" Answer: "Allow psm and stacker (Recommended)". R7's NATIVE_ALLOW becomes ["psm", "ring", "stacker"]
     (spec 00 §3.1 R7, §13, decision bullet; xtask dag rule).
+16. Owner decision 2026-12-23 (spin-down before a reboot). Question: "GitHub has had no macOS arm64 machines for the
+    required `test (macos-26)` check for about two hours, so nothing can merge into main yet: first #24 (serde security
+    fix), then #25 (handoff and full plan). All work is already pushed to GitHub branches, and #22/#23 also need a
+    quiet-machine gate. How should I finish before your reboot?" Answer: "Keep waiting; reboot anytime
+    (Recommended)". The lead re-runs the macOS job every 20 minutes and merges #24, then #25, each after its release;
+    no repository rule is changed. Whatever is not merged when the machine reboots, the next session merges. #22 and
+    #23 wait for the next session.

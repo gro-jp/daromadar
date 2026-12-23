@@ -108,7 +108,9 @@ In flight: nothing. The spin-down let every agent finish.
   #24 and put the same change on `m2-slice` (`5ca5dc9`).
 - GitHub's macOS arm64 runners had a capacity shortage: the required `test (macos-26)` check of #24 was cancelled
   again and again with "The job was not acquired by Runner of type hosted even after multiple attempts" before it
-  ran, from about 04:50 UTC on. FINAL: how it ended.
+  ran, from about 04:50 UTC on. The owner chose to keep waiting with no rule change (owner decision 16): the lead
+  re-ran the job every 20 minutes and merges #24, then #25, as soon as GitHub runs it. Check
+  `gh pr list --repo gro-jp/daromadar` for what is still open.
 - Rebased #22 onto #24 and #23 onto #22. #22's `verify --full` failed only at `test-budget` under a very high machine
   load (section 2.1); #23's gate was stopped before it measured anything, to lower the load.
 - Ran wave W3a (P12, P09', P10', P11', the P32' follow-up, the P16 review) and merged all six onto `m2-slice-w3a`;
@@ -129,8 +131,9 @@ In flight: nothing. The spin-down let every agent finish.
    in `daromadar-types::canon` sorts keys itself, so the audit and MAC digests should not move, but check); shrink
    the console error (box `ApiError.details` or the error) so clippy passes. Then `cargo xtask verify`; when green,
    fast-forward `m2-slice` to the fixed `m2-slice-w3a`, tag `m2-green`, push, and delete `m2-slice-w3a`.
-3. **Finish the merges this session could not finish** (FINAL: list), one at a time, each followed by its release
-   run (CLAUDE.md §5 step 7). Then **rebase `m2-slice` onto `main`** once #23 is merged (section 2.2), run
+3. **Finish the merges this session could not finish**, one at a time, each followed by its release run (CLAUDE.md
+   §5 step 7): #24 and #25 if `gh pr list` still shows them open (re-run a cancelled macOS job; it never ran a test),
+   then #22 (rebase on `main`, `verify --full` on a quiet machine) and #23 (the same). Then **rebase `m2-slice` onto `main`** once #23 is merged (section 2.2), run
    `cargo xtask verify`, tag `m2-green` and `m2-freeze`, push, and open the draft PR `M2: end-to-end slice` (PLAN-v3
    §5.3 step 7).
 4. **Make the spec edits the lead decided** (section 7.1) in one small `spec/...` pull request, or on `m2-slice`
