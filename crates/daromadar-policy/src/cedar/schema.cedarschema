@@ -1,0 +1,57 @@
+namespace Daromadar {
+  // Context record shared by every action. Optional attributes are present only when the
+  // request has the corresponding fact (see §4.3); policies must guard them with `has`.
+  type Ctx = {
+    trigger_origin: String,          // "interactive" | "scheduled" | "followup" | "api"
+    unattended: Bool,                // trigger_origin is "scheduled" or "followup" (no owner present)
+    taint: Set<String>,              // subset of "web","browser","http","untrusted_memory","file_from_network"
+    tainted: Bool,                   // taint is non-empty
+    run_tokens_used: Long,
+    run_tokens_reserved: Long,       // open reservations, §12.3
+    turn_count: Long,
+    consecutive_tool_errors: Long,
+    destination_trusted: Bool,       // §10.4 (incl. [trust].origins and workspace_origins for source "workspace"); true when no new destination
+    provider: String,                // ProviderId of the current turn; "" when there is none
+    tool?: String,                   // MCP tool name; absent for egress_connect
+    op?: String,                     // sub-operation, table §4.2
+    http_method?: String,            // upper-case
+    origin?: String,                 // "https://host[:port]" (IPv6 host bracketed)
+    host?: String,                   // normalised host, §4.4
+    port?: Long,
+    ip?: ipaddr,                     // set at connect time, or when the host is an IP literal
+    url_path?: String,               // path only, no query, ≤ 2,048 chars
+    source?: String,                 // egress_connect only: "workspace" | "browser" | "daemon_tool" | "provider"
+    provider_origin?: Bool,          // egress_connect, source "provider": origin is a configured provider origin
+    operator_allowlisted?: Bool,     // present iff ip is present: ip matched an egress.allow_cidrs entry for the scope (spec 06 §6.5)
+    binary?: String,                 // workspace_exec: the interpreter, always "sh" in v1 (§4.2)
+    path?: String,                   // workspace_*: normalised absolute path inside the container
+    vault_handle?: String,           // "vault://ns/key" when the call uses a credential
+    pin_match?: Bool                 // present iff vault_handle is present: destination matches a pin
+  };
+
+  entity Workspace;
+  entity Actor in [Workspace] = { kind: String };                    // "owner" in v1
+  entity Run in [Actor, Workspace] = { trigger_origin: String };
+  entity Host;
+  entity Origin in [Host] = { scheme: String, host: String, port: Long };
+  entity Path = { path: String };
+  entity Binary = { name: String };
+  entity VaultHandle = { namespace: String, key: String, kind: String, pins: Set<String> };
+  entity MemoryScope = { quarantine: Bool };
+  entity Schedule = { agent_created: Bool };
+
+  action memory_read, memory_write
+    appliesTo { principal: [Run], resource: [MemoryScope], context: Ctx };
+  action vault_list, interact, artifact_read, schedule_read
+    appliesTo { principal: [Run], resource: [Workspace], context: Ctx };
+  action http_get, http_mutate, browser_read, browser_interact, egress_connect
+    appliesTo { principal: [Run], resource: [Origin], context: Ctx };
+  action browser_secret_fill
+    appliesTo { principal: [Run], resource: [VaultHandle], context: Ctx };
+  action workspace_exec
+    appliesTo { principal: [Run], resource: [Binary], context: Ctx };
+  action workspace_read, workspace_write
+    appliesTo { principal: [Run], resource: [Path], context: Ctx };
+  action schedule_manage
+    appliesTo { principal: [Run], resource: [Schedule], context: Ctx };
+}

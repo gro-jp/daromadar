@@ -1,0 +1,1 @@
+  action dev_effect appliesTo { principal: [Run], resource: [Workspace], context: Ctx };
