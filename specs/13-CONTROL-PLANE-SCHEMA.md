@@ -3034,7 +3034,7 @@ pub enum CallTransition {
                 basis: RecheckBasis },                 // inputs of the evaluation that allowed it (spec 07 §13.4 step 3)
     Done { result: Option<serde_json::Value>, artifact: Option<ArtifactId>, result_trust: TrustLevel,
            is_error: bool, taint_added: TaintSet, execution_ms: u64,
-           receipt: bool },                   // also runs.taint, breaker counters; receipt: spec 12 §11.5 (f)
+           receipt: bool },                   // also runs.taint; receipt: spec 12 §11.5 (f)
     Failed { kind: CallFailKind, result: Option<serde_json::Value>, text: Option<String>, execution_ms: Option<u64>,
              receipt: bool,                            // true sets receipt_required (spec 12 §11.5 (f)); false leaves it
              recheck: Option<PolicyStamp> },           // from approved: ReevalBlocked / BindingChanged re-check stamp;
@@ -3406,7 +3406,7 @@ skill approval / enablement from the caller's input).
 | `put_summary` | messages (unique summary) | messages (`summary`) | run lock; conflict → `Existing` |
 | `insert_call` | runs, turns, tool_calls (dedupe) | turns.last_call_seq, tool_calls (`requested`, `taint_at_request = runs.taint`) | run lock; run fence (§7.1); attempt finished, abandoned or revoked → `StaleState { entity: "attempt_ended" }`, checked before the dedupe; returns the attempt state; duplicate → the existing row, nothing written |
 | `call_by_vendor_id` | tool_calls (`tool_calls_vendor_dedupe`) | — | no lock |
-| `transition_call` | tool_calls; `Executing`: runs (`RecheckBasis` columns) and the basis grants | tool_calls; `Executing` also `executing_from` and grants (`consume_once`) and sandbox_volumes (insert or `taint \|= bits` for `volume_taint`, spec 06 §12.2); `Done` also runs (`taint`, `consecutive_tool_errors`); `Denied` / `Done` / `Failed` with `receipt` also `receipt_required = true`; outbox `tool_calls` on terminal states | run lock; CAS on `from`; validated against §7.1; `Allowed` and `Executing` targets: the `runs` row must be non-terminal with `cancel_requested_at_ms IS NULL`, otherwise `StaleState { entity: "run_cancelled" }`; for a call whose transition carries an in-turn binding (`Allowed`, `Executing` from `allowed`), the `turns` row must be the run's newest attempt, in `starting\|running\|paused`, with `mcp_token_revoked_at_ms IS NULL`, otherwise `StaleState { entity: "attempt_ended" }`; both checks run under the run lock before the basis comparison, and nothing is written on failure; `Executing`: basis compared next (`StaleState { entity: "recheck_basis" }`, nothing written); an `Effect` marker whose audit append detects a chain head mismatch is not committed (§9.1, `StaleState { entity: "audit_chain" }`) |
+| `transition_call` | tool_calls; `Executing`: runs (`RecheckBasis` columns) and the basis grants | tool_calls; `Executing` also `executing_from` and grants (`consume_once`) and sandbox_volumes (insert or `taint \|= bits` for `volume_taint`, spec 06 §12.2); `Done` also runs (`taint`); `Denied` / `Done` / `Failed` with `receipt` also `receipt_required = true`; outbox `tool_calls` on terminal states | run lock; CAS on `from`; validated against §7.1; `Allowed` and `Executing` targets: the `runs` row must be non-terminal with `cancel_requested_at_ms IS NULL`, otherwise `StaleState { entity: "run_cancelled" }`; for a call whose transition carries an in-turn binding (`Allowed`, `Executing` from `allowed`), the `turns` row must be the run's newest attempt, in `starting\|running\|paused`, with `mcp_token_revoked_at_ms IS NULL`, otherwise `StaleState { entity: "attempt_ended" }`; both checks run under the run lock before the basis comparison, and nothing is written on failure; `Executing`: basis compared next (`StaleState { entity: "recheck_basis" }`, nothing written); an `Effect` marker whose audit append detects a chain head mismatch is not committed (§9.1, `StaleState { entity: "audit_chain" }`) |
 | `annotate_call` | tool_calls | tool_calls (owner_annotation, receipt owed again) | run lock; owner actor only |
 | `orphan_executing_calls` | tool_calls (`tool_calls_open`, state `executing`) ⋈ runs ⋈ turns: run terminal, or `executing_from = 'allowed'` and turn finished / abandoned | — | no lock |
 | `repair_orphan_executing` | runs, turns, the listed `calls` `FOR UPDATE` | tool_calls (only the listed `calls` still in `executing`: executing → indeterminate / failed(interrupted_idempotent) / failed(interrupted) by class, receipts owed), notifications (`call_indeterminate` per effect row), outbox `tool_calls` | run lock; each listed `executing` call must qualify as in `orphan_executing_calls`, else `StaleState { entity: "orphan_call" }` and nothing written; a listed id no longer `executing` is skipped (its `emit` entries are not applied); unlisted rows untouched; idempotent (a second call with the same ids writes nothing); the runtime lists only calls with no `InflightCalls` entry (spec 12 §10.3) |
@@ -4179,6 +4179,13 @@ from a migrated template database as spec 11 §5.4 says):
   `provider.status_changed`, no outbox row and no NOTIFY are written, as spec 05 §10.3 now states too.
   `abandon_after_stop_violation_decertifies` checks it. No DDL changes. Neither fix weakens a rule: (1) makes an
   existing atomicity rule implementable, and (2) can only make a canary due again.
+- Fix found while building M2's wave 3 (2026-12-23; no owner choice). §12's `CallTransition::Done` comment and
+  §13's `transition_call` row said that `Done` also writes `runs.consecutive_tool_errors`, while §13's own
+  `record_tool_outcome` row, spec 12 §6.2 step 8 and spec 07 §12.6 make `BudgetStore::record_tool_outcome` its only
+  writer: it runs after the `Done` commit, classifies the result by spec 16 §6.6's status (which `Done` does not
+  see) and needs the `BudgetConfig` that `Done` does not carry. Both writing would count every tool error twice and
+  open the breaker early. `Done` now writes only `runs.taint` among the `runs` columns. No DDL change; the breaker
+  rule of spec 07 §12.6 is unchanged.
 
 ## Changes from the Gemini draft
 
