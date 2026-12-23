@@ -107,11 +107,14 @@ each stdout and stderr line; `CliMachinery` does the rest of spec 05 §4.4:
   tests run them on tokio's paused clock.
 - **A dropped `execute_turn` still cleans up.** The child, the slot and the lock belong to a task of the machinery.
   When the caller drops the future, or the adapter panics, that task closes the gate, runs the `Kill` ladder, reaps
-  the child and releases everything; `interrupt(.., Kill)` waits for that.
+  the child and releases everything; `interrupt(.., Kill)` waits for that. A generated file that was still being
+  written when the future was dropped is written to the end and then removed, so the token file is never left
+  behind.
 - **The boot reaper.** At daemon start, before the first route, `reap_orphans` reads every `child.pid` under
   `<data>/run/` and signals a group only when the boot id, the start time and the executable all still match;
   anything else is deleted without a signal, except a record whose process could not be read, which is kept for the
-  next start.
+  next start. A process that has ended but was not yet reaped by its parent (a zombie) counts as gone, so it gets no
+  SIGKILL.
 - **The binary is the file itself.** `system::resolve_binary` follows every symlink, so a vendor update that moves
   `~/.local/bin/claude` to another versioned file shows up as another resolved file (a version change).
 
