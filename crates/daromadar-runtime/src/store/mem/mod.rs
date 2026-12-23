@@ -31,7 +31,9 @@ use crate::store::records::{
     WorkspaceRecord,
 };
 
+mod artifacts;
 pub mod control;
+mod notifications;
 mod questions;
 mod turns;
 
