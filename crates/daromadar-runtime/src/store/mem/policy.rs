@@ -120,12 +120,15 @@ fn mirror_budget(st: &mut MemState) {
     reason = "the spec 07 trait impls of the package that completes ControlStore call these (module docs)"
 )]
 impl MemControlStore {
-    /// One budget call under the lock, between [`sync_budget`] and [`mirror_budget`].
+    /// One budget call under the lock: `check` reads the tables first (a foreign key), then `f` runs between
+    /// [`sync_budget`] and [`mirror_budget`].
     fn with_budget<T>(
         &self,
+        check: impl FnOnce(&MemState) -> Result<(), PolicyStoreError>,
         f: impl FnOnce(&mut MemBudgetState) -> Result<T, PolicyStoreError>,
     ) -> Result<T, PolicyStoreError> {
         let mut st = self.state();
+        check(&st)?;
         sync_budget(&mut st);
         let out = f(&mut st.budget);
         mirror_budget(&mut st);
@@ -186,16 +189,13 @@ impl MemControlStore {
         &self,
         r: ReserveRequest,
     ) -> Result<ReserveOutcome, PolicyStoreError> {
-        if let Some(turn) = r.turn_id
-            && !self
-                .state()
-                .turns
-                .get(&turn)
-                .is_some_and(|t| t.run_id == r.run_id)
-        {
-            return Err(backend(FK_VIOLATION));
-        }
-        self.with_budget(|b| b.try_reserve(&r))
+        let attempt_of_run = |st: &MemState| match r.turn_id {
+            Some(turn) if !st.turns.get(&turn).is_some_and(|t| t.run_id == r.run_id) => {
+                Err(backend(FK_VIOLATION))
+            }
+            _ => Ok(()),
+        };
+        self.with_budget(attempt_of_run, |b| b.try_reserve(&r))
     }
 
     /// `BudgetStore::reconcile`.
@@ -206,7 +206,7 @@ impl MemControlStore {
         cfg: &BudgetConfig,
         now_ms: i64,
     ) -> Result<ReconcileOutcome, PolicyStoreError> {
-        self.with_budget(|b| b.reconcile(id, u, cfg, now_ms))
+        self.with_budget(|_| Ok(()), |b| b.reconcile(id, u, cfg, now_ms))
     }
 
     /// `BudgetStore::release`.
@@ -215,7 +215,7 @@ impl MemControlStore {
         id: ReservationId,
         now_ms: i64,
     ) -> Result<(), PolicyStoreError> {
-        self.with_budget(|b| b.release(id, now_ms))
+        self.with_budget(|_| Ok(()), |b| b.release(id, now_ms))
     }
 
     /// `BudgetStore::settle_orphans`.
@@ -225,7 +225,7 @@ impl MemControlStore {
         cfg: &BudgetConfig,
         now_ms: i64,
     ) -> Result<Vec<BudgetView>, PolicyStoreError> {
-        self.with_budget(|b| b.settle_orphans(&scope, cfg, now_ms))
+        self.with_budget(|_| Ok(()), |b| b.settle_orphans(&scope, cfg, now_ms))
     }
 
     /// `BudgetStore::record_tool_outcome` (spec 07 §12.6): the one writer of `runs.consecutive_tool_errors`.
@@ -235,7 +235,7 @@ impl MemControlStore {
         o: ToolOutcomeClass,
         cfg: &BudgetConfig,
     ) -> Result<BudgetView, PolicyStoreError> {
-        self.with_budget(|b| b.record_tool_outcome(run_id, o, cfg))
+        self.with_budget(|_| Ok(()), |b| b.record_tool_outcome(run_id, o, cfg))
     }
 
     /// `BudgetStore::reset_error_breaker`.
@@ -244,12 +244,12 @@ impl MemControlStore {
         run_id: RunId,
         by: ActorId,
     ) -> Result<(), PolicyStoreError> {
-        self.with_budget(|b| b.reset_error_breaker(run_id, by))
+        self.with_budget(|_| Ok(()), |b| b.reset_error_breaker(run_id, by))
     }
 
     /// `BudgetStore::view`: the `runs` counters and the sum of the run's open reservations.
     pub(crate) async fn budget_view(&self, run_id: RunId) -> Result<BudgetView, PolicyStoreError> {
-        self.with_budget(|b| b.view(run_id))
+        self.with_budget(|_| Ok(()), |b| b.view(run_id))
     }
 
     /// `PolicyVersionStore::record_and_activate` (spec 07 §9.1, §9.5).
