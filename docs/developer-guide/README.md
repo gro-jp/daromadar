@@ -235,6 +235,13 @@ Milestone M4 adds the `strict` preset, `overrides`, raw `.cedar` files, the othe
 the dev-only `dev_effect` action, the trusted host set, budget approvals at soft thresholds and `policy reload`
 (spec 07, [spec 11 §3](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)).
 
+The evaluator is in the crate now; the compiler and the daemon wiring follow in M2. Until M4, three `policy.toml`
+features are refused when the file is read, each with an error that names `m4-policy`: `preset = "strict"`, a rule
+with `overrides`, and a non-empty `cedar_files` list. `daromadar serve` will then refuse to start with exit code 78
+(planned, available from milestone M2). A `[lint]` table loads, but has no effect yet. Also until M4, each
+`soft_run_tokens` threshold works as a hard limit: a tool call is denied once the run's charged and reserved tokens
+reach the lowest threshold (200,000 with the defaults), and no approval is offered for it (spec 07 §12.2).
+
 Most owners write `policy.toml`; daromadar compiles it to Cedar. A rule has an `id`, a list of Cedar `actions`, an
 `effect` (`allow`, `ask` or `forbid`), a `reason` shown on cards, and optional conditions such as `domains`,
 `methods`, `paths`, `handles`, `triggers` or `tainted` (spec 07 §6):

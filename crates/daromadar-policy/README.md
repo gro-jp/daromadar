@@ -8,9 +8,10 @@ run"), stricter rules once a run has read untrusted content (taint), and token b
 - **Status:** in progress in milestone M2 (minimal), complete in M4
   ([spec 11 §3](../../specs/11-BUILD-PLAN-AND-QUALITY-GATES.md)). Built so far: the vocabulary, the policy request,
   grants with their digest and matching rules, budgets with reservations, policy versions, the audit facts, the three
-  store traits with in-memory stores, and the store contract macros. The Cedar engine (schema, evaluation, the sealed
-  hold) and the `policy.toml` compiler (the `balanced` preset, guardrails, grants for a decision, approval cards, the
-  model's deny texts) come next in M2.
+  store traits with in-memory stores, the store contract macros, and the Cedar engine: the schema, reading
+  `policy.toml`, loading a compiled bundle, the policy hash, evaluation, the sealed hold and the re-check before an
+  approved call runs. The `policy.toml` compiler (the `balanced` preset, guardrails, grants for a decision, approval
+  cards, the model's deny texts) comes next in M2.
 - **Defined by:** [spec 07](../../specs/07-POLICY-APPROVALS-AND-BUDGETS.md); its place in the crate graph and the
   crates it may depend on are in [spec 00 §2](../../specs/00-WORKSPACE-AND-CRATE-DAG.md) (row 20). The control-row
   MAC port it uses is `daromadar_types::control_mac` (spec 00 §15.5).
@@ -33,6 +34,56 @@ run"), stricter rules once a run has read untrusted content (taint), and token b
 | `error` | `StoreError`, `ConsumeError` | §2 |
 | `mem` | `MemGrantStore`, `MemBudgetStore`, `MemPolicyVersionStore` and their state structs | §9.1, §11.5, §12.3 |
 | `contract` | the store contract macros (feature `test-util`) | Tests |
+| `schema` | `SCHEMA_TEXT`, `schema_text()`, `load_schema()`: the Cedar schema, with `dev_effect` only under `dev-tools` | §3 |
+| `config` | `PolicyToml` (the parsed `policy.toml`), `PolicyConfig` (budgets, trust origins, lint list) and its canonical encoding | §6.1, §6.2, §8.4 |
+| `bundle` | `CompiledBundle`, `load`, `PolicySnapshot`, `RuleMeta`, `PolicyLoadError` | §8.2, §8.3 |
+| `hash` | `policy_hash`, `COMPILER_VERSION` | §8.4 |
+| `engine` | `PolicyEngine` (`new`, `activate`, `mark_unavailable`, `evaluate`, the sealed hold), `PolicyState` | §5, §9.3, §9.5 |
+| `reeval` | `ReevalOutcome`, `PolicyEngine::reevaluate_for_execution` | §13.4 |
+| `taint` | the step-up set (`needs_step_up`) and `destination_trusted` | §10.3, §10.4 |
+| `entities`, `context` | the Cedar entities, context and request of one evaluation | §4.2, §4.3 |
+
+## How the engine decides
+
+- **One evaluation, seven steps** (spec 07 §5.1). `PolicyEngine::evaluate` denies with `PolicyUnavailable` while no
+  policy is active or the sealed hold is set; with `HardBudget` when a hard limit is reached; with `EvaluationError`
+  when Cedar reports any error (Cedar skips a rule whose condition fails, so an erroring forbid would otherwise stop
+  protecting); with `Forbidden` (every satisfied forbid, sorted) or `NoPermit`. Otherwise each satisfied permit with
+  `@ask` raises a `RuleAsk` obligation, a tainted run adds `TaintStepUp` for actions in the step-up set, and grants
+  discharge matching obligations. Anything left is `Ask`; nothing left is `Allow`. A grant never turns a Deny into
+  anything else. The result lists every rule that decided it.
+- **Until `m4-policy` a soft token threshold is a hard limit** (spec 07 §12.2). When `tokens_used +
+  tokens_reserved_open` reaches the lowest `soft_run_tokens` threshold, the call is `Deny(HardBudget{RunTokens})`
+  with that threshold as the limit; no `SoftBudget` obligation is ever raised. With the `balanced` defaults every
+  run stops at 200,000 charged tokens.
+- **The step-up set at M2 holds only `dev_effect`** (spec 07 §10.3), the dev-only action of `dev_effect_append`. The
+  other step-up rules and the trusted host set arrive with `m4-policy`.
+- **It fails closed.** A fresh engine is `Unavailable`; `mark_unavailable` (a boot load error) makes it so again; the
+  daemon never falls back to a stored version. A request whose binding does not fit its action, or whose path,
+  method or vault handle is not normalised, is `Deny(InvalidRequest)` with a fixed detail text, never with a value
+  from the request. The schema check of Cedar refuses everything else that does not fit.
+- **Evaluation is deterministic.** It reads no clock (`now_ms` is an input) and the same input gives the same
+  `Evaluation`.
+- **The re-check before an approved call runs** (spec 07 §13.4). `reevaluate_for_execution` gives `BindingChanged`
+  when the recomputed call digest differs from the approved one, otherwise evaluates with the current policy:
+  `Blocked` for a Deny, `NeedsNewApproval` for an Ask, and `Proceed` with the AllowOnce grants to consume. Input that
+  is not the re-check of that approved tool approval (another call, the re-check flag unset) is `Blocked`.
+
+## How `policy.toml` is read and loaded
+
+- `PolicyToml::parse` reads the file text (the daemon reads the file; this crate does no I/O). Unknown keys anywhere
+  are an error with line and column. Until `m4-policy`, `preset = "strict"`, a rule with `overrides` and a non-empty
+  `cedar_files` are refused with an error that names `m4-policy`, so `daromadar serve` (planned, available from
+  milestone M2) exits 78. A `[lint]` table loads and changes the policy hash but has no effect yet. Budgets and
+  trust origins are checked here; rules are checked by the compiler.
+- `CompiledBundle::new` takes the compiler's Cedar text, the `PolicyConfig` and the origin of every rule, and
+  computes the policy hash: SHA-256 over the canonical encoding of the schema text of this build, the Cedar text, the
+  `PolicyConfig` and `COMPILER_VERSION` (`daromadar-policy-compiler/1`, bumped by hand when the compiler's output
+  changes). A dev build's schema has `dev_effect`, so a dev build and a release build never share a hash.
+- `load` parses the Cedar text, refuses templates, a policy without `@id`, a duplicate `@id`, any annotation other
+  than `@id`, `@ask` and `@reason`, `@ask` on a forbid and texts over 300 characters, and validates the policies
+  strictly against the schema. `PolicyEngine::activate` makes the snapshot current; evaluations already running
+  finish on the snapshot they started with.
 
 ## How the stores behave
 
@@ -94,5 +145,11 @@ builds a tokio runtime. An environment that returns `None` skips the case.
 
 Read [spec 07](../../specs/07-POLICY-APPROVALS-AND-BUDGETS.md) completely first, then [CLAUDE.md](../../CLAUDE.md) and
 [CONTRIBUTING.md](../../CONTRIBUTING.md). Unit tests live next to the code in `src/` and run with
-`cargo nextest run -p daromadar-policy --lib` (add `--all-features` for the `dev-tools` cases). The grant digest
-vectors GD1 and GD2 of spec 07 §11.6 are in `testdata/grant_digest/`.
+`cargo nextest run -p daromadar-policy --lib`. The dev-only action `dev_effect` is compiled in this crate's own unit
+tests as well as under the feature `dev-tools`, so the fast tier covers it; the doctests (`cargo test -p
+daromadar-policy --doc`) check that a build without the feature has neither the action nor its schema line. The
+engine's tests build policies from Cedar text with a crate-internal constructor, so they do not wait for the
+compiler. The P1 property test runs 32 cases per property in the fast tier and 10,000 in the slow tier
+(`--profile slow`), which also checks that its rule-switching shortcut gives the same verdicts as loading each rule
+set on its own. The Cedar schema is in `src/cedar/`. The grant digest vectors GD1 and GD2 of spec 07 §11.6 are in
+`testdata/grant_digest/`.
