@@ -32,6 +32,20 @@ fn boottime_and_proc_stat_parsers() {
     assert_eq!(parse_proc_stat_start_time("no paren"), None);
     let bad = stat.replace("987654", "98x");
     assert_eq!(parse_proc_stat_start_time(&bad), None);
+    // field 3, counted after the last `)` as well: a zombie or a dead process has ended
+    assert!(!proc_stat_has_ended(&stat));
+    for state in ["Z", "X", "x"] {
+        assert!(proc_stat_has_ended(
+            &stat.replace(") S 1", &format!(") {state} 1"))
+        ));
+    }
+    assert!(!proc_stat_has_ended("4242 (Z) S 1"));
+    assert!(!proc_stat_has_ended("no paren"));
+    assert!(!proc_stat_has_ended("4242 (x)"));
+    assert!(ps_stat_has_ended("Z   \n"));
+    assert!(ps_stat_has_ended("  Z+\n"));
+    assert!(!ps_stat_has_ended("Ss  \n"));
+    assert!(!ps_stat_has_ended(""));
 }
 
 #[tokio::test]
@@ -362,6 +376,8 @@ mod slow {
             .await
             .unwrap();
 
+        // `control` is not waited on until the reaper returns, so the SIGTERMed child is a zombie at the second
+        // identity check: it must count as gone (no SIGKILL)
         let report = crate::cli::reaper::reap_orphans(&fs, &insp, &run, 300)
             .await
             .unwrap();
@@ -373,6 +389,33 @@ mod slow {
         assert!(fs.child_pid_files(&run).await.unwrap().is_empty());
         // after the reap nothing is signalled any more
         control.signal_group(Signal::Kill).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inspector_counts_a_zombie_as_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let insp = OsProcessInspector::new();
+        let child = TokioProcessSpawner
+            .spawn(SpawnSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "exec sleep 30".into()],
+                env: std::collections::BTreeMap::new(),
+                cwd: tmp.path().to_path_buf(),
+                new_process_group: true,
+                inherit_stdio: false,
+            })
+            .await
+            .unwrap();
+        let pid = child.pid.unwrap();
+        let mut control = child.control;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(insp.identity(pid).await.unwrap().is_some());
+        control.signal_group(Signal::Term).await.unwrap();
+        // ended, not yet reaped (nothing waits on `control`): a zombie
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(insp.identity(pid).await.unwrap(), None);
+        assert_eq!(control.wait().await.unwrap().signal, Some(15));
+        assert_eq!(insp.identity(pid).await.unwrap(), None);
     }
 
     #[tokio::test]

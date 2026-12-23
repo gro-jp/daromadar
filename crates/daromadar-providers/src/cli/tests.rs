@@ -191,13 +191,23 @@ struct Rig {
 }
 
 fn rig_with(max: u32, clock: Arc<dyn Clock>, timings: CliTimings) -> Rig {
+    rig_on(max, clock, timings, |fs| Arc::new(fs))
+}
+
+/// A rig whose machinery sees `wrap(fs)` as its turn dir; [`Rig::fs`] is the tree below it.
+fn rig_on(
+    max: u32,
+    clock: Arc<dyn Clock>,
+    timings: CliTimings,
+    wrap: impl FnOnce(MemTurnDir) -> Arc<dyn TurnDir>,
+) -> Rig {
     let spawner = ScriptedSpawner::new();
     let fs = MemTurnDir::new();
     let locks = MemProfileLocks::new();
     let insp = FakeProcessInspector::new("boot-1").with_any_process();
     let ports = CliPorts {
         spawner: Arc::new(spawner.clone()),
-        turn_dir: Arc::new(fs.clone()),
+        turn_dir: wrap(fs.clone()),
         locks: Arc::new(locks.clone()),
         inspector: Arc::new(insp.clone()),
         scrubber: Arc::new(PatternLogScrubber::new(&[TOKEN])),
@@ -556,6 +566,89 @@ async fn execute_turn_dropped_kills_and_reaps() {
     );
 }
 
+/// A turn dir whose writes run `delay` later in a task of their own, like `FsTurnDir`'s blocking writes: dropping
+/// the future that waits for one does not stop it.
+struct DetachedWrites {
+    fs: MemTurnDir,
+    delay: Duration,
+}
+
+#[async_trait::async_trait]
+impl TurnDir for DetachedWrites {
+    async fn create(&self, path: &Path) -> std::io::Result<()> {
+        self.fs.create(path).await
+    }
+
+    async fn ensure_dir(&self, path: &Path) -> std::io::Result<()> {
+        self.fs.ensure_dir(path).await
+    }
+
+    async fn write_private(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        let (fs, path, bytes, delay) = (
+            self.fs.clone(),
+            path.to_path_buf(),
+            bytes.to_vec(),
+            self.delay,
+        );
+        let write = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            fs.write_private(&path, &bytes).await
+        });
+        write.await.unwrap()
+    }
+
+    async fn remove_all(&self, path: &Path) -> std::io::Result<()> {
+        self.fs.remove_all(path).await
+    }
+
+    async fn child_pid_files(&self, run_root: &Path) -> std::io::Result<Vec<(PathBuf, Vec<u8>)>> {
+        self.fs.child_pid_files(run_root).await
+    }
+
+    async fn codex_home_entries(
+        &self,
+        codex_home: &Path,
+    ) -> std::io::Result<Vec<(OsString, crate::ports::EntryType)>> {
+        self.fs.codex_home_entries(codex_home).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn execute_turn_dropped_during_a_file_write_leaves_no_file() {
+    // settings.json is written from 0 to 10 ms, mcp.json (the token) from 10 to 20 ms; the drop comes at 15 ms
+    let rig = rig_on(
+        1,
+        Arc::new(TokioClock::new(T0)),
+        CliTimings::default(),
+        |fs| Arc::new(DetachedWrites { fs, delay: ms(10) }),
+    );
+    let r = turn(1);
+    let sink = Sink::default();
+    let mut fut = Box::pin(rig.m.execute(r.req, rig.protocol(), &sink));
+    tokio::select! {
+        _ = &mut fut => panic!("the attempt ended by itself"),
+        () = tokio::time::sleep(ms(15)) => {}
+    }
+    let files = rig.fs.files_under(Path::new("/d/run"));
+    assert_eq!(files.len(), 1);
+    assert!(files[0].ends_with("settings.json"));
+    drop(fut);
+    assert_eq!(rig.m.interrupt(r.turn, InterruptKind::Kill).await, Ok(true));
+    // long after the write ended: the token file was written once and removed afterwards
+    tokio::time::sleep(ms(100)).await;
+    assert!(rig.fs.files_under(Path::new("/d/run")).is_empty());
+    let writes = rig
+        .fs
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, TurnDirCall::WritePrivate(p) if p.ends_with("mcp.json")))
+        .count();
+    assert_eq!(writes, 1);
+    assert!(rig.spawner.spawns().is_empty());
+    assert_eq!(rig.lock_holders(), (0, false));
+    assert_eq!(rig.m.busy_slots(), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn adapter_panic_is_raised_and_the_child_reaped() {
     let rig = new_rig(1);
@@ -740,6 +833,121 @@ async fn closed_gate_between_the_spawn_and_the_prompt() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn latched_interrupt_during_the_lock_wait() {
+    let rig = new_rig(1);
+    let held = rig
+        .locks
+        .hold(
+            &lock_path(Path::new("/d"), &ProviderId::claude()),
+            LockMode::Exclusive,
+        )
+        .unwrap();
+    let r = turn(1);
+    let turn_ref = r.turn;
+    let sink = Sink::default();
+    let start = Instant::now();
+    let stopper = async {
+        tokio::time::sleep(ms(600)).await;
+        assert_eq!(rig.m.busy_slots(), 1);
+        rig.m.interrupt(turn_ref, InterruptKind::Kill).await
+    };
+    let (res, stopped) = tokio::join!(rig.m.execute(r.req, rig.protocol(), &sink), stopper);
+    assert_eq!(stopped, Ok(true));
+    let res = res.unwrap();
+    // the latched kind, because no signal was sent
+    assert_eq!(
+        res.end,
+        TurnEnd::Interrupted {
+            kind: InterruptKind::Kill
+        }
+    );
+    assert!(!res.prompt_sent);
+    assert_eq!(res.init_gate, InitGateOutcome::NotReached);
+    assert_eq!(res.timings.spawned_at_ms, None);
+    assert_eq!(Instant::now() - start, ms(600));
+    assert!(rig.spawner.spawns().is_empty());
+    assert!(
+        !rig.fs
+            .calls()
+            .iter()
+            .any(|c| matches!(c, TurnDirCall::Create(_)))
+    );
+    assert!(sink.events().is_empty());
+    assert_eq!(rig.m.busy_slots(), 0);
+    drop(held);
+    assert_eq!(rig.lock_holders(), (0, false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn latched_interrupt_between_the_waits_and_the_spawn() {
+    let rig = new_rig(1);
+    let r = turn(1);
+    let (m, turn_ref) = (rig.m.clone(), r.turn);
+    rig.fs.on_call(move |c| {
+        if matches!(c, TurnDirCall::Create(p) if p.ends_with("tmp")) {
+            // a running, not orphaned attempt: `interrupt` awaits nothing
+            let latched = m.interrupt(turn_ref, InterruptKind::Kill).now_or_never();
+            assert_eq!(latched, Some(Ok(true)));
+        }
+    });
+    let sink = Sink::default();
+    let res = rig.m.execute(r.req, rig.protocol(), &sink).await.unwrap();
+    assert_eq!(
+        res.end,
+        TurnEnd::Interrupted {
+            kind: InterruptKind::Kill
+        }
+    );
+    assert!(!res.prompt_sent);
+    assert_eq!(res.init_gate, InitGateOutcome::NotReached);
+    assert_eq!(res.timings.spawned_at_ms, None);
+    assert_eq!(r.gate.state(), GateState::Closed);
+    assert!(rig.spawner.spawns().is_empty());
+    assert!(sink.events().is_empty());
+    assert_eq!(rig.lock_holders(), (0, false));
+    assert_eq!(rig.m.busy_slots(), 0);
+    assert!(rig.fs.files_under(Path::new("/d/run")).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn latched_interrupt_between_the_spawn_and_the_prompt() {
+    let rig = new_rig(1);
+    rig.spawner.push(claude_like());
+    let r = turn(1);
+    rig.spawner.observe_gate(&r.gate);
+    let (m, turn_ref) = (rig.m.clone(), r.turn);
+    rig.spawner.on_spawn(move || {
+        let latched = m
+            .interrupt(turn_ref, InterruptKind::Graceful)
+            .now_or_never();
+        assert_eq!(latched, Some(Ok(true)));
+    });
+    let sink = Sink::default();
+    let res = rig.m.execute(r.req, rig.protocol(), &sink).await.unwrap();
+    // before the prompt every stop uses the `Kill` ladder, and a sent SIGTERM makes the kind `Kill`
+    assert_eq!(
+        res.end,
+        TurnEnd::Interrupted {
+            kind: InterruptKind::Kill
+        }
+    );
+    assert!(!res.prompt_sent);
+    assert_eq!(res.init_gate, InitGateOutcome::NotReached);
+    assert!(rig.spawner.stdin(0).is_empty());
+    let s = rig.spawner.signals();
+    assert_eq!(signals(&s), [Signal::Term]);
+    assert_eq!(s[0].gate, Some(GateState::Closed));
+    assert_eq!(rig.lock_holders(), (0, false));
+    assert_eq!(rig.m.busy_slots(), 0);
+    assert!(
+        rig.fs
+            .files_under(Path::new("/d/run"))
+            .iter()
+            .all(|p| !p.ends_with("mcp.json") && !p.ends_with(CHILD_PID))
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn two_turns_share_the_lock_and_release_it_after_the_reap() {
     let rig = new_rig(2);
     rig.spawner.push(init_then_hang().on_term(Reaction::Ignore));
@@ -751,18 +959,39 @@ async fn two_turns_share_the_lock_and_release_it_after_the_reap() {
         assert_eq!(rig.lock_holders(), (2, false));
         assert_eq!(rig.m.busy_slots(), 2);
         assert!(!rig.m.wait_idle(100).await);
-        let killed = rig.m.interrupt(a.turn, InterruptKind::Kill);
-        let watch = async {
-            tokio::time::sleep(ms(4_900)).await;
-            // SIGTERM sent, SIGKILL not yet: the child is not reaped, so both still hold the lock and a slot
-            assert_eq!(rig.lock_holders(), (2, false));
-            tokio::time::sleep(ms(200)).await;
-            assert_eq!(rig.lock_holders(), (1, false));
-            assert_eq!(rig.m.busy_slots(), 1);
+        let stops = async {
+            let killed = rig.m.interrupt(a.turn, InterruptKind::Kill);
+            let watch = async {
+                tokio::time::sleep(ms(4_900)).await;
+                // SIGTERM sent, SIGKILL not yet: the child is not reaped, so both still hold the lock and a slot
+                assert_eq!(rig.lock_holders(), (2, false));
+                tokio::time::sleep(ms(200)).await;
+                assert_eq!(rig.lock_holders(), (1, false));
+                assert_eq!(rig.m.busy_slots(), 1);
+            };
+            let (k, ()) = tokio::join!(killed, watch);
+            assert_eq!(k, Ok(true));
+            rig.m.interrupt(b.turn, InterruptKind::Kill).await
         };
-        let (k, ()) = tokio::join!(killed, watch);
-        assert_eq!(k, Ok(true));
-        rig.m.interrupt(b.turn, InterruptKind::Kill).await
+        // the drain of `Router::hold(id, true)` (§12.4): it ends when the last slot is released, not before
+        let drain = async {
+            let idle = rig.m.wait_idle(60_000).await;
+            (idle, Instant::now())
+        };
+        let (stopped, (idle, idle_at)) = tokio::join!(stops, drain);
+        let kills: Vec<Instant> = rig
+            .spawner
+            .signals()
+            .iter()
+            .filter(|s| s.signal == Signal::Kill)
+            .map(|s| s.at)
+            .collect();
+        assert_eq!(kills.len(), 2);
+        assert!(idle);
+        assert!(kills[0] < idle_at);
+        assert_eq!(idle_at, kills[1]);
+        assert_eq!(rig.m.busy_slots(), 0);
+        stopped
     };
     let (ra, rb, c) = tokio::join!(
         rig.m.execute(a.req, rig.protocol(), &sa),

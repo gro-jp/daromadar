@@ -177,6 +177,8 @@ struct Attempt {
     lock: Option<Box<dyn ProfileLockGuard>>,
     turn_dir: Option<PathBuf>,
     written: Vec<(PathBuf, bool)>,
+    /// A turn-dir file write still running in its own task (see [`Attempt::write_file`]).
+    in_flight: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
     control: Option<Box<dyn ChildControl>>,
     stdin: Option<Box<dyn AsyncWrite + Send + Unpin>>,
     stdout: Reader,
@@ -273,6 +275,7 @@ impl Attempt {
             lock: None,
             turn_dir: None,
             written: Vec::new(),
+            in_flight: None,
             control: None,
             stdin: None,
             stdout: None,
@@ -426,7 +429,7 @@ impl Attempt {
         fs.create(&dir.join(TMP_DIR))
             .await
             .map_err(|e| io_error("turn dir", &e))?;
-        let plan = p.plan(&self.req, &dir)?;
+        let mut plan = p.plan(&self.req, &dir)?;
         if let Some(bad) = plan.files.iter().find(|f| !f.name_is_valid()) {
             let detail = format!("generated file name {:?}", bad.name);
             return Err(ProviderError::new(
@@ -434,12 +437,10 @@ impl Attempt {
                 detail,
             ));
         }
-        for f in &plan.files {
-            let path = dir.join(&f.name);
-            fs.write_private(&path, &f.bytes)
+        for f in std::mem::take(&mut plan.files) {
+            self.write_file(dir.join(&f.name), f.bytes, f.token_bearing)
                 .await
                 .map_err(|e| io_error("turn file", &e))?;
-            self.written.push((path, f.token_bearing));
         }
         // step 4: the log scrubbers
         self.out_scrub = Some(self.shared.ports.scrubber.open());
@@ -524,7 +525,6 @@ impl Attempt {
             exe: identity.exe,
             binary: binary.to_path_buf(),
         };
-        let path = dir.join(CHILD_PID);
         let text = record.to_toml();
         if text.is_empty() {
             self.st.record(StopCause::Interrupted);
@@ -534,21 +534,34 @@ impl Attempt {
             ));
         }
         let written = self
-            .shared
-            .ports
-            .turn_dir
-            .write_private(&path, text.as_bytes())
+            .write_file(dir.join(CHILD_PID), text.into_bytes(), false)
             .await;
-        match written {
-            Ok(()) => {
-                self.written.push((path, false));
-                Ok(())
-            }
-            Err(e) => {
-                self.st.record(StopCause::Interrupted);
-                Err(io_error("turn file", &e))
-            }
-        }
+        written.map_err(|e| {
+            self.st.record(StopCause::Interrupted);
+            io_error("turn file", &e)
+        })
+    }
+
+    /// Writes one turn-dir file (0600). The path is recorded before the write starts, and the write runs in a task
+    /// of its own, which a dropped `execute_turn` future cannot cut short (`FsTurnDir`'s blocking write finishes in
+    /// any case); [`Attempt::cleanup`] waits for a write still in flight before it removes the files, so no file,
+    /// the token-bearing one included, is left behind (§4.4 step 9). A file whose write failed is removed as well.
+    async fn write_file(
+        &mut self,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        token_bearing: bool,
+    ) -> std::io::Result<()> {
+        self.written.push((path.clone(), token_bearing));
+        let fs = Arc::clone(&self.shared.ports.turn_dir);
+        let write = self.in_flight.insert(tokio::spawn(async move {
+            fs.write_private(&path, &bytes).await
+        }));
+        let result = write
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        self.in_flight = None;
+        result
     }
 
     /// The one function that signals the process group: the gate closes first, and nothing is awaited before the
@@ -1022,6 +1035,10 @@ impl Attempt {
         self.lock = None;
         if self.permit.take().is_some() {
             self.shared.busy.send_modify(|n| *n = n.saturating_sub(1));
+        }
+        // a write that a dropped future left running ends first, so its file exists when it is removed
+        if let Some(write) = self.in_flight.take() {
+            let _ = write.await;
         }
         // token-bearing files first, `child.pid` last (it was written last, with no token)
         let mut files = std::mem::take(&mut self.written);

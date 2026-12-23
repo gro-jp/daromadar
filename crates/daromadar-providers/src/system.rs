@@ -10,7 +10,8 @@
 //! - [`FsTurnDir`], [`FsProfileLocks`]: the two filesystem ports. No method reads a file under
 //!   `<data>/providers/` (spec 14 INV-07).
 //! - [`OsProcessInspector`]: on Linux the three `/proc` entries and nothing spawned; on macOS `/usr/sbin/sysctl` and
-//!   `/bin/ps` under `TZ=UTC LC_ALL=C` (P-SYS-01, decision 81).
+//!   `/bin/ps` under `TZ=UTC LC_ALL=C` (P-SYS-01, decision 81). A process that has ended but was not yet reaped by
+//!   its parent (a zombie) counts as gone: the trait identifies a live process.
 //! - [`resolve_binary`]: the vendor binary as the file itself, every symlink followed (§4.3).
 
 use std::ffi::{OsStr, OsString};
@@ -361,6 +362,22 @@ pub fn parse_boottime(text: &str) -> Option<String> {
     part.contains("sec =").then(|| part.to_owned())
 }
 
+/// Whether field 3 (`state`) of `/proc/<pid>/stat`, the first field after the last `)`, says the process has ended:
+/// `Z` (zombie: ended, not yet reaped by its parent), `X` or `x` (dead), per proc(5). Such a process cannot be
+/// signalled any more, and a later reading of the same pid could name another process.
+pub fn proc_stat_has_ended(text: &str) -> bool {
+    text.rfind(')')
+        .and_then(|i| text[i + 1..].split_whitespace().next())
+        .is_some_and(|state| matches!(state, "Z" | "X" | "x"))
+}
+
+/// Whether `ps -o stat=` says the process has ended: its first letter is `Z` for a zombie (ps(1) on macOS, "Marks a
+/// dead process"; seen on this project's Intel Mac on 2026-12-23: `Z` and spaces, while `comm=` printed
+/// `<defunct>` and `lstart=` still the start time).
+pub fn ps_stat_has_ended(text: &str) -> bool {
+    text.trim_start().starts_with('Z')
+}
+
 /// Field 22 (`starttime`) of `/proc/<pid>/stat`, counted after the last `)`, because field 2 is the command name in
 /// parentheses and may contain spaces and parentheses itself (P-SYS-01).
 pub fn parse_proc_stat_start_time(text: &str) -> Option<String> {
@@ -451,7 +468,12 @@ impl ProcessInspector for OsProcessInspector {
                         },
                     )
                     .await?;
-                let Some(start_time) = stat.as_deref().and_then(parse_proc_stat_start_time) else {
+                // a zombie still has its `stat` entry and start time, but no `exe` link: it counts as gone
+                let Some(start_time) = stat
+                    .as_deref()
+                    .filter(|t| !proc_stat_has_ended(t))
+                    .and_then(parse_proc_stat_start_time)
+                else {
                     return Ok(None);
                 };
                 let exe = blocking(move || Ok(std::fs::read_link(format!("/proc/{pid}/exe")).ok()))
@@ -472,6 +494,12 @@ impl ProcessInspector for OsProcessInspector {
                     .map(|c| c.trim().to_owned())
                     .filter(|c| !c.is_empty())
                     .map(PathBuf::from);
+                // read last, so a process that ended during the two readings above counts as gone too; a zombie
+                // keeps its start time, and only its `comm` (`<defunct>`) would tell otherwise
+                let stat = Self::tool("/bin/ps", &["-o", "stat=", "-p", &p]).await?;
+                if stat.as_deref().is_none_or(ps_stat_has_ended) {
+                    return Ok(None);
+                }
                 Ok(Some(ProcessIdentity { start_time, exe }))
             }
         }
