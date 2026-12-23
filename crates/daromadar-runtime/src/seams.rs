@@ -6,7 +6,7 @@
 //! | [`PolicyPort`] | dispatcher step 5, the sealed hold (spec 12 §6.2) | `daromadar_policy::PolicyEngine` (the dispatcher package) |
 //! | [`ApprovalsPort`] | dispatcher step 7 (spec 12 §6.2, §7.1, §7.2, §7.5) | the approvals module |
 //! | [`DecisionBus`] | `ApprovalService::decide` publishes, the inline wait subscribes (spec 12 §7.2, §7.3) | concrete |
-//! | [`RoutePort`] | `run_turn` step 3 (spec 12 §4.2) | `daromadar_providers::Router` (the recovery package, once the router exists) |
+//! | [`RoutePort`] | `run_turn` step 3 (spec 12 §4.2) | `daromadar_providers::Router`, through an adapter that maps its `StoreError` onto spec 13's (the recovery package) |
 //! | [`ContextAssembler`] | `run_turn` step 5 (spec 12 §4.2, §11, §13) | the context module |
 //! | [`TurnRunner`] | `run_turn` steps 6, 8 and 9 and the stops of §4.3 | `daromadar_providers::Harnesses` (here) |
 //!
@@ -183,11 +183,15 @@ impl DecisionSubscription {
 
 /// The router as `run_turn` sees it (spec 12 §4.2 step 3; spec 05 §12.1). `RouteDecision::Use` continues the
 /// attempt; `WaitUntil`, `WaitForUnseal` and `WaitForLogin` become `NoRoute`; `NoEligibleProvider` aborts the run.
+/// A store failure is no decision: it is returned as `Err` and never becomes `NoEligibleProvider` (spec 05
+/// decision 89).
 #[async_trait]
 pub(crate) trait RoutePort: Send + Sync + 'static {
     /// Spec 05's `Router::route`: loads the status rows and profiles, then runs the pure §12.2 decision.
-    /// `req.vault_sealed` is read through the `VaultStatus` port at route time (spec 12 §17.7).
-    async fn route(&self, req: RouteRequest) -> RouteDecision;
+    /// `req.vault_sealed` is read through the `VaultStatus` port at route time (spec 12 §17.7). A failure of the
+    /// router's `ProviderStateStore` passes through as `RuntimeError::Store(..)`, so spec 12 §9 applies: the
+    /// step is retried on `Store(Unavailable | Backend)` and every other error is terminal.
+    async fn route(&self, req: RouteRequest) -> Result<RouteDecision, RuntimeError>;
 }
 
 /// What context assembly needs for one attempt (spec 12 §4.2 step 5).
@@ -366,21 +370,28 @@ mod tests {
         }
     }
 
-    /// A router that routes every attended turn to claude and makes unattended ones wait for a login.
-    struct FixedRouter;
+    /// A router that routes every attended turn to claude and makes unattended ones wait for a login. With
+    /// `store_down` its provider state store cannot be reached, and every route fails with
+    /// `Store(Unavailable)`.
+    struct FixedRouter {
+        store_down: bool,
+    }
 
     #[async_trait]
     impl RoutePort for FixedRouter {
-        async fn route(&self, req: RouteRequest) -> RouteDecision {
-            if req.trigger == daromadar_types::TriggerOrigin::Scheduled {
-                return RouteDecision::WaitForLogin { skipped: vec![] };
+        async fn route(&self, req: RouteRequest) -> Result<RouteDecision, RuntimeError> {
+            if self.store_down {
+                return Err(RuntimeError::Store(crate::store::StoreError::Unavailable));
             }
-            RouteDecision::Use {
+            if req.trigger == daromadar_types::TriggerOrigin::Scheduled {
+                return Ok(RouteDecision::WaitForLogin { skipped: vec![] });
+            }
+            Ok(RouteDecision::Use {
                 provider: ProviderId::claude(),
                 model: Some("claude-sonnet-5-5".into()),
                 effort: None,
                 sticky: req.previous_provider.is_some(),
-            }
+            })
         }
     }
 
@@ -402,18 +413,37 @@ mod tests {
 
     #[tokio::test]
     async fn route_port_is_object_safe() {
-        let port: Arc<dyn RoutePort> = Arc::new(FixedRouter);
+        let port: Arc<dyn RoutePort> = Arc::new(FixedRouter { store_down: false });
         let used = port
             .route(route_request(daromadar_types::TriggerOrigin::Interactive))
-            .await;
+            .await
+            .unwrap();
         assert!(
             matches!(used, RouteDecision::Use { ref provider, sticky: true, .. } if *provider == ProviderId::claude()),
             "{used:?}"
         );
         let waits = port
             .route(route_request(daromadar_types::TriggerOrigin::Scheduled))
-            .await;
+            .await
+            .unwrap();
         assert_eq!(waits, RouteDecision::WaitForLogin { skipped: vec![] });
+    }
+
+    /// A store failure reaches `run_turn` as an error, not as a decision, and is one that spec 12 §9 retries.
+    #[tokio::test]
+    async fn route_port_passes_a_store_failure_through() {
+        let port: Arc<dyn RoutePort> = Arc::new(FixedRouter { store_down: true });
+        for trigger in [
+            daromadar_types::TriggerOrigin::Interactive,
+            daromadar_types::TriggerOrigin::Scheduled,
+        ] {
+            match port.route(route_request(trigger)).await {
+                Err(RuntimeError::Store(err @ crate::store::StoreError::Unavailable)) => {
+                    assert!(err.is_transient(), "spec 12 §9 retries Store(Unavailable)");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     /// A harness that never reaches a vendor; `interrupt` reports an active attempt.
