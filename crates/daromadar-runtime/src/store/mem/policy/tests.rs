@@ -3,13 +3,13 @@
 
 use daromadar_policy::contract::{GrantTamper, PolicyVersionTamper};
 use daromadar_policy::{
-    ActivationSource, BudgetConfig, ChargedUsage, GrantConstraint, GrantFilter, GrantQuery,
-    GrantScope, NewPolicyVersion, PolicyAction, PolicyAuditFact, PolicyHash, ReserveRequest,
+    ApprovalState, BudgetConfig, ChargedUsage, Grant, GrantConstraint, GrantFilter, GrantQuery,
+    GrantScope, PolicyAction, PolicyAuditFact, PolicyHash, ReserveRequest,
     StoreError as PolicyStoreError, ToolOutcomeClass,
 };
-use daromadar_types::control_mac::{ControlTable, MacStatus};
+use daromadar_types::control_mac::{ControlMacKey, ControlTable, MacStatus};
 use daromadar_types::usage::UsageSource;
-use daromadar_types::{ActorId, ProviderId, ReservationId, ToolClass};
+use daromadar_types::{ActorId, ApprovalId, ProviderId, ReservationId, ToolClass};
 
 use crate::ledger::CallState;
 use crate::store::mem::ledger::support::*;
@@ -20,7 +20,7 @@ fn backend(sqlstate: &str) -> PolicyStoreError {
     }
 }
 
-fn all(env: &Env) -> Vec<daromadar_policy::Grant> {
+fn all(env: &Env) -> Vec<Grant> {
     block_on(env.store.grants_list(&GrantFilter {
         workspace_id: ws(),
         scope: None,
@@ -42,33 +42,12 @@ fn query(env: &Env, run: crate::store::RunId) -> GrantQuery {
 }
 
 /// A run with one approved call and its approval, ready for grants.
-fn setup(
-    env: &Env,
-) -> (
-    crate::store::RunId,
-    daromadar_types::CallId,
-    daromadar_types::ApprovalId,
-) {
+fn setup(env: &Env) -> (crate::store::RunId, daromadar_types::CallId, ApprovalId) {
     let run = env.add_run(50);
     let turn = env.add_turn(run, 60, 1, 1);
     let call = env.call_in(70, run, turn, ToolClass::Effect, CallState::Approved);
     let approval = env.approved_approval(80, run, call.call_id);
     (run, call.call_id, approval)
-}
-
-fn version(builtin: bool, text: &str, hash: u8) -> NewPolicyVersion {
-    NewPolicyVersion {
-        hash: PolicyHash([hash; 32]),
-        source_toml: "preset = \"balanced\"\n".into(),
-        cedar_files: Vec::new(),
-        cedar_text: text.into(),
-        warnings: Vec::new(),
-        loaded_by: owner(),
-        at_ms: 1,
-        preset: "balanced".into(),
-        source: ActivationSource::Startup,
-        builtin,
-    }
 }
 
 #[test]
@@ -150,7 +129,7 @@ fn policy_builtin_row_only_null_mac() {
     env.key.set_sealed(true);
     let builtin = block_on(
         env.store
-            .policy_record_and_activate(version(true, "builtin", 1)),
+            .policy_record_and_activate(policy_version(true, "builtin", 1)),
     )
     .unwrap();
     assert!(builtin.active);
@@ -159,19 +138,19 @@ fn policy_builtin_row_only_null_mac() {
     assert_eq!(
         block_on(
             env.store
-                .policy_record_and_activate(version(false, "file", 2))
+                .policy_record_and_activate(policy_version(false, "file", 2))
         ),
         Err(PolicyStoreError::KeyUnavailable)
     );
     assert_eq!(
         block_on(env.store.policy_list(10)).unwrap().len(),
-        1,
-        "nothing written"
+        2,
+        "nothing written: the environment's version and the built-in one"
     );
     env.key.set_sealed(false);
     let file = block_on(
         env.store
-            .policy_record_and_activate(version(false, "file", 2)),
+            .policy_record_and_activate(policy_version(false, "file", 2)),
     )
     .unwrap();
     assert_eq!((file.active, file.mac), (true, MacStatus::Valid));
@@ -187,7 +166,7 @@ fn policy_builtin_row_only_null_mac() {
     // A file row whose MAC was removed is never activated again.
     block_on(
         env.store
-            .policy_record_and_activate(version(true, "builtin", 1)),
+            .policy_record_and_activate(policy_version(true, "builtin", 1)),
     )
     .unwrap();
     assert!(env.store.tamper_policy_version(
@@ -196,7 +175,7 @@ fn policy_builtin_row_only_null_mac() {
     ));
     let again = block_on(
         env.store
-            .policy_record_and_activate(version(false, "file", 2)),
+            .policy_record_and_activate(policy_version(false, "file", 2)),
     )
     .unwrap();
     assert!(!again.active);
@@ -229,7 +208,7 @@ fn sealed_authority_writes_key_unavailable() {
     assert_eq!(
         block_on(
             env.store
-                .policy_record_and_activate(version(false, "file", 2))
+                .policy_record_and_activate(policy_version(false, "file", 2))
         ),
         Err(PolicyStoreError::KeyUnavailable)
     );
@@ -253,11 +232,13 @@ fn sealed_authority_writes_key_unavailable() {
     );
 }
 
+/// The `grants` rules the delegation adds (module docs), in PostgreSQL's order for one `INSERT`: the guard, the
+/// `CHECK`s and the primary key of each row, then the foreign keys of every row.
 #[test]
 fn grant_rows_follow_the_grants_table() {
     let env = Env::new();
     let (run, call, approval) = setup(&env);
-    let once = |n, approval| {
+    let once = |n| {
         grant(
             n,
             GrantScope::Once {
@@ -267,30 +248,19 @@ fn grant_rows_follow_the_grants_table() {
             approval,
         )
     };
-    // The guard: an approved approval of the workspace, granted by its enabled owner.
-    let pending = env.approved_approval(81, run, call);
-    env.store.state().approvals.get_mut(&pending).unwrap().state =
-        daromadar_policy::ApprovalState::Pending;
-    let unknown = daromadar_types::ApprovalId::from_uuid(uuid::Uuid::from_u128(99));
-    let by_daemon = daromadar_policy::Grant {
+    // The guard: granted by the workspace's enabled owner (the source approval: its own test).
+    let by_daemon = Grant {
         created_by: daemon(),
-        ..once(500, approval)
+        ..once(500)
     };
-    for (what, g) in [
-        ("unknown approval", once(500, unknown)),
-        ("pending approval", once(500, pending)),
-        ("granted by the daemon", by_daemon),
-    ] {
-        assert_eq!(
-            block_on(env.store.grants_insert(&[g])),
-            Err(backend("23514")),
-            "{what}"
-        );
-    }
+    assert_eq!(
+        block_on(env.store.grants_insert(&[by_daemon])),
+        Err(backend("23514"))
+    );
     // The foreign keys: the actor, the run and the once call of the workspace.
-    let foreign_actor = daromadar_policy::Grant {
+    let foreign_actor = Grant {
         actor_id: ActorId::from_uuid(uuid::Uuid::from_u128(98)),
-        ..once(500, approval)
+        ..once(500)
     };
     let unknown_call = grant(
         500,
@@ -308,8 +278,8 @@ fn grant_rows_follow_the_grants_table() {
         approval,
     );
     for (what, g) in [
-        ("actor", foreign_actor),
-        ("once call", unknown_call),
+        ("actor", foreign_actor.clone()),
+        ("once call", unknown_call.clone()),
         ("run", unknown_run),
     ] {
         assert_eq!(
@@ -318,19 +288,77 @@ fn grant_rows_follow_the_grants_table() {
             "{what}"
         );
     }
-    // The CHECKs: a once grant names its call digest; a run grant does not.
-    let run_with_digest = daromadar_policy::Grant {
+    // The CHECKs: a once grant names its call digest; a run grant does not. They come before the foreign keys.
+    let run_with_digest = Grant {
         constraint: GrantConstraint::CallDigest([9; 32]),
         ..grant(500, GrantScope::Run { run_id: run }, approval)
     };
+    let once_any_resource_unknown_call = Grant {
+        constraint: GrantConstraint::AnyResource,
+        ..unknown_call.clone()
+    };
+    for (what, g) in [
+        ("run grant with a digest", run_with_digest),
+        ("CHECK and foreign key", once_any_resource_unknown_call),
+    ] {
+        assert_eq!(
+            block_on(env.store.grants_insert(&[g])),
+            Err(backend("23514")),
+            "{what}"
+        );
+    }
+    // One statement: every row's CHECKs before any row's foreign keys, and all rows or none.
+    let bad_check = Grant {
+        constraint: GrantConstraint::AnyResource,
+        ..once(501)
+    };
     assert_eq!(
-        block_on(env.store.grants_insert(&[run_with_digest])),
+        block_on(env.store.grants_insert(&[foreign_actor.clone(), bad_check])),
         Err(backend("23514"))
     );
+    assert_eq!(
+        block_on(env.store.grants_insert(&[once(502), foreign_actor.clone()])),
+        Err(backend("23503"))
+    );
+    assert_eq!(
+        block_on(env.store.grants_insert(&[once(502), once(502)])),
+        Err(backend("23505")),
+        "a duplicate within the batch"
+    );
     assert!(all(&env).is_empty(), "nothing written");
-    // `once_grant_call_id_roundtrip`: the once call id is stored, read back equal, and the digest verifies.
-    let stored = once(500, approval);
+    // The primary key: a stored id, also when the row breaks a foreign key as well (the unique index comes first).
+    let stored = once(500);
     block_on(env.store.grants_insert(std::slice::from_ref(&stored))).unwrap();
+    for (what, g) in [
+        ("same row", stored),
+        ("and an unknown actor", foreign_actor),
+    ] {
+        assert_eq!(
+            block_on(env.store.grants_insert(&[g])),
+            Err(backend("23505")),
+            "{what}"
+        );
+    }
+    assert_eq!(all(&env).len(), 1);
+}
+
+/// Spec 13 Tests `once_grant_call_id_roundtrip`: a once grant's call (`grants.once_call_id`, `grant_digest` tag 18)
+/// is stored and read back equal, and the digest recomputed over it verifies under the control MAC, so the grant is
+/// a candidate. `GrantScope` cannot express a once grant without a call id, or a run grant with one, so the `CHECK`
+/// `(scope = 'once') = (once_call_id IS NOT NULL)` has no input here that breaks it.
+#[test]
+fn once_grant_call_id_roundtrip() {
+    let env = Env::new();
+    let (run, call, approval) = setup(&env);
+    let input = grant(
+        500,
+        GrantScope::Once {
+            run_id: run,
+            call_id: call,
+        },
+        approval,
+    );
+    block_on(env.store.grants_insert(std::slice::from_ref(&input))).unwrap();
     let rows = all(&env);
     assert_eq!(
         rows[0].scope,
@@ -339,31 +367,129 @@ fn grant_rows_follow_the_grants_table() {
             call_id: call
         }
     );
-    assert_eq!(
-        rows[0].created_from_approval, approval,
-        "the source approval is kept"
-    );
+    assert_eq!(rows, vec![input.clone()], "the whole row reads back equal");
     assert_eq!(
         block_on(env.store.grants_candidates(&query(&env, run))).unwrap(),
-        vec![stored.clone()]
+        vec![input]
     );
-    // A second insert of the id is the primary key.
-    assert_eq!(
-        block_on(env.store.grants_insert(&[stored])),
-        Err(backend("23505"))
+    assert!(
+        env.store.grant_facts().is_empty(),
+        "the digest over the call id verifies"
     );
-    // Consumption and revocation leave the immutable columns, so the row still verifies (control_mac unchanged).
-    block_on(
-        env.store
-            .grants_consume_once(&[grant_id(500)], call, env.now()),
-    )
-    .unwrap();
-    let after = all(&env);
+}
+
+/// Spec 13 Tests `grant_source_approval_immutable_and_survives_run_gc`, its immutability part (the run-gc part comes
+/// with `gc` at M4): a grant's source approval is an `approved` approval of the workspace (`grants_guard`), stays
+/// what it was through every later write, and the grant still verifies when the approval row is gone, since
+/// `source_approval_id` has no foreign key (spec 13 §6.4; the row is removed directly here).
+#[test]
+fn grant_source_approval_immutable_and_survives_run_gc() {
+    let env = Env::new();
+    let (run, call, approval) = setup(&env);
+    let permanent = |source| grant(500, GrantScope::Permanent, source);
+    let pending = env.approved_approval(81, run, call);
+    env.store.state().approvals.get_mut(&pending).unwrap().state = ApprovalState::Pending;
+    let unknown = ApprovalId::from_uuid(uuid::Uuid::from_u128(99));
+    for (what, source) in [("unknown approval", unknown), ("pending approval", pending)] {
+        assert_eq!(
+            block_on(env.store.grants_insert(&[permanent(source)])),
+            Err(backend("23514")),
+            "{what}"
+        );
+    }
+    assert!(all(&env).is_empty(), "nothing written");
+    let g = permanent(approval);
+    block_on(env.store.grants_insert(std::slice::from_ref(&g))).unwrap();
     assert_eq!(
-        (after[0].created_from_approval, after[0].uses_remaining),
-        (approval, Some(0))
+        block_on(env.store.grants_candidates(&query(&env, run))).unwrap(),
+        vec![g.clone()]
+    );
+    env.store.state().approvals.remove(&approval);
+    let other = env.add_run(51);
+    assert_eq!(
+        block_on(env.store.grants_candidates(&query(&env, other))).unwrap(),
+        vec![g.clone()],
+        "a permanent grant verifies without its approval row, for every run"
+    );
+    assert!(block_on(env.store.grants_revoke(g.id, owner(), "done", env.now())).unwrap());
+    let rows = all(&env);
+    assert_eq!(
+        (
+            rows[0].created_from_approval,
+            rows[0].revoked_at_ms.is_some()
+        ),
+        (approval, true)
     );
     assert!(env.store.grant_facts().is_empty(), "no control.mac_invalid");
+}
+
+/// Spec 13 Tests `control_mac_unchanged_outside_remac`, for grants and policy versions: no method of the delegation
+/// changes a stored control MAC. The MAC is an HMAC under a fixed key over the row digest, which covers only immutable
+/// columns, so a row that still verifies holds the bytes it was written with. Revocation and consumption take a grant
+/// out of `candidates`, so those mutable columns are reset directly before the check.
+#[test]
+fn control_mac_unchanged_outside_remac() {
+    let env = Env::new();
+    let (run, call, _) = setup(&env);
+    let once = env.once_grant(500, run, call);
+    let run_g = env.run_grant(501, run, call);
+    block_on(env.store.grants_candidates(&query(&env, run))).unwrap();
+    all(&env);
+    block_on(env.store.grants_consume_once(&[once.id], call, env.now())).unwrap();
+    assert!(block_on(env.store.grants_revoke(run_g.id, owner(), "r", env.now())).unwrap());
+    assert!(
+        !block_on(
+            env.store
+                .grants_revoke(run_g.id, owner(), "again", env.now())
+        )
+        .unwrap()
+    );
+    assert!(env.store.tamper_grant(once.id, &GrantTamper::ResetConsumed));
+    assert!(env.store.tamper_grant(run_g.id, &GrantTamper::Unrevoke));
+    let ids: Vec<_> = block_on(env.store.grants_candidates(&query(&env, run)))
+        .unwrap()
+        .iter()
+        .map(|g| g.id)
+        .collect();
+    assert_eq!(ids, [once.id, run_g.id]);
+    assert!(env.store.grant_facts().is_empty(), "no control.mac_invalid");
+    // A new version, the environment's version activated again (the new one deactivated), the reads, and the new
+    // one activated again.
+    block_on(
+        env.store
+            .policy_record_and_activate(policy_version(false, "file", 2)),
+    )
+    .unwrap();
+    block_on(
+        env.store
+            .policy_record_and_activate(policy_version(false, "env", 4)),
+    )
+    .unwrap();
+    block_on(env.store.policy_active()).unwrap();
+    block_on(env.store.policy_list(10)).unwrap();
+    block_on(
+        env.store
+            .policy_record_and_activate(policy_version(false, "file", 2)),
+    )
+    .unwrap();
+    for hash in [2, 4] {
+        let v = block_on(env.store.policy_get(&PolicyHash([hash; 32])))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.info.mac, MacStatus::Valid, "version {hash}");
+    }
+    assert!(
+        !env.store
+            .policy_version_facts()
+            .iter()
+            .any(|f| matches!(f, PolicyAuditFact::ControlMacInvalid { .. }))
+    );
+    // The key the foreign-key read of `policy_versions` uses can write no MAC.
+    assert!(
+        super::Unverified
+            .mac(ControlTable::Grants, &[0; 32])
+            .is_none()
+    );
 }
 
 #[test]

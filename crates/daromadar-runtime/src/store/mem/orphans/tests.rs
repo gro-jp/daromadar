@@ -1,5 +1,6 @@
 //! The orphan cases of spec 13 Tests on `MemControlStore` (spec 12 §10.3).
 
+use daromadar_otel::outbox::{AnalyticsTable, OutboxRecord};
 use daromadar_types::{NotificationId, TaintSet, ToolClass};
 use serde_json::json;
 
@@ -10,6 +11,17 @@ use crate::store::enums::{
 use crate::store::inputs::NewNotification;
 use crate::store::mem::ledger::support::*;
 use crate::store::{AbandonReport, Emit, RunStatus};
+
+/// A `tool_calls` outbox row of `call` (spec 08 §14.3: its `entity_id` is the call id).
+fn tool_call_row(n: u128, call: daromadar_types::CallId) -> OutboxRecord {
+    OutboxRecord {
+        event_id: uuid::Uuid::from_u128(n),
+        workspace_id: Some(ws()),
+        target: AnalyticsTable::ToolCalls,
+        entity_id: call.as_uuid(),
+        row: json!({"call_id": call.to_string()}),
+    }
+}
 
 fn indeterminate_notice(
     n: u128,
@@ -174,7 +186,10 @@ fn repair_orphan_executing_listed_ids_only() {
                 daromadar_audit::payloads::CallFailKind::Interrupted,
             ),
         ],
-        outbox: Vec::new(),
+        outbox: vec![
+            tool_call_row(95, read.call_id),
+            tool_call_row(96, finished.call_id),
+        ],
         notifications: vec![
             indeterminate_notice(90, effect.call_id, run),
             indeterminate_notice(91, finished.call_id, run),
@@ -248,6 +263,14 @@ fn repair_orphan_executing_listed_ids_only() {
         notices,
         [NotificationId::from_uuid(uuid::Uuid::from_u128(90))]
     );
+    let rows: Vec<_> = env
+        .store
+        .state()
+        .outbox
+        .iter()
+        .map(|o| o.event_id)
+        .collect();
+    assert_eq!(rows, [uuid::Uuid::from_u128(95)], "one outbox row");
     // Idempotent: the same ids again write nothing and report nothing.
     let head = env.head();
     let again = block_on(
@@ -258,6 +281,7 @@ fn repair_orphan_executing_listed_ids_only() {
     assert_eq!(again, AbandonReport::default());
     assert_eq!(env.head(), head);
     assert_eq!(env.store.state().notifications.len(), 1);
+    assert_eq!(env.store.state().outbox.len(), 1);
     assert!(
         block_on(env.store.orphan_executing_calls(10))
             .unwrap()

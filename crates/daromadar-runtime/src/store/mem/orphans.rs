@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 
+use daromadar_otel::outbox::AnalyticsTable;
 use daromadar_types::{CallId, EpochMs, RunId, ToolClass};
 use serde_json::Value;
 
@@ -39,7 +40,7 @@ fn is_orphan(st: &MemState, c: &CallRecord) -> bool {
 }
 
 /// Whether an audit event or notification of the repair's `Emit` names `call` (a payload or `ref` with its
-/// `call_id`, or the notification's `source_call_id`).
+/// `call_id`; a notification's `source_call_id` and a `tool_calls` outbox row's `entity_id` are compared directly).
 fn names_call(value: &Value, call: CallId) -> bool {
     value.get("call_id").and_then(Value::as_str) == Some(call.to_string().as_str())
 }
@@ -135,6 +136,11 @@ impl MemControlStore {
                 !skipped
                     .iter()
                     .any(|id| n.source_call_id == Some(*id) || names_call(&n.r#ref, *id))
+            });
+            // A `tool_calls` outbox row names its call by `entity_id`.
+            emit.outbox.retain(|o| {
+                o.target != AnalyticsTable::ToolCalls
+                    || !skipped.iter().any(|id| o.entity_id == id.as_uuid())
             });
             let report = AbandonReport {
                 repaired: repaired.clone(),
