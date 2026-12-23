@@ -26,7 +26,7 @@ The heart of daromadar: the durable `agent_run` workflow on zaamin, model turns,
 
 The crate root also re-exports spec 05's `StopFact` and `StopFacts`, the two sticky flags of an attempt (spec 12 §4.1), and `AttemptEnd` and `MemControlStore`.
 
-Crate-private seams let the parts of the runtime be built in parallel: `PolicyPort` (the policy engine as the dispatcher sees it), `ApprovalsPort` (dispatcher step 7), `DecisionBus` (the in-process wake-up of an inline approval wait), and for `run_turn` (spec 12 §4.2) `RoutePort` (spec 05's router: `RouteRequest` in, `RouteDecision` out), `ContextAssembler` (step 5: the system prompt, spec 05's `TurnInput` and `SessionDirective`, the input digest and context manifest of the attempt) and `TurnRunner` (the routed provider's harness: capabilities, `execute_turn`, `interrupt`; implemented for spec 05's `Harnesses`).
+Crate-private seams let the parts of the runtime be built in parallel: `PolicyPort` (the policy engine as the dispatcher sees it), `ApprovalsPort` (dispatcher step 7), `DecisionBus` (the in-process wake-up of an inline approval wait), and for `run_turn` (spec 12 §4.2) `RoutePort` (spec 05's router: `RouteRequest` in, `Result<RouteDecision, RuntimeError>` out; a failure of the router's state store passes through as `RuntimeError::Store`, which spec 12 §9 retries when it is `Unavailable` or `Backend`, and is never turned into `NoEligibleProvider`), `ContextAssembler` (step 5: the system prompt, spec 05's `TurnInput` and `SessionDirective`, the input digest and context manifest of the attempt) and `TurnRunner` (the routed provider's harness: capabilities, `execute_turn`, `interrupt`; implemented for spec 05's `Harnesses`).
 
 ## How the pieces behave
 
