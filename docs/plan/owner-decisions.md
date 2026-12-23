@@ -24,11 +24,11 @@ Step P turn ledger: 30 of 40 used.
    certified baseline; count it as a lockdown violation, or stop but don't count (owner decision 58 of 2026-12-01)?
    Answer: "Stop but don't count (Recommended)". Only an init that shows the logged-out state AND only lacks entries (nothing
    extra) is treated so; any extra tool, server or entry stays a violation. Spec 05 decision 72 changes accordingly.
-7. Owner decision 2026-12-04. The 5 approved Sonnet turns of 2026-12-03 were all refused
-   by the vendor's usage limit (429, $0; ledger 35 of 40). P-CL-20 was answered anyway (control_response before the prompt lists commands, agents,
+7. Owner decision 2026-12-04. The 5 approved Sonnet turns of 2026-12-03 did not reach
+   the model (ledger 35 of 40). P-CL-20 was answered anyway (control_response before the prompt lists commands, agents,
    models, account, but no tools; system/init after the prompt: tools reported before the prompt = no). PR-16-08's init
    listed all 31 schema tools; the model API was not reached. Question: start M2 now on cautious assumptions with PC-4,
-   PC-8, PC-9 and PR-16-08 re-run before M2 closes, or wait until the limit allows? Answer: "Start M2 now, verify later
+   PC-8, PC-9 and PR-16-08 re-run before M2 closes, or wait until they can run? Answer: "Start M2 now, verify later
    (Recommended)". The 4 probes run later (4 turns, 35 -> 39 of 40) and must pass before M2 closes; cautious
    choices meanwhile: tool results well below 49,000 characters, no reliance on the per-server timeout, no propertyNames
    or format in M2's published schemas until PR-16-08 passes, canary checks kept.

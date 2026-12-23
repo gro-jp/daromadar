@@ -1138,8 +1138,7 @@ first landed. `[tag m2-freeze]` after the last W1 landing.
 ### 4.5 Calendar
 
 Assumptions (estimates on this machine, to be measured on W0 and W1 and recomputed): a wave of 4 agents takes about
-4 to 6 hours including `/code-review` and landing; build agents and probe turns
-share one vendor usage limit, which allows a number of waves a week still unknown.
+4 to 6 hours including `/code-review` and landing.
 
 | part | time |
 |---|---|
@@ -1287,7 +1286,7 @@ a 1-minute load below 6; read its `exit N` line). The best time is when the mach
 |---|---|---|---|
 | entry gates | entry day, before W0 | `verify --full` on E2's branch and on #20 (and #19, #21 if merged now); `verify` on E4 | quiet machine |
 | landing verify | every landing | `cargo xtask verify` on `m2-slice` plus touched pg integration tests (§5.3) | the finished package's slot |
-| Z1 | the first day the usage limit allows, ideally during W1 to W4 | `cargo xtask probes run --milestone P --only PC-4 --only PC-8 --only PC-9 --only PR-16-08` with the model of decision 7; check that the dry run says `35 of 40 used: would fit`; record each result | the owner's yes on the day (decision 7 approved the 4 turns; confirm, because build agents use the same limit); run it before that week's agents start |
+| Z1 | as early as possible, ideally during W1 to W4 | `cargo xtask probes run --milestone P --only PC-4 --only PC-8 --only PC-9 --only PR-16-08` with the model of decision 7; check that the dry run says `35 of 40 used: would fit`; record each result | the owner's yes on the day (decision 7 approved the 4 turns; confirm on the day) |
 | GW1 + O9 | end of W4 (all W4 packages landed, before W5 starts) | `verify --full` on `m2-slice`; then `cargo nextest run --workspace --lib --locked && cargo xtask test-budget` three times while the 1-minute load is below 4 (half the 8 physical cores), and record the totals | quiet machine; if a total is over 5 s, owner question O9 (§8) |
 | OQ1 | any time from W0, latest before P45' starts (W11) | ask; its answer goes to `main` in a small spec pull request | owner |
 | GW2 + smoke | end of W10 (P41', P42' landed; pause P34b and P43' if still building) | `verify --full` and `verify --release` (the first real one); then by hand: `init` on a fresh database, `serve` with the scripted CLI, scenario A1 | quiet machine; no quota |
@@ -1306,8 +1305,7 @@ needs a new owner decision. `cargo xtask invariants --milestone M2` fails while 
 
 **Live close** (owner gate G4; 14 Claude turns, owner decision 12):
 1. Ask the owner for the turns; the canary model is `claude-sonnet-5-5` (O6 (a); Fable 5.1 refused the canary, spec 05
-   decision 75). Make sure the remaining usage limit covers them; if not, wait until it
-   does.
+   decision 75).
 2. The owner prepares the shared live installation of spec 11 §3.4 (after E4): picks a dedicated directory for
    `DAROMADAR_IT_DATA_DIR` (it has no default, R25) and a database of its own (never a real installation's, never an
    `it_*` name that `it-clean` drops; where `it-setup` has created its roles on that server, the owner first writes
@@ -1345,7 +1343,7 @@ m2-slice --squash`; `gh run watch` on the release run; remove the M2 worktrees a
 |---|---|---|
 | Little use in week one: no tool acts outside daromadar, and no approval can be granted in a release build | the owner may see M2 as too small | §1.1 says so plainly; D1 documents it; propose the "useful tools first" order for M3b to M5 near the close |
 | Capacity: W0 to W9 have no free slot | any slip adds a wave | plan for 13 waves; early-pull order (§4.3); small packages finish early and pull work forward |
-| Vendor usage limit shared by build agents, Z1 and the live close | the build stalls until the limit allows; Z1 or the live close waits | measure usage on W0 and W1; run Z1 as soon as the limit allows; keep the live close for a week with room, or right after a reset |
+| Claude turns for Z1 and the live close are owner gates | they wait for the owner's yes | ask early; run Z1 during W1 to W4 |
 | Entry not finished (E2, E3, E4, E5) | W0, W1 (PZ-13-6) or W3 (P12, P15') waits | the entry day order of §2; E3 can go to `main` in its own spec PR; E5 before W3 |
 | Agents run only scoped checks | a cross-crate break is found only at landing | the landing verify before every push; new packages are cut only from `m2-green` |
 | Landing verify time on this machine | slots wait during landings | measure on W0; land packages that finish together in one verify if one run takes over about 30 minutes |
@@ -1401,12 +1399,11 @@ tier's time budget handle M2's tests?
 - (c) Keep 5 s and move tests to `slow`, which pushes contract cases out of the fast tier and against Fast95.
 
 **G4 gates** (quota):
-- Z1: 4 Claude turns (ledger 35 to 39 of 40), approved by decision 7; confirm on the day, because the build agents
-  use the same usage limit.
+- Z1: 4 Claude turns (ledger 35 to 39 of 40), approved by decision 7; confirm on the day.
 - Live close: 14 Claude turns (19 with OQ1 (b)), asked at the close.
 - **OQ-P** (optional, asked after GW2): May a local dev build of `m2-slice` run with the real `claude` as an early
   preview, about 3 Claude turns, in its own data directory and database?
-  - (a) **Recommended**: no, unless the remaining usage limit clearly also covers the live close, because the live close
+  - (a) **Recommended**: no, because the live close
     shows the same about two days later and needs its 14 turns.
   - (b) Yes, now.
 

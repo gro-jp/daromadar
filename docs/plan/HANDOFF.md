@@ -4,8 +4,8 @@ This file lets anyone, a developer or a new Claude Code session on any machine, 
 2026-12-23. The owner paused the work to reboot the development machine and asked for every piece of work in flight
 to be finished, committed, pushed and, where it was ready, merged into `main`.
 
-Read in this order: section 1 (what and why), section 2 (where things stand), section 4 (what to do next). Sections 5
-to 9 are reference. The specs in [`specs/`](../../specs/) stay the source of truth; this file and the plan files in
+Read in this order: section 1 (what and why), section 2 (where things stand), section 4 (what to do next). On a new
+machine, do the setup of sections 8.1 to 8.4 before section 4. Sections 5 to 9 are reference. The specs in [`specs/`](../../specs/) stay the source of truth; this file and the plan files in
 this folder point into them.
 
 ## 1. The goal and the milestones
@@ -22,8 +22,8 @@ tijori (vault).
 | M0 | workspace, gates, CI, automatic releases | done (on `main`) |
 | step P | live probes of how Claude really behaves; results in the specs and `xtask/probes.toml` | done except the 4 probes of step Z1, which must pass before M2 closes (section 6.2) |
 | M1 | zaamin (durable execution) in memory and on PostgreSQL | done (on `main`) |
-| **M2** | **the first usable version: `daromadar init`, `serve`, `ask`, `runs`, `answer`, with Claude, crash-safe and audited; text only (owner decision 8)** | **in progress: 17 of 46 packages built; 11 on branch `m2-slice`, 6 more on `m2-slice-w3a` waiting for one fix (section 2.2)** |
-| M2b | Claude session resume, the older MCP protocol revision | after M2 |
+| **M2** | **the first usable version: `daromadar init`, `serve`, `ask`, `runs`, `answer`, `audit verify`, `db migrate`, with Claude, crash-safe and audited; text only (owner decision 8)** | **in progress: 17 of 46 packages built; 11 on branch `m2-slice`, 6 more on `m2-slice-w3a` waiting for one fix (section 2.2)** |
+| M2b | Claude session resume, the older MCP protocol revision, SSE responses | after M2 |
 | M3 | tijori, silsila and nuqta cores (built, in draft PRs #19 to #21), then their storage adapters | cores built, not merged |
 | M4 | memory, full policy, vault wiring, signed checkpoints, telemetry | not started |
 | M5 | egress proxy, container sandbox, browser | not started |
@@ -32,9 +32,10 @@ tijori (vault).
 | M8 | remaining adapters, quantization, full security suite, docs; this is version 1 | not started |
 
 M2 in plain words: you install daromadar, run `init` once, start `serve`, and `ask` Claude to do something. The run is
-durable: if the daemon is killed, it resumes after a restart and never repeats an action whose outcome is unknown. M2
-has no real tools yet (files, web and browser come with M4 and M5); its one test tool is the dev-only
-`dev_effect_append`. The full list is PLAN-v3 §1.1.
+durable: if the daemon is killed, it resumes after a restart and never repeats an action whose outcome is unknown. M2's
+tools are daromadar's own `ask_user`, `notify_user` and `artifact_read`, plus the dev-only `dev_effect_append`; file,
+shell, web and browser tools come with M4 and M5. `approve --once` exits with code 8 at M2 (no tool asks for approval
+yet). The full list is PLAN-v3 §1.1.
 
 Work was paused from 2026-12-05 to 2026-12-22 (nothing ran in that time); this is why the dates in the plan files
 jump.
@@ -46,10 +47,10 @@ jump.
 | item | state |
 |---|---|
 | `main` | `5b59edf` (release v0.0.16), unchanged since 2026-12-04 |
-| PR #24 `fix/serde-json-advisories` | open, ready to merge: `verify --full` green (22 of 22) and five of the six CI checks green; the sixth, `test (macos-26)`, never got a GitHub runner (section 9.2). A lockfile-only update: serde_json 1.0.154 to 1.0.157 (RUSTSEC-2026-0649, -0650, -0659, published 2026-12-06) and serde 1.0.229 (yanked) to 1.0.230. Until it is on `main`, `cargo deny check` fails on every branch, and `main`'s nightly `integration-full` job failed every day from 2026-12-06. |
-| PR #22 `specs/step-p-results` | open draft, rebased onto #24 (head `fd348a3`). Its `verify --full` of 2026-12-23 passed fmt, clippy, deny, dag, the invariants and the fast tier, then failed `test-budget` on two tests (`xtask fixtures::tests::run_check_on_the_repository` 104 and 121 ms alone, `zaamin-core worker::tests_scenarios::promise_deadline_times_out_by_polling_only` 102 and 110 ms alone, the second one unchanged on `main`) while the machine's 1-minute load was between 30 and 120. Run the gate again on a quiet machine; if the first test is still over 100 ms there, move it to the `slow` module like its sibling `run_scrub_on_the_repository` (`43dffb1`). Content: the step P results in the specs, the probe tooling and the scrubbed fixtures (entry step E2 of PLAN-v3). |
-| PR #23 `spec/m2-decisions` | open draft, rebased onto #22 (head `1e5be49`; the same 42 commits and the same diff as before). Its `verify --full` has not run yet. Content: the M2 spec changes and owner decisions 8 to 14 (entry step E4). |
-| PR (this file) `docs/m2-handoff` | the plan files, this handoff, and the status lines in README and CLAUDE.md |
+| PR #24 `fix/serde-json-advisories` | open, ready to merge: `verify --full` green (22 of 22) and five of the six CI checks green; the sixth, `test (macos-26)`, never got a GitHub runner (section 9.2). A lockfile-only update: serde_json 1.0.154 to 1.0.157 (RUSTSEC-2026-0649, -0650, -0659, published 2026-12-06) and serde 1.0.229 (yanked) to 1.0.230. Until it is on `main`, `cargo deny check` fails on every branch, and `main`'s nightly `integration-full` job failed every day from 2026-12-07 (UTC). |
+| PR #22 `specs/step-p-results` | open draft, rebased onto #24 and pushed (head `fd348a3`). Its `verify --full` of 2026-12-23 passed fmt, clippy, deny, dag, the invariants and the fast tier, then failed `test-budget` on two tests (`xtask fixtures::tests::run_check_on_the_repository` 104 and 121 ms alone, `zaamin-core worker::tests_scenarios::promise_deadline_times_out_by_polling_only` 102 and 110 ms alone, the second one unchanged on `main`) while the machine's 1-minute load was between 30 and 120. Run the gate again on a quiet machine; if the first test is still over 100 ms there, move it to the `slow` module like its sibling `run_scrub_on_the_repository` (`43dffb1`); #23's gate (below) ran the same code and passed `test-budget`, which points to load. Merge condition from PLAN-v3 E2 still open: `xtask/probes.toml` names `crates/daromadar-providers/testdata/probes/claude/PC-2` as PC-2's fixture, but that directory does not exist; commit the scrubbed PC-2 fixture or record why PC-2 keeps none, before merging. Content: the step P results in the specs, the probe tooling and the scrubbed fixtures (entry step E2 of PLAN-v3). |
+| PR #23 `spec/m2-decisions` | open draft, rebased onto #22 and pushed (head `1e5be49`; the same 42 commits and the same diff as before). Its `verify --full` of 2026-12-23 passed steps 1 to 14 of 22 (fmt, clippy, deny, dag, invariants, fast tier, `test-budget` with a total of 4.77 s and every test within 100 ms alone, coverage, doctests, slow tier, MSRV) at a load of about 120, and was stopped at step 15 to lower the load; run it again in full. After #22 is squash-merged, #23 still carries #22's commits: rebase it with `git rebase --onto origin/main fd348a3 spec/m2-decisions`, check that the PR base is `main`, run `verify --full`, push with `--force-with-lease`. Content: the M2 spec changes and owner decisions 8 to 14 (entry step E4). |
+| PR #25 `docs/m2-handoff` | this file, the plan files, and the status lines in README and CLAUDE.md (docs only) |
 | PR #19 `m3-silsila-core` | draft. Built and reviewed. Needs the #24 lockfile change, then `verify --full`. Known issue: `concurrent_writers_produce_gapless_revisions_and_whole_reads` took 87 to 123 ms alone at a 1-minute load of 8; spec 03 fixes its size (8 writers x 100), so it needs a measurement on a quiet machine or a faster write path, not a smaller test. |
 | PR #20 `m3-tijori-core` | draft. Built and reviewed. **M2 needs it**: P15' uses `tijori_core::Scrubber` (entry step E5). Needs the #24 lockfile change, then `verify --full`, then merge, then a rebase of `m2-slice` onto `main` (PLAN-v3 §5.4) before P15' starts. Lead answers on its `age` advisories: [lead-answers-2026-12-03.md](lead-answers-2026-12-03.md). |
 | PR #21 `m3-nuqta-core` | draft. Built and reviewed. Needs the #24 lockfile change, then `verify --full`. Not needed by M2. |
@@ -64,15 +65,21 @@ jump.
   `cedar-policy-core` 4.15.0, which P12 brings in, turns on serde_json's `preserve_order` feature. With it,
   `serde_json::Map` is an insertion-ordered `IndexMap` instead of a sorted `BTreeMap`. Two effects: (1) the console's
   `ApiFailure` (it holds an `ApiError` with a `details` map) grows to 144 bytes and clippy's `result_large_err` fails
-  in `crates/daromadar-console/src/api/{approvals,runs}.rs`; (2) JSON maps keep insertion order in every build that
+  on every function that returns `Result<_, ApiFailure>` (22 errors in `api/approvals.rs`, `api/runs.rs` and
+  `http/extract.rs` of `daromadar-console`); (2) JSON maps keep insertion order in every build that
   links cedar (the workspace-wide test run, the daemon) but sorted order in a build without it, so golden files or
   digests made from a `serde_json::Map` could differ between `cargo test -p <crate>` and the workspace run. Spec 00
-  says nothing about `preserve_order` (R9 covers only `arbitrary_precision`). See section 4 step 2 for the fix.
-- It is based on the spec branch `spec/m2-decisions` as it was on 2026-12-04 (before #22 and #23 were rebased on
-  2026-12-23). It carries the content of #22 and #23 already, plus the cherry-picks `c61a142` (of #23's `1a149e5`) and
-  `fa72ac0` (of #22's `43dffb1`). After #23 is on `main`, rebase `m2-slice` onto `main` with
-  `git rebase --onto origin/main <old spec/m2-decisions head> m2-slice` (PLAN-v3 §5.4 allows two such rebases) and
-  push it with `--force-with-lease`.
+  says nothing about `preserve_order` (R9 covers only `arbitrary_precision`), and spec 16 depends on it being off:
+  §6.1 says a `serde_json::Map` keeps its keys sorted on the wire, §6.2 renders the text mirror in that order, and
+  decision 66 records that turning `preserve_order` on "was not chosen". A daemon that links cedar breaks §6.1. See
+  section 4 step 2 for the fix.
+- It was cut from `18492f1`, a commit of the spec branch `spec/m2-decisions` as it was on 2026-12-04 (before #22 and
+  #23 were rebased on 2026-12-23). It carries the content of #22 and #23 already, plus the cherry-picks `c61a142` (of
+  #23's old `1a149e5`) and `fa72ac0` (of #22's old `43dffb1`). PLAN-v3 §5.4 allows two rebases of `m2-slice` onto
+  `main`, one of them kept for GW3. Use the first one only after #24, #22, #23 and #20 are all merged (section 4 step
+  3): `git rebase --onto origin/main 18492f1 m2-slice` (and the same for `m2-slice-w3a`, or rebase the fixed
+  `m2-slice` only). `c61a142`, `fa72ac0` and the lockfile commit `5ca5dc9` should come out empty and be dropped.
+  Push with `--force-with-lease`.
 - Spec commits that exist only on `m2-slice` (they reach `main` with the M2 merge unless a spec PR takes them
   earlier): `a0969db`, `9615030` (spec 05 `certify()`, spec 13 `abandon_turn`, spec 11 §5.4 test database names, spec
   12 D-97/D-98, spec 08 §10 `AuditLogContractEnv`), `f5ba939` (fixture check for spec 08 vector UUIDs, spec 11 decision
@@ -80,8 +87,9 @@ jump.
   `8b67713` (psm and stacker allowed under R7, owner decision 15), `0edb60a` (`Router::route` returns a `Result`,
   spec 05 decision 89), `b79b9ec` (`record_tool_outcome` is the only writer of `consecutive_tool_errors`, spec 13).
   `5ca5dc9` is the same lockfile change as #24.
-- Tags: `m2-green` marks the last landing whose verify passed; it is a local tag at `1c6a1ac` (the W2a verify;
-  P06b and the later spec commits landed after it). Recreate it on another machine with `git tag m2-green 1c6a1ac`. `m2-freeze` (PLAN-v3 §5.3 step 7) has not been set yet: set it when
+- Tags: `m2-green` marks the last landing whose verify passed; it is a local tag at `1c6a1ac` (the W2a verify). The
+  P05' certify follow-up (`8a44d16`, `e43a811`), P06b (`67c6fbd`..`c7803ce`) and the later spec commits landed after
+  it without a verify, so `b79b9ec` itself has never had a green `cargo xtask verify`. Recreate it on another machine with `git tag m2-green 1c6a1ac`. `m2-freeze` (PLAN-v3 §5.3 step 7) has not been set yet: set it when
   the next verify on `m2-slice` is green, then open the draft PR `M2: end-to-end slice` from `m2-slice` so CI's
   PostgreSQL 16 job starts running on it.
 
@@ -112,7 +120,8 @@ In flight: nothing. The spin-down let every agent finish.
   re-ran the job every 20 minutes and merges #24, then #25, as soon as GitHub runs it. Check
   `gh pr list --repo gro-jp/daromadar` for what is still open.
 - Rebased #22 onto #24 and #23 onto #22. #22's `verify --full` failed only at `test-budget` under a very high machine
-  load (section 2.1); #23's gate was stopped before it measured anything, to lower the load.
+  load; #23's gate passed 14 of 22 steps and was stopped to lower the load (section 2.1). Both rebased branches are
+  pushed.
 - Ran wave W3a (P12, P09', P10', P11', the P32' follow-up, the P16 review) and merged all six onto `m2-slice-w3a`;
   verify found the `preserve_order` interaction (section 2.2).
 - Settled one spec conflict (spec 13 `Done` vs `record_tool_outcome`, commit `b79b9ec`) and made the lead decisions in
@@ -121,24 +130,35 @@ In flight: nothing. The spin-down let every agent finish.
 
 ## 4. What to do next, in order
 
+0. **On a new machine**, do the setup of sections 8.1 to 8.4 first.
 1. **Start the machine's test services.** The PostgreSQL test server does not start by itself after a reboot
    (section 8.4).
-2. **Fix the `preserve_order` interaction on `m2-slice-w3a`** (section 2.2). Recommended, as a lead decision with a
-   spec 00 entry (it follows from owner decision 14, there is no alternative to cedar's feature): turn the feature on
-   explicitly in the root `[workspace.dependencies]` (`serde_json = { version = "1.0", features = ["preserve_order"] }`)
-   so every build has the same `Map` semantics; add a spec 00 §12 note and an R9-style rule; run the whole fast tier
-   and the slow tier, and check every golden file and digest that serializes a `serde_json::Map` (canonical encoding
-   in `daromadar-types::canon` sorts keys itself, so the audit and MAC digests should not move, but check); shrink
-   the console error (box `ApiError.details` or the error) so clippy passes. Then `cargo xtask verify`; when green,
-   fast-forward `m2-slice` to the fixed `m2-slice-w3a`, tag `m2-green`, push, and delete `m2-slice-w3a`.
-3. **Finish the merges this session could not finish**, one at a time, each followed by its release run (CLAUDE.md
-   §5 step 7): #24 and #25 if `gh pr list` still shows them open (re-run a cancelled macOS job; it never ran a test),
-   then #22 (rebase on `main`, `verify --full` on a quiet machine) and #23 (the same). Then **rebase `m2-slice` onto `main`** once #23 is merged (section 2.2), run
-   `cargo xtask verify`, tag `m2-green` and `m2-freeze`, push, and open the draft PR `M2: end-to-end slice` (PLAN-v3
-   §5.3 step 7).
+2. **Fix the `preserve_order` interaction on `m2-slice-w3a`** (section 2.2). cedar-policy-core 4.15.0 cannot be
+   used without the feature (owner decision 14 chose Cedar), so builds that link it will have insertion-ordered maps.
+   This touches two specs: spec 00 (dependency features) and spec 16 (§6.1, §6.2, decision 66, which rely on sorted
+   maps). Treat it under CLAUDE.md §7: write the options down, take the lead decision only if no owner choice is
+   involved, record it in both specs, and tell the owner. The options:
+   - (a) make every order-sensitive output sort its keys itself (spec 16's `render_text`, golden files, anything
+     digested; `daromadar-types::canon` already sorts), so behaviour no longer depends on the feature; and
+   - (b) in addition, turn the feature on explicitly so tests and binaries agree (`features = ["preserve_order"]` on
+     the root `serde_json` row). A workspace-level feature also reaches the engine crates' manifests, so check that
+     against spec 00's rules for the engines before choosing it.
+   The lead's first reading: (a) is needed in any case; (b) is optional. Then shrink the console error (box
+   `ApiError.details` or the error) so clippy passes, run the whole fast and slow tiers, and `cargo xtask verify`.
+   When green: fast-forward `m2-slice` to the fixed branch, tag `m2-green`, push, then delete `m2-slice-w3a` locally
+   and on GitHub, and the six `m2-p*` backup branches on GitHub (`git push origin --delete m2-slice-w3a
+   m2-p09-mem-tenancy-runs m2-p10-mem-turns-questions m2-p11-mem-ledger m2-p12-policy-engine m2-p16-providers-cli
+   m2-p32-providers-routing`).
+3. **Finish the merges**, one at a time, each followed by its release run (CLAUDE.md §5 step 7; owner decision 16):
+   #24 and #25 if `gh pr list` still shows them open (re-run a cancelled macOS job; it never ran a test); then #22
+   (rebase on `main`, its PC-2 condition, `verify --full` on a quiet machine); then #23 (the `--onto` rebase of
+   section 2.1, `verify --full`); then #20 (tijori-core, entry step E5: rebase on `main`, `verify --full`). Only then
+   **rebase `m2-slice` onto `main` once** (section 2.2), run `cargo xtask verify`, tag `m2-green` and `m2-freeze`,
+   push, and open the draft PR `M2: end-to-end slice` (PLAN-v3 §5.3 step 7). #19 and #21 can merge any time after
+   #24; M2 does not need them.
 4. **Make the spec edits the lead decided** (section 7.1) in one small `spec/...` pull request, or on `m2-slice`
    with a decision entry each.
-5. **Unblock P15'**: get PR #20 (tijori-core) green and merged (section 2.1), then rebase `m2-slice` onto `main`.
+5. **P15'** can start once step 3 has brought #20 into `m2-slice`.
 6. **Start the next wave** with the workflow script (section 8.7), at most 4 packages building at once. In the order
    that unblocks the most:
    - **P13'** mem-approvals-cancel: all inputs built (on `m2-slice-w3a` until step 2). It also ports the P09'–P11' contract cases (section 7.1).
@@ -223,7 +243,8 @@ How M2 closes (PLAN-v3 §6, spec 11 §3.4 and §7.3):
 - **Live close**: 14 Claude turns (owner decision 12) after the owner prepares the live installation (section 6.1).
 - **Close checklist** (PLAN-v3 §6): `active = true` in `xtask/src/crates.rs` for the M2 crates, ratchet floors in
   `coverage-ratchet.toml`, `M2` appended to `closed` in `xtask/redteam.toml`, no "blocked: M2 cannot close" line in
-  `cargo xtask probes list`, the docs drop "planned" for the M2 commands, then the `M2: ...` PR is reviewed, merged
+  `cargo xtask probes list`, `P` also appended to `closed` once Z1 is settled, the docs drop "planned" for the M2
+  commands, then the `M2: ...` PR is reviewed, merged
   and released.
 
 ## 6. Open items
@@ -234,15 +255,14 @@ Ask them one at a time when their moment comes, with the options and the recomme
 
 | id | when | question | recommended |
 |---|---|---|---|
-| Claude version | before Z1 and the live close | Claude Code updated itself on the dev machine to 2.1.355; 2.1.332, the version step P certified, is no longer installed. Re-run the Z1 probes and the live close on the new version (spec 05 §4.10 certification of a new version), or pin a version? | re-run on the installed version, because the certification flow exists for exactly this |
+| Claude version | before Z1 and the live close | Claude Code updated itself: the `claude` on PATH is now 2.1.355. 2.1.332, the version step P certified, is still installed on the original machine (`~/.local/share/claude/versions/2.1.332`) but not on a new one. Run Z1 and the live close on 2.1.332 through `--cli-bin` (as owner decision 3 pins the binary), or on the current version (spec 05 §4.10 certifies a new version)? | decide with the owner at that time; pinning 2.1.332 keeps step P's results directly comparable, the current version is what the owner will actually run |
 | Z1 | before M2 closes, ideally early | May the lead run the 4 probe turns (ledger 35 to 39 of 40)? Each run needs a fresh yes (spec 11 G4). | yes, early, so a refuted result can still change the plan |
 | O9 | GW1, only if the fast-tier total is over 5 s at a load below 4 | (a) a new total sized to the measured test count, judged only at load 4 or below; (b) per-crate totals; (c) keep 5 s and move tests to `slow` | (a) (PLAN-v3 §8) |
-| OQ-P (optional) | after GW2 | May a local dev build run with the real `claude` as an early preview (about 3 turns)? | no, unless the remaining usage also covers the live close |
+| OQ-P (optional) | after GW2 | May a local dev build run with the real `claude` as an early preview (about 3 turns)? | no, so that the Claude turns stay reserved for the live close |
 | live close | at the close | 14 Claude turns; the owner prepares a dedicated data directory and database, runs `init` on a terminal, types `I accept` and logs in. The lead never runs `init` or accepts the terms for the owner. | — |
 | OQ3, OQ6 | before M4 | not needed for M2; see PLAN-v3 §8 | — |
-| log backup | when M2 closes | delete the old log backup folder in the owner's home directory (`claude-logs-before-daromadar`)? The owner said "keep it for now". | ask again then |
 
-Already answered: owner decisions 1 to 15 in [owner-decisions.md](owner-decisions.md).
+Already answered: owner decisions 1 to 16 in [owner-decisions.md](owner-decisions.md).
 
 ### 6.2 Probes owed (step Z1)
 
@@ -255,8 +275,13 @@ All four are `pending` with consumers `["M2:close"]` in `xtask/probes.toml`:
 | PC-9 | a 49,000-character tool result reaches the model intact |
 | PR-16-08 | Claude accepts every published schema (`propertyNames`, `format`, `pattern`, `additionalProperties: false`) |
 
-Command: `cargo xtask probes run --milestone P --only PC-4 --only PC-8 --only PC-9 --only PR-16-08`; the dry run must
-print `35 of 40 used: would fit`. Until they pass, the cautious choices of owner decision 7 stay: tool results at most
+Command (follow [running-live-probes.md](../developer-guide/running-live-probes.md)): first
+`cargo xtask probes run --milestone P --dry-run --cli-bin <versioned claude file> --model claude-sonnet-5-5 --only PC-4
+--only PC-8 --only PC-9 --only PR-16-08`, which must print `35 of 40 used: would fit`, then the same without
+`--dry-run`. The model is the one of owner decision 7; `--cli-bin` pins the binary (owner decision 3; see the Claude
+version question in 6.1). The turn ledger is `<data>/probes/turns.toml` in the daromadar data directory, not in the
+repository: on a new machine, carry it over (or recreate it with 35 turns used under label P), and the owner logs in
+to the probe profile again (step 1 of the live-probe guide). Until they pass, the cautious choices of owner decision 7 stay: tool results at most
 45,000 characters, no reliance on the per-server timeout, no `propertyNames` or `format` in published schemas.
 `cargo xtask invariants --milestone M2` fails while any of the four is pending.
 
@@ -283,7 +308,8 @@ The full list is in the landing log and the agent reports. The ones the next wav
 - **P13'**: the approval store, `request_cancel`, `abandon_turn`, `new_for_tests`, the thin `impl XStore for
   MemControlStore` blocks, and running `assert_control_store_contract!`; plus porting the P09'–P11' cases into the
   contract groups (section 7.1) and closing the `runs_policy_version_id_fkey` check with
-  `store::mem::policy::policy_version_exists`.
+  `store::mem::policy::policy_version_exists`. Closing that check means the testkit `new_run` fixture (a
+  `PolicyVersionId` with no row) must record a policy version first.
 - **P17'**: adds `PolicyPort::reevaluate_for_execution`, its fake and `impl PolicyPort for PolicyEngine` in one change
   (section 7.1).
 - **P19'**: everything of the P12/P19' split that P12 did not build (landing log, row "P12/P19' split").
@@ -291,6 +317,11 @@ The full list is in the landing log and the agent reports. The ones the next wav
   in the P32' report; the `Corrupt` variant needs a spec decision first (section 7.2).
 - **P29'** (pg control store): return exactly the same constraint names and error values as the mem store (section
   6.3).
+- **P35'** (pg ledger): match the mem ledger: `StaleState { entity: "once_grant" }` for a once grant that cannot be
+  consumed, a stored `Failed` result labelled `untrusted`, and `volume_taint` refused with
+  `Constraint { name: "sandbox_volumes" }` until m5-sandbox (P11' report).
+
+This list names the items the next wave meets first; the agent reports and the landing log hold the full list.
 
 ## 7. Decisions
 
@@ -327,6 +358,11 @@ The full list is in the landing log and the agent reports. The ones the next wav
 - **P09' choices to confirm for pg parity** (create_run with an id that exists in another workspace returns
   `AlreadyExists`; `set_run_status` accepts a non-terminal status to itself with another `status_detail`): see the
   P09' report.
+- **Optional P09' request**: a pre-append step in `MemControlStore::transact` so that `bootstrap_workspace`'s `Emit`
+  rows are checked after the workspace rows exist (cannot happen at M2).
+- **P10' item to confirm**: `end_turn` sets `runs.usage_incomplete` for every outcome except `not_started` with
+  unavailable usage, including `interrupted` with `prompt_sent = false` (spec 13 exempts only `not_started`).
+- **The `preserve_order` decision** of section 4 step 2.
 
 ## 8. Resuming on another machine
 
@@ -339,7 +375,7 @@ folders.
 | what | version | source |
 |---|---|---|
 | OS | macOS 14 or later (Intel or Apple silicon), or Linux (x86_64, aarch64) | spec 10 §1 |
-| git and the GitHub CLI `gh` | a `gh` with several accounts (`gh auth token --user`); the owner logs the `gro-jp` account in | — |
+| git and the GitHub CLI `gh` | a `gh` logged in to the `gro-jp` account (`gh auth token --user gro-jp`) | — |
 | C compiler | Xcode Command Line Tools, or gcc/clang (`ring` needs one) | CONTRIBUTING.md |
 | Rust via rustup | 1.100.1 with rustfmt, clippy, llvm-tools-preview; 1.94 for the MSRV check | `rust-toolchain.toml`, spec 00 §7 |
 | cargo-deny, cargo-llvm-cov, cargo-nextest | 0.22.2, 0.9.2, 0.9.152 (`cargo xtask install-tools`) | `xtask/src/tools.rs` |
@@ -360,8 +396,19 @@ One checkout of `main`; every other branch gets its own worktree next to it (spe
 git clone https://github.com/gro-jp/daromadar && cd daromadar      # the main checkout
 REPO=$PWD; WT=$REPO/../wt; mkdir -p "$WT"
 git worktree add --track -b m2-slice "$WT/m2-slice" origin/m2-slice
-git -C "$WT/m2-slice" tag m2-green <sha from section 2.2>
+git -C "$WT/m2-slice" tag m2-green 1c6a1ac
+git worktree add --track -b m2-slice-w3a "$WT/m2-slice-w3a" origin/m2-slice-w3a      # section 4 step 2
+git worktree add --track -b docs/m2-handoff "$WT/docs-m2-handoff" origin/docs/m2-handoff  # until #25 is merged
+git worktree add "$WT/step-p-results" specs/step-p-results     # #22, for its gate
+git worktree add "$WT/m2-decisions" spec/m2-decisions          # #23
+git worktree add "$WT/m3-tijori-core" m3-tijori-core           # #20 (E5)
 ```
+
+Until #25 is merged, `docs/plan/` exists only on the `docs/m2-handoff` branch: read and update the plan files there,
+and point the workflow script's plan paths at that worktree (package worktrees cut from `m2-green` do not have
+`docs/plan/`). On the original machine the worktrees are `/Volumes/data/wt/m2-slice`, `/Volumes/data/wt/m2-p<nn>-<name>`,
+`/Volumes/data/wt/step-p-results`, `/Volumes/data/wt/m2-decisions`, `/Volumes/data/wt/fix-serde-json`,
+`/Volumes/data/wt/docs-m2-handoff` and one per engine branch.
 
 Package branches are named `m2-<pid>-<name>`: the id in lowercase without the prime (`P32'` becomes
 `m2-p32-providers-routing`). For a new package: `git -C "$REPO" worktree add "$WT/m2-<pid>-<name>" -b
@@ -453,7 +500,8 @@ GH_TOKEN=$(gh auth token --user gro-jp) git -c credential.helper= \
   -c 'credential.helper=!f() { echo username=gro-jp; echo "password=$GH_TOKEN"; }; f' push origin m2-slice
 ```
 
-Then add a row to [m2/landing-log.md](m2/landing-log.md). Rebase conflicts: shared lists (module lists, re-exports,
+Then remove the package worktree and branch (`git worktree remove "$WT/m2-<pid>-<name>"`, `git branch -D
+m2-<pid>-<name>`; PLAN-v3 §5.3 step 5) and add a row to [m2/landing-log.md](m2/landing-log.md). Rebase conflicts: shared lists (module lists, re-exports,
 README rows) keep both sides' lines in sorted order; `Cargo.lock` takes `m2-slice`'s file and lets a build add the
 branch's entries; a code conflict goes back to an agent.
 
@@ -462,7 +510,7 @@ branch's entries; a code conflict goes back to an agent.
 Every change goes through a pull request (CLAUDE.md §5): branch from `main`, keep it to one topic, run `verify --full`
 on the rebased branch for code, self-review (`gh pr diff`, then `/code-review` at a normal level), wait for the six
 required checks, squash-merge, then wait for that merge's release run before the next merge. Use the gro-jp token per
-command (`GH_TOKEN=$(gh auth token --user gro-jp) gh ...`) and never switch the active `gh` account. Never push to
+command (`GH_TOKEN=$(gh auth token --user gro-jp) gh ...`). Never push to
 `main`; force-push only your own unmerged branch, with `--force-with-lease`.
 
 ## 9. Rules and known issues
@@ -480,18 +528,18 @@ command (`GH_TOKEN=$(gh auth token --user gro-jp) gh ...`) and never switch the 
   weaken, or for an unlisted dependency, licence exception, integration variable, repository setting or scope change.
   One question at a time, with the recommended option marked.
 - Never weaken a gate; never re-run a failing test hoping it passes by luck (a CI job that never got a runner is not a
-  test failure and may be re-run). Never stop other people's processes on a shared machine.
+  test failure and may be re-run). Never stop processes this session did not start.
 
 ### 9.2 Known issues and risks
 
 - **Claude version**: see section 6.1. The installed Claude Code updates itself; spec 05's certification and canary
-  handle a new version, but the Z1 probes and the live close have to run on whatever version is installed then.
+  handle a new version, and `--cli-bin` can pin a versioned binary for probes.
 - **GitHub macOS arm64 capacity**: on 2026-12-23 the required `test (macos-26)` check could not get a runner for
   hours. A cancelled job with that message has not run any test; re-run it later.
-- **Fast-tier total budget** (5 s): it was 4.0 s for 1,338 tests on a quiet machine on 2026-12-23 (branch
-  `specs/step-p-results`). M2 adds many tests, so owner question O9 will probably come up at GW1.
-- **Machine load**: the development machine is shared with other work; full gates run best when it is quiet
-  (section 8.6).
+- **Fast-tier total budget** (5 s): on branch `specs/step-p-results` (1,338 tests) a fast-tier run on a quiet
+  machine on 2026-12-23 took 4.01 s (nextest's junit report). `m2-slice` already had 2,041 tests at W2a and took 8.07 s
+  at a load of 17 (not judged). Owner question O9 is close to certain at GW1.
+- **Machine load**: full gates run best when the machine is otherwise idle (section 8.6).
 - **silsila test timing** (PR #19): see section 2.1.
 
 ### 9.3 Estimate

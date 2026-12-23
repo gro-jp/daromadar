@@ -16,3 +16,10 @@
 - P03 note for P12 and P37': record_and_activate(builtin) returns active=false (and records control.mac_invalid
   {Missing}) when a NULL-MAC row holds the built-in hash with different cedar_text; boot must treat active=false as a
   failure (fail closed).
+- P04': spec 13 §3's `MigrateError` has no config variant (the migrator takes no configuration at M2).
+- P28': `McpHttpServer::start` takes `McpServerParts { ..., entropy }`; spec 16 §2.4 does not list the entropy source.
+- P06b: `MemControlStore` also holds the control MAC key and the id generator; a certify refusal is
+  `Backend{23514}`; a mem storage failure is `Backend{XX000}` (`MEM_STORAGE_SQLSTATE`); `Emit` constraint names follow
+  the DDL text. None of these is in specs 12 or 13 yet.
+- W3a (2026-12-23): the store conventions, policy hash record, op fact and the other write-backs the agents listed in
+  w3a-agent-reports.md (summarised in HANDOFF.md §6.3).

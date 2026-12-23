@@ -12,14 +12,14 @@ Start with **[HANDOFF.md](HANDOFF.md)**: where the work stands, what is in fligh
 | path | what it is | status |
 |---|---|---|
 | [HANDOFF.md](HANDOFF.md) | state of the work at the last pause, remaining work, how to resume | current |
-| [owner-decisions.md](owner-decisions.md) | the owner's answers to the lead's questions since step P (decisions 1–15), with their effects | current; append new decisions |
+| [owner-decisions.md](owner-decisions.md) | the owner's answers to the lead's questions since step P (decisions 1–16), with their effects | current; append new decisions |
 | [lead-answers-2026-12-03.md](lead-answers-2026-12-03.md) | the lead's answers to the M3a engine agents (nuqta quantised storage, tijori `age` advisories) | reference for PRs #19–#21 |
 | [original-plan-2026-11-29.md](original-plan-2026-11-29.md) | the first plan: verify the drafted specs, rewrite them, then build M0–M8 | history; the specs and spec 11 replaced it |
 | [m2/PLAN-v3.md](m2/PLAN-v3.md) | **the M2 build plan**: 46 packages, their crates, inputs, tests, waves and the definition of done | current |
 | [m2/PLAN-v2.md](m2/PLAN-v2.md) | the previous plan; PLAN-v3 refers to its §5 (interface sheet) and §6 (test names per package) | current where PLAN-v3 points to it |
 | [m2/RESOLUTIONS.md](m2/RESOLUTIONS.md) | answers to the plan critics' findings (R-numbers, S-numbers) | current |
 | [m2/FIRST-CUT.md](m2/FIRST-CUT.md), [m2/FIRST-CUT-CRITIC.md](m2/FIRST-CUT-CRITIC.md) | the "first usable cut" of M2 that the owner chose (decision 8) and its review | current |
-| [m2/E3-RESULTS.md](m2/E3-RESULTS.md) | Cedar policy experiments (E3) that settled PZ-07-1 to PZ-07-4 | reference |
+| [m2/E3-RESULTS.md](m2/E3-RESULTS.md) | Cedar policy experiments (E3) that settled PZ-07-1, PZ-07-4 and PZ-13-6 | reference |
 | [m2/landing-log.md](m2/landing-log.md) | every package that landed in `m2-slice`, the checks run, and items handed to later packages | current; append a row per landing |
 | [m2/spec-m2-types-notes.md](m2/spec-m2-types-notes.md) | types the packages defined that must be written back into the specs before M2 closes | current |
 | [m2/conflict-log.md](m2/conflict-log.md) | merge conflicts between packages (empty so far) | current |

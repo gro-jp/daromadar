@@ -1,8 +1,8 @@
 # Wave W3a: what the package agents reported (2026-12-23)
 
 Wave W3a built P12, P09', P10' and P11', the P32' follow-up for spec 05 decision 89, and the independent review of
-P16. Each package then got an independent review and a fix pass. All six landed in `m2-slice` on 2026-12-23 (see
-[landing-log.md](landing-log.md)). This file keeps the agents' own reports of gaps, blocked tests, skipped review
+P16. Each package then got an independent review and a fix pass. All six were merged onto `m2-slice-w3a` on 2026-12-23 and wait for the
+`preserve_order` fix before `m2-slice` moves (see [landing-log.md](landing-log.md)). This file keeps the agents' own reports of gaps, blocked tests, skipped review
 findings and the decisions they asked the lead for, because the next packages (P13', P17', P18', P29', P34a', P35',
 P38') and the spec write-backs depend on them. The lead's answers are in the landing log and in
 [../HANDOFF.md](../HANDOFF.md).

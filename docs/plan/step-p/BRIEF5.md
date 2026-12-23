@@ -12,8 +12,8 @@ HARD RULES
   (~/.claude, ~/.codex, ~/.gemini, ~/Library/Application Support/daromadar/providers, keychain). Only fakes in tests.
 - Do not commit, push, switch branches or touch other checkouts. Never weaken an existing check, budget or test; an
   evaluator's existing Fail/NeedsHuman rules may change only where the new method forces it, and you list each one.
-- Export PATH="$HOME/.cargo/bin:$PATH"; build with `nice -n 10` and `-j 3` (the machine is overloaded by other work; do
-  not kill anything). Do not run `verify --full`; run fmt, clippy -p xtask, nextest -p xtask --lib, `cargo xtask probes
+- Export PATH="$HOME/.cargo/bin:$PATH"; build with `nice -n 10` and `-j 3` (keep the machine responsive; do
+  not kill processes you did not start). Do not run `verify --full`; run fmt, clippy -p xtask, nextest -p xtask --lib, `cargo xtask probes
   list --check`.
 
 WHAT TO BUILD

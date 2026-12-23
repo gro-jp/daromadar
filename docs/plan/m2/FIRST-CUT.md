@@ -365,18 +365,16 @@ about 1k). The largest packages are P30' (4.9k), P14' and P37' (4.8k each).
 
 ### 2.9 Calendar
 
-Assumptions: one wave of 4 agents takes about 4 to 6 hours including `/code-review` and landing; vendor usage
-limits allow about 8 to 10 waves a week. The last figure is a guess:
-measure it on W0 and W1 and recompute.
+Assumptions: one wave of 4 agents takes about 4 to 6 hours including `/code-review` and landing; measure it
+on W0 and W1 and recompute.
 
 | part | time |
 |---|---|
 | entry E2 to E7 (E3 and E5 in parallel) | about 1 day, plus the owner's answers |
 | 12 build waves, 13 with one slip | 48 to 78 hours of wave time |
-| close: Z1 (4 turns, when the usage limit allows), F1, `verify --full` and `--release`, review, consult with codex and agy, live close | about 1.5 to 2 days of work, plus any wait for the usage limit |
+| close: Z1 (4 turns, owner gate G4), F1, `verify --full` and `--release`, review, consult with codex and agy, live close | about 1.5 to 2 days of work |
 | total | about 2 to 3 weeks of calendar, of which about 1.5 weeks of building |
 
-- Without a binding usage limit the build waves fit in about 4 to 7 days.
 - Earliest hands-on: a local dev build with the real `claude` once P41' lands (W10), about 80 % through. It costs
   quota, so it waits for your yes (G4). It is a preview, not a release.
 - Live close quota (G4): canary 1, A1 2, B1 3, D 2, `real_cli_paused_turn` 2, `ask_user` round trip 2, SEC-LOCK-12
