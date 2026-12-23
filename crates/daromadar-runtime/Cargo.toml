@@ -30,7 +30,9 @@ uuid                = { workspace = true }
 
 [dev-dependencies]
 daromadar-audit     = { workspace = true, features = ["test-util"] }   # MemAuditLog's failure hook
+daromadar-policy    = { workspace = true, features = ["test-util"] }   # grant and policy-version tamper (control-MAC cases)
 daromadar-providers = { workspace = true, features = ["test-util"] }   # the contract's claude profile row
 daromadar-types     = { workspace = true, features = ["test-util"] }   # FakeControlMacKey, SimulatedClock
+proptest            = { workspace = true }                             # the model-based ledger proptest (spec 13 Tests)
 tokio               = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 toml                = { workspace = true }
