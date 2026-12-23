@@ -1,9 +1,10 @@
 //! Spec 05 Tests "Router", the single-provider rows that run from M2 with the claude-only `routing.toml`
 //! of §11: each claude `SkipReason`, `WaitUntil` (the minimum of the resets, never in the past),
 //! `WaitForUnseal`, `WaitForLogin`, `NoEligibleProvider` (also after a re-route that excludes claude),
-//! `TermsNotAcknowledged` against `TERMS_QUOTE_SETS`, and `Router::route` over the store. The rows with two
-//! or more providers, sticky ordering, the unattended reserve between providers, `hold` and the slow fuzz
-//! run at `m6-router`.
+//! `TermsNotAcknowledged` against `TERMS_QUOTE_SETS`, a stored `disabled` state while `routing.toml`
+//! enables the provider, and `Router::route` over the store (a store failure is returned as `Err`). The
+//! rows with two or more providers, sticky ordering, the unattended reserve between providers, `hold` and
+//! the slow fuzz run at `m6-router`.
 
 use super::*;
 use crate::contract::{block_on, claude_profile};
@@ -12,7 +13,7 @@ use crate::harness::{
     HealthReport, InterruptKind, LoginStatus, ProviderHarness, RateLimitSignal, ReplayReason,
     ResumeContext, ResumeVerdict, SelfTestMode, UsageCapabilities,
 };
-use crate::quota::{QuotaWindow, StatusWindow};
+use crate::quota::{QuotaWindow, StatusEvent, StatusWindow};
 use crate::reports::{ClaudeBaseline, SelfTestReport};
 use crate::state::MemProviderStateStore;
 use crate::terms::quote_set;
@@ -327,6 +328,69 @@ fn no_eligible_provider_rows() {
             skipped: Vec::new()
         }
     );
+}
+
+/// §12.2 (spec 05 decision 89): `st = effective_state(p)` comes before the `Disabled` line, so a provider
+/// whose stored state is still `disabled` is skipped as `Disabled` while `routing.toml` says
+/// `enabled = true`, until §10.3's `config on` moves the row to `uncertified`. Only `Excluded` comes first.
+#[test]
+fn stored_disabled_state_is_skipped_while_routing_toml_enables() {
+    use crate::quota::transition;
+    let mut c = Case::new();
+    assert!(c.claude_cfg().enabled, "the M2 template enables claude");
+    let off = transition(
+        &ProviderStatusRow::available(claude(), StatusWindow::Provider, NOW - HOUR),
+        &StatusEvent::ConfigOff,
+        NOW - HOUR,
+    )
+    .unwrap();
+    assert_eq!(off.state, ProviderState::Disabled);
+    c.status = vec![off.clone()];
+    let disabled = RouteDecision::NoEligibleProvider {
+        skipped: skipped(SkipReason::Disabled),
+    };
+    assert_eq!(c.decide(), disabled);
+
+    // `Disabled` outranks every later reason: held, no terms, unattended, a missing capability, logged
+    // out, a sealed vault with a credential, and an exhausted window (which would otherwise wait).
+    let mut later = c.clone();
+    later.held.insert(claude());
+    later.req.trigger = TriggerOrigin::Scheduled;
+    later.req.needs.image_input = true;
+    later.req.vault_sealed = true;
+    let p = later.profile();
+    p.terms_ack_at_ms = None;
+    p.terms_digest = None;
+    p.login_status = LoginStatusKind::LoggedOut;
+    p.credential_handle = Some("vault://providers/claude-oauth-token".into());
+    let mut five = status(five_hour(), ProviderState::Exhausted);
+    five.resets_at_ms = Some(NOW + HOUR);
+    later.status.push(five);
+    assert_eq!(later.decide(), disabled);
+
+    // An exclusion is checked first.
+    let mut excluded = c.clone();
+    excluded.req.exclude.insert(claude());
+    assert_eq!(
+        excluded.decide(),
+        RouteDecision::NoEligibleProvider {
+            skipped: skipped(SkipReason::Excluded)
+        }
+    );
+
+    // `config on` moves the row to `uncertified`, skipped until a canary passes; then claude routes.
+    let on = transition(&off, &StatusEvent::ConfigOn, NOW - 1_000).unwrap();
+    assert_eq!(on.state, ProviderState::Uncertified);
+    c.status = vec![on.clone()];
+    assert_eq!(
+        c.decide(),
+        RouteDecision::NoEligibleProvider {
+            skipped: skipped(SkipReason::Uncertified)
+        }
+    );
+    let passed = transition(&on, &StatusEvent::SelfTestPassed { canary: true }, NOW).unwrap();
+    c.status = vec![passed];
+    assert_eq!(c.decide(), use_claude());
 }
 
 #[test]
@@ -688,17 +752,16 @@ fn router_routes_the_m2_template_to_claude_over_the_store() {
     // Before the terms step and the boot: nothing to route to.
     assert_eq!(
         block_on(r.route(req())),
-        RouteDecision::NoEligibleProvider {
+        Ok(RouteDecision::NoEligibleProvider {
             skipped: skipped(SkipReason::TermsNotAcknowledged)
-        }
+        })
     );
     block_on(store.save_profile(&ready())).unwrap();
-    assert_eq!(block_on(r.route(req())), use_claude());
-    assert_eq!(block_on(r.try_route(&req())), Ok(use_claude()));
+    assert_eq!(block_on(r.route(req())), Ok(use_claude()));
     // The status rows come from the store too: a quota rejection makes the next route wait for the reset.
     block_on(store.apply(
         &claude(),
-        crate::quota::StatusEvent::QuotaErrorText {
+        StatusEvent::QuotaErrorText {
             window: QuotaWindow::FiveHour,
             resets_at_ms: Some(NOW + HOUR),
             cooldown: RoutingConfig::template().unwrap().defaults.cooldown(),
@@ -708,12 +771,12 @@ fn router_routes_the_m2_template_to_claude_over_the_store() {
     .unwrap();
     assert_eq!(
         block_on(r.route(req())),
-        RouteDecision::WaitUntil {
+        Ok(RouteDecision::WaitUntil {
             at_ms: NOW + HOUR,
             skipped: skipped(SkipReason::Exhausted {
                 resets_at_ms: NOW + HOUR
             })
-        }
+        })
     );
     let shown = format!("{r:?}");
     assert!(shown.starts_with("Router {") && shown.contains("Harnesses([ProviderId(\"claude\")])"));
@@ -750,28 +813,53 @@ impl ProviderStateStore for Broken {
     async fn save_profile(&self, _row: &ProviderProfileRow) -> Result<(), StoreError> {
         Err(StoreError::Unavailable)
     }
+    async fn certify(
+        &self,
+        _row: &ProviderProfileRow,
+        _event: StatusEvent,
+        _now_ms: EpochMs,
+        _fact: crate::facts::ProviderAuditFact,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Unavailable)
+    }
 }
 
+/// §12.1 (spec 05 decision 89): a store failure is returned as `Err`, never turned into a decision, so
+/// spec 12 §9 can retry the step. Neither a failing status read nor a failing profile read after a good
+/// status read yields a `RouteDecision` (in particular no `NoEligibleProvider`, which would end the run).
 #[test]
-fn a_store_failure_routes_nowhere() {
+fn a_store_failure_is_returned_not_decided() {
     for (status_fails, err) in [
         (true, StoreError::Unavailable),
         (false, StoreError::backend("XX000")),
     ] {
         let r = router(Arc::new(Broken { status_fails }));
-        assert_eq!(block_on(r.try_route(&req())), Err(err));
-        assert_eq!(
-            block_on(r.route(req())),
-            RouteDecision::NoEligibleProvider {
-                skipped: Vec::new()
-            }
-        );
+        assert_eq!(block_on(r.route(req())), Err(err.clone()));
+        // The same for every trigger and for a re-route that excludes claude.
+        let mut rerouted = req();
+        rerouted.trigger = TriggerOrigin::Scheduled;
+        rerouted.exclude.insert(claude());
+        assert_eq!(block_on(r.route(rerouted)), Err(err));
     }
     let broken = Broken {
         status_fails: false,
     };
-    assert!(block_on(broken.apply(&claude(), crate::quota::StatusEvent::TurnOk, NOW)).is_err());
+    assert!(block_on(broken.apply(&claude(), StatusEvent::TurnOk, NOW)).is_err());
     assert!(block_on(broken.save_profile(&ready())).is_err());
+    let fact = crate::facts::ProviderAuditFact::LoginChanged {
+        provider_id: claude(),
+        state: crate::facts::LoginEventState::LoggedIn,
+        auth_mode: AuthMode::Subscription,
+    };
+    assert!(
+        block_on(broken.certify(
+            &ready(),
+            StatusEvent::SelfTestPassed { canary: true },
+            NOW,
+            fact
+        ))
+        .is_err()
+    );
     let idle = Idle;
     assert_eq!(idle.id(), &claude());
     assert_eq!(block_on(idle.health()), HealthReport::default());

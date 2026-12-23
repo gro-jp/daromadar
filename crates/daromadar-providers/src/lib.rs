@@ -17,7 +17,7 @@
 //! | [`state`] | [`ProviderStateStore`] (with `certify`), [`ProviderProfileRow`], [`MemProviderStateStore`], [`config_digest`], [`baseline_digest`] (§3.3, §4.4, §4.10) |
 //! | [`facts`] | [`ProviderAuditFact`], the audit facts the harness and the store cause (§16) |
 //! | [`reports`] | [`SelfTestReport`], [`InitBaseline`] (§4.10) |
-//! | [`router`] | [`Router`], [`decide`] (§12) |
+//! | [`router`] | [`Router`] (`route` returns a store failure as `Err`, never as a decision), [`decide`] (§12) |
 //! | [`router_api`] | [`RouteRequest`], [`RouteNeeds`], [`RouteDecision`], [`SkipReason`], [`Harnesses`] (§12.1) |
 //! | [`routing`] | [`RoutingConfig`], its validation errors, the `routing.toml` [`routing::TEMPLATE`] (§11) |
 //! | [`terms`] | [`TERMS_QUOTE_SETS`], [`terms_digest`] (§14.4, §15) |
