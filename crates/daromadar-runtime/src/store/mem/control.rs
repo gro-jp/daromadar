@@ -447,7 +447,7 @@ fn same_key(a: &NotificationRecord, b: &NotificationRecord) -> bool {
 /// PostgreSQL's order: `row` an object (`telemetry_outbox_row_check` → `Constraint`), then `event_id` unique among the
 /// stored rows and the earlier new ones (`AlreadyExists`), then the workspace present
 /// (`telemetry_outbox_workspace_id_fkey` → `Constraint`).
-fn check_outbox(state: &MemState, rows: &[OutboxRecord]) -> StoreResult<()> {
+pub(crate) fn check_outbox(state: &MemState, rows: &[OutboxRecord]) -> StoreResult<()> {
     let constraint = |name: &str| StoreError::Constraint {
         name: name.to_owned(),
     };
