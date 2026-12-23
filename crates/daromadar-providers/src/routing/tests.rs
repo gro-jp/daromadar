@@ -180,6 +180,26 @@ fn other_providers_and_kinds_name_m6_until_m6_router() {
             ..
         }
     ));
+    // The same chain without the codex table: the chain entry itself names M6, not the generic "does not
+    // define" rule, so the owner is not sent to add a table that fails in turn. A reviewer likewise.
+    let e = one(&BASE.replace("[\"claude\"]", "[\"claude\", \"codex\"]"));
+    assert_eq!(e.key, "roles.general.chain");
+    assert!(
+        matches!(
+            e.kind,
+            RoutingErrorKind::NotUntil {
+                milestone: "M6",
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    assert_eq!(e.at.map(|p| p.line), Some(3), "{e:?}");
+    let e = one(&format!(
+        "{BASE}[tribunal]\nreviewers = [\"claude\", \"api:x\"]\nquorum = 1\n"
+    ));
+    assert_eq!(e.key, "tribunal.reviewers");
+    assert!(e.to_string().contains("until M6"), "{e}");
     // An API provider, with its id quoted in the key path.
     let api = format!(
         "{BASE}[providers.\"api:ollama\"]\nkind = \"openai_chat\"\nauth = \"none\"\n\
@@ -240,7 +260,17 @@ fn each_validation_rule_has_a_failing_case() {
     let wrong: Check = |k| matches!(k, RoutingErrorKind::WrongType { .. });
     let missing: Check = |k| *k == RoutingErrorKind::MissingKey;
     let unknown: Check = |k| *k == RoutingErrorKind::UnknownKey;
+    let m6: Check = |k| {
+        matches!(
+            k,
+            RoutingErrorKind::NotUntil {
+                milestone: "M6",
+                ..
+            }
+        )
+    };
     let tribunal = |body: &str| format!("{BASE}[tribunal]\n{body}\n");
+    let no_claude_table = "version = 1\n[roles.general]\nchain = [\"claude\"]\n";
     let cases: Vec<(String, &str, Check)> = vec![
         // version == 1
         (BASE.replace("version = 1\n", ""), "version", missing),
@@ -255,11 +285,12 @@ fn each_validation_rule_has_a_failing_case() {
             "version",
             invalid,
         ),
-        // every chain entry names a defined provider
+        // every chain entry names a defined provider (until M6 another id names M6 instead)
+        (no_claude_table.into(), "roles.general.chain", rule),
         (
             BASE.replace("[\"claude\"]", "[\"claude\", \"api:x\"]"),
             "roles.general.chain",
-            rule,
+            m6,
         ),
         (
             BASE.replace("[\"claude\"]", "[\"claude\", 5]"),
@@ -524,9 +555,15 @@ fn each_validation_rule_has_a_failing_case() {
             rule,
         ),
         (
-            tribunal("reviewers = [\"claude\", \"agy\"]\nquorum = 1"),
+            "version = 1\n[roles.general]\nchain = []\n[tribunal]\nreviewers = [\"claude\"]\nquorum = 1\n"
+                .into(),
             "tribunal.reviewers",
             rule,
+        ),
+        (
+            tribunal("reviewers = [\"claude\", \"agy\"]\nquorum = 1"),
+            "tribunal.reviewers",
+            m6,
         ),
         (
             tribunal("reviewers = [\"claude\"]"),

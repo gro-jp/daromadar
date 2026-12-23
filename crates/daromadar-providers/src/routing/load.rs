@@ -149,7 +149,8 @@ struct Reference {
     span: Range<usize>,
     id: ProviderId,
     /// `Some(role name)` for a key of a role's `models` or `effort` (must be in that role's chain);
-    /// `None` for a chain entry or a reviewer (must be a defined provider).
+    /// `None` for a chain entry or a reviewer (must be a defined provider; until M6 that is `claude`, and
+    /// another undefined id gets the interim M6 error).
     role: Option<String>,
 }
 
@@ -753,24 +754,39 @@ impl Loader<'_> {
             );
         }
         for r in std::mem::take(&mut self.refs) {
-            let rule = match &r.role {
+            let kind = match &r.role {
                 None => {
+                    // A table that failed (another provider's M6 error among them) already carries the
+                    // error; the reference adds none.
                     let defined = cfg.providers.contains_key(&r.id)
                         || !self.ok("providers")
                         || !self.ok(&join("providers", r.id.as_str()));
-                    (!defined).then_some("names a provider that [providers] does not define")
+                    if defined {
+                        None
+                    } else if r.id == ProviderId::claude() {
+                        Some(Kind::Rule {
+                            rule: "names a provider that [providers] does not define",
+                        })
+                    } else {
+                        // §11's interim rule: another provider id names M6 wherever it appears, so the
+                        // owner is not sent to add a table that would fail in turn.
+                        Some(ONLY_CLAUDE)
+                    }
                 }
                 Some(role) => {
                     let in_chain = cfg
                         .roles
                         .get(role)
                         .is_some_and(|ro| ro.chain.contains(&r.id));
-                    (!in_chain && self.ok(&join(&join("roles", role), "chain")))
-                        .then_some("names a provider that is not in this role's chain")
+                    (!in_chain && self.ok(&join(&join("roles", role), "chain"))).then_some(
+                        Kind::Rule {
+                            rule: "names a provider that is not in this role's chain",
+                        },
+                    )
                 }
             };
-            if let Some(rule) = rule {
-                self.push(r.path, Some(r.span), Kind::Rule { rule });
+            if let Some(kind) = kind {
+                self.push(r.path, Some(r.span), kind);
             }
         }
         let d = &cfg.defaults;

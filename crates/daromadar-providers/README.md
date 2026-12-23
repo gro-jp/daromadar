@@ -33,7 +33,7 @@ providers (`ToolExposure::InProcess`), `Router::hold` and routing reload arrive 
 
 - **`routing.toml` holds only `claude` until `m6-router`.** `RoutingConfig::parse` reads the file at boot and checks
   every rule of spec 05 §11 that applies to it. Three interim errors name the milestone that lifts them: another
-  provider id or kind (M6), `[providers.claude] resume = true` (M2b) and `auth = "oauth_token"` (M4, the token
+  provider id or kind (M6; also for an id that a chain or `tribunal.reviewers` names without a table), `[providers.claude] resume = true` (M2b) and `auth = "oauth_token"` (M4, the token
   lives in the vault). Removed key names from earlier drafts (`turn_timeout_ms`, `mcp_tool_timeout_ms`, …) are
   errors that name their replacement; any other unknown key is an error too.
 - **Errors never quote values.** Each error names the key path and the line and column, and says what was expected.
