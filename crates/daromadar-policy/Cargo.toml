@@ -22,15 +22,19 @@ test-util = ["dep:futures"]
 
 [dependencies]
 # Spec 00 §2 row 20 and spec 07 §1, plus the general-purpose crates allowed everywhere (spec 00 §2).
-# cedar-policy, arc-swap, toml and url arrive with the engine and the compiler.
+# url arrives with the compiler.
+arc-swap        = { workspace = true }
 async-trait     = { workspace = true }
+cedar-policy    = { workspace = true }
 daromadar-types = { workspace = true }
 futures         = { workspace = true, optional = true }   # join_all in the contract cases (test-util only)
 serde           = { workspace = true }
 serde_json      = { workspace = true }
 thiserror       = { workspace = true }
+toml            = { workspace = true }
 uuid            = { workspace = true }
 
 [dev-dependencies]
 daromadar-types = { workspace = true, features = ["test-util"] }   # FakeControlMacKey, SeededIdGen
 futures         = { workspace = true }
+proptest        = { workspace = true }
