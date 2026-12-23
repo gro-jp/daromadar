@@ -2439,8 +2439,9 @@ pub struct Router { /* std::sync::RwLock<Arc<RoutingConfig>> (no arc-swap: spec 
                        clones the Arc and drops the lock at once), Arc<dyn ProviderStateStore>, Arc<Harnesses>
                        (capabilities), hold set, Arc<dyn Clock> */ }
 impl Router {
-    /// Loads status rows and profiles through ProviderStateStore, then runs the pure §12.2 function.
-    pub async fn route(&self, req: RouteRequest) -> RouteDecision;
+    /// Loads status rows and profiles through ProviderStateStore, then runs the pure §12.2 function. A store failure
+    /// is returned as Err, never turned into a decision: spec 12 §9 retries the step on Store(Unavailable | Backend).
+    pub async fn route(&self, req: RouteRequest) -> Result<RouteDecision, StoreError>;
     /// §12.4. hold = true resolves once the provider has no turn or other vendor process running.
     pub async fn hold(&self, provider: &ProviderId, hold: bool) -> Result<(), HoldError /* Busy | UnknownProvider */>;
     pub fn reload(&self, cfg: RoutingConfig);    // SIGHUP / config reload (§11)
@@ -2459,7 +2460,8 @@ unattended = req.trigger ∈ {Scheduled, Followup}           // = spec 07 Ctx.un
 if defaults.sticky and req.previous_provider ∈ chain: move it to the front
 for p in chain:
     skip Excluded            if p ∈ req.exclude
-    skip Disabled            if !cfg[p].enabled
+    st = effective_state(p, req.now_ms)                       // §10.1, lazy expiry of Exhausted and Backoff
+    skip Disabled            if !cfg[p].enabled or st == Disabled   // a row not yet moved by §10.3's config on
     skip Held                if p ∈ held                                              (§12.4)
     skip TermsNotAcknowledged if cfg[p].kind is CLI and !(profile.terms_ack_at_ms is Some
                                   and profile.terms_digest == TERMS_QUOTE_SETS[p].digest)   (§14.4; const table, so
@@ -2467,7 +2469,6 @@ for p in chain:
     skip UnattendedNotAllowed if unattended and !cfg[p].allow_unattended
     skip MissingCapability   if !caps[p] satisfies req.needs
     model = role.models[p] or cfg[p].models.default
-    st = effective_state(p, req.now_ms)                       // §10.1, lazy expiry of Exhausted and Backoff
     skip Uncertified         if st == Uncertified
                                 or (cfg[p].kind is claude_cli and no baseline apiKeySource for its auth_mode)   (§4.10)
                                 or (cfg[p].kind is CLI and (profile.certified_version is None
@@ -3848,6 +3849,12 @@ spec adds no other variable (there is no `DAROMADAR_IT_PROVIDERS`, `…_OLLAMA_U
     transition, so it writes no `provider.status_changed` and no outbox row. None of this weakens a rule or an
     invariant: (1) makes an existing atomicity rule implementable, (2) names an encoding, and (3) and (4) only add
     re-certifications; a passed canary is still the only way out of `uncertified`.
+89. `Router::route` returns `Result<RouteDecision, StoreError>` (2026-12-23, found while building M2's router; no owner
+    choice). §12.1 had it infallible over a fallible `ProviderStateStore`, so a short PostgreSQL outage at route time
+    became `NoEligibleProvider`, which spec 12 §4.2 ends with `Abort(NoEligibleProvider)` for good, while spec 12 §9
+    retries a step on `Store(Unavailable | Backend)`. The runtime's route seam passes the error through so §9 applies.
+    §12.2 also skips `Disabled` while the stored state is still `disabled` after `routing.toml` set `enabled = true`
+    and before §10.3's `config on` moved the row to `uncertified`: read literally, the old line would have routed it.
 
 ## Changes from the Gemini draft
 
